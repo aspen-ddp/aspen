@@ -3,21 +3,30 @@ Backlog
 
 --- Near term ---
 
+AmoebaFS is limited to a single SinglePoolNodeAllocator
+  - Need plan for using ObjectAllocators tied to AllocationGroups
+
+vdisk (native TCMU frontend) follow-ups:
+- LockState.Fenced is learned only when a commit fails; part 3 (ALUA) needs an active fence check.
+- TMR ring entries are logged and otherwise ignored (no abort of in-flight commands). Revisit with part 3.
+- vdisk tcmu: a timed-out acquire keeps running and can fence a later successful add of the same disk; needs a
+  cancellable acquire in DiskHandle/VirtualDisk.
+
+vdisk: before the ALUA failover work, verify that readRanges always returns the newest committed revision of an
+object (not a stale one from lagging stores). "Flushed data survives a takeover" depends on it.
+
+vdisk: make transactions bigger under random writes, e.g. a minimum interval between commits of one block. Today
+each transaction costs the host a fixed ~380M instructions however few 4 KiB writes it carries, so a faster host
+commits more, smaller transactions and, on a co-located machine, starves vdisk-server (RocksDB randrw without fsync
+is 15-25% slower at 12 device data threads). Remaining vdisk full passes to remove too: `st.dirty.snapshot` /
+`SegmentSnapshot.overlay` on every read, and the BlockCommitter `clean.filter(... writes.exists ...)` on every commit
+(O(pieces x writes)).
+
+vdisk: Add ALUA failover support
+
+vdisk: Rename "vdisk" to "amoeba_disk"
 
 --- Mid Term ---
-
-Operator alerts
-  - Today nothing tells an operator anything except log lines. Several designs need to alert one and let them decide
-    by hand rather than act automatically: hung or slow devices (Todo.txt "Hung devices"), the correlated lost-store check (S15, item
-    3.1 above), full devices, and split decisions (`TransactionStatusCache.splitDecisions`).
-  - Sketch: a system service backed by a durable `PendingAlerts` TKVL in system metadata (self-hosting, like the
-    ErrorTree). Hosts and stores insert alerts in a transaction, keyed so a repeating condition updates one entry
-    (e.g. device + kind) and does not flood the tree. The service polls the tree for new entries and delivers each
-    through admin-configured sinks: e-mail, a Teams or Slack channel, a webhook. An entry is marked delivered only
-    after delivery succeeds (at least once).
-  - Open points: where the service runs (a Durable Task, or a designated host), how sinks are configured in
-    metadata, how the operator acknowledges and clears alerts, and a cmdline view (`show-alerts`).
-  - First item to notify is of a Hung Disk for which detection was recently added.
 
 Slow-device detection (follow-up to Todo.txt "Hung devices" project 2, which detects hangs only; 2026-11-24)
   - Goal: notice a device that still completes I/O but has become slow enough to matter (ailing hardware: retries,
@@ -141,32 +150,6 @@ System-level protection against correlated "lost store" declarations
        and falls under the same check (Backlog: "System-level protection against correlated lost store
        declarations").
 
-Store commit delay FSIF commits seem to be taking longer than they should when backed by NVMe media. Investigate the
-timing of commits.
-
-vdisk (native TCMU frontend) follow-ups:
-- LockState.Fenced is learned only when a commit fails; part 3 (ALUA) needs an active fence check.
-- TMR ring entries are logged and otherwise ignored (no abort of in-flight commands). Revisit with part 3.
-- vdisk tcmu: a timed-out acquire keeps running and can fence a later successful add of the same disk; needs a
-  cancellable acquire in DiskHandle/VirtualDisk.
-
-vdisk: before the ALUA failover work, verify that readRanges always returns the newest committed revision of an
-object (not a stale one from lagging stores). "Flushed data survives a takeover" depends on it.
-
-vdisk: make transactions bigger under random writes, e.g. a minimum interval between commits of one block. Today
-each transaction costs the host a fixed ~380M instructions however few 4 KiB writes it carries, so a faster host
-commits more, smaller transactions and, on a co-located machine, starves vdisk-server (RocksDB randrw without fsync
-is 15-25% slower at 12 device data threads). Remaining vdisk full passes to remove too: `st.dirty.snapshot` /
-`SegmentSnapshot.overlay` on every read, and the BlockCommitter `clean.filter(... writes.exists ...)` on every commit
-(O(pieces x writes)).
-
-RocksDB backend: stop rewriting the whole slice (~500 KB per store) on every ranged write (store deltas, or split
-slices into chunks).
-
-vdisk: Add ALUA failover support
-
-vdisk: Rename "vdisk" to "amoeba_disk"
-
 Off-device CRLs
   - A reasonable host configuration puts the CRLs of HDD devices on an NVMe device, so already-slow media is not
     written twice. Today a device's CRL is always `<device>/crl` (CrashRecoveryLog.deviceCrlDir); add a per-device
@@ -203,9 +186,6 @@ pluggable NodeEncoding so it plugs in without touching the tree logic in TierEng
 
 Need a way to connect AllocationGroups to App-defined Allocators
   - Application can just create them during initialization
-
-AmoebaFS is limited to a single SinglePoolNodeAllocator
-  - Need plan for using ObjectAllocators tied to AllocationGroups
 
 Generate IDA document to discuss pros and cons of each IDA algorithm and what they're best suited to
 "appendix" should discuss high-level of how they're implemented. Might feed into a larger "Design Guide"
@@ -244,17 +224,6 @@ Mint per-client certificates for the CLI and other client applications
   - Intentional technical debt: every client currently shares the single
     certificate and private key written to aspen-client-config.yaml at bootstrap,
     and TLS is not enforced yet.
-
-Adaptive store threading (parked, 2026-11-06): `StoreThreadPool.Adaptive` (code only) runs `StoreBalancer`; both
-policies tried lost to a fixed 2-4 thread pool. Growing on busy time (>70%) grew to the cap, because busy time per
-operation rises with each added thread, and evening out the loads spread light seqwrite load thinly: randrw 11,175/s
-at 1,307 µs, seqwrite 1,363/s at 4,441 µs. Packing to 65% with growth on drain wait (>1 ms) did worse: randrw
-8,004/s at 1,791 µs. Its problems, from its "Store threads:" log lines: idle load packs every store onto one thread,
-so each burst starts there; once every thread is over target it stops balancing (four threads ran at ~90% while two
-were at ~65%); it moves near-idle stores to no effect; seqwrite's normal drain wait (0.5-1.0 ms) is near the 1 ms
-threshold, so it flipped between 2 and 4 threads. To revisit: consolidate only under sustained moderate load, even
-out when every thread is over target, ignore near-idle stores, set congestion relative to each thread's normal wait,
-and measure with longer runs and more than one workload.
 
 TLS certificate rotation, renewal and revocation
   - CA and entity certificates are issued with ~100 year lifetimes and are never
@@ -309,11 +278,6 @@ Automate re-placement of a rebuild whose destination is full (revisit, from Todo
   - Design points: how many failures before moving, and a bound on moves per store so it cannot ping-pong between
     full devices. Who decides (the rebuilding host, or a Durable Task, which avoids cross-host races). Interaction
     with the rebalancer and with "Operator alerts".
-
-Traceless commits follow-ups (minor, from the 2026-11-08 reviews):
-- TracelessCommits entries are one per transaction (not merged per object like ErrorTree entries), but only for
-  commit voters that sent no TxCommitted (all silent stores when the driver did not count the votes), so an offline
-  store gets none. A voter that keeps missing errorTimeout under allocation-heavy load still grows the tree. Watch it.
 
 CRL admission lanes waste headroom on data-only devices (from Todo 4.3, 2026-11-15):
 - `AdmissionTier` reserves the top 1/4 of a device's CRL admission limit for metadata- and bootstrap-pool stores

@@ -10,16 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-5. Buffered write failures are silently dropped; the handle then wedges
-   impl/simple/SimpleFileHandle.scala:154-168
-   file.write(...).foreach only handles success. If a write fails (StopRetrying, e.g. inode deleted or a
-   TransactionCreationError): pw.completePromise never completes, ocurrentWrite is never cleared and
-   nbuffered is never decremented. Writes that returned immediately (buffered) are lost though already
-   acknowledged, flush() hangs forever (so NFS Await.Inf hangs), and nothing more is written through
-   the handle.
-   Fix: on failure, fail pw.completePromise and every queued PendingWrite, record a sticky error that
-   later write()/flush() calls return (like EIO on close/fsync), and clear ocurrentWrite.
-
 6. NFS write stability handling is inverted for DATA_SYNC; COMMIT does not wait
    nfs/AmoebaNFS.scala:457-461, 476
    `if (stabilityLevel != DATA_SYNC) flush` flushes UNSTABLE and FILE_SYNC but not DATA_SYNC. A
@@ -27,7 +17,7 @@ P1 - Data loss / corruption
    Future from flush(), so COMMIT returns before the data is durable. (UNSTABLE currently flushes on
    every write, which hides the COMMIT bug and costs performance.)
    Fix: UNSTABLE -> no flush, return UNSTABLE; DATA_SYNC/FILE_SYNC -> blockingCall(flush). commit() ->
-   blockingCall(fh.flush()). Requires item 5 so that a failed flush becomes an error, not a hang.
+   blockingCall(fh.flush()).
 
 7. Write coalescing reorders overlapping writes
    impl/simple/SimpleFileHandle.scala:99-120

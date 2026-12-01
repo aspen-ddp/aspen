@@ -3,10 +3,12 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.amoebafs.{File, FileHandle}
+import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
 import scribe.Logging
 
 import scala.collection.immutable.Queue
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Failure, Success}
 
 object SimpleFileHandle {
 
@@ -43,6 +45,7 @@ class SimpleFileHandle(
   private var nbuffered: Int = 0
   private var writeCount: Int = 0
   private var readCache: Option[(Long, DataBuffer)] = None
+  private var writeError: Option[WriteFailed] = None
 
   // Always try to read a megabyte at a time and serve reads from the cached content if possible
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
@@ -80,6 +83,12 @@ class SimpleFileHandle(
   }
 
   def flush(): Future[Unit] = synchronized {
+    writeError match
+      case Some(err) => Future.failed(err)
+      case None => pendingWritesComplete
+  }
+
+  private def pendingWritesComplete: Future[Unit] = synchronized {
     ocurrentWrite match {
       case None => Future.unit
       case Some(pw) => if (writeQueue.isEmpty) pw.complete else writeQueue.last.complete
@@ -87,6 +96,12 @@ class SimpleFileHandle(
   }
 
   def write(offset: Long, buffers: List[DataBuffer]): Future[Unit] = synchronized {
+    writeError match
+      case Some(err) => Future.failed(err)
+      case None => enqueueWrite(offset, buffers)
+  }
+
+  private def enqueueWrite(offset: Long, buffers: List[DataBuffer]): Future[Unit] = synchronized {
     readCache = None
 
     val copies = buffers.map(_.copy())
@@ -151,10 +166,8 @@ class SimpleFileHandle(
           }
           logger.info(sb.toString)
 
-          file.write(offset, buffers).foreach { t =>
-            val (remainingOffset, remainingBuffers) = t
-
-            if (remainingBuffers.isEmpty) {
+          file.write(offset, buffers).onComplete {
+            case Success((_, Nil)) =>
               synchronized {
                 nbuffered -= pw.nbytes
                 ocurrentWrite = None
@@ -162,9 +175,12 @@ class SimpleFileHandle(
                 pw.completePromise.success(())
                 beginNextWrite()
               }
-            }
-            else
+
+            case Success((remainingOffset, remainingBuffers)) =>
               writeSome(remainingOffset, remainingBuffers)
+
+            case Failure(cause) =>
+              failWrites(pw, cause)
           }
         }
 
@@ -172,6 +188,19 @@ class SimpleFileHandle(
         writeSome(pw.offset, pw.reversedBuffers.reverse)
       }
     }
+  }
+
+  /** Poisons the handle: fails the active write and every queued write, and makes the error sticky. */
+  private def failWrites(pw: PendingWrite, cause: Throwable): Unit = synchronized {
+    logger.error(s"Write ${pw.writeNumber} at offset ${pw.offset} to inode ${file.inodeNumber} failed: $cause")
+    val err = WriteFailed(cause)
+    writeError = Some(err)
+    ocurrentWrite = None
+    nbuffered = 0
+    readCache = None
+    pw.completePromise.failure(err)
+    writeQueue.foreach(_.completePromise.failure(err))
+    writeQueue = Queue()
   }
 
 }

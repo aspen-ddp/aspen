@@ -3,12 +3,34 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.client.TestTransactions
 
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.amoebafs.FileInode
+import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
+import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.language.implicitConversions
 
+object SimpleFileHandleSuite:
+  /** Every content write waits for `gate`; a failed gate fails the write. */
+  class GatedFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem,
+                  val gate: Promise[Unit]) extends SimpleFile(pointer, revision, inode, fs):
+    override def write(offset: Long, buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
+      gate.future.flatMap(_ => super.write(offset, buffers))(using fs.executionContext)
+
 class SimpleFileHandleSuite extends FilesSystemTestSuite:
+  import SimpleFileHandleSuite.GatedFile
+
+  def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
+    fs <- bootstrap()
+    rootDir <- fs.loadRoot()
+    tx = TestTransactions.replaySafe(fs.client.newTransaction())
+    fdir <- rootDir.prepareCreateFile("testfile", mode=0, uid=1, gid=2)(using tx)
+    _ <- tx.commit()
+    newFilePointer <- fdir
+    (newInode, _, revision) <- fs.readInode(newFilePointer)
+  yield
+    new SimpleFileHandle(new GatedFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, gate),
+      writeBufferSize)
 
   def bootFileHandle(writeBufferSize: Int = 1024, osegmentSize: Option[Int] = None): Future[SimpleFileHandle] = for
     fs <- bootstrap()
@@ -266,3 +288,36 @@ class SimpleFileHandleSuite extends FilesSystemTestSuite:
     yield
       val expected = Array[Byte](1, 10, 20, 30, 5)
       content should be (expected)
+
+  atest("A failed buffered write fails queued writes, flush and later writes"):
+    val gate = Promise[Unit]()
+    val cause = new RuntimeException("injected write failure")
+
+    for
+      handle <- bootGatedHandle(writeBufferSize = 100, gate)
+      // Both acknowledged immediately: the first is in flight, the second (non-adjacent) is queued
+      _ <- handle.write(0, List(DataBuffer(Array[Byte](1, 2, 3))))
+      _ <- handle.write(10, List(DataBuffer(Array[Byte](4, 5, 6))))
+      fflush = handle.flush()
+      _ = gate.failure(cause)
+      flushErr <- recoverToExceptionIf[WriteFailed](fflush)
+      laterFlushErr <- recoverToExceptionIf[WriteFailed](handle.flush())
+      laterWriteErr <- recoverToExceptionIf[WriteFailed](handle.write(20, List(DataBuffer(Array[Byte](7)))))
+    yield
+      flushErr.cause should be (cause)
+      laterFlushErr.cause should be (cause)
+      laterWriteErr.cause should be (cause)
+
+  atest("A failed unbuffered write fails the write itself"):
+    val gate = Promise[Unit]()
+    val cause = new RuntimeException("injected write failure")
+
+    for
+      handle <- bootGatedHandle(writeBufferSize = 0, gate)
+      fwrite = handle.write(0, List(DataBuffer(Array[Byte](1, 2, 3))))
+      _ = gate.failure(cause)
+      writeErr <- recoverToExceptionIf[WriteFailed](fwrite)
+      flushErr <- recoverToExceptionIf[WriteFailed](handle.flush())
+    yield
+      writeErr.cause should be (cause)
+      flushErr.cause should be (cause)

@@ -5,7 +5,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
 import org.aspen_ddp.aspen.client.FatalReadError
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileMode, FileSystem, FileType, InodePointer, Symlink, Timespec}
 
 import javax.security.auth.Subject
@@ -77,6 +77,7 @@ object AmoebaNFS {
     case e: IsADirectory => throw new IsDirException(e.toString)
     case e: NotADirectory => throw new NotDirException(e.toString)
     case _: FatalReadError => throw new IOException("Fatal Aspen Read Error")
+    case e: WriteFailed => throw new IOException(e.toString)
     case t: Throwable => throw t
   }
 

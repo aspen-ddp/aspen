@@ -3,12 +3,11 @@ package org.aspen_ddp.aspen.client.tkvl
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
 
-import org.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
 import org.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
-import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.{Failure, Success}
+import scala.concurrent.{ExecutionContext, Future}
 
 /** `readWith` reads the root's host object and the root node (and so, through the nodes, every read of a walk from
   * the root); the client when None. A reader with settled reads (AspenClient.settledReader) makes the tree's reads
@@ -38,51 +37,28 @@ class KVObjectRootManager(val client: AspenClient,
   private def getRData(fresh: Boolean = false): Future[RootState] =
     RootManager.cachedRead(cache, fresh)(readRData())
 
-  private def readRData(): Future[RootState] = {
-    val p = Promise[RootState]()
+  private def readRData(): Future[RootState] =
+    RootManager.readRootState(
+      readHost = () => readHostRoot(),
+      readNode = (root, rootObject) => NodeEncoding(root.kind).read(reader, rootObject, Key.AbsoluteMinimum,
+        root.ordering, s"Root node for TKVL tree $treeKey"))
 
-    reader.read(pointer, s"Object hosting TKVL Root for tree $treeKey").onComplete {
-      case Failure(err) => p.failure(err)
-      case Success(container) =>
+  /** The root as stored in the host and the revision of its tree key. The decode runs on the completing thread, adding
+    * no scheduling step to every root read.
+    */
+  private def readHostRoot(): Future[(Root, ObjectRevision)] =
+    reader.read(pointer, s"Object hosting TKVL Root for tree $treeKey").map(decodeRoot)(using ExecutionContext.parasitic)
 
-        container.contents.get(treeKey) match {
-          case None => p.failure(new InvalidRoot)
-          case Some(v) => try {
-            val root = Root(client, v.value.bytes)
+  private def decodeRoot(container: KeyValueObjectState): (Root, ObjectRevision) =
+    container.contents.get(treeKey) match
+      case None => throw new InvalidRoot
+      case Some(v) =>
+        try
+          (Root(client, v.value.bytes), v.revision)
+        catch
+          case cause: Throwable => throw new InvalidRoot(cause)
 
-            root.orootObject match {
-              case None => p.success(RootState(root, v.revision, None))
-              case Some(rootObject) =>
-                NodeEncoding(root.kind).read(reader, rootObject, Key.AbsoluteMinimum, root.ordering,
-                  s"Root node for TKVL tree $treeKey").onComplete {
-                  case Failure(err) =>
-                    // Tree has been deleted but the root has not yet been updated
-                    // Return an empty tree root
-                    p.success(RootState(root.copy(tier=0, orootObject=None), v.revision, None, cacheable = false))
-                    
-                  case Success(node) =>
-                    p.success(RootState(root, v.revision, Some(node)))
-                }
-            }
-          } catch {
-            case err: Throwable =>
-              p.failure(new InvalidRoot)
-          }
-        }
-    }
-
-    p.future
-  }
-
-  def readStoredRoot(): Future[Root] =
-    reader.read(pointer, s"Object hosting TKVL Root for tree $treeKey").map: container =>
-      container.contents.get(treeKey) match
-        case None => throw new InvalidRoot
-        case Some(v) =>
-          try
-            Root(client, v.value.bytes)
-          catch
-            case cause: Throwable => throw new InvalidRoot(cause)
+  def readStoredRoot(): Future[Root] = readHostRoot().map(_._1)
 
   def getTree(): Future[TieredKeyValueList] = getRData().map { rd =>
     new TieredKeyValueList(client, this)

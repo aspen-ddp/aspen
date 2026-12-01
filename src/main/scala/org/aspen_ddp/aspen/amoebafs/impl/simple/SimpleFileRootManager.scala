@@ -4,16 +4,20 @@ import scala.language.implicitConversions
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
 import org.aspen_ddp.aspen.client.tkvl.*
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, ObjectAllocator, RegisteredTypeFactory, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
 import org.aspen_ddp.aspen.common.objects.*
 import org.aspen_ddp.aspen.amoebafs.FileInode
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
+/** `readWith` reads the inode and the root node for the tree's read paths (the client when None), as in
+  * KVObjectRootManager. Writes always read with the client (`forWrites`). Not encoded.
+  */
 class SimpleFileRootManager(client: AspenClient,
                             inodePointer: DataObjectPointer,
-                            val cache: TierCache = TierCache.default()) extends RootManager:
+                            val cache: TierCache = TierCache.default(),
+                            readWith: Option[ObjectReader] = None) extends RootManager:
 
   import SimpleFileRootManager._
 
@@ -21,52 +25,34 @@ class SimpleFileRootManager(client: AspenClient,
 
   override def typeId: RootManagerTypeId = RootManagerTypeId(typeUUID)
 
+  private val reader: ObjectReader = readWith.getOrElse(client)
+
+  override lazy val forWrites: RootManager = readWith match
+    case None => this
+    case Some(_) => new SimpleFileRootManager(client, inodePointer, TierCache.invalidateOnly(cache))
+
   def getRoot(): Future[Root] = getRData().map(_.root)
 
   private def getRData(fresh: Boolean = false, oInodeDos: Option[DataObjectState] = None): Future[RootState] =
     RootManager.cachedRead(cache, fresh || oInodeDos.isDefined)(readRData(oInodeDos))
 
-  private def readRData(oInodeDos: Option[DataObjectState]): Future[RootState] = 
-    val p = Promise[RootState]()
-    
-    val fInodeDos = oInodeDos match 
-      case None => client.read(inodePointer)
-      case Some(idos) => Future.successful(idos)
+  private def readRData(oInodeDos: Option[DataObjectState]): Future[RootState] =
+    RootManager.readRootState(
+      readHost = () => reader.read(inodePointer).map(decodeRoot)(using ExecutionContext.parasitic),
+      readNode = (root, rootObject) => NodeEncoding(root.kind).read(reader, rootObject, Key.AbsoluteMinimum,
+        root.ordering, s"Root node of inode ${inodePointer.id}"),
+      first = oInodeDos.map(dos => Future.fromTry(Try(decodeRoot(dos)))))
 
-    fInodeDos.onComplete:
-      case Failure(err) => p.failure(err)
-      case Success(inodeDos) =>
-        // The decode must stay inside the try. Outside it, a malformed inode throws into the
-        // executor and leaves p uncompleted, hanging the caller's Future forever.
-        try
-          val inode = FileInode(client, inodeDos.data)
-          val root = inode.contents
+  /** The inode's content tree root and the inode's revision. A malformed inode fails with InvalidRoot carrying the
+    * decode failure as its cause.
+    */
+  private def decodeRoot(inodeDos: DataObjectState): (Root, ObjectRevision) =
+    try
+      (FileInode(client, inodeDos.data).contents, inodeDos.revision)
+    catch
+      case cause: Throwable => throw new InvalidRoot(cause)
 
-          root.rootKeyValuePointer match
-            case None => p.success(RootState(root, inodeDos.revision, None))
-            case Some(rootObject) =>
-              client.read(rootObject).onComplete:
-                case Failure(err) =>
-                  // Tree has been deleted but the root has not yet been updated
-                  // Return an empty tree root
-                  p.success(RootState(root.copy(tier=0, orootObject=None), inodeDos.revision, None))
-
-                case Success(rootKvos) =>
-                  val rootLp = KeyValueListPointer(Key.AbsoluteMinimum, rootObject)
-                  val node = KeyValueListNode(client, rootLp, root.ordering, rootKvos)
-                  p.success(RootState(root, inodeDos.revision, Some(node)))
-        catch
-          case cause: Throwable => p.failure(new InvalidRoot(cause))
-    
-    p.future
-  
-
-  def readStoredRoot(): Future[Root] =
-    client.read(inodePointer).map: inodeDos =>
-      try
-        FileInode(client, inodeDos.data).contents
-      catch
-        case cause: Throwable => throw new InvalidRoot(cause)
+  def readStoredRoot(): Future[Root] = reader.read(inodePointer).map(dos => decodeRoot(dos)._1)
 
   def getTree(): Future[TieredKeyValueList] = Future.successful(new TieredKeyValueList(client, this))
 

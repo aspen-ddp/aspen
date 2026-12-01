@@ -1,9 +1,10 @@
 package org.aspen_ddp.aspen.client.tkvl
 
-import org.aspen_ddp.aspen.client.{ConflictingRequirements, MultipleDataUpdatesToObject, ObjectAllocator, Transaction}
-import org.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, Value}
+import org.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, MultipleDataUpdatesToObject, ObjectAllocator, Transaction}
+import org.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Failure, Success}
 
 trait RootManager {
 
@@ -62,6 +63,57 @@ trait RootManager {
 }
 
 object RootManager:
+
+  /** How many times `readRootState` starts over after finding the host names a different root node */
+  val MaxRootRereads: Int = 3
+
+  /** Reads the root from its host (`first`, or `readHost()` when None), then its root node.
+    *
+    * The tree reads as empty only when the root node read fails with `InvalidObject.provesDeletion` and a fresh read
+    * of the host still names that node: the state a `deleteTree` leaves between deleting the nodes and clearing the
+    * root. That empty state is not cacheable. If the fresh host names a different root (a root reduction deleted
+    * the node and moved the root between the two reads), the read starts over from the fresh host, at most
+    * `MaxRootRereads` times. Every other failure (a timeout, an InvalidObject without proof of deletion) fails the
+    * result: treating it as an empty tree would let callers act on a tree that is not empty.
+    *
+    * `readHost` should decode on `ExecutionContext.parasitic` so that the read adds no scheduling step.
+    */
+  def readRootState(readHost: () => Future[(Root, ObjectRevision)],
+                    readNode: (Root, ObjectPointer) => Future[ListNode],
+                    first: Option[Future[(Root, ObjectRevision)]] = None)
+                   (using ExecutionContext): Future[RootState] =
+
+    // Callbacks on a promise rather than flatMap / Future.delegate chains: this is on every root read, and each extra
+    // scheduling step delays the read behind other queued work (lockstep-threaded host tests depend on the order).
+    val p = Promise[RootState]()
+
+    def guarded[A](f: => Future[A]): Future[A] =
+      try f catch case err: Throwable => Future.failed(err)
+
+    def fromHost(host: Future[(Root, ObjectRevision)], rereads: Int): Unit =
+      host.onComplete:
+        case Failure(err) => p.failure(err)
+        case Success((root, revision)) =>
+          root.orootObject match
+            case None => p.success(RootState(root, revision, None))
+            case Some(rootObject) =>
+              guarded(readNode(root, rootObject)).onComplete:
+                case Success(node) => p.success(RootState(root, revision, Some(node)))
+                case Failure(err: InvalidObject) if err.provesDeletion =>
+                  guarded(readHost()).onComplete:
+                    case Failure(hostErr) => p.failure(hostErr)
+                    case Success((freshRoot, freshRevision)) =>
+                      if freshRoot.orootObject.contains(rootObject) then
+                        p.success(RootState(freshRoot.copy(tier = 0, orootObject = None), freshRevision, None,
+                          cacheable = false))
+                      else if rereads < MaxRootRereads then
+                        fromHost(Future.successful((freshRoot, freshRevision)), rereads + 1)
+                      else
+                        p.failure(err)
+                case Failure(err) => p.failure(err)
+
+    fromHost(first.getOrElse(guarded(readHost())), 0)
+    p.future
 
   /** The cached root unless `fresh` or nothing is cached. Otherwise runs `read` and caches its result, unless the
     * cache was cleared while it ran.

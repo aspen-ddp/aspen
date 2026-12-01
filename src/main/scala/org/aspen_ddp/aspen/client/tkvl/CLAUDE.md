@@ -18,6 +18,13 @@
   through another instance can make warm instances return moved entries. `LruTierCache(anyRoot = true)` also
   keeps tier-0 and empty roots and shares one read among concurrent root misses; writes then read the root fresh.
   Only for a single writer that remembers its own changes (a vdisk's `BlockMap`, whose `refresh` clears it)
+- Root managers read the root through `RootManager.readRootState`. A tree reads as empty (not cached) only when its
+  root node read fails with `InvalidObject.provesDeletion` and a fresh host read still names that node: the state a
+  `deleteTree` leaves before it clears the root. A host naming a different root (a root reduction ran between the two
+  reads) restarts the read, at most `MaxRootRereads` times. Every other failure (a timeout, an unproven
+  InvalidObject) fails the read: reporting such a tree as empty would let callers delete or overwrite live content.
+  The amoebafs managers (`SimpleDirectoryRootManager`, `SimpleFileRootManager`) take `readWith` like
+  `KVObjectRootManager`
 - Every time a new node is added to a list, an the minimum value of the new node and a pointer to the new object is
   inserted into the tier above it.
 - Tier-0 holds the data, the upper tiers consist exclusively of (minimum_key, object-pointer) pairs

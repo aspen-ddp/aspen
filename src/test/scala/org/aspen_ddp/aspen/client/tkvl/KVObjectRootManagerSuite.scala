@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.client.tkvl
 
-import org.aspen_ddp.aspen.client.TestTransactions
+import org.aspen_ddp.aspen.client.{InterceptingReader, InvalidObject, ObjectState, ReadTimeout, TestTransactions}
 
 import org.aspen_ddp.aspen.IntegrationTestSuite
 import org.aspen_ddp.aspen.client.Transaction
@@ -8,6 +8,7 @@ import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Insert, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectPointer, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.Future
 
 /** Root manager behavior and the tree-level edge cases that the larger TKVL suites leave out: insert requirements,
@@ -181,6 +182,68 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       assert(tier == 0)
       assert(onode.isEmpty)
       assert(v.isEmpty)
+
+  /** A manager for `rm`'s tree that reads through `reader` and caches nothing */
+  private def readingWith(rm: KVObjectRootManager, reader: InterceptingReader): KVObjectRootManager =
+    new KVObjectRootManager(client, treeKey, rm.pointer, NoCache, Some(reader))
+
+  /** A tree holding Key(1) and a manager for it whose root node reads fail with `err` */
+  private def failingRootNode(err: ObjectPointer => Throwable): Future[KVObjectRootManager] =
+    for
+      rm <- newTree()
+      tree <- rm.getTree()
+      _ <- inTx(tx => tree.set(Key(1), value(1))(using tx))
+      root <- rm.getRoot()
+      rootPtr = root.orootObject.get
+    yield
+      readingWith(rm, InterceptingReader(client, p =>
+        if p == rootPtr then Some(Future.failed[ObjectState](err(p))) else None))
+
+  atest("a root node read that times out fails the root read rather than reading as an empty tree"):
+    for
+      rm <- failingRootNode(p => new ReadTimeout(p))
+      rootErr <- rm.getFreshRootNode().failed
+      getErr <- new TieredKeyValueList(client, rm).get(Key(1)).failed
+    yield
+      rootErr shouldBe a [ReadTimeout]
+      getErr shouldBe a [ReadTimeout]
+
+  atest("a root node read failing with InvalidObject that does not prove deletion fails the root read"):
+    for
+      rm <- failingRootNode(p => new InvalidObject(p, provesDeletion = false))
+      err <- rm.getFreshRootNode().failed
+    yield
+      err shouldBe a [InvalidObject]
+
+  atest("a root node deleted by a root change between the host and node reads is followed to the new root"):
+    for
+      host <- rootHost()
+      rm <- newTree(host)
+      tree <- rm.getTree()
+      _ <- inTx(tx => tree.set(Key(1), value(1))(using tx))
+      stale <- client.read(host)
+      oldRoot <- rm.getRoot()
+      oldPtr = oldRoot.orootObject.get.asInstanceOf[KeyValueObjectPointer]
+      alloc <- rm.getAllocatorForTier(0)
+      // What a root reduction does: the host names a new root node and the old one is deleted
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      newPtr <- alloc.allocateKeyValueObject(Map(Key(1) -> value(1)))(using tx)
+      _ <- rm.prepareRootUpdate(0, Some(newPtr))(using tx)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      _ <- KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, oldPtr),
+        ByteArrayKeyOrdering, None)
+      // The first host read predates the change, so the node it names is gone by the time it is read
+      firstHostRead = new AtomicBoolean(true)
+      rrm = readingWith(rm, InterceptingReader(client, p =>
+        if p == host && firstHostRead.getAndSet(false) then Some(Future.successful(stale)) else None))
+      (tier, _, onode) <- rrm.getFreshRootNode()
+      v <- new TieredKeyValueList(client, rrm).get(Key(1))
+    yield
+      assert(!firstHostRead.get)
+      assert(tier == 0)
+      assert(onode.map(_.pointer) == Some(newPtr))
+      assert(bytes(v) == Some(value(1).bytes.toList))
 
   atest("prepareRootUpdate fails the transaction when the root changed after it was read"):
     for

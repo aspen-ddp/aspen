@@ -10,14 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-7. Write coalescing reorders overlapping writes
-   impl/simple/SimpleFileHandle.scala:99-120
-   A new write is merged into any queued PendingWrite that it abuts, even when a later queued write
-   overlaps the range. Example: queue [A: 0-10, B: 5-20]. A new write C at 10-20 is merged into A
-   (A.end == 10), so C's bytes are applied before B, and B's older data wins on 10-20.
-   Fix: only merge into the tail of the queue (writeQueue.last), or refuse to merge if any later
-   queued write overlaps the merged range.
-
 8. Truncate is not ordered with buffered writes on the same handle
    impl/simple/SimpleFileHandle.scala:77-80, nfs/AmoebaNFS.scala:529-535
    truncate() goes straight to the File op queue while earlier buffered writes are still in the handle

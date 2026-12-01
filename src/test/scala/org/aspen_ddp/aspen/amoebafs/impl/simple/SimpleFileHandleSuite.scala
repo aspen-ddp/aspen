@@ -268,6 +268,22 @@ class SimpleFileHandleSuite extends FilesSystemTestSuite:
       val expected = Array[Byte](1, 10, 20, 30, 5)
       content should be (expected)
 
+  atest("A write abutting an older queued write is not applied before a newer overlapping one"):
+    val gate = Promise[Unit]()
+
+    for
+      handle <- bootGatedHandle(writeBufferSize = 100, gate)
+      // In flight (held by the gate), so the next writes stay queued
+      _ <- handle.write(50, List(DataBuffer(Array[Byte](9))))
+      _ <- handle.write(0, List(DataBuffer(Array.fill[Byte](10)(1))))   // A: 0-10
+      _ <- handle.write(5, List(DataBuffer(Array.fill[Byte](15)(2))))   // B: 5-20
+      _ <- handle.write(10, List(DataBuffer(Array.fill[Byte](10)(3))))  // C: 10-20, abuts A
+      _ = gate.success(())
+      _ <- handle.flush()
+      content <- readFileContent(handle, 0, 20)
+    yield
+      content should be (Array.fill[Byte](5)(1) ++ Array.fill[Byte](5)(2) ++ Array.fill[Byte](10)(3))
+
   atest("A failed buffered write fails queued writes, flush and later writes"):
     val gate = Promise[Unit]()
     val cause = new RuntimeException("injected write failure")

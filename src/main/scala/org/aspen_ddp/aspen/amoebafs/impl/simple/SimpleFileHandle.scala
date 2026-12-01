@@ -111,7 +111,9 @@ class SimpleFileHandle(
 
     nbuffered += wsize
 
-    val pw = writeQueue.find(pw => pw.offset == offset + wsize || pw.endOffset == offset) match {
+    // Merge only into the newest queued write. Merging into an older one would apply this write before the
+    // queued writes behind it, letting their older data win wherever they overlap it.
+    val pw = writeQueue.lastOption.filter(pw => pw.offset == offset + wsize || pw.endOffset == offset) match {
       case None =>
         writeCount += 1
         logger.info(s"Queuing new write number $writeCount at offset $offset, end offset ${offset + wsize}.")

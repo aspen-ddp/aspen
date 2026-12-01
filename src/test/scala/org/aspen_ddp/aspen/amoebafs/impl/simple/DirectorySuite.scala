@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.network.Codec
@@ -1201,3 +1201,68 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       inode.links should be (1)
       oentry.map(_.number) should be (Some(filePtr.number))
+
+  atest("a move of a directory into its own subtree fails with MoveIntoOwnSubtree and changes nothing"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      bPtr <- cdir(a, "b", mode=0, uid=1, gid=2)
+      b <- fs.loadDirectory(bPtr)
+      intoChild <- Directory.move(rootDir, "a", b, "x").map(_ => None).recover { case e => Some(e) }
+      intoItself <- Directory.move(rootDir, "a", a, "x").map(_ => None).recover { case e => Some(e) }
+      aEntry <- rootDir.getEntry("a")
+      bx <- b.getEntry("x")
+      ax <- a.getEntry("x")
+      (aInode, _) <- a.getInode()
+    yield
+      intoChild.map(_.getClass) should be (Some(classOf[MoveIntoOwnSubtree]))
+      intoItself.map(_.getClass) should be (Some(classOf[MoveIntoOwnSubtree]))
+      aEntry.map(_.number) should be (Some(aPtr.number))
+      bx should be (None)
+      ax should be (None)
+      aInode.oparent.map(_.number) should be (Some(rootDir.pointer.number))
+
+  atest("a directory moves deeper below an ancestor of it that is the source directory"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      bPtr <- cdir(a, "b", mode=0, uid=1, gid=2)
+      cPtr <- cdir(a, "c", mode=0, uid=1, gid=2)
+      b <- fs.loadDirectory(bPtr)
+      _ <- Directory.move(a, "c", b, "c")
+      cEntry <- b.getEntry("c")
+      c <- fs.loadDirectory(cPtr)
+      (cInode, _) <- c.getInode()
+    yield
+      cEntry.map(_.number) should be (Some(cPtr.number))
+      cInode.oparent.map(_.number) should be (Some(bPtr.number))
+
+  // mv a b/x racing mv b a/y: each alone passes the ancestor check, together they would form a cycle
+  atest("two crossing directory moves cannot both commit"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      bPtr <- cdir(rootDir, "b", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      b <- fs.loadDirectory(bPtr)
+      // Non-empty, so neither insert creates its tree's initial node, which would rewrite the destination's inode
+      _ <- createFile(a, "f")
+      _ <- createFile(b, "f")
+      tx1 = client.newTransaction()
+      tx2 = client.newTransaction()
+      _ <- Directory.prepareMove(rootDir, "a", b, "x")(using tx1)
+      _ <- Directory.prepareMove(rootDir, "b", a, "y")(using tx2)
+      _ <- tx1.commit()
+      second <- tx2.commit().map(_ => "committed").recover(_ => "aborted")
+      _ <- waitForTransactionsToComplete()
+      aEntry <- rootDir.getEntry("a")
+      bEntry <- rootDir.getEntry("b")
+    yield
+      second should be ("aborted")
+      aEntry should be (None)
+      bEntry.map(_.number) should be (Some(bPtr.number))

@@ -165,6 +165,8 @@ class TransactionImpl(val client: AspenClient,
 
   def deletedObjects: List[ObjectPointer] = bldr.deletedObjects
 
+  def updates(objectPointer: ObjectPointer): Boolean = bldr.updates(objectPointer)
+
   def attachment[T <: AnyRef](key: AnyRef)(init: => T): T = synchronized {
     attachments.getOrElseUpdate(key, init).asInstanceOf[T]
   }
@@ -235,6 +237,8 @@ class TransactionImpl(val client: AspenClient,
     private[aspen] def allocationReleaseDeferred: Boolean = TransactionImpl.this.allocationReleaseDeferred
 
     private[aspen] def deletedObjects: List[ObjectPointer] = TransactionImpl.this.deletedObjects
+
+    private[aspen] def updates(objectPointer: ObjectPointer): Boolean = TransactionImpl.this.updates(objectPointer)
 
     private[aspen] def attachment[T <: AnyRef](key: AnyRef)(init: => T): T = TransactionImpl.this.attachment(key)(init)
 

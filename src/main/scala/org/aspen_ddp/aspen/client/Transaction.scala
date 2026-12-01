@@ -104,6 +104,9 @@ trait Transaction {
    */
   private[aspen] def deletedObjects: List[ObjectPointer]
 
+  /** True if the transaction already updates `objectPointer` (and so cannot also revision-lock it) */
+  private[aspen] def updates(objectPointer: ObjectPointer): Boolean
+
   /** Per-transaction state for allocation strategies. Returns the value stored under `key`, first storing `init` if
    *  there is none; `init` runs at most once per key. Synchronized, and usable both before commit() and while the
    *  commit hooks run.

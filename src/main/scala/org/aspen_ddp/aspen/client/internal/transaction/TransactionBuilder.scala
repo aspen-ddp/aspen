@@ -348,6 +348,8 @@ class TransactionBuilder(
   /** Objects whose refcount this transaction sets to zero, in the order they were added */
   def deletedObjects: List[ObjectPointer] = synchronized { deletingObjects.reverse }
 
+  def updates(pointer: ObjectPointer): Boolean = synchronized { updatingObjects.contains(pointer) }
+
   def bumpVersion(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit = synchronized {
     claimForUpdate(objectPointer)
     requirements = VersionBump(objectPointer, requiredRevision) :: requirements

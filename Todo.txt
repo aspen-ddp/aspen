@@ -10,15 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-9. Moving a directory into its own subtree is not rejected
-   Directory.scala:358-396 (Directory.move / prepareMoveEntry), nfs/AmoebaNFS.scala:331-344
-   `mv a a/b` (or `mv a a/`): there is no ancestor check. The subtree becomes disconnected from the root
-   in a cycle (a's parent pointer points into itself), and every object in it leaks.
-   Fix: in prepareMove for a DirectoryPointer, walk dst's oparent chain to the root. If it contains the
-   moved inode, fail with an InvalidArgument FSError (EINVAL). Read the chain inside the attempt. To make
-   the check race-free against a concurrent move of an ancestor, require the revisions of the chain's
-   directory inodes (or a bumpVersion on them).
-
 10. Hard links to directories are allowed
     nfs/AmoebaNFS.scala:239-247, impl/simple/SimpleDirectory.scala:226-229
     link() / prepareHardLink accept a DirectoryPointer. The result is a directory with two parents (its

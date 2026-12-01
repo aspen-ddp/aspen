@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, LexicalKeyOrdering, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, IsADirectory, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.CreateFileTask
 import scribe.Logging
 
@@ -271,6 +271,7 @@ object Directory:
       case e: DirectoryNotEmpty => throw StopRetrying(e)
       case e: IsADirectory => throw StopRetrying(e)
       case e: NotADirectory => throw StopRetrying(e)
+      case e: MoveIntoOwnSubtree => throw StopRetrying(e)
       case e: FatalReadError => throw StopRetrying(e)
       case e: TransactionCreationError => throw StopRetrying(e)
       case _ =>
@@ -331,5 +332,28 @@ object Directory:
             moved.prepareSetParentDirectory(dst)
         case _ => Future.unit
       _ <- dst.prepareMoveIn(newName, iptr)
+      _ <- iptr match
+        case dptr: DirectoryPointer => prepareRequireNotAncestor(dptr, dst)
+        case _ => Future.unit
     yield
       ()
+
+  /** Fails with MoveIntoOwnSubtree if `moved` is `dst` or one of its ancestors. Each directory on the chain from `dst`
+    * to the root is required at its revision as read here, so a concurrent move that changes the chain (e.g. moving
+    * `dst` under `moved` while `moved` moves under `dst`) aborts one of the two. A chain inode this transaction already
+    * overwrites is already required at its revision. Called after everything else is staged, so a later write of a
+    * chain inode cannot conflict with its lock, and an inode this transaction overwrites was read before the walk.
+    */
+  private def prepareRequireNotAncestor(moved: DirectoryPointer, dst: Directory)(using tx: Transaction): Future[Unit] =
+    given ExecutionContext = dst.fs.executionContext
+    def walk(dptr: DirectoryPointer): Future[Unit] =
+      if dptr.number == moved.number then
+        Future.failed(MoveIntoOwnSubtree(moved))
+      else
+        dst.fs.readInode(dptr).flatMap: (inode, _, revision) =>
+          if !tx.updates(dptr.pointer) then
+            tx.sharedLockRevision(dptr.pointer, revision)
+          inode.asInstanceOf[DirectoryInode].oparent match
+            case None => Future.unit
+            case Some(parent) => walk(parent)
+    walk(dst.pointer)

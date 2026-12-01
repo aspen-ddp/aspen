@@ -10,15 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-6. NFS write stability handling is inverted for DATA_SYNC; COMMIT does not wait
-   nfs/AmoebaNFS.scala:457-461, 476
-   `if (stabilityLevel != DATA_SYNC) flush` flushes UNSTABLE and FILE_SYNC but not DATA_SYNC. A
-   DATA_SYNC reply claims durability for data that may still be buffered. commit() discards the
-   Future from flush(), so COMMIT returns before the data is durable. (UNSTABLE currently flushes on
-   every write, which hides the COMMIT bug and costs performance.)
-   Fix: UNSTABLE -> no flush, return UNSTABLE; DATA_SYNC/FILE_SYNC -> blockingCall(flush). commit() ->
-   blockingCall(fh.flush()).
-
 7. Write coalescing reorders overlapping writes
    impl/simple/SimpleFileHandle.scala:99-120
    A new write is merged into any queued PendingWrite that it abuts, even when a later queued write

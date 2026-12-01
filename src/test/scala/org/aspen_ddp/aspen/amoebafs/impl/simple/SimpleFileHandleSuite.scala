@@ -10,28 +10,7 @@ import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import scala.concurrent.{Future, Promise}
 import scala.language.implicitConversions
 
-object SimpleFileHandleSuite:
-  /** Every content write waits for `gate`; a failed gate fails the write. */
-  class GatedFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem,
-                  val gate: Promise[Unit]) extends SimpleFile(pointer, revision, inode, fs):
-    override def write(offset: Long, buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
-      gate.future.flatMap(_ => super.write(offset, buffers))(using fs.executionContext)
-
 class SimpleFileHandleSuite extends FilesSystemTestSuite:
-  import SimpleFileHandleSuite.GatedFile
-
-  def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
-    fs <- bootstrap()
-    rootDir <- fs.loadRoot()
-    tx = TestTransactions.replaySafe(fs.client.newTransaction())
-    fdir <- rootDir.prepareCreateFile("testfile", mode=0, uid=1, gid=2)(using tx)
-    _ <- tx.commit()
-    newFilePointer <- fdir
-    (newInode, _, revision) <- fs.readInode(newFilePointer)
-  yield
-    new SimpleFileHandle(new GatedFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, gate),
-      writeBufferSize)
-
   def bootFileHandle(writeBufferSize: Int = 1024, osegmentSize: Option[Int] = None): Future[SimpleFileHandle] = for
     fs <- bootstrap()
 

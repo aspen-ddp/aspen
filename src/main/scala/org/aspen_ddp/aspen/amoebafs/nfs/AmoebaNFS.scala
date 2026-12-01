@@ -7,6 +7,7 @@ import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
 import org.aspen_ddp.aspen.client.FatalReadError
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileMode, FileSystem, FileType, InodePointer, Symlink, Timespec}
+import org.aspen_ddp.aspen.common.DataBuffer
 
 import javax.security.auth.Subject
 import scribe.Logging
@@ -68,6 +69,25 @@ object AmoebaNFS {
     stats
   }
 
+  /** Writes `data` and, for DATA_SYNC and FILE_SYNC, waits until it is durable. UNSTABLE writes may
+    * stay buffered in the handle until a COMMIT. The handle's writes commit the data and the inode
+    * (size, mtime) in one transaction, so a durable write is also FILE_SYNC.
+    */
+  def stableWrite(fh: FileHandle, offset: Long, data: Array[Byte],
+                  stabilityLevel: VirtualFileSystem.StabilityLevel)(using ExecutionContext): Future[Unit] =
+    val written = fh.write(offset, DataBuffer(data))
+    if stabilityLevel == VirtualFileSystem.StabilityLevel.UNSTABLE then
+      written
+    else
+      written.flatMap(_ => fh.flush())
+
+  /** COMMIT: completes once every write buffered in `fh`, and in handles evicted before it
+    * (`evicted`), is durable. Fails if any of them failed.
+    */
+  def commitHandle(fh: FileHandle, evicted: Future[Unit])(using ExecutionContext): Future[Unit] =
+    val current = fh.flush()
+    evicted.flatMap(_ => current)
+
   def blockingCall[T](fn: => Future[T])(using ExecutionContext): T = try {
     Await.result(fn, Duration.Inf)
   } catch {
@@ -98,9 +118,16 @@ class AmoebaNFS(val fs: FileSystem,
   private val NoAcl = new Array[nfsace4](0)
   private val IdMapper = new SimpleIdMap
 
+  private val evictedFlushes = new EvictedFlushes
+
+  // evictionListener runs synchronously with the eviction, so a later get() of the same inode
+  // (e.g. by COMMIT) cannot miss the evicted handle's flush.
   private val fileHandles: LoadingCache[Long, FileHandle] = Scaffeine().
     maximumSize(fileHandleCacheMax).
-    removalListener[Long, FileHandle]( (_,v,_) => v.close()).
+    evictionListener[Long, FileHandle]( (inode, fh, _) =>
+      evictedFlushes.add(inode, fh.flush())
+      fh.close()
+    ).
     build[Long, FileHandle]((inode: Long) => {
       load(inode) match {
         case f: File => f.open()
@@ -451,15 +478,7 @@ class AmoebaNFS(val fs: FileSystem,
   def write(inode: Inode, data: Array[Byte], offset: Long, count: Int, stabilityLevel: VirtualFileSystem.StabilityLevel): VirtualFileSystem.WriteResult = {
     logger.info(s"write ${inode2long(inode)} offset $offset count $count")
 
-    val fh = getFileHandle(inode)
-
-    blockingCall { fh.write(offset, data) }
-
-    if (stabilityLevel != VirtualFileSystem.StabilityLevel.DATA_SYNC)
-      blockingCall { fh.flush() }
-
-    if (stabilityLevel == VirtualFileSystem.StabilityLevel.FILE_SYNC)
-      blockingCall { Future.sequence( fh.flush() :: fh.file.flush() :: Nil ) }
+    blockingCall { stableWrite(getFileHandle(inode), offset, data, stabilityLevel) }
 
     new VirtualFileSystem.WriteResult(stabilityLevel, count)
   }
@@ -474,7 +493,9 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def commit(inode: Inode, offset: Long, count: Int): Unit = getFileHandle(inode).flush()
+  def commit(inode: Inode, offset: Long, count: Int): Unit =
+    val fh = getFileHandle(inode)
+    blockingCall { commitHandle(fh, evictedFlushes.drain(inode2long(inode))) }
 
   /**
     * Get file system object's attributes.

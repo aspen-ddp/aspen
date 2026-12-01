@@ -246,20 +246,17 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       //  println(s"OP FAILED ${this.getClass.getSimpleName}: $cause")
 
       fattempt.map: t =>
-        synchronized:
-          val (newRevision, updatedInode, postCommitOp) = t
+        val (newRevision, updatedInode, postCommitOp) = t
+        setCachedInode(updatedInode, newRevision)
+        postCommitOp
 
-          setCachedInode(updatedInode, newRevision)
-          
-          postCommitOp().foreach: _ =>
-            synchronized:
-              activeOp = None
-              op.promise.success(())
-              beginNextOp()
-
-    }.failed.foreach { cause =>
-      // Propagate critical failures to the caller (attempted operation on deleted inode)
-      op.promise.failure(cause)
+    }.flatMap(postCommitOp => postCommitOp()).onComplete { result =>
+      // Success or failure, the op is finished: a failure (the inode was deleted, the operation can never
+      // commit, ...) must not keep the ops queued behind it from running
+      synchronized:
+        activeOp = None
+        op.promise.complete(result)
+        beginNextOp()
     }
   }
 }

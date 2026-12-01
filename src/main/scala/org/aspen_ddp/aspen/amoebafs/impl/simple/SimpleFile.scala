@@ -34,8 +34,7 @@ class SimpleFile(override val pointer: FilePointer,
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
     sfc.initializeContentTree().flatMap: _ =>
       val op = Write(this, offset, buffers)
-      enqueueOp(op)
-      op.writePromise.future
+      enqueueOp(op).map(_ => op.remaining)
 
   def truncate(offset: Long): Future[Future[Unit]] =
     val op = Truncate(this, offset)
@@ -65,7 +64,12 @@ object SimpleFile:
         (updatedInode, () => Future.successful(file.sfc.invalidateSegmentCache()))
 
   case class Write(file: SimpleFile, offset: Long, buffers: List[DataBuffer]) extends FileOperation:
-    val writePromise: Promise[(Long, List[DataBuffer])] = Promise()
+    /** Set by each attempt's preparation. Attempts run one at a time, so once the op completes this holds the
+      * committed attempt's (remainingOffset, remainingData)
+      */
+    @volatile private var oremaining: Option[(Long, List[DataBuffer])] = None
+
+    def remaining: (Long, List[DataBuffer]) = oremaining.get
 
     def prepareTransaction(pointer: DataObjectPointer,
                            revision: ObjectRevision,
@@ -81,8 +85,7 @@ object SimpleFile:
 
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 
-        tx.result.foreach: _ =>
-          writePromise.success((result.remainingOffset, result.remainingData))
+        oremaining = Some((result.remainingOffset, result.remainingData))
 
         (updatedInode, result.postCommitOp)
 

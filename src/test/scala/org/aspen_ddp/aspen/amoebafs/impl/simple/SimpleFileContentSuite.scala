@@ -295,3 +295,46 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
 
     testResult
 
+
+  atest("a failed file operation does not block the operations queued behind it"):
+    case class TestFailure(msg: String) extends Exception(msg)
+
+    case class FailingOp() extends SimpleBaseFile.FileOperation:
+      override def prepareTransaction(pointer: DataObjectPointer,
+                                      revision: ObjectRevision,
+                                      inode: Inode)
+                                     (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
+        Future.failed(StopRetrying(TestFailure("prepare failed")))
+
+    for
+      file <- boot()
+      ffailed = file.testEnqueueOp(FailingOp())
+      fset = file.setUID(42)
+      err <- ffailed.failed
+      _ <- fset
+    yield
+      err shouldBe a[TestFailure]
+      file.inode.uid should be (42)
+
+  atest("a failed post-commit step fails the operation and does not block later operations"):
+    case class TestFailure(msg: String) extends Exception(msg)
+
+    case class FailingPostCommitOp() extends SimpleBaseFile.FileOperation:
+      override def prepareTransaction(pointer: DataObjectPointer,
+                                      revision: ObjectRevision,
+                                      inode: Inode)
+                                     (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
+        val updated = inode.update(gid = Some(7))
+        tx.overwrite(pointer, revision, updated.toDataBuffer)
+        Future.successful((updated, () => Future.failed(TestFailure("post-commit failed"))))
+
+    for
+      file <- boot()
+      ffailed = file.testEnqueueOp(FailingPostCommitOp())
+      fset = file.setUID(42)
+      err <- ffailed.failed
+      _ <- fset
+    yield
+      err shouldBe a[TestFailure]
+      file.inode.gid should be (7)
+      file.inode.uid should be (42)

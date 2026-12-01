@@ -63,16 +63,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-12. One failed file operation wedges the file's op queue forever
-    impl/simple/SimpleBaseFile.scala:236-263
-    In executeOp's failure branch (.failed.foreach) the op promise is failed, but activeOp is never reset
-    and beginNextOp() is never called. After one failure (oversized write -> TransactionCreationError,
-    deleted inode, ...) every later setattr/write/truncate/flush on that File object hangs. The same
-    happens if postCommitOp() fails (line 254). SimpleFile.write also returns op.writePromise, which is
-    never completed on failure (SimpleFile.scala:33-38), so write hangs even for the failing op itself.
-    Fix: on failure, set activeOp = None, call beginNextOp(), and fail writePromise (complete it from
-    op.result failure). Use onComplete for postCommitOp.
-
 13. FileSystem.doLoad caches failed loads forever
     FileSystem.scala:97-122
     `loading -= pointer.number` runs only on success (f.foreach). A failed load (e.g. ReadTimeout) stays
@@ -229,7 +219,7 @@ P4 - Minor bugs
     File.scala:31-45, impl/simple/UnlinkFileTask.scala
     POSIX keeps an unlinked file's data until the last close. Open-handle tracking exists
     (hasOpenHandles) but nothing uses it, and buffered writes against the removed inode then fail
-    (feeding items 5/12). NFSv3/v4 clients mostly rename-on-unlink (silly rename), so this is low
+    (failing the handle, item 5). NFSv3/v4 clients mostly rename-on-unlink (silly rename), so this is low
     priority, but the dead tracking code should be removed or used.
     Fix: on remove, flush/close and drop the cached handle for the inode (AmoebaNFS.remove). Decide
     whether to support orphan-on-unlink.

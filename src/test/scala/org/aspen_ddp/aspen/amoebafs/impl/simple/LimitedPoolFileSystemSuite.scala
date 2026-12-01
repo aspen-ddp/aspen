@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.client.TestTransactions
 
 import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, FileInode, FilePointer}
-import org.aspen_ddp.aspen.client.Transaction
+import org.aspen_ddp.aspen.client.{Transaction, TransactionCreationError}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.amoebafs.Directory
 
@@ -72,3 +72,17 @@ class LimitedPoolFileSystemSuite extends FilesSystemTestSuite:
       readBack <- file.debugReadFully()
     yield
       readBack should be (data)
+
+  atest("a write that can never commit fails, and later operations on the file still run"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- mkfile(rootDir, "oversized-segments")
+      (inode, _, revision) <- fs.readInode(filePtr)
+      // Segments twice the pool's slice limit: the write's transaction can never be built
+      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs, osegmentSize = Some(8192))
+      err <- file.write(0, List(DataBuffer(Array.fill[Byte](8192)(1)))).failed
+      _ <- file.setUID(42)
+    yield
+      err shouldBe a[TransactionCreationError]
+      file.inode.uid should be (42)

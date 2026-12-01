@@ -622,8 +622,7 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
   /** The two-node scheme of `KeyValueListNode.splitAt`. This node keeps the lower keys and loses its link.
     *
     * Nodes store no maximum apart from their link, so after `splitTree` the left tree's last node has no maximum and
-    * keeps accepting keys at or above `splitAtKey`. A KeyValue left tree keeps the split key as its stored maximum and
-    * aborts such inserts.
+    * keeps accepting keys at or above `splitAtKey`, as a KeyValue left tree does once its maximum is deleted.
     *
     * The new right node's minimum is `splitAtKey`, which may be longer than this node's minimum, so the right node
     * can be larger than this node was. Nothing is staged or allocated and `NodeSizeExceeded` is thrown if it would

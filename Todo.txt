@@ -10,16 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-4. Stale segment cache resurrects truncated data
-   impl/simple/SimpleFileContent.scala:28-31, 132-156
-   dosCache (5 segments, 10 s) is only invalidated for the one segment containing the truncation
-   point. Segments beyond it, moved to the deleted split tree, stay cached. Sequence:
-   write 0..12 MiB, truncate(1 MiB), then truncate(10 MiB) or a write past 8 MiB. read() of
-   [8 MiB, 10 MiB) is served from the cached old segment and returns the old data instead of zeros.
-   A write there first fails on the stale revision (it is then invalidated and self-heals). Reads never do.
-   Fix: dosCache.invalidateAll() when a truncate commits (and on any failed truncate), or key the cache
-   by segment object pointer as found in the tree rather than by offset.
-
 5. Buffered write failures are silently dropped; the handle then wedges
    impl/simple/SimpleFileHandle.scala:154-168
    file.write(...).foreach only handles success. If a write fails (StopRetrying, e.g. inode deleted or a

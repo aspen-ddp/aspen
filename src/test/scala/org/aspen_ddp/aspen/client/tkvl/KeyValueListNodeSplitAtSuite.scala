@@ -84,13 +84,13 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       rightState <- client.read(rightPtr.pointer)
 
     } yield {
-      // Original node should have keys 1, 2 and maximum set to splitAtKey
+      // Original node should have keys 1, 2 and no maximum
       originalState.contents.size should be (2)
       originalState.contents should contain key (key1)
       originalState.contents should contain key (key2)
       originalState.contents should not contain key (key3)
       originalState.contents should not contain key (key4)
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
       originalState.right should be (None)
 
       // Right node should have keys 3, 4
@@ -148,13 +148,13 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       rightState <- client.read(rightPtr.pointer)
 
     } yield {
-      // Original node should have keys 1, 2 and maximum set to splitAtKey
+      // Original node should have keys 1, 2 and no maximum
       originalState.contents.size should be(3)
       originalState.contents should contain key (key1)
       originalState.contents should contain key (key2)
       originalState.contents should contain key (key3)
       originalState.contents should not contain key(key4)
-      originalState.maximum should be(Some(splitAtKey))
+      originalState.maximum should be (None)
       originalState.right should be(None)
 
       // Right node should have keys 3, 4
@@ -206,7 +206,7 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
     } yield {
       // Original node should be empty
       originalState.contents.size should be (0)
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
       originalState.right should be (None)
 
       // Right node should have all keys
@@ -259,7 +259,7 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       originalState.contents should contain key (key1)
       originalState.contents should contain key (key2)
       originalState.contents should contain key (key3)
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
 
       // Right node should be empty
       rightState.contents.size should be (0)
@@ -309,7 +309,7 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       // Original node should have key2 only
       originalState.contents.size should be (1)
       originalState.contents should contain key (key2)
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
 
       // Right node should have key4
       rightState.contents.size should be (1)
@@ -353,7 +353,7 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       rightState.contents.size should be (0)
       leftState.contents.size should be (0)
 
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
       rightState.minimum should be (Some(splitAtKey))
     }
   }
@@ -389,7 +389,7 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
     } yield {
       // Original node should be empty (key3 >= splitAtKey)
       originalState.contents.size should be (0)
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
 
       // Right node should have the single key
       rightState.contents.size should be (1)
@@ -442,7 +442,7 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       // Original node should have key1 only
       originalState.contents.size should be (1)
       originalState.contents should contain key (key1)
-      originalState.maximum should be (Some(splitAtKey))
+      originalState.maximum should be (None)
       originalState.right should be (None)
 
       // Right node should have key2 and preserve the tail pointer

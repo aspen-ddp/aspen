@@ -136,6 +136,8 @@ abstract class TreeKindParitySuiteBase extends TreeKindSuiteBase:
       atest(s"$kind: splitTree (inclusive = $inclusive) moves the keys above the split key to a new tree"):
         val all = keys(1 to 40)
         val splitKey = Key(20)
+        val (leftKeys, rightKeys) = all.partition: k =>
+          before(k, splitKey) || (inclusive && k == splitKey)
         for
           (tree, rm) <- newTree(kind)
           _ <- setAll(tree, all)
@@ -151,15 +153,17 @@ abstract class TreeKindParitySuiteBase extends TreeKindSuiteBase:
           leftValues <- Future.sequence(all.map(tree.get))
           rightValues <- Future.sequence(all.map(right.get))
           rightTiers <- allTiers(kind, newRm)
+          // The left tree has no maximum afterwards: the moved keys can be inserted into it again
+          _ <- setAll(tree, rightKeys)
+          refilledEntries <- tree.entries()
         yield
-          val (leftKeys, rightKeys) = all.partition: k =>
-            before(k, splitKey) || (inclusive && k == splitKey)
           assert(newRoot.kind == kind)
           assert(ofKind(kind, rightTiers.flatten))
           assert(leftEntries == expectedEntries(leftKeys))
           assert(rightEntries == expectedEntries(rightKeys))
           assert(leftValues.map(_.isDefined) == all.map(leftKeys.contains))
           assert(rightValues.map(_.isDefined) == all.map(rightKeys.contains))
+          assert(refilledEntries == expectedEntries(all))
 
     atest(s"$kind: deleteTree removes every node and hands each entry to the callback"):
       val all = keys(1 to 40)

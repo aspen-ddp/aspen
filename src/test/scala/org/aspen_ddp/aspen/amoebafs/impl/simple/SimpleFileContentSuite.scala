@@ -251,6 +251,26 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       file.inode.size should be(3)
       a should be(Array[Byte](1, 2, 3))
 
+  atest("Truncate then extend reads zeros, not cached truncated segments"):
+    val w = Array[Byte](1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+    for
+      file <- boot(Some(5))
+      (o1, d1) <- file.write(0, w)
+      (o2, d2) <- file.write(o1, d1)
+      _ <- file.write(o2, d2)
+      _ <- waitForTransactionsToComplete()
+      before <- file.read(0, 100) // caches all three segments
+      fc1 <- file.truncate(3)
+      _ <- fc1
+      fc2 <- file.truncate(15)
+      _ <- fc2
+      _ <- waitForTransactionsToComplete()
+      a <- file.read(0, 100)
+    yield
+      before.get.getByteArray should be(w)
+      file.inode.size should be(15)
+      a.get.getByteArray should be(Array[Byte](1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
   atest("aborted file operation fails rather than reporting success"):
     case class TestAbortException(msg: String) extends Exception(msg)
 

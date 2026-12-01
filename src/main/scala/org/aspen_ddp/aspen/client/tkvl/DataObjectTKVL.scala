@@ -83,8 +83,8 @@ class DataObjectTKVL(val client: AspenClient, val rootManager: RootManager):
   def foreachInRange(minKey: Key, maxKey: Key, fn: (Key, Value) => Future[Unit]): Future[Unit] =
     checked(engine.foreachInRange(minKey, maxKey, (_, k, v) => fn(k, v)))
 
-  /** As `TieredKeyValueList.splitTree`. The left tree's last node has no maximum afterwards, so unlike a KeyValue
-    * left tree it keeps accepting keys at or above `splitAtKey` (see `DataObjectNodeEncoding.splitAt`).
+  /** As `TieredKeyValueList.splitTree`. The left tree's last node has no maximum afterwards, so it keeps accepting
+    * keys at or above `splitAtKey` (see `DataObjectNodeEncoding.splitAt`).
     *
     * The same-node guard applies per tier: each tier's split fails with `NodeAlreadyModified` if its node is already
     * modified in the transaction, but splits of the tiers below it are already staged by then. Upper-tier nodes are

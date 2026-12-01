@@ -61,7 +61,8 @@ object SimpleFile:
         val updatedInode = inode.asInstanceOf[FileInode].updateContent(offset, Timespec.now)
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 
-        (updatedInode, () => Future.unit)
+        // Runs before the op completes, so no later read or write sees a truncated segment
+        (updatedInode, () => Future.successful(file.sfc.invalidateSegmentCache()))
 
   case class Write(file: SimpleFile, offset: Long, buffers: List[DataBuffer]) extends FileOperation:
     val writePromise: Promise[(Long, List[DataBuffer])] = Promise()

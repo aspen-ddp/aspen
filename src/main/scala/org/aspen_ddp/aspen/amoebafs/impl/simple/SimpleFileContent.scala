@@ -30,6 +30,18 @@ class SimpleFileContent(file: SimpleFile,
     expireAfterAccess(10.seconds).
     build[Long, DataObjectState]()
 
+  // Bumped by invalidateSegmentCache. A segment read that started under an older generation
+  // may hold content from before a truncate and must not be cached. Guarded by this.
+  private var cacheGeneration: Long = 0
+
+  /** Drops every cached segment. A committed truncate moves all segments past the truncation
+   *  point to a deleted tree, so invalidating only the truncated segment is not enough: a later
+   *  extension would otherwise read the old segments back instead of zeros.
+   */
+  def invalidateSegmentCache(): Unit = synchronized:
+    cacheGeneration += 1
+    dosCache.invalidateAll()
+
   private val segmentSize = osegmentSize.getOrElse(fs.defaultSegmentSize)
 
   private def contentTree: TieredKeyValueList =
@@ -71,12 +83,15 @@ class SimpleFileContent(file: SimpleFile,
 
   private def readSegment(segmentOffset: Long)
                          (using ec: ExecutionContext): Future[Option[DataObjectState]] =
+    val generation = synchronized(cacheGeneration)
     dosCache.getIfPresent(segmentOffset) match
       case Some(dos) => Future.successful(Some(dos))
       case None => contentTree.get(Key(segmentOffset)).flatMap:
         case None => Future.successful(None)
         case Some(vs) => fs.client.read(DataObjectPointer(vs.value.bytes)).map: dos =>
-          dosCache.put(segmentOffset, dos)
+          synchronized:
+            if generation == cacheGeneration then
+              dosCache.put(segmentOffset, dos)
           Some(dos)
 
   def read(offset: Long, nbytes: Int)(using ec: ExecutionContext): Future[DataBuffer] =
@@ -127,7 +142,8 @@ class SimpleFileContent(file: SimpleFile,
 
   /** Outer promise completes when the Inode is ready to be updated with
    *  the new size. Inner future completes when the file truncation task
-   *  is complete
+   *  is complete. The caller must call invalidateSegmentCache() once the
+   *  transaction commits; a failed transaction invalidates it here.
    */
   def truncate(endOffset: Long)
               (using tx: Transaction, ec: ExecutionContext): Future[Future[Unit]] =
@@ -140,6 +156,7 @@ class SimpleFileContent(file: SimpleFile,
       Future.successful(Future.unit)
 
     else
+      tx.result.failed.foreach(_ => invalidateSegmentCache())
       val segment = getSegmentOffset(endOffset)
       for
         odos <- readSegment(segment.segmentBeginOffset)

@@ -1163,7 +1163,8 @@ object KeyValueListNode extends Logging {
 
   /**
    * Splits the list at the specified key. The original list node will have
-   * its right pointer deleted and the newly allocated node will have its
+   * its right pointer and maximum deleted, so the left list keeps accepting
+   * keys at or above the split key, and the newly allocated node will have its
    * minimum set to Key.AbsoluteMinimum. The nodes to the right of it will
    * be preserved as-is.
    *
@@ -1204,7 +1205,7 @@ object KeyValueListNode extends Logging {
       Some(node.revision),
       Some(node.fullContentLock),
       Nil,
-      SetMax(splitAtKey) :: DeleteRight() :: rightContents.map((k,v) => Delete(k)).toList)
+      DeleteMax() :: DeleteRight() :: rightContents.map((k,v) => Delete(k)).toList)
     
     for 
       newRightPtr <- allocator.allocateKeyValueObject(

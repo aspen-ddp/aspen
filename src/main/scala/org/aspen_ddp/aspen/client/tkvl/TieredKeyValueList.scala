@@ -39,7 +39,8 @@ class TieredKeyValueList(val client: AspenClient,
    * moved to a new tree of the same depth as the original. The resulting
    * Root object will be the root of the new tree. If the inclusive parameter
    * is set to true, the key exactly matching splitAtKey will be kept in
-   * the original tree. Otherwise it will wind up in the new tree
+   * the original tree. Otherwise it will wind up in the new tree. The
+   * original tree keeps accepting keys at or above splitAtKey afterwards.
    *
    * The splitting operation is completed in a single transaction but note
    * that race conditions with outstanding split/join finalization actions

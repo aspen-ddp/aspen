@@ -1,4 +1,294 @@
 TODO
 ====
 
+AmoebaFS code review (2026-11-28)
+---------------------------------
+Paths are relative to src/main/scala/org/aspen_ddp/aspen/amoebafs/ unless noted. Items are in priority order:
+P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P4 = minor bugs, P5 = perf/cleanup.
 
+
+P1 - Data loss / corruption
+===========================
+
+3. UnlinkFileTask deletes the inode based on a stale link count
+   impl/simple/UnlinkFileTask.scala:78-93
+   checkForDeletion decides from state("updatedLink") as recorded by step 1, though it re-reads the
+   inode. A hard link committed between the steps (prepareInsert incref -> links=1) still leaves the
+   inode deleted, with a dangling directory entry pointing at it.
+   Fix: decide on the fresh `inode.links == 0` (the overwrite is already bound to that revision).
+   Skip the deletion if links > 0.
+
+4. Stale segment cache resurrects truncated data
+   impl/simple/SimpleFileContent.scala:28-31, 132-156
+   dosCache (5 segments, 10 s) is only invalidated for the one segment containing the truncation
+   point. Segments beyond it, moved to the deleted split tree, stay cached. Sequence:
+   write 0..12 MiB, truncate(1 MiB), then truncate(10 MiB) or a write past 8 MiB. read() of
+   [8 MiB, 10 MiB) is served from the cached old segment and returns the old data instead of zeros.
+   A write there first fails on the stale revision (it is then invalidated and self-heals). Reads never do.
+   Fix: dosCache.invalidateAll() when a truncate commits (and on any failed truncate), or key the cache
+   by segment object pointer as found in the tree rather than by offset.
+
+5. Buffered write failures are silently dropped; the handle then wedges
+   impl/simple/SimpleFileHandle.scala:154-168
+   file.write(...).foreach only handles success. If a write fails (StopRetrying, e.g. inode deleted or a
+   TransactionCreationError): pw.completePromise never completes, ocurrentWrite is never cleared and
+   nbuffered is never decremented. Writes that returned immediately (buffered) are lost though already
+   acknowledged, flush() hangs forever (so NFS Await.Inf hangs), and nothing more is written through
+   the handle.
+   Fix: on failure, fail pw.completePromise and every queued PendingWrite, record a sticky error that
+   later write()/flush() calls return (like EIO on close/fsync), and clear ocurrentWrite.
+
+6. NFS write stability handling is inverted for DATA_SYNC; COMMIT does not wait
+   nfs/AmoebaNFS.scala:457-461, 476
+   `if (stabilityLevel != DATA_SYNC) flush` flushes UNSTABLE and FILE_SYNC but not DATA_SYNC. A
+   DATA_SYNC reply claims durability for data that may still be buffered. commit() discards the
+   Future from flush(), so COMMIT returns before the data is durable. (UNSTABLE currently flushes on
+   every write, which hides the COMMIT bug and costs performance.)
+   Fix: UNSTABLE -> no flush, return UNSTABLE; DATA_SYNC/FILE_SYNC -> blockingCall(flush). commit() ->
+   blockingCall(fh.flush()). Requires item 5 so that a failed flush becomes an error, not a hang.
+
+7. Write coalescing reorders overlapping writes
+   impl/simple/SimpleFileHandle.scala:99-120
+   A new write is merged into any queued PendingWrite that it abuts, even when a later queued write
+   overlaps the range. Example: queue [A: 0-10, B: 5-20]. A new write C at 10-20 is merged into A
+   (A.end == 10), so C's bytes are applied before B, and B's older data wins on 10-20.
+   Fix: only merge into the tail of the queue (writeQueue.last), or refuse to merge if any later
+   queued write overlaps the merged range.
+
+8. Truncate is not ordered with buffered writes on the same handle
+   impl/simple/SimpleFileHandle.scala:77-80, nfs/AmoebaNFS.scala:529-535
+   truncate() goes straight to the File op queue while earlier buffered writes are still in the handle
+   queue. write(0..100) [buffered], then setattr(size=0) ends up at size 100.
+   Fix: truncate = flush() then file.truncate(...), with new writes queued behind it (or route truncate
+   through the handle's write queue as a barrier entry).
+
+9. Moving a directory into its own subtree is not rejected
+   Directory.scala:358-396 (Directory.move / prepareMoveEntry), nfs/AmoebaNFS.scala:331-344
+   `mv a a/b` (or `mv a a/`): there is no ancestor check. The subtree becomes disconnected from the root
+   in a cycle (a's parent pointer points into itself), and every object in it leaks.
+   Fix: in prepareMove for a DirectoryPointer, walk dst's oparent chain to the root. If it contains the
+   moved inode, fail with an InvalidArgument FSError (EINVAL). Read the chain inside the attempt. To make
+   the check race-free against a concurrent move of an ancestor, require the revisions of the chain's
+   directory inodes (or a bumpVersion on them).
+
+10. Hard links to directories are allowed
+    nfs/AmoebaNFS.scala:239-247, impl/simple/SimpleDirectory.scala:226-229
+    link() / prepareHardLink accept a DirectoryPointer. The result is a directory with two parents (its
+    oparent is one of them), links=2, and `..` is wrong from the other path. If either name is removed,
+    only links is decremented, so the "non-empty" check never fires for the second.
+    Fix: reject directories in prepareHardLink (new FSError -> NFS PermException/IsDirException).
+
+11. rmdir racing a create silently deletes the newly created file
+    impl/simple/SimpleDirectory.scala:119-132
+    checkForDeletion's bumpVersion on the directory inode does not conflict with an entry insert, because
+    inserts write tree nodes, not the inode. A create committed after isEmpty() is read is later
+    unlinked by DeleteDirectoryContentTask, though the create returned success. (POSIX: rmdir fails
+    ENOTEMPTY.)
+    Fix: bind emptiness to the commit. Require the root node's revision (or full-content lock) of the
+    directory's tier-0 tree in the rmdir transaction.
+
+
+P2 - Hangs / liveness
+=====================
+
+12. One failed file operation wedges the file's op queue forever
+    impl/simple/SimpleBaseFile.scala:236-263
+    In executeOp's failure branch (.failed.foreach) the op promise is failed, but activeOp is never reset
+    and beginNextOp() is never called. After one failure (oversized write -> TransactionCreationError,
+    deleted inode, ...) every later setattr/write/truncate/flush on that File object hangs. The same
+    happens if postCommitOp() fails (line 254). SimpleFile.write also returns op.writePromise, which is
+    never completed on failure (SimpleFile.scala:33-38), so write hangs even for the failing op itself.
+    Fix: on failure, set activeOp = None, call beginNextOp(), and fail writePromise (complete it from
+    op.result failure). Use onComplete for postCommitOp.
+
+13. FileSystem.doLoad caches failed loads forever
+    FileSystem.scala:97-122
+    `loading -= pointer.number` runs only on success (f.foreach). A failed load (e.g. ReadTimeout) stays
+    in `loading`, and every later load of that inode in this process returns the same failure.
+    Fix: f.onComplete { _ => synchronized { loading -= pointer.number } }.
+
+14. SimpleFileContent.read never completes if a segment read fails
+    impl/simple/SimpleFileContent.scala:105-123
+    recurse() runs the for-comprehension for its side effect, and a failure of readSegment (or of the
+    tree lookup) is dropped, so readComplete never completes. NFS read hangs forever (Await Inf).
+    Fix: complete readComplete with the failure (e.g. `.failed.foreach(readComplete.tryFailure)`), or
+    restructure recurse as a Future-returning fold.
+
+15. FileSystem.readInode never completes if the inode fails to decode
+    FileSystem.scala:33-36
+    `Inode(client, dos.data)` runs inside the onComplete callback. An exception (an unknown mode ->
+    InvalidPointer, a truncated buffer) escapes into the executor and pload is never completed.
+    Fix: wrap the decode in Try and fail pload (map to CorruptedObject/InvalidInode). The same pattern
+    applies to prepareRootUpdate in both root managers (SimpleFileRootManager.scala:100-111,
+    SimpleDirectoryRootManager.scala:105-120): decode outside any try.
+
+16. CreateFileTask retries forever when the parent directory was removed, and leaks the new inode
+    impl/simple/CreateFileTask.scala:66-85, ../compute/SteppedDurableTask.scala:67-75
+    If rmdir commits between step 1 (inode allocated, links=1) and step 2, step 2's root-manager read of
+    the deleted directory inode fails with InvalidObject. SteppedDurableTask retries every non-StopRetrying
+    failure indefinitely (backoff capped at 60 s). The task never finishes and the inode is never freed.
+    UnlinkFileTask has the same exposure if its inode is unexpectedly gone.
+    Fix: map InvalidObject of the parent to StopRetrying after deleting the step-1 inode (as step 2 already
+    does when the name exists). For UnlinkFileTask, treat InvalidInode in step 1 as "already
+    done".
+
+17. Tasks resumed at startup can run before the FileSystem is registered
+    impl/simple/SimpleFileSystem.scala:112-126, ../compute/impl/SimpleTaskExecutor.scala (constructor)
+    SimpleTaskExecutor's constructor starts asynchronous reads that call createTask for pending tasks.
+    The amoebafs factories do `FileSystem.getRegisteredFileSystem(fsUUID).get`, but the SimpleFileSystem
+    is constructed and registered only after the executor exists. If a read completes first, the
+    NoSuchElementException is lost in the foreach and the pending Create/Unlink/Delete* task is not
+    resumed for the life of the process (leaked inodes, undeleted content).
+    Related (compute): resumed tasks are never hooked to deallocateTask, so their objects are never
+    reused, and they re-run on every restart.
+    Fix: register the filesystem before tasks resume (create the executor with a "start resuming"
+    call made after registration), or make the factories wait on a registration future. Hook
+    task.completed -> deallocateTask for resumed tasks too.
+
+
+P3 - NFS protocol correctness
+=============================
+
+18. READDIR ignores the cookie
+    nfs/AmoebaNFS.scala:265-281
+    list() always returns every entry with cookies 0..n-1. The VirtualFileSystem contract is "only
+    entries with cookies greater than the given value". nfs4j passes cookie-3 on continuation. Once a
+    directory needs more than one READDIR reply, the client gets the same first page forever (or
+    duplicates). The first entry having cookie 0 also collides with the "start" value.
+    Fix: assign cookies starting at 1 from a stable order (sorted key order), and return only entries
+    with cookie > the given cookie. Better: derive cookies from the key so they survive inserts and
+    deletes, and return a real verifier.
+
+19. NFSv4 change attribute is always 0
+    nfs/AmoebaNFS.scala:48 (nfsStat)
+    nfs4j's FATTR4_CHANGE is stat.getGeneration(), which is hard-coded to 0. NFSv4 clients use change
+    to validate their attribute/data/directory caches, so changes by other clients (or other server
+    instances) are never noticed.
+    Fix: setGeneration to a value that changes on every inode update, e.g. a counter persisted in the
+    inode, the HLC timestamp of the inode's last write, or a hash of the inode's ObjectRevision. Bump it
+    for directory content changes too. Today those do not write the directory inode, so either touch it
+    (cost: collisions on hot dirs) or derive it from the tree root node's revision.
+
+20. Errors are collapsed into ENOENT / server fault
+    FileSystem.scala:59-75, nfs/AmoebaNFS.scala:71-81, 112-119
+    FileSystem.lookup(Long) maps every failure (timeouts included) to None, so NFS reports ENOENT for
+    transient errors. InvalidInode (deleted inode, stale handle) is not mapped at all and becomes a
+    generic exception instead of NFS4ERR_STALE.
+    Fix: only "not in inode table" / InvalidInode -> None/StaleException. Propagate others (map
+    TransientReadError to NFS4ERR_DELAY/JUKEBOX).
+
+21. One vanished entry fails the whole directory listing; listing is O(n) sequential reads
+    nfs/AmoebaNFS.scala:272-276
+    list() calls load(iptr.number) for every entry, one blocking read at a time. An entry deleted
+    concurrently throws NoEntException and fails the whole READDIR.
+    Fix: load in parallel (Future.traverse) from the iptr already in hand (fs.lookup(iptr), skipping
+    the inode-table hop), and skip or error-attribute entries that fail.
+
+22. Cached File objects go stale and are not shared
+    FileSystem.scala:152-153 (getCachedFile always None), nfs/AmoebaNFS.scala:100-110, 373-386
+    Every load() creates a new File object with its own op queue and cached inode, so SimpleBaseFile's
+    "per-file singleton serialises ops" design does not hold. setattr via load() and writes via the
+    handle's File contend with each other (collisions/retries). The handle's File keeps its cached inode
+    (size) indefinitely: read() returns EOF at the old size after another client or server instance
+    extends the file, though getattr shows the new size.
+    Fix: implement getCachedFile/cacheFile (weak or Scaffeine cache keyed by inode number, shared by
+    handles and lookups), and refresh the inode on read paths, e.g. when offset >= cached size, or on an
+    attribute-cache timeout.
+
+23. File handle cache eviction can run two handles for one file concurrently
+    nfs/AmoebaNFS.scala:100-108
+    On eviction close() flushes without waiting, and the next request opens a fresh handle. Writes still
+    queued in the evicted handle can land after newer writes through the new one, which is a reordering.
+    Evictions with handles still open also leak them (no await, errors dropped).
+    Fix: one handle per File (item 22). On eviction, have the new handle wait for the old one's flush.
+
+24. getFsStat returns fake constants
+    nfs/AmoebaNFS.scala:187-194
+    It reports 1 GiB total and 100 files with 50 used, so df is wrong and clients/tools may refuse to
+    create files once they believe inodes are exhausted.
+    Fix: report pool capacity/usage from the allocation pool's storage stats (or very large values until
+    that exists).
+
+25. No permission checking
+    nfs/AmoebaNFS.scala:141, 589
+    access() always grants everything, and the export is `/ *(rw)`. Fine for experiments, but it must be
+    tracked before any real use: implement mode/uid/gid checks in access() and the mutating operations.
+
+
+P4 - Minor bugs
+===============
+
+26. setrdev is a no-op
+    impl/simple/SimpleCharacterDevice.scala:25, impl/simple/SimpleBlockDevice.scala:26
+    `enqueueOp(SetDeviceType(rdev))` passes the current rdev instead of newrdev.
+    Fix: SetDeviceType(newrdev).
+
+27. Timespec stores microseconds in its nanoseconds field
+    Timespec.scala:11, 22-33
+    apply(millis) and now multiply the millisecond remainder by 1000 (it should be 1_000_000), and millis
+    divides nanoseconds by 1000 (it should be 1_000_000). The round trip through millis is consistent, so
+    NFS times are correct today. Any consumer of the raw fields (or a future nanosecond-precision setter)
+    is off by 1000x.
+    Fix: correct both factors. Persisted-data compatibility is not required.
+
+28. ctime is never maintained
+    impl/simple/SimpleBaseFile.scala, impl/simple/SimpleFile.scala:61, 79
+    POSIX updates ctime on any inode change (chmod/chown/link/unlink/write/truncate). Only write/truncate
+    touch mtime, and nothing touches ctime unless the client sets it. This breaks tools (backup,
+    make-like) that rely on ctime.
+    Fix: set ctime = now in every SimpleSet/Write/Truncate/link-count update.
+
+29. Directory link counts are not POSIX
+    Inode.scala:115 (DirectoryInode.init links=1), Directory.scala (create/move)
+    New directories get nlink 1 and parents are not incremented for subdirectories. GNU find treats
+    nlink 1 as "unknown", which is harmless, but values like 2 are wrong.
+    Fix: either keep 1 consistently (document it) or implement 2 + subdirectory count, including
+    adjustment on move/rmdir.
+
+30. Truncate's splitTree can race outstanding split/join finalization actions
+    impl/simple/SimpleFileContent.scala:153, client/tkvl/TieredKeyValueList.scala:36-55
+    TKVL documents that a split racing outstanding split/join finalization can leave errant content in
+    the left tree. A truncate right after heavy writes could keep (or resurrect) segments past the new
+    end.
+    Fix: investigate. Wait for the tree's pending finalizations before splitting, or have the truncate
+    re-check (and delete) keys >= the split key in the left tree.
+
+31. Unlinking an open file frees it immediately
+    File.scala:31-45, impl/simple/UnlinkFileTask.scala
+    POSIX keeps an unlinked file's data until the last close. Open-handle tracking exists
+    (hasOpenHandles) but nothing uses it, and buffered writes against the removed inode then fail
+    (feeding items 5/12). NFSv3/v4 clients mostly rename-on-unlink (silly rename), so this is low
+    priority, but the dead tracking code should be removed or used.
+    Fix: on remove, flush/close and drop the cached handle for the inode (AmoebaNFS.remove). Decide
+    whether to support orphan-on-unlink.
+
+
+P5 - Performance / cleanup
+==========================
+
+32. Objects recreated per call; caches never hit
+    impl/simple/SimpleFileSystem.scala:150, 166-167, impl/simple/SimpleDirectory.scala:28-31,
+    impl/simple/SimpleFileContent.scala:35-37
+    `inodeTable` and `retryStrategy` are defs: each call builds a new SimpleInodeTable (new random
+    allocation cursor, new TKVL and root-manager cache) or a new strategy. SimpleDirectory.tree and
+    SimpleFileContent.contentTree also build a new root manager (and TierCache) per call, so every entry
+    lookup re-reads the inode and the root node.
+    Fix: make them vals or lazy vals. Keep one root manager per Directory/File (beware the splitTree
+    cache caveat for file content: clear the cache on truncate).
+
+33. Global serialisation in the NFS layer
+    nfs/AmoebaNFS.scala:305, 331
+    mkdir and move are `synchronized` on the whole AmoebaNFS, so a slow mkdir blocks all mkdirs and moves
+    server-wide. The transactions already provide the needed isolation.
+    Fix: remove the synchronized (after items 2 and 9 are fixed).
+
+34. Dead / misleading code
+    - FileSystem.openFiles is never written, so the lookup branch that consults it is dead
+      (FileSystem.scala:17, 84-87).
+    - BaseFile.prepareHardLink() (SimpleBaseFile.scala:150-157) is unused. Directory.hardLink goes
+      through prepareInsert.
+    - SimpleBaseFile.executeOp prints "Slow/Hung write" with println. Use the logger.
+    - SimpleFileHandle logs every write (with per-buffer hash strings) at info level. That is an expensive
+      hot path; drop it to debug/trace.
+    - AmoebaNFS.lookup re-loads the directory just to log a mode on ENOENT.
+    - InodePointer error name: FileType.fromMode throws InvalidPointer for an invalid mode.

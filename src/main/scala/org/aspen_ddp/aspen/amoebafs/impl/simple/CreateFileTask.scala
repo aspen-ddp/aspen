@@ -4,12 +4,13 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import org.aspen_ddp.aspen.client.tkvl.{PutRequirement, TieredKeyValueList}
 import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction}
-import org.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
+import org.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, SteppedDurableTask, TaskExecutor}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryExists
 
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future}
 import scala.language.implicitConversions
 
 object CreateFileTask extends DurableTaskFactory:
@@ -33,10 +34,14 @@ object CreateFileTask extends DurableTaskFactory:
 
     new CreateFileTask(pointer, fs, ptr, fileName, inode)
 
+  /** Stages in `tx` the enrollment of the task. The outer future completes once staged, the inner one with the new
+    * inode's pointer, or fails with DirectoryEntryExists if `fileName` exists by the time the task inserts it.
+    */
   def prepareTask(fileSystem: FileSystem,
                   directoryPointer: DirectoryPointer,
                   fileName: String,
-                  inode: Inode)(using tx: Transaction): Future[Future[Option[AnyRef]]] =
+                  inode: Inode)(using tx: Transaction): Future[Future[InodePointer]] =
+    given ExecutionContext = fileSystem.executionContext
     val (stepKey, stepValue) = SteppedDurableTask.getInitialContent(Map.empty)
     val istate = List(
       stepKey -> stepValue.bytes,
@@ -44,9 +49,16 @@ object CreateFileTask extends DurableTaskFactory:
       DirectoryInodeKey -> directoryPointer.toArray,
       InodeKey -> inode.toArray,
       FileNameKey -> fileName.getBytes(StandardCharsets.UTF_8))
-    fileSystem.taskExecutor.prepareTask(this, istate)
+    fileSystem.taskExecutor.prepareTask(this, istate).map: fresult =>
+      fresult.map:
+        case Some(iptr: InodePointer) => iptr
+        case _ => throw DirectoryEntryExists(directoryPointer, fileName)
 
 
+/** Allocates the inode, then inserts it into the directory under `fileName`. The insert never replaces an entry: if
+  * the name exists by then (a concurrent create of it won), the step frees the inode instead and the task's result
+  * is None, which `prepareTask` reports as DirectoryEntryExists.
+  */
 class CreateFileTask(
   taskPointer: DurableTaskPointer,
   val fs: FileSystem,
@@ -56,7 +68,7 @@ class CreateFileTask(
 ) extends SteppedDurableTask(taskPointer, fs.client):
 
   override def resultFromState(state: Map[String, Array[Byte]]): Option[AnyRef] =
-    Some(InodePointer(state("newFilePointer")))
+    if state.contains("exists") then None else Some(InodePointer(state("newFilePointer")))
 
   def allocateInode(tx: Transaction, state: Map[String, Array[Byte]], stepRevision: ObjectRevision): Future[Map[String, Array[Byte]]] =
     given Transaction = tx
@@ -70,19 +82,24 @@ class CreateFileTask(
     val tkvl = new TieredKeyValueList(fs.client, rootMgr)
     val fkey = Key(fileName)
 
-    for
-      onode <- tkvl.getContainingNode(fkey)
-      _ <- onode match
-        case None =>
-          tkvl.set(fkey, Value(newFile.toArray), requirement = PutRequirement.MustNotExist)
-        case Some(node) => node.get(fkey) match
-          case None =>
-            node.set(fkey, Value(newFile.toArray), requirement = PutRequirement.MustNotExist)
-          case Some(vs) =>
-            node.set(fkey, Value(newFile.toArray), requirement = PutRequirement.AtRevision(vs.revision)).flatMap: _ =>
-              UnlinkFileTask.prepareTask(fs, InodePointer(vs.value.bytes))
-    yield
-      state
+    // The name exists: free the step-1 inode instead of replacing the entry. Only the task state and the inode
+    // table know the inode, and its content tree has no root object yet, so nothing else needs freeing
+    def rollback(): Future[Map[String, Array[Byte]]] =
+      for
+        (_, _, revision) <- fs.readInode(newFile)
+        _ <- fs.inodeTable.delete(newFile)
+      yield
+        tx.bumpVersion(newFile.pointer, revision)
+        tx.setRefcount(newFile.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
+        state.updated("exists", Array[Byte](1))
+
+    // An insert that loses a race aborts on MustNotExist; the step's retry then reads the entry and rolls back
+    val value = Value(newFile.toArray)
+    tkvl.getContainingNode(fkey).flatMap:
+      case None => tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
+      case Some(node) => node.get(fkey) match
+        case None => node.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
+        case Some(_) => rollback()
 
   val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]] =
     Array(allocateInode, addToDirectory)

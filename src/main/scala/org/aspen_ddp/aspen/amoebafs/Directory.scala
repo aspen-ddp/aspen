@@ -212,107 +212,46 @@ trait Directory extends BaseFile with Logging {
     tx.result.foreach: _ =>
       setCachedInode(updatedInode, tx.revision)
 
-  def prepareCreateDirectory(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[DirectoryPointer]] = {
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = for
-      _ <- fcheck
+  /** Stages the creation of `newInode` as entry `name`. Fails with DirectoryEntryExists if the name exists now; the
+    * inner future, with the new pointer, fails with it too if the name exists by the time the task inserts it.
+    */
+  private def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[Future[InodePointer]] =
+    getEntry(name).flatMap:
+      case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
+      case None => CreateFileTask.prepareTask(fs, pointer, name, newInode)
+
+  def prepareCreateDirectory(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[DirectoryPointer]] =
+    for
       // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
       pool <- fs.client.getStoragePool(pointer.pointer.poolId)
       root = Root(0, LexicalKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
-      newInode = DirectoryInode.init(mode, uid, gid, Some(pointer), None, root)
-      task <- CreateFileTask.prepareTask(fs, pointer, name, newInode)
-    yield task
-    val fdp = for
-      fof <-  raw
-      of <- fof
+      fptr <- prepareCreateInode(name, DirectoryInode.init(mode, uid, gid, Some(pointer), None, root))
     yield
-      of.get.asInstanceOf[DirectoryPointer]
+      fptr.map(_.asInstanceOf[DirectoryPointer])
 
-    raw.map(_ => fdp)
-  }
-
-  def prepareCreateFile(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[FilePointer]] = {
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = for
-      _ <- fcheck
+  def prepareCreateFile(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[FilePointer]] =
+    for
       // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
       pool <- fs.client.getStoragePool(pointer.pointer.poolId)
       root = Root(0, IntegerKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
-      newInode = FileInode.init(mode, uid, gid, root)
-      task <- CreateFileTask.prepareTask(fs, pointer, name, newInode)
-    yield task
-    val fdp = for
-      fof <- raw
-      of <- fof
+      fptr <- prepareCreateInode(name, FileInode.init(mode, uid, gid, root))
     yield
-      of.get.asInstanceOf[FilePointer]
-    raw.map(_ => fdp)
-  }
+      fptr.map(_.asInstanceOf[FilePointer])
 
-  def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)(using tx: Transaction): Future[Future[SymlinkPointer]] = {
-    val newInode = SymlinkInode.init(mode, uid, gid, link)
+  def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)(using tx: Transaction): Future[Future[SymlinkPointer]] =
+    prepareCreateInode(name, SymlinkInode.init(mode, uid, gid, link)).map(_.map(_.asInstanceOf[SymlinkPointer]))
 
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = fcheck.flatMap(_ => CreateFileTask.prepareTask(fs, pointer, name, newInode))
-    val fdp = for
-      fof <- raw
-      of <- fof
-    yield
-      of.get.asInstanceOf[SymlinkPointer]
-    raw.map(_ => fdp)
-  }
+  def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[UnixSocketPointer]] =
+    prepareCreateInode(name, UnixSocketInode.init(mode, uid, gid)).map(_.map(_.asInstanceOf[UnixSocketPointer]))
 
-  def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[UnixSocketPointer]] = {
-    val newInode = UnixSocketInode.init(mode, uid, gid)
+  def prepareCreateFIFO(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[FIFOPointer]] =
+    prepareCreateInode(name, FIFOInode.init(mode, uid, gid)).map(_.map(_.asInstanceOf[FIFOPointer]))
 
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = fcheck.flatMap(_ => CreateFileTask.prepareTask(fs, pointer, name, newInode))
-    val fdp = for
-      fof <- raw
-      of <- fof
-    yield
-      of.get.asInstanceOf[UnixSocketPointer]
-    raw.map(_ => fdp)
-  }
+  def prepareCreateCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[Future[CharacterDevicePointer]] =
+    prepareCreateInode(name, CharacterDeviceInode.init(mode, uid, gid, rdev)).map(_.map(_.asInstanceOf[CharacterDevicePointer]))
 
-  def prepareCreateFIFO(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[FIFOPointer]] = {
-    val newInode = FIFOInode.init(mode, uid, gid)
-
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = fcheck.flatMap(_ => CreateFileTask.prepareTask(fs, pointer, name, newInode))
-    val fdp = for
-      fof <- raw
-      of <- fof
-    yield
-      of.get.asInstanceOf[FIFOPointer]
-    raw.map(_ => fdp)
-  }
-
-  def prepareCreateCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[Future[CharacterDevicePointer]] = {
-    val newInode = CharacterDeviceInode.init(mode, uid, gid, rdev)
-
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = fcheck.flatMap(_ => CreateFileTask.prepareTask(fs, pointer, name, newInode))
-    val fdp = for
-      fof <- raw
-      of <- fof
-    yield
-      of.get.asInstanceOf[CharacterDevicePointer]
-    raw.map(_ => fdp)
-  }
-
-  def prepareCreateBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[Future[BlockDevicePointer]] = {
-    val newInode = BlockDeviceInode.init(mode, uid, gid, rdev)
-
-    val fcheck = getEntry(name).map { optr => optr.map( _ => throw DirectoryEntryExists(this.pointer, name))}
-    val raw = fcheck.flatMap(_ => CreateFileTask.prepareTask(fs, pointer, name, newInode))
-    val fdp = for
-      fof <- raw
-      of <- fof
-    yield
-      of.get.asInstanceOf[BlockDevicePointer]
-    raw.map(_ => fdp)
-  }
+  def prepareCreateBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[Future[BlockDevicePointer]] =
+    prepareCreateInode(name, BlockDeviceInode.init(mode, uid, gid, rdev)).map(_.map(_.asInstanceOf[BlockDevicePointer]))
 }
 
 object Directory:

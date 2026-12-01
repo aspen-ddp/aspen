@@ -5,10 +5,10 @@ import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
-import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 
 import scala.concurrent.Future
@@ -952,7 +952,7 @@ class DirectorySuite extends FilesSystemTestSuite:
         inode = DirectoryInode.init(0, 1, 2, Some(parent.pointer), None, root)
         fcreated <- CreateFileTask.prepareTask(parent.fs, parent.pointer, name, inode)
       yield fcreated
-    }.flatMap(identity).map(_.get.asInstanceOf[DirectoryPointer])
+    }.flatMap(identity).map(_.asInstanceOf[DirectoryPointer])
 
   atest("a rename across tier-0 nodes unlinks the existing target entry"):
     val pad = "x" * 200
@@ -1132,3 +1132,47 @@ class DirectorySuite extends FilesSystemTestSuite:
       linked.links should be (2)
       after.links should be (1)
       oinode should be (None)
+
+  /** Enrolls a CreateFileTask for `name` directly, without the caller's existence check, as a create that lost a race
+    * to another create of the name does
+    */
+  private def enrollCreate(dir: Directory, name: String, inode: Inode): Future[Future[InodePointer]] =
+    client.transact { tx =>
+      given Transaction = tx
+      CreateFileTask.prepareTask(dir.fs, dir.pointer, name, inode)
+    }
+
+  atest("a create of an existing name fails and leaves the existing file"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      origPtr <- createFile(rootDir, "foo")
+      fcreated <- enrollCreate(rootDir, "foo",
+        FileInode.init(0, 1, 2, Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(client, rootDir.pointer.pointer.poolId))))
+      _ <- recoverToSucceededIf[DirectoryEntryExists](fcreated)
+      _ <- waitForTransactionsToComplete()
+      oentry <- rootDir.getEntry("foo")
+      (origInode, _, _) <- fs.readInode(origPtr)
+    yield
+      oentry.map(_.number) should be (Some(origPtr.number))
+      origInode.links should be (1)
+
+  atest("a mkdir of an existing name fails and leaves the existing directory's content"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      origPtr <- cdir(rootDir, "foo", mode=0, uid=1, gid=2)
+      orig <- fs.loadDirectory(origPtr)
+      barPtr <- createFile(orig, "bar")
+      fcreated <- enrollCreate(rootDir, "foo",
+        DirectoryInode.init(0, 1, 2, Some(rootDir.pointer), None,
+          Root(0, LexicalKeyOrdering, None, new SinglePoolNodeAllocator(client, rootDir.pointer.pointer.poolId))))
+      _ <- recoverToSucceededIf[DirectoryEntryExists](fcreated)
+      _ <- waitForTransactionsToComplete()
+      oentry <- rootDir.getEntry("foo")
+      obar <- orig.getEntry("bar")
+      (barInode, _, _) <- fs.readInode(barPtr)
+    yield
+      oentry.map(_.number) should be (Some(origPtr.number))
+      obar.map(_.number) should be (Some(barPtr.number))
+      barInode.links should be (1)

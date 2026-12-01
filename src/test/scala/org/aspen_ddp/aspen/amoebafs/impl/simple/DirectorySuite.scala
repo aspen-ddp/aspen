@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.network.Codec
@@ -208,12 +208,12 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       initialContent.length should be(0)
 
-  atest("HardLink file succeeds if destination file exists"):
+  atest("HardLink file fails with DirectoryEntryExists if the destination name exists"):
     for
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       initialContent <- rootDir.getContents()
-      fooptr <- cdir(rootDir, "foo", mode=0, uid=1, gid=2)
+      fooptr <- createFile(rootDir, "foo")
       _ <- cdir(rootDir, "bar", mode=0, uid=1, gid=2)
       foo <- fs.lookup(fooptr)
       _ <- recoverToSucceededIf[DirectoryEntryExists](rootDir.hardLink("bar", foo))
@@ -1266,3 +1266,20 @@ class DirectorySuite extends FilesSystemTestSuite:
       second should be ("aborted")
       aEntry should be (None)
       bEntry.map(_.number) should be (Some(bPtr.number))
+
+  atest("a hard link to a directory fails with HardLinkToDirectory and changes nothing"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      bPtr <- cdir(rootDir, "b", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      b <- fs.loadDirectory(bPtr)
+      err <- b.hardLink("link", a).map(_ => None).recover { case e => Some(e) }
+      linkEntry <- b.getEntry("link")
+      (aInode, _) <- a.getInode()
+    yield
+      err.map(_.getClass) should be (Some(classOf[HardLinkToDirectory]))
+      linkEntry should be (None)
+      aInode.links should be (1)
+      aInode.oparent.map(_.number) should be (Some(rootDir.pointer.number))

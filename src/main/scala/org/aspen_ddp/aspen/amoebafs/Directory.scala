@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, LexicalKeyOrdering, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.CreateFileTask
 import scribe.Logging
 
@@ -56,6 +56,9 @@ trait Directory extends BaseFile with Logging {
   /** Renames entry `oldName` to `newName`, replacing an existing `newName` as POSIX rename does (see `prepareMoveIn`) */
   def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[Unit]
 
+  /** Stages a new entry `name` linking `file`. Fails with DirectoryEntryExists if `name` exists, and with
+    * HardLinkToDirectory if `file` is a directory.
+    */
   def prepareHardLink(name: String, file: BaseFile)(using tx: Transaction): Future[Unit]
 
   private def retryUntilSuccessfulOr[T](prepare: Transaction => Future[T])
@@ -67,6 +70,7 @@ trait Directory extends BaseFile with Logging {
         case e: FatalReadError => throw StopRetrying(e)
         case e: TransactionCreationError => throw StopRetrying(e)
         case e: DirectoryNotEmpty => throw StopRetrying(e)
+        case e: HardLinkToDirectory => throw StopRetrying(e)
         case _ =>
           logger.info(s"retryUntilSuccessOr error $err")
           refresh().recover {

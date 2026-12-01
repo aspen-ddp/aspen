@@ -6,7 +6,7 @@ import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, StopRetryin
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NoCache, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryInode, DirectoryPointer, FileSystem, InodePointer}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -224,9 +224,12 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       ()
 
   override def prepareHardLink(name: String, file: BaseFile)(using tx: Transaction): Future[Unit] =
-    getEntry(name).flatMap:
-      case None => prepareInsert(name, file.pointer)
-      case Some(_) => throw DirectoryEntryExists(this.pointer, name)
+    file.pointer match
+      case dptr: DirectoryPointer => Future.failed(HardLinkToDirectory(dptr))
+      case _ =>
+        getEntry(name).flatMap:
+          case None => prepareInsert(name, file.pointer)
+          case Some(_) => throw DirectoryEntryExists(this.pointer, name)
 }
 
 object SimpleDirectory:

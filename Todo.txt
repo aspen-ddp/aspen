@@ -10,13 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-10. Hard links to directories are allowed
-    nfs/AmoebaNFS.scala:239-247, impl/simple/SimpleDirectory.scala:226-229
-    link() / prepareHardLink accept a DirectoryPointer. The result is a directory with two parents (its
-    oparent is one of them), links=2, and `..` is wrong from the other path. If either name is removed,
-    only links is decremented, so the "non-empty" check never fires for the second.
-    Fix: reject directories in prepareHardLink (new FSError -> NFS PermException/IsDirException).
-
 11. rmdir racing a create silently deletes the newly created file
     impl/simple/SimpleDirectory.scala:119-132
     checkForDeletion's bumpVersion on the directory inode does not conflict with an entry insert, because

@@ -12,16 +12,37 @@ import scala.util.{Failure, Success}
 
 object SimpleFileHandle {
 
+  /** An entry in the handle's write queue. Entries are applied to the file one at a time, in order. */
+  private sealed trait PendingOp {
+    def complete: Future[Unit]
+
+    def fail(err: Throwable): Unit
+  }
+
   private class PendingWrite(val writeNumber: Int,
                              var offset: Long,
                              var nbytes: Int,
-                             var reversedBuffers: List[DataBuffer]) {
+                             var reversedBuffers: List[DataBuffer]) extends PendingOp {
 
     val completePromise: Promise[Unit] = Promise()
 
     def complete: Future[Unit] = completePromise.future
 
+    def fail(err: Throwable): Unit = completePromise.failure(err)
+
     def endOffset: Long = offset + nbytes
+  }
+
+  /** A barrier: applied after every write queued before it and before every write queued after it. The
+    * promise carries the file's background-deletion future.
+    */
+  private class PendingTruncate(val offset: Long) extends PendingOp {
+
+    val truncatePromise: Promise[Future[Unit]] = Promise()
+
+    def complete: Future[Unit] = truncatePromise.future.map(_ => ())(using ExecutionContext.parasitic)
+
+    def fail(err: Throwable): Unit = truncatePromise.failure(err)
   }
 
 }
@@ -40,8 +61,8 @@ class SimpleFileHandle(
 
   given ExecutionContext = file.fs.executionContext
 
-  private var writeQueue: Queue[PendingWrite] = Queue()
-  private var ocurrentWrite: Option[PendingWrite] = None
+  private var writeQueue: Queue[PendingOp] = Queue()
+  private var ocurrentWrite: Option[PendingOp] = None
   private var nbuffered: Int = 0
   private var writeCount: Int = 0
   private var readCache: Option[(Long, DataBuffer)] = None
@@ -77,22 +98,35 @@ class SimpleFileHandle(
     }
   }
 
+  /** Queued behind this handle's buffered writes, and ahead of any written after it. */
   def truncate(offset: Long): Future[Future[Unit]] = synchronized {
-    readCache = None
-    file.truncate(offset)
+    writeError match
+      case Some(err) => Future.failed(err)
+      case None =>
+        readCache = None
+        val pt = new PendingTruncate(offset)
+        writeQueue = writeQueue.enqueue(pt)
+        beginNextWrite()
+        pt.truncatePromise.future
   }
 
+  /** Completes when every write queued so far is durable. Fails only for a write failure: a failed truncate
+    * is reported to the truncate's caller.
+    */
   def flush(): Future[Unit] = synchronized {
     writeError match
       case Some(err) => Future.failed(err)
-      case None => pendingWritesComplete
-  }
-
-  private def pendingWritesComplete: Future[Unit] = synchronized {
-    ocurrentWrite match {
-      case None => Future.unit
-      case Some(pw) => if (writeQueue.isEmpty) pw.complete else writeQueue.last.complete
-    }
+      case None =>
+        val last = if writeQueue.isEmpty then ocurrentWrite else writeQueue.lastOption
+        last match
+          case None => Future.unit
+          case Some(op) => op.complete.transformWith { _ =>
+            synchronized {
+              writeError match
+                case Some(err) => Future.failed(err)
+                case None => Future.unit
+            }
+          }
   }
 
   def write(offset: Long, buffers: List[DataBuffer]): Future[Unit] = synchronized {
@@ -113,7 +147,9 @@ class SimpleFileHandle(
 
     // Merge only into the newest queued write. Merging into an older one would apply this write before the
     // queued writes behind it, letting their older data win wherever they overlap it.
-    val pw = writeQueue.lastOption.filter(pw => pw.offset == offset + wsize || pw.endOffset == offset) match {
+    // Never merge across a truncate barrier.
+    val newest = writeQueue.lastOption.collect { case pw: PendingWrite => pw }
+    val pw = newest.filter(pw => pw.offset == offset + wsize || pw.endOffset == offset) match {
       case None =>
         writeCount += 1
         logger.info(s"Queuing new write number $writeCount at offset $offset, end offset ${offset + wsize}.")
@@ -150,46 +186,67 @@ class SimpleFileHandle(
   private def beginNextWrite(): Unit = synchronized {
     if (ocurrentWrite.isEmpty) {
 
-      writeQueue.dequeueOption.foreach { t =>
-        val pw = t._1
-        writeQueue = t._2
+      writeQueue.dequeueOption.foreach {
+        case (pt: PendingTruncate, rest) =>
+          writeQueue = rest
+          ocurrentWrite = Some(pt)
+          beginTruncate(pt)
 
-        ocurrentWrite = Some(pw)
-
-        def writeSome(offset: Long, buffers: List[DataBuffer]): Unit = {
-          synchronized:
-            readCache = None
-
-          logger.info(s"  write ${pw.writeNumber}: writeSome(offset=$offset, bufferCount=${buffers.length}, nbytes=${buffers.foldLeft(0)((sz,b) => sz+b.remaining())})")
-          val sb = new StringBuilder
-          buffers.foldLeft(offset) { (off, db) =>
-            sb.append(s"    offset $off crc: ${db.hashString}\n")
-            off + db.size
-          }
-          logger.info(sb.toString)
-
-          file.write(offset, buffers).onComplete {
-            case Success((_, Nil)) =>
-              synchronized {
-                nbuffered -= pw.nbytes
-                ocurrentWrite = None
-                logger.info(s"Completed write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}")
-                pw.completePromise.success(())
-                beginNextWrite()
-              }
-
-            case Success((remainingOffset, remainingBuffers)) =>
-              writeSome(remainingOffset, remainingBuffers)
-
-            case Failure(cause) =>
-              failWrites(pw, cause)
-          }
-        }
-
-        logger.info(s"Beginning write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}, numBuffers: ${pw.reversedBuffers.size}")
-        writeSome(pw.offset, pw.reversedBuffers.reverse)
+        case (pw: PendingWrite, rest) =>
+          writeQueue = rest
+          ocurrentWrite = Some(pw)
+          beginWrite(pw)
       }
     }
+  }
+
+  /** A failed truncate is reported to its caller only. It does not poison the handle: no buffered data was
+    * lost, and the writes queued behind it are still applied in order.
+    */
+  private def beginTruncate(pt: PendingTruncate): Unit =
+    file.truncate(pt.offset).onComplete { result =>
+      synchronized {
+        readCache = None
+        ocurrentWrite = None
+        pt.truncatePromise.complete(result)
+        beginNextWrite()
+      }
+    }
+
+  private def beginWrite(pw: PendingWrite): Unit = {
+
+    def writeSome(offset: Long, buffers: List[DataBuffer]): Unit = {
+      synchronized:
+        readCache = None
+
+      logger.info(s"  write ${pw.writeNumber}: writeSome(offset=$offset, bufferCount=${buffers.length}, nbytes=${buffers.foldLeft(0)((sz,b) => sz+b.remaining())})")
+      val sb = new StringBuilder
+      buffers.foldLeft(offset) { (off, db) =>
+        sb.append(s"    offset $off crc: ${db.hashString}\n")
+        off + db.size
+      }
+      logger.info(sb.toString)
+
+      file.write(offset, buffers).onComplete {
+        case Success((_, Nil)) =>
+          synchronized {
+            nbuffered -= pw.nbytes
+            ocurrentWrite = None
+            logger.info(s"Completed write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}")
+            pw.completePromise.success(())
+            beginNextWrite()
+          }
+
+        case Success((remainingOffset, remainingBuffers)) =>
+          writeSome(remainingOffset, remainingBuffers)
+
+        case Failure(cause) =>
+          failWrites(pw, cause)
+      }
+    }
+
+    logger.info(s"Beginning write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}, numBuffers: ${pw.reversedBuffers.size}")
+    writeSome(pw.offset, pw.reversedBuffers.reverse)
   }
 
   /** Poisons the handle: fails the active write and every queued write, and makes the error sticky. */
@@ -200,8 +257,8 @@ class SimpleFileHandle(
     ocurrentWrite = None
     nbuffered = 0
     readCache = None
-    pw.completePromise.failure(err)
-    writeQueue.foreach(_.completePromise.failure(err))
+    pw.fail(err)
+    writeQueue.foreach(_.fail(err))
     writeQueue = Queue()
   }
 

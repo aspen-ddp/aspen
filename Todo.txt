@@ -10,13 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-8. Truncate is not ordered with buffered writes on the same handle
-   impl/simple/SimpleFileHandle.scala:77-80, nfs/AmoebaNFS.scala:529-535
-   truncate() goes straight to the File op queue while earlier buffered writes are still in the handle
-   queue. write(0..100) [buffered], then setattr(size=0) ends up at size 100.
-   Fix: truncate = flush() then file.truncate(...), with new writes queued behind it (or route truncate
-   through the handle's write queue as a barrier entry).
-
 9. Moving a directory into its own subtree is not rejected
    Directory.scala:358-396 (Directory.move / prepareMoveEntry), nfs/AmoebaNFS.scala:331-344
    `mv a a/b` (or `mv a a/`): there is no ancestor check. The subtree becomes disconnected from the root

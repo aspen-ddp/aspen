@@ -316,3 +316,34 @@ class SimpleFileHandleSuite extends FilesSystemTestSuite:
     yield
       writeErr.cause should be (cause)
       flushErr.cause should be (cause)
+
+  atest("Truncate is applied after earlier buffered writes"):
+    val gate = Promise[Unit]()
+
+    for
+      handle <- bootGatedHandle(writeBufferSize = 1000, gate)
+      _ <- handle.write(0, List(DataBuffer(Array.fill[Byte](100)(1))))  // held in flight by the gate
+      ftruncate = handle.truncate(0)
+      _ = gate.success(())
+      fdelete <- ftruncate
+      _ <- fdelete
+      _ <- handle.flush()
+      content <- readFileContent(handle, 0, 100)
+    yield
+      content should be (Array.empty[Byte])
+
+  atest("Writes issued after a truncate are applied after it"):
+    val gate = Promise[Unit]()
+
+    for
+      handle <- bootGatedHandle(writeBufferSize = 1000, gate)
+      _ <- handle.write(0, List(DataBuffer(Array.fill[Byte](100)(1))))  // held in flight by the gate
+      ftruncate = handle.truncate(0)
+      _ <- handle.write(0, List(DataBuffer(Array[Byte](5, 6))))
+      _ = gate.success(())
+      fdelete <- ftruncate
+      _ <- fdelete
+      _ <- handle.flush()
+      content <- readFileContent(handle, 0, 100)
+    yield
+      content should be (Array[Byte](5, 6))

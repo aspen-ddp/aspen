@@ -10,6 +10,9 @@ import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, IsADirectory, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.network.Codec
+import org.aspen_ddp.aspen.common.util.{int2byte, uuid2byte}
+import org.aspen_ddp.aspen.compute.SteppedDurableTask
 
 import scala.concurrent.Future
 
@@ -1176,3 +1179,25 @@ class DirectorySuite extends FilesSystemTestSuite:
       oentry.map(_.number) should be (Some(origPtr.number))
       obar.map(_.number) should be (Some(barPtr.number))
       barInode.links should be (1)
+
+  // A hard link committed between an unlink's two steps (step 1 took the count to zero, the link took it back to
+  // one) keeps the inode: the deletion step decides on the count it reads, not on step 1's
+  atest("an unlink whose count a hard link restored between its steps keeps the inode"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "f")
+      // An UnlinkFileTask whose step 1 recorded links = 0, while the inode, linked by "f", has links = 1
+      fdone <- client.transact { tx =>
+        fs.taskExecutor.prepareTask(UnlinkFileTask, List(
+          SteppedDurableTask.StepStateKey ->
+            Codec.encodeSteppedDurableTaskState(1, Map("updatedLink" -> int2byte(0))),
+          UnlinkFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
+          UnlinkFileTask.InodePointerKey -> filePtr.toArray))(using tx)
+      }
+      _ <- fdone
+      (inode, _, _) <- fs.readInode(filePtr)
+      oentry <- rootDir.getEntry("f")
+    yield
+      inode.links should be (1)
+      oentry.map(_.number) should be (Some(filePtr.number))

@@ -6,6 +6,7 @@ import org.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, SteppedDurableTask, TaskExecutor}
 import org.aspen_ddp.aspen.common.util.{byte2int, byte2uuid, int2byte, uuid2byte}
 import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, FileInode, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
@@ -15,8 +16,8 @@ import scala.language.implicitConversions
 object UnlinkFileTask extends DurableTaskFactory:
   val typeUUID: UUID = UUID.fromString("B02539DC-3AE1-4E50-B52B-A5EFA6B5B330")
 
-  private val FileSystemUUIDKey = Key(1)
-  private val InodePointerKey   = Key(2)
+  private[simple] val FileSystemUUIDKey = Key(1)
+  private[simple] val InodePointerKey   = Key(2)
 
   def createTask(client: AspenClient,
                  pointer: DurableTaskPointer,
@@ -74,23 +75,32 @@ class UnlinkFileTask(
     * deletion of the content the inode owns, all in the step's transaction, so the content task is enrolled exactly
     * once and only with the inode's removal. The inode is read fresh and its revision is required, so the content
     * root enrolled is the one the deleted inode held: an open handle growing the file aborts the step.
+    *
+    * The decision rests on that fresh read, not on step 1's count: a hard link committed between the steps brings
+    * the count back above zero, and the inode stays. A step 1 that left links behind skips the read, since the
+    * unlink that takes the count to zero deletes the inode. Two unlinks can each take it to zero (a hard link
+    * between them), so the inode may already be gone: the other one deleted it.
     */
   def checkForDeletion(tx: Transaction, state: Map[String, Array[Byte]], stepRevision: ObjectRevision): Future[Map[String, Array[Byte]]] =
     given Transaction = tx
-    val updatedLink = byte2int(state("updatedLink"))
-    updatedLink match
-      case 0 =>
-        for
-          (inode, _, revision) <- fs.readInode(iptr)
-          ffreed <- UnlinkFileTask.prepareContentDeletion(fs, inode)
-          _ <- fs.inodeTable.delete(iptr)
-        yield
-          tx.bumpVersion(iptr.pointer, revision)
-          tx.setRefcount(iptr.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
-          // Each attempt of this step replaces the last, so the attempt that commits sets it last
-          contentFreed.set(ffreed)
-          state
-      case _ => Future.successful(state)
+    if byte2int(state("updatedLink")) != 0 then
+      Future.successful(state)
+    else
+      fs.readInode(iptr).flatMap: (inode, _, revision) =>
+        if inode.links != 0 then
+          Future.successful(state)
+        else
+          for
+            ffreed <- UnlinkFileTask.prepareContentDeletion(fs, inode)
+            _ <- fs.inodeTable.delete(iptr)
+          yield
+            tx.bumpVersion(iptr.pointer, revision)
+            tx.setRefcount(iptr.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
+            // Each attempt of this step replaces the last, so the attempt that commits sets it last
+            contentFreed.set(ffreed)
+            state
+      .recover:
+        case _: InvalidInode => state
 
   /** Completes once the content deletion this task enrolled has finished in this process as well. A task resumed
     * after the step committed elsewhere has nothing to wait for. Lazy, so it is ready for steps run before this

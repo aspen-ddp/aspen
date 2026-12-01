@@ -10,14 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-3. UnlinkFileTask deletes the inode based on a stale link count
-   impl/simple/UnlinkFileTask.scala:78-93
-   checkForDeletion decides from state("updatedLink") as recorded by step 1, though it re-reads the
-   inode. A hard link committed between the steps (prepareInsert incref -> links=1) still leaves the
-   inode deleted, with a dangling directory entry pointing at it.
-   Fix: decide on the fresh `inode.links == 0` (the overwrite is already bound to that revision).
-   Skip the deletion if links > 0.
-
 4. Stale segment cache resurrects truncated data
    impl/simple/SimpleFileContent.scala:28-31, 132-156
    dosCache (5 segments, 10 s) is only invalidated for the one segment containing the truncation

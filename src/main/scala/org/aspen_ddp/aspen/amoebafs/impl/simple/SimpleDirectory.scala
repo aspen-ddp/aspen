@@ -79,7 +79,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     // Never replaces: a name seen absent must still be absent at commit (MustNotExist), so an entry created
     // concurrently (a create, or a rename onto the name) aborts the insert rather than being overwritten. For the pin,
     // see prepareTouch and the incref's inode overwrite
-    tree.get(key).flatMap:
+    Directory.requireNameFits(name).flatMap(_ => tree.get(key)).flatMap:
       case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
       case None =>
         for
@@ -97,7 +97,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     goneAsInvalidInode:
       val key = entryKey(name)
 
-      val fcleanupOldEntry = tree.get(key).flatMap:
+      val fcleanupOldEntry = Directory.requireNameFits(name).flatMap(_ => tree.get(key)).flatMap:
         case None => Future.successful(None)
         case Some(vs) =>
           checkReplaceable(name, pointer, InodePointer(vs.value.bytes))
@@ -206,6 +206,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         val newKey = entryKey(newName)
         val tr = tree
         for
+          _ <- Directory.requireNameFits(newName)
           oold <- tr.get(oldKey)
           onew <- tr.get(newKey)
           old = oold.getOrElse(throw DirectoryEntryDoesNotExist(pointer, oldName))

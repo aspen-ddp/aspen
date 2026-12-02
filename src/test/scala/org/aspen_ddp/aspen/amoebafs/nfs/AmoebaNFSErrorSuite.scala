@@ -4,7 +4,8 @@ import org.aspen_ddp.aspen.amoebafs.{FileSystem, InodePointer}
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
 import org.aspen_ddp.aspen.client.{CorruptedObject, ReadTimeout}
-import org.dcache.nfs.status.{DelayException, StaleException}
+import org.dcache.nfs.status.{DelayException, NameTooLongException, StaleException}
+import org.dcache.nfs.util.UnixSubjects
 import org.dcache.nfs.vfs.{DirectoryEntry, Inode, Stat, VirtualFileSystem}
 
 import java.io.IOException
@@ -216,3 +217,20 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       it.next().getName should be (entries(3)._2)
       read should be (2)
       it.asScala.map(_.getName).toList should be (entries.drop(4).map(_._2))
+
+  atest("CREATE, MKDIR, LINK and RENAME to a name over 255 bytes fail with NAMETOOLONG"):
+    val subject = UnixSubjects.toSubject(1, 2)
+    val tooLong = "n" * 256
+    for
+      f <- bootstrap()
+      _ = fs = f
+      vfs = new AmoebaNFS(f, f.executionContext)
+      root = vfs.getRootInode
+      file <- nfs { vfs.create(root, Stat.Type.REGULAR, "f", subject, 0x1a4) }
+      errs <- Future.sequence(List(
+        nfs { vfs.create(root, Stat.Type.REGULAR, tooLong, subject, 0x1a4) }.failed,
+        nfs { vfs.mkdir(root, tooLong, subject, 0x1ed) }.failed,
+        nfs { vfs.link(root, file, tooLong, subject) }.failed,
+        nfs { vfs.move(root, "f", root, tooLong) }.failed))
+    yield
+      all (errs) shouldBe a [NameTooLongException]

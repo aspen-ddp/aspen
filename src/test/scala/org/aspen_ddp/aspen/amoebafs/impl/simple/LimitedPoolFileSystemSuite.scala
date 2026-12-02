@@ -86,3 +86,21 @@ class LimitedPoolFileSystemSuite extends FilesSystemTestSuite:
     yield
       err shouldBe a[TransactionCreationError]
       file.inode.uid should be (42)
+
+  // A directory's nodes on this pool hold about 2.7 KB, so 255-byte names split them every few inserts, and the upper
+  // tier holds such names as node minimums
+  atest("names of the maximum length fit a directory on a limited pool"):
+    val names = (1 to 40).map(i => f"$i%03d" + "x" * 252).toList
+    def fill(d: Directory, names: List[String]): Future[Unit] = names match
+      case Nil => Future.unit
+      case n :: rest => mkfile(d, n).flatMap(_ => fill(d, rest))
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      subPtr <- mkdir(rootDir, "sub")
+      sub <- fs.loadDirectory(subPtr)
+      _ <- fill(sub, names)
+      _ <- waitForTransactionsToComplete()
+      contents <- sub.getContents()
+    yield
+      contents.map(_.name).toSet should be (names.toSet)

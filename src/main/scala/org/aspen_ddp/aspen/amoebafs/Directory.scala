@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.CreateFileTask
 import scribe.Logging
 
@@ -52,7 +52,9 @@ trait Directory extends BaseFile with Logging {
   def prepareRequireEntries(entries: List[(String, ObjectRevision)])(using tx: Transaction): Future[Unit]
 
   /** Stages a new entry `name` linking `pointer`, adding a link to its inode with `incref`. Never replaces: fails with
-    * DirectoryEntryExists if `name` exists, and the insert requires the name still absent at commit (POSIX link)
+    * DirectoryEntryExists if `name` exists, and the insert requires the name still absent at commit (POSIX link).
+    * Every staging of a new name (this, `prepareMoveIn`, `prepareRename` and the creates) fails with NameTooLong for
+    * a name over `Directory.MaxNameLength`, staging nothing.
     */
   def prepareInsert(name: String, pointer: InodePointer, incref: Boolean=true)(using tx: Transaction): Future[Unit]
 
@@ -85,6 +87,7 @@ trait Directory extends BaseFile with Logging {
       err match
         case e: InvalidInode => throw StopRetrying(e)
         case e: FatalReadError => throw StopRetrying(e)
+        case e: NameTooLong => throw StopRetrying(e)
         case e: TransactionCreationError => throw StopRetrying(e)
         case e: DirectoryNotEmpty => throw StopRetrying(e)
         case e: HardLinkToDirectory => throw StopRetrying(e)
@@ -106,6 +109,7 @@ trait Directory extends BaseFile with Logging {
       err match
         case e: InvalidInode => throw StopRetrying(e)
         case e: FatalReadError => throw StopRetrying(e)
+        case e: NameTooLong => throw StopRetrying(e)
         case e: TransactionCreationError => throw StopRetrying(e)
         case e: DirectoryEntryExists => throw StopRetrying(e)
         case _ => refresh().recover:
@@ -128,6 +132,7 @@ trait Directory extends BaseFile with Logging {
       err match
         case e: InvalidInode => throw StopRetrying(e)
         case e: FatalReadError => throw StopRetrying(e)
+        case e: NameTooLong => throw StopRetrying(e)
         case e: TransactionCreationError => throw StopRetrying(e)
         case e: DirectoryNotEmpty => throw StopRetrying(e)
         case e: DirectoryEntryExists => throw StopRetrying(e)
@@ -160,6 +165,7 @@ trait Directory extends BaseFile with Logging {
       err match
         case e: InvalidInode => throw StopRetrying(e)
         case e: FatalReadError => throw StopRetrying(e)
+        case e: NameTooLong => throw StopRetrying(e)
         case e: TransactionCreationError => throw StopRetrying(e)
         case e: DirectoryNotEmpty => throw StopRetrying(e)
         case e: DirectoryEntryExists => throw StopRetrying(e)
@@ -234,10 +240,11 @@ trait Directory extends BaseFile with Logging {
       setCachedInode(updatedInode, tx.revision)
 
   /** Stages the creation of `newInode` as entry `name`. Fails with DirectoryEntryExists if the name exists now; the
-    * inner future, with the new pointer, fails with it too if the name exists by the time the task inserts it.
+    * inner future, with the new pointer, fails with it too if the name exists by the time the task inserts it. Fails
+    * with NameTooLong before enrolling the task if `name` is too long (`Directory.requireNameFits`).
     */
   private def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[Future[InodePointer]] =
-    getEntry(name).flatMap:
+    Directory.requireNameFits(name).flatMap(_ => getEntry(name)).flatMap:
       case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
       case None => CreateFileTask.prepareTask(fs, pointer, name, newInode)
 
@@ -276,6 +283,22 @@ trait Directory extends BaseFile with Logging {
 }
 
 object Directory:
+  /** The longest entry name, in UTF-8 bytes (POSIX NAME_MAX, ENAMETOOLONG). An unbounded name could fit no node of
+    * the directory's tree, and its insert would fail on every retry. A node of about 2 KiB holds an entry of this
+    * length along with the keys bounding it, so names of this length fit even a 4 KiB-slice pool's directories. A
+    * create whose name still fits no node fails with NameTooLong rather than retrying (`CreateFileTask`).
+    */
+  val MaxNameLength: Int = 255
+
+  /** Fails with NameTooLong if `name` is longer than `MaxNameLength` UTF-8 bytes. Every insert of an entry checks it
+    * before reading or staging anything.
+    */
+  def requireNameFits(name: String): Future[Unit] =
+    if name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MaxNameLength then
+      Future.failed(NameTooLong(name))
+    else
+      Future.unit
+
   /** Moves entry `oldName` of `src` to `newName` in `dst`, a different directory, retrying until it commits. Each
     * attempt reads both entries afresh (see `prepareMove`). As POSIX rename, and as `rename` within one directory,
     * an existing `newName` is replaced and unlinked on every attempt. Fails with DirectoryEntryDoesNotExist if
@@ -294,6 +317,7 @@ object Directory:
       case e: NotADirectory => throw StopRetrying(e)
       case e: MoveIntoOwnSubtree => throw StopRetrying(e)
       case e: FatalReadError => throw StopRetrying(e)
+      case e: NameTooLong => throw StopRetrying(e)
       case e: TransactionCreationError => throw StopRetrying(e)
       case _ =>
         val checked = for

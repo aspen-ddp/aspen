@@ -14,13 +14,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-47. A create whose directory insert can never fit retries forever
-    impl/simple/CreateFileTask.scala (addToDirectory)
-    An insert whose node cannot split to fit the entry (NodeSizeExceeded: a name too long for the directory's node
-    size) fails the step, and the durable task retries it without end, so the create never completes or fails.
-    Fix: bound entry names by the node size (ENAMETOOLONG) before enrolling the task, or roll back on a permanent
-    insert failure as the "exists" path does.
-
 
 P3 - NFS protocol correctness
 =============================

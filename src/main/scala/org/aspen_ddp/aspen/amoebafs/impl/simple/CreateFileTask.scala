@@ -2,13 +2,13 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
-import org.aspen_ddp.aspen.client.tkvl.{PutRequirement, TieredKeyValueList}
+import org.aspen_ddp.aspen.client.tkvl.{NodeSizeExceeded, PutRequirement, TieredKeyValueList}
 import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, Transaction}
 import org.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, SteppedDurableTask, TaskExecutor}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.amoebafs.{DirectoryKey, DirectoryPointer, FileSystem, Inode, InodePointer}
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryExists, InvalidInode}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryExists, InvalidInode, NameTooLong}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.language.implicitConversions
@@ -36,7 +36,8 @@ object CreateFileTask extends DurableTaskFactory:
     new CreateFileTask(pointer, fs, ptr, fileName, inode)
 
   /** Stages in `tx` the enrollment of the task. The outer future completes once staged, the inner one with the new
-    * inode's pointer, or fails with DirectoryEntryExists if `fileName` exists by the time the task inserts it.
+    * inode's pointer, or fails with DirectoryEntryExists if `fileName` exists by the time the task inserts it, or
+    * with NameTooLong if no directory node can hold it. Callers bound the name first (`Directory.requireNameFits`).
     */
   def prepareTask(fileSystem: FileSystem,
                   directoryPointer: DirectoryPointer,
@@ -54,12 +55,14 @@ object CreateFileTask extends DurableTaskFactory:
       fresult.map:
         case Some(iptr: InodePointer) => iptr
         case Some(e: InvalidInode) => throw e
+        case Some(e: NameTooLong) => throw e
         case _ => throw DirectoryEntryExists(directoryPointer, fileName)
 
 
 /** Allocates the inode, then inserts it into the directory under `fileName`. The insert never replaces an entry: if
   * the name exists by then (a concurrent create of it won), the step frees the inode instead and the task's result
-  * is None, which `prepareTask` reports as DirectoryEntryExists.
+  * is None, which `prepareTask` reports as DirectoryEntryExists. An insert that can never fit (NodeSizeExceeded, which
+  * `Directory.requireNameFits` keeps names short enough to avoid) frees it too, rather than being retried forever.
   */
 class CreateFileTask(
   taskPointer: DurableTaskPointer,
@@ -74,6 +77,8 @@ class CreateFileTask(
       None
     else if state.contains("directoryGone") then
       Some(InvalidInode(directoryPointer.number))
+    else if state.contains("tooLong") then
+      Some(NameTooLong(fileName))
     else
       Some(InodePointer(state("newFilePointer")))
 
@@ -89,8 +94,9 @@ class CreateFileTask(
     val tkvl = new TieredKeyValueList(fs.client, rootMgr)
     val fkey = DirectoryKey.entryKey(fileName)
 
-    // The name exists or the directory is gone: free the step-1 inode instead of inserting it. Only the task state
-    // and the inode table know the inode, and its content tree has no root object yet, so nothing else needs freeing
+    // The name exists, cannot fit, or the directory is gone: free the step-1 inode instead of inserting it. Only the
+    // task state and the inode table know the inode, and its content tree has no root object yet, so nothing else
+    // needs freeing
     def rollback(outcome: String): Future[Map[String, Array[Byte]]] =
       for
         (_, _, revision) <- fs.readInode(newFile)
@@ -104,16 +110,23 @@ class CreateFileTask(
     def touch(): Future[Map[String, Array[Byte]]] =
       SimpleDirectory.prepareTouch(fs, directoryPointer).map(_ => state)
 
-    // An insert that loses a race aborts on MustNotExist; the step's retry then reads the entry and rolls back
+    // An insert that loses a race aborts on MustNotExist; the step's retry then reads the entry and rolls back.
+    // NodeSizeExceeded is thrown before anything is staged, and would fail every retry
+    def insert(f: => Future[Unit]): Future[Map[String, Array[Byte]]] =
+      Future.delegate(f).transformWith:
+        case Failure(_: NodeSizeExceeded) => rollback("tooLong")
+        case Failure(e) => Future.failed(e)
+        case Success(_) => touch()
+
     val value = Value(newFile.toArray)
     tkvl.getContainingNode(fkey).transformWith:
       // Only proof of deletion: any other failure of the directory read is retried
       case Failure(e: InvalidObject) if e.provesDeletion && e.pointer.id == directoryPointer.pointer.id =>
         rollback("directoryGone")
       case Failure(e) => Future.failed(e)
-      case Success(None) => tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist).flatMap(_ => touch())
+      case Success(None) => insert(tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist))
       case Success(Some(node)) => node.get(fkey) match
-        case None => node.set(fkey, value, requirement = PutRequirement.MustNotExist).flatMap(_ => touch())
+        case None => insert(node.set(fkey, value, requirement = PutRequirement.MustNotExist))
         case Some(_) => rollback("exists")
 
   val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]] =

@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.{TestTransactions, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.network.Codec
@@ -1625,3 +1625,77 @@ class DirectorySuite extends FilesSystemTestSuite:
       (inode, _, _) <- fs.readInode(dptr)
     yield
       inode.asInstanceOf[DirectoryInode].contents.tier should be > 0
+
+  // Names are bounded in UTF-8 bytes, not characters: 128 two-byte characters are 256 bytes
+  atest("every insert of a name over 255 bytes fails with NameTooLong and changes nothing"):
+    val tooLong = "\u00e9" * 128
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      fPtr <- createFile(rootDir, "f")
+      f <- fs.lookup(fPtr)
+      errs <- Future.sequence(List(
+        rootDir.createFile(tooLong, mode=0, uid=1, gid=2).failed,
+        rootDir.createDirectory(tooLong, mode=0, uid=1, gid=2).failed,
+        rootDir.createSymlink(tooLong, mode=0, uid=1, gid=2, link="t").failed,
+        rootDir.insert(tooLong, fPtr).failed,
+        rootDir.hardLink(tooLong, f).failed,
+        rootDir.rename("f", tooLong).failed,
+        Directory.move(rootDir, "f", d, tooLong).failed))
+      _ <- waitForTransactionsToComplete()
+      contents <- rootDir.getContents()
+      dContents <- d.getContents()
+      (fInode, _, _) <- fs.readInode(fPtr)
+    yield
+      all (errs) shouldBe a [NameTooLong]
+      contents.map(_.name).toSet should be (Set("d", "f"))
+      dContents should be (Nil)
+      fInode.links should be (1)
+
+  atest("a name of exactly 255 bytes is accepted"):
+    val longest = "\u00e9" * 127 + "a"
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      fPtr <- createFile(rootDir, longest)
+      entry <- rootDir.getEntry(longest)
+    yield
+      entry.map(_.number) should be (Some(fPtr.number))
+
+  // A name the length bound lets through but that no node of the directory can hold: the create's insert step fails
+  // with NodeSizeExceeded on every attempt, so it frees the step-1 inode and finishes rather than retrying forever.
+  // The directory holds an entry: an empty tree's first node is created whatever its size
+  atest("a create whose name fits no node of its directory fails with NameTooLong and frees the new inode"):
+    val fileInode = FileInode.init(0, 1, 2, Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(client, radicle.poolId)))
+    val name = "n" * 255
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dPtr <- smallNodeDirectory(rootDir, "d", 256)
+      d <- fs.loadDirectory(dPtr)
+      _ <- createFile(d, "a")
+      // The state a CreateFileTask's committed step 1 leaves: the inode is allocated and in the inode table
+      allocTx = TestTransactions.replaySafe(client.newTransaction())
+      newPtr <- fs.inodeTable.prepareInodeAllocation(fileInode)(using allocTx)
+      _ <- allocTx.commit()
+      fdone <- client.transact { tx =>
+        fs.taskExecutor.prepareTask(CreateFileTask, List(
+          SteppedDurableTask.StepStateKey ->
+            Codec.encodeSteppedDurableTaskState(1, Map("newFilePointer" -> newPtr.toArray)),
+          CreateFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
+          CreateFileTask.DirectoryInodeKey -> dPtr.toArray,
+          CreateFileTask.InodeKey -> fileInode.toArray,
+          CreateFileTask.FileNameKey -> name.getBytes(StandardCharsets.UTF_8)))(using tx)
+      }
+      result <- fdone
+      _ <- waitForTransactionsToComplete()
+      oiptr <- fs.inodeTable.lookup(newPtr.number)
+      inodeErr <- fs.readInode(newPtr).failed
+      contents <- d.getContents()
+    yield
+      result should be (Some(NameTooLong(name)))
+      oiptr should be (None)
+      inodeErr shouldBe an [InvalidInode]
+      contents.map(_.name) should be (List("a"))

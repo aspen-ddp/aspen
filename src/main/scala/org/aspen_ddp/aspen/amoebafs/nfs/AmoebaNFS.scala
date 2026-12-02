@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CompletionException
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
 import org.aspen_ddp.aspen.client.{FatalReadError, TransientReadError}
-import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileSystem, FileType, InodePointer, SetAttributes, Symlink, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
@@ -15,7 +15,7 @@ import javax.security.auth.Subject
 import scribe.Logging
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS.given_Conversion_Long_Inode
 import org.dcache.nfs.util.UnixSubjects
-import org.dcache.nfs.status.{DelayException, ExistException, InvalException, IsDirException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
+import org.dcache.nfs.status.{DelayException, ExistException, InvalException, IsDirException, NameTooLongException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
 import org.dcache.nfs.v4.{NfsIdMapping, SimpleIdMap}
 import org.dcache.nfs.v4.xdr.nfsace4
 import org.dcache.nfs.vfs.{AclCheckable, DirectoryEntry, DirectoryStream, FsStat, Inode, Stat, VirtualFileSystem}
@@ -195,6 +195,7 @@ object AmoebaNFS {
     Await.result(fn, Duration.Inf)
   } catch {
     case e: DirectoryEntryExists => throw new ExistException(e.toString)
+    case e: NameTooLong => throw new NameTooLongException(e.toString)
     case e: DirectoryEntryDoesNotExist => throw new NoEntException(e.toString)
     case e: DirectoryNotEmpty => throw new NotEmptyException(e.toString)
     case e: IsADirectory => throw new IsDirException(e.toString)

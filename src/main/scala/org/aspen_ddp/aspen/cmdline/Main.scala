@@ -153,6 +153,7 @@ object Main {
                   observerFactory:String="",
                   observerConfigFile:Option[os.Path]=None,
                   networkCacheDir:Option[os.Path]=None,
+                  exportsFile:Option[os.Path]=None,
                   loadJars:Option[String]=None,
                   storeThreads:Option[Int]=None,
                   deviceIoThreads:Int=DeviceIo.Config().dataThreads,
@@ -521,6 +522,10 @@ object Main {
       p.opt[os.Path]("network-cache-dir").valueName("<dir>").
         text("Directory in which to cache network lookups across restarts. It must not be shared by two AmoebaFS processes").
         action((x, c) => c.copy(networkCacheDir = Some(x))),
+
+      p.opt[os.Path]("exports").valueName("<file>").
+        text(s"NFS export table in exports(5) syntax, as nfs4j parses it. Default: ${AmoebaFSDefaultExports.trim}").
+        action((x, c) => c.copy(exportsFile = Some(x))),
 
       arg[String]("<filesystem-name>").text("Name of the filesystem to serve. It must already exist; create one with create-filesystem").
         action( (x, c) => c.copy(fsName=x)).
@@ -1148,7 +1153,7 @@ object Main {
                                           cfg.dataPort, cfg.httpPort, cfg.storeTransferPort,
                                           cfg.outputClientConfig.getOrElse(os.pwd / ClientConfig.configFilename))
             case "host" => run_host(cfg.hostDirectory, cfg.loadJars, cfg.storeThreads, deviceIoConfig(cfg))
-            case "amoebafs" => run_amoebafs(session, cfg.fsName, cfg.networkCacheDir)
+            case "amoebafs" => run_amoebafs(session, cfg.fsName, cfg.networkCacheDir, cfg.exportsFile)
             case "vdisk-server" => run_vdisk_server(session, cfg.networkCacheDir)
             // OBSOLETE: see the commented-out "debug" parser entry above.
             //case "debug" => run_debug_code(session)
@@ -1678,7 +1683,22 @@ object Main {
                 send(event, -Linux.EIO)
     throw IllegalStateException("unreachable")
 
-  def run_amoebafs(session: ClientSession, fsName: String, onetworkCacheDir: Option[os.Path] = None): Int = {
+  /** The amoebafs export table without --exports. The filesystem's root directory is created 0755 root:root, so root
+    * is not squashed: client root administers the top level (creating home directories, chown) as on a local
+    * filesystem. nfs4j's PseudoFs enforces Unix permissions for every other user.
+    */
+  final val AmoebaFSDefaultExports = "/ *(rw,no_root_squash)\n"
+
+  def run_amoebafs(session: ClientSession, fsName: String, onetworkCacheDir: Option[os.Path] = None,
+                   oexportsFile: Option[os.Path] = None): Int = {
+    val exports = oexportsFile match
+      case None => AmoebaFSDefaultExports
+      case Some(path) =>
+        try os.read(path)
+        catch case err: Exception =>
+          println(s"Error reading exports file $path: ${err.getMessage}")
+          return 1
+
     configureLogging()
 
     val (client, network, radicle) = createAspenClient(session, onetworkCacheDir,
@@ -1700,8 +1720,6 @@ object Main {
       case Failure(err) =>
         println(s"Error loading filesystem '$fsName': ${err.getMessage}")
         return 1
-
-    val exports = "/ *(rw)\n"
 
     val sched = Executors.newScheduledThreadPool(10)
     val ec = ExecutionContext.fromExecutorService(sched)

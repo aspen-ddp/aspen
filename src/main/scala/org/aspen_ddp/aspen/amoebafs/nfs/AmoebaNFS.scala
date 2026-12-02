@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
 import org.aspen_ddp.aspen.client.{FatalReadError, TransientReadError}
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileMode, FileSystem, FileType, InodePointer, Symlink, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileSystem, FileType, InodePointer, Symlink, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
@@ -218,6 +218,10 @@ object AmoebaNFS {
 
 }
 
+/** AmoebaFS as an nfs4j VirtualFileSystem. Permission checks are not done here: the NFSv3 and NFSv4 servers wrap
+  * this VFS in nfs4j's PseudoFs per call, which enforces Unix mode/uid/gid (from getattr) and the export options
+  * (ro, root squash, anonuid) before delegating. So getattr must report the true mode and owner.
+  */
 class AmoebaNFS(val fs: FileSystem,
                 ec: ExecutionContext,
                 inodeCacheMax: Int = 1000,
@@ -272,17 +276,6 @@ class AmoebaNFS(val fs: FileSystem,
     case _ => throw new NotSuppException(s"Operation supported only on regular file")
   }
 
-
-  /**
-    * Check access to file system object.
-    *
-    * @param inode inode of the object to check.
-    * @param mode  a mask of permission bits to check.
-    * @return an allowed subset of permissions from the given mask.
-    * @throws IOException meh
-    */
-  @throws[IOException]
-  def access(inode: Inode, mode: Int): Int = mode // always allow
 
   /**
     * Create a new object in a given directory with a specific name.
@@ -599,10 +592,6 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def getattr(inode: Inode): Stat = {
     val stat = nfsStat(load(inode))
-
-    if (inode2long(inode) == 1)
-      stat.setMode(stat.getMode | FileMode.S_IRWXO)
-
     logger.info(s"getattr ${inode2long(inode)}: $stat")
     stat
   }
@@ -700,7 +689,10 @@ class AmoebaNFS(val fs: FileSystem,
     */
   def getIdMapper: NfsIdMapping = IdMapper
 
-  def access(s: javax.security.auth.Subject, ino: org.dcache.nfs.vfs.Inode, num: Int) = 0xFFFF
+  /** Grants every requested bit. PseudoFs computes the caller's Unix permission mask from getattr first and ANDs it
+    * with this result; AmoebaFS has no ACLs (getAclCheckable is UNDEFINED_ALL), so there is nothing to subtract.
+    */
+  def access(subject: Subject, inode: Inode, mode: Int): Int = mode
 
   def getCaseInsensitive: Boolean = false
 

@@ -43,7 +43,10 @@ object SimpleFileSystem {
 
     val fileSystemUUID: UUID = UUID.randomUUID()
 
-    val rootDirMode = FileMode.S_IFDIR | FileMode.S_IRWXU
+    // 0755 root:root, as on a local filesystem. The NFS server's default export does not squash root, so client
+    // root administers the top level
+    val rootDirMode = FileMode.S_IFDIR | FileMode.S_IRWXU | FileMode.S_IRGRP | FileMode.S_IXGRP |
+                      FileMode.S_IROTH | FileMode.S_IXOTH
 
     // A single attempt rather than a retry loop. Each attempt allocates four fresh objects, so
     // retrying would strand the previous attempt's rather than reuse them, and the failure this

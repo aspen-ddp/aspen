@@ -88,6 +88,25 @@ object AmoebaNFS {
     val current = fh.flush()
     evicted.flatMap(_ => current)
 
+  /** A READDIR cookie derived from an entry's name: the first 8 bytes of its SHA-256, kept to 62 bits so nfs4j's
+    * cookie offset cannot overflow, and never 0, which means "start of listing". Name-derived cookies stay valid
+    * while entries are inserted and deleted between READDIR calls, so no verifier is needed.
+    */
+  def nameCookie(name: String): Long =
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(name.getBytes("UTF-8"))
+    val hash = ByteBuffer.wrap(digest).getLong & 0x3FFFFFFFFFFFFFFFL
+    if hash == 0 then 1 else hash
+
+  /** `entries` with their READDIR cookies, in cookie order. nfs4j's DirectoryStream keeps one entry per cookie, so a
+    * name whose hash collides with an earlier one (in (hash, name) order) takes the next free value.
+    */
+  def cookieEntries[T](entries: List[(String, T)], hash: String => Long = nameCookie): List[(Long, String, T)] =
+    val sorted = entries.map((name, t) => (hash(name), name, t)).sortBy(e => (e._1, e._2))
+    sorted.foldLeft((0L, List.empty[(Long, String, T)])) { case ((prev, acc), (h, name, t)) =>
+      val cookie = math.max(h, prev + 1)
+      (cookie, (cookie, name, t) :: acc)
+    }._2.reverse
+
   def blockingCall[T](fn: => Future[T])(using ExecutionContext): T = try {
     Await.result(fn, Duration.Inf)
   } catch {
@@ -277,32 +296,27 @@ class AmoebaNFS(val fs: FileSystem,
   }
 
   /**
-    * Get list of file system objects in the given directory. The provided
-    * cookie identifies a logical offset of the listing, if directory
-    * listing is processed in chunks. The verifie argument used to
-    * validate cookies as directory content can be changes and earlier generated
-    * cookie cannot be used any more. For initial listing a zero cookie and verifier
-    * is used. The returned listing will contain only entries with cookies
-    * greater than specified value.
+    * Get list of file system objects in the given directory, only those with cookies greater than `cookie` (0 for
+    * the whole listing). Cookies are derived from entry names (see `nameCookie`), so they stay valid across
+    * concurrent inserts and deletes and the verifier is always zero.
     *
     * @param inode    inode of the directory to list.
-    * @param verifier opaque verifier to identify { @code snapshot} to list.
+    * @param verifier opaque verifier, unused.
     * @param cookie a logical offset in the listing.
     * @return DirectoryStream containing directory listing.
     * @throws IOException meh
     */
   @throws[IOException]
   def list(inode: Inode, verifier: Array[Byte], cookie: Long): DirectoryStream = {
-    logger.info(s"List directory ${inode2long(inode)}")
+    logger.info(s"List directory ${inode2long(inode)} from cookie $cookie")
 
     val dir = getDirectory(inode)
 
-    logger.info(s"Directory stats: ${nfsStat(dir)}")
+    val contents = blockingCall { dir.getContents() }.map(e => e.name -> e.pointer)
 
-    val entries = blockingCall { dir.getContents() }.zipWithIndex.map { t =>
-      val (org.aspen_ddp.aspen.amoebafs.DirectoryEntry(name, iptr), cookie) = t
+    val entries = cookieEntries(contents).filter(_._1 > cookie).map { (entryCookie, name, iptr) =>
       val file = load(iptr.number)
-      new DirectoryEntry(name, iptr.number, nfsStat(file), cookie)
+      new DirectoryEntry(name, iptr.number, nfsStat(file), entryCookie)
     }
 
     import scala.jdk.CollectionConverters._

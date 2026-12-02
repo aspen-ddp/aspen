@@ -14,16 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-18. READDIR ignores the cookie
-    nfs/AmoebaNFS.scala:265-281
-    list() always returns every entry with cookies 0..n-1. The VirtualFileSystem contract is "only
-    entries with cookies greater than the given value". nfs4j passes cookie-3 on continuation. Once a
-    directory needs more than one READDIR reply, the client gets the same first page forever (or
-    duplicates). The first entry having cookie 0 also collides with the "start" value.
-    Fix: assign cookies starting at 1 from a stable order (sorted key order), and return only entries
-    with cookie > the given cookie. Better: derive cookies from the key so they survive inserts and
-    deletes, and return a real verifier.
-
 19. NFSv4 change attribute is always 0
     nfs/AmoebaNFS.scala:48 (nfsStat)
     nfs4j's FATTR4_CHANGE is stat.getGeneration(), which is hard-coded to 0. NFSv4 clients use change

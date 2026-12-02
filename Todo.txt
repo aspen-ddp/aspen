@@ -14,13 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-24. getFsStat returns fake constants
-    nfs/AmoebaNFS.scala:187-194
-    It reports 1 GiB total and 100 files with 50 used, so df is wrong and clients/tools may refuse to
-    create files once they believe inodes are exhausted.
-    Fix: report pool capacity/usage from the allocation pool's storage stats (or very large values until
-    that exists).
-
 25. No permission checking
     nfs/AmoebaNFS.scala:141, 589
     access() always grants everything, and the export is `/ *(rw)`. Fine for experiments, but it must be
@@ -103,3 +96,24 @@ P5 - Performance / cleanup
       hot path; drop it to debug/trace.
     - AmoebaNFS.lookup re-loads the directory just to log a mode on ENOENT.
     - InodePointer error name: FileType.fromMode throws InvalidPointer for an invalid mode.
+
+
+Backlog
+=======
+
+35. Accurate filesystem usage reporting (statfs)
+    nfs/AmoebaNFS.scala getFsStat
+    getFsStat reports placeholder values (1 EiB / 2^48 files total, 0 used) because no accurate figure exists.
+    Factors to resolve:
+    - Raw usage is already tracked: per device (server/usage/StorageDeviceUsageManager), per pool as mean store
+      usage and maximumStoreSize (StoragePoolUsageManager, StoragePoolState), per group as
+      currentUsage/maximumSize (AllocationGroupState). Logical space needs the IDA expansion (replication xN,
+      Reed-Solomon width/k) and per-object and tree overhead (inode table, directory and file-content TKVLs).
+    - Sharing: a pool or group may serve several filesystems and other applications, so pool usage is not this
+      filesystem's usage. Per-filesystem accounting (bytes, inodes) or quotas need a design that avoids
+      hot-counter collisions (sharded or approximate counters, or periodic scans).
+    - Inodes have no fixed limit: total files is policy (a quota) or "large"; used files needs a count.
+    - Growth: groups gain pools, child groups and devices; which pools the filesystem allocates from depends on
+      its allocation strategy.
+    - Free vs available: reserves (CRL min-free, rebuild headroom) and degraded stores.
+    - Cost and staleness: statfs is called often; serve a cached value refreshed in the background.

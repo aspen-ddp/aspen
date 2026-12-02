@@ -29,6 +29,13 @@ object AmoebaNFS {
   import scala.language.implicitConversions
   import scala.Conversion
 
+  /** Placeholder FSSTAT capacity until real usage accounting exists (Todo.txt backlog). Large enough that no client
+    * runs out of space or inodes, obviously fake in df (1.0E), and far below Long.MaxValue so client arithmetic
+    * cannot overflow. Used space and files are reported as 0, meaning unknown.
+    */
+  val UnknownTotalBytes: Long = 1L << 60
+  val UnknownTotalFiles: Long = 1L << 48
+
   def inode2long(inode: Inode): Long = ByteBuffer.wrap(inode.getFileId).getLong
   
   def long2inode(fd: Long): Inode = {
@@ -322,12 +329,8 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def getFsStat: FsStat = {
-    logger.info("getFsStat")
-    val totalSpace = 1024*1024*1024
-    val totalFiles = 100
-    val usedSpace  = 1024*1024
-    val usedFiles  = 50
-    new FsStat(totalSpace, totalFiles, usedSpace, usedFiles)
+    logger.debug("getFsStat")
+    new FsStat(AmoebaNFS.UnknownTotalBytes, AmoebaNFS.UnknownTotalFiles, 0L, 0L)
   }
 
   /**

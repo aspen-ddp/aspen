@@ -10,13 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P2 - Hangs / liveness
 =====================
 
-14. SimpleFileContent.read never completes if a segment read fails
-    impl/simple/SimpleFileContent.scala:105-123
-    recurse() runs the for-comprehension for its side effect, and a failure of readSegment (or of the
-    tree lookup) is dropped, so readComplete never completes. NFS read hangs forever (Await Inf).
-    Fix: complete readComplete with the failure (e.g. `.failed.foreach(readComplete.tryFailure)`), or
-    restructure recurse as a Future-returning fold.
-
 15. FileSystem.readInode never completes if the inode fails to decode
     FileSystem.scala:33-36
     `Inode(client, dos.data)` runs inside the onComplete callback. An exception (an unknown mode ->

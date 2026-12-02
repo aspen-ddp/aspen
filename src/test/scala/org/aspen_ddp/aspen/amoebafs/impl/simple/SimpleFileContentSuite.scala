@@ -4,8 +4,9 @@ import org.aspen_ddp.aspen.client.TestTransactions
 
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, Inode}
-import org.aspen_ddp.aspen.client.{StopRetrying, Transaction}
-import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction}
+import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.language.implicitConversions
@@ -270,6 +271,30 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       before.get.getByteArray should be(w)
       file.inode.size should be(15)
       a.get.getByteArray should be(Array[Byte](1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+  atest("a read whose segment read fails fails rather than hanging"):
+    val w = Array[Byte](1, 2, 3, 4, 5)
+    for
+      file <- boot(Some(4))
+      // A write fills at most one segment
+      (offset, remaining) <- file.write(0, w)
+      _ <- file.write(offset, remaining.head)
+      _ <- waitForTransactionsToComplete()
+      // Delete the second segment's object behind the content tree's back
+      tree = new TieredKeyValueList(client, new SimpleFileRootManager(client, file.pointer.pointer))
+      ovs <- tree.get(Key(4L))
+      segment = DataObjectPointer(ovs.get.value.bytes)
+      meta <- client.readMetadata(segment)
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      _ = tx.setRefcount(segment, meta.refcount, meta.refcount.decrement())
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      // A fresh File, so the segment is not served from the first one's segment cache
+      (inode, _, revision) <- file.fs.readInode(file.pointer)
+      fresh = new TestSimpleFile(file.pointer, revision, inode.asInstanceOf[FileInode], file.fs, Some(4))
+      err <- fresh.read(0, w.length).failed
+    yield
+      err shouldBe an [InvalidObject]
 
   atest("aborted file operation fails rather than reporting success"):
     case class TestAbortException(msg: String) extends Exception(msg)

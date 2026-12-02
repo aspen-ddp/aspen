@@ -106,8 +106,7 @@ class SimpleFileContent(file: SimpleFile,
         nbytes
         
       val rbuff = ByteBuffer.allocate(nread)
-      val readComplete = Promise[DataBuffer]()
-      
+
       def writeBuff(so: SegmentOffset, db: DataBuffer, nput: Int): Int =
         val maxWrite = segmentSize - so.offsetWithinSegment
         val nwrite =  if nput <= maxWrite then nput else maxWrite
@@ -117,25 +116,23 @@ class SimpleFileContent(file: SimpleFile,
         
         nwrite
 
-      def recurse(so: SegmentOffset, numRemaining: Int): Unit =
+      // Reads the segments one at a time. Any failure, of the tree lookup or of a segment
+      // read, fails the returned future.
+      def readFrom(so: SegmentOffset, numRemaining: Int): Future[Unit] =
         if numRemaining == 0 then
-          rbuff.position(0)
-          readComplete.success(DataBuffer(rbuff))
+          Future.unit
         else
-          for
-            odos <- readSegment(so.segmentBeginOffset)
-            db = odos match
+          Future.delegate(readSegment(so.segmentBeginOffset)).flatMap: odos =>
+            val db = odos match
               case None => DataBuffer.Empty
               case Some(dos) => dos.data
-            nwrite = if numRemaining > segmentSize then segmentSize else numRemaining
-            nwritten = writeBuff(so, db, nwrite)
-            nextSo = getSegmentOffset(so.segmentBeginOffset + segmentSize)
-          yield
-            recurse(nextSo, numRemaining - nwritten)
-            
-      recurse(getSegmentOffset(offset), nread)
+            val nwrite = if numRemaining > segmentSize then segmentSize else numRemaining
+            val nwritten = writeBuff(so, db, nwrite)
+            readFrom(getSegmentOffset(so.segmentBeginOffset + segmentSize), numRemaining - nwritten)
 
-      readComplete.future
+      readFrom(getSegmentOffset(offset), nread).map: _ =>
+        rbuff.position(0)
+        DataBuffer(rbuff)
 
   def debugReadFully()(using ec: ExecutionContext): Future[Array[Byte]] = 
     read(0, file.inode.size.toInt).map(_.getByteArray)

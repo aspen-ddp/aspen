@@ -18,14 +18,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-40. NFSv3 mishandles "." and ".."
-    nfs/AmoebaNFS.scala:349-358 (lookup), create/mkdir/symlink/link/move
-    lookup calls dir.getEntry, not Directory.lookup, so a v3 LOOKUP of ".." or "." is NOENT. nfs4j's v3
-    checkFilename does not reject "." or "..", so CREATE, MKDIR, SYMLINK, LINK and RENAME can create real
-    entries with those names (v4's NameFilter rejects them).
-    Fix: lookup through Directory.lookup; reject "." and ".." as new names (EEXIST for create/link, EINVAL
-    for rename/remove).
-
 
 P4 - Minor bugs
 ===============

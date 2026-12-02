@@ -192,6 +192,13 @@ object AmoebaNFS {
     override def tailSet(from: DirectoryEntry, inclusive: Boolean): java.util.NavigableSet[DirectoryEntry] =
       new LazyEntrySet(super.tailSet(from, inclusive), batchSize, read)
 
+  /** Fails with `error` if `name` is "." or "..", which name the directory and its parent and are never entries.
+    * nfs4j's v4 NameFilter rejects them, but its v3 checkFilename does not.
+    */
+  def requireEntryName(name: String, error: String => Exception): Unit =
+    if name == "." || name == ".." then
+      throw error(s"\"$name\" is not a directory entry")
+
   /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
     * NFS4ERR_STALE: the client holds a handle for it, and so is a handle's write that failed on one. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
     * so the client retries rather than seeing a missing file.
@@ -309,6 +316,7 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def create(parent: Inode, `type`: Stat.Type, name: String, subject: Subject, mode: Int): Inode = {
     logger.info(s"Create ${`type`} $name in directory ${inode2long(parent)}")
+    requireEntryName(name, new ExistException(_))
 
     val dir = getDirectory(parent)
 
@@ -366,7 +374,7 @@ class AmoebaNFS(val fs: FileSystem,
     logger.info(s"lookup ${inode2long(parent)} $name")
     val dir = getDirectory(parent)
 
-    blockingCall { dir.getEntry(name) } match {
+    blockingCall { dir.lookup(name) } match {
       case Some(iptr) => iptr.number
       case None =>
         throw new NoEntException(s"No such file $name")
@@ -386,6 +394,8 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def link(parent: Inode, link: Inode, name: String, subject: Subject): Inode = {
     logger.info(s"link $name")
+    requireEntryName(name, new ExistException(_))
+
     val pdir = getDirectory(parent)
     val target = load(link)
 
@@ -442,6 +452,7 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def mkdir(parent: Inode, name: String, subject: Subject, mode: Int): Inode = {
     logger.info(s"mkdir in dir ${inode2long(parent)} name $name mode ${mode.toOctalString}")
+    requireEntryName(name, new ExistException(_))
 
     val pdir = getDirectory(parent)
 
@@ -467,6 +478,9 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def move(src: Inode, oldName: String, dest: Inode, newName: String): Boolean = {
+    requireEntryName(oldName, new InvalException(_))
+    requireEntryName(newName, new InvalException(_))
+
     val s = getDirectory(src)
     val d = getDirectory(dest)
 
@@ -537,6 +551,8 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def remove(parent: Inode, name: String): Unit = {
+    requireEntryName(name, new InvalException(_))
+
     val dir = getDirectory(parent)
 
     blockingCall { dir.delete(name) }
@@ -555,6 +571,8 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def symlink(parent: Inode, name: String, link: String, subject: Subject, mode: Int): Inode = {
+    requireEntryName(name, new ExistException(_))
+
     val pdir = getDirectory(parent)
 
     val uid = UnixSubjects.getUid(subject).toInt

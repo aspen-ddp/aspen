@@ -18,9 +18,10 @@ trait Directory extends BaseFile with Logging {
   def getInode(): Future[(DirectoryInode, ObjectRevision)] =
     fs.readInode(pointer).map(t => (t._1.asInstanceOf[DirectoryInode], t._3))
 
+  /** The entry `name`, or this directory for "." and its parent for "..". The root is its own parent, as in POSIX */
   def lookup(name: String): Future[Option[InodePointer]] = name match
     case "." => Future.successful(Some(pointer))
-    case ".." => getInode().map( _._1.oparent )
+    case ".." => getInode().map( _._1.oparent.orElse(Some(pointer)) )
     case _ => getEntry(name)
 
   def isEmpty(): Future[Boolean]

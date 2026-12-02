@@ -104,10 +104,10 @@ class DirectorySuite extends FilesSystemTestSuite:
       fu = newDir.setUID(u)
       fg = newDir.setGID(g)
       fm = newDir.setMode(m)
-      fc = newDir.setCtime(ct)
       fx = newDir.setMtime(mt)
       fa = newDir.setAtime(at)
-      _ <- Future.sequence(List(fu, fg, fm, fc, fx, fa))
+      fc = newDir.setCtime(ct) // Last: every other change stamps the ctime
+      _ <- Future.sequence(List(fu, fg, fm, fx, fa, fc))
       d <- fs.loadDirectory(newDirPointer)
     yield
       d.uid should be (u)
@@ -554,6 +554,50 @@ class DirectorySuite extends FilesSystemTestSuite:
       initialLinks should be (1)
       linksAfterLinks should be (3)
       fileAfterDelete.links should be (2)
+
+  // Each step first sets the ctime far in the past, then checks that the change moved it to the present
+  private val staleCtime = Timespec(1, 0)
+
+  private def ctimeStamped(f: org.aspen_ddp.aspen.amoebafs.BaseFile)(change: => Future[Unit]): Future[Boolean] =
+    for
+      _ <- f.setCtime(staleCtime)
+      before = System.currentTimeMillis()
+      _ <- change
+      _ <- f.refresh()
+    yield
+      f.ctime.millis >= before
+
+  atest("every inode change updates the ctime"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "f")
+      file <- fs.loadFile(filePtr)
+      mode <- ctimeStamped(file)(file.setMode(0x1ff))
+      uid <- ctimeStamped(file)(file.setUID(9))
+      gid <- ctimeStamped(file)(file.setGID(9))
+      mtime <- ctimeStamped(file)(file.setMtime(Timespec(5, 0)))
+      atime <- ctimeStamped(file)(file.setAtime(Timespec(5, 0)))
+      write <- ctimeStamped(file)(file.write(0, List(DataBuffer(Array[Byte](1, 2, 3)))).map(_ => ()))
+      truncate <- ctimeStamped(file)(file.truncate(1).flatMap(identity))
+      link <- ctimeStamped(file)(rootDir.hardLink("g", file))
+      unlink <- ctimeStamped(file)(rootDir.delete("g").flatMap(identity))
+      dirPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      dstPtr <- cdir(rootDir, "dst", mode=0, uid=1, gid=2)
+      dir <- fs.loadDirectory(dirPtr)
+      dst <- fs.loadDirectory(dstPtr)
+      move <- ctimeStamped(dir)(Directory.move(rootDir, "d", dst, "d"))
+    yield
+      mode should be (true)
+      uid should be (true)
+      gid should be (true)
+      mtime should be (true)
+      atime should be (true)
+      write should be (true)
+      truncate should be (true)
+      link should be (true)
+      unlink should be (true)
+      move should be (true)
 
   atest("Directory isEmpty with deleted entries"):
     for

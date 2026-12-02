@@ -35,6 +35,9 @@ object SimpleBaseFile {
     }
   }
 
+  /** Every change of an inode updates its ctime (POSIX). An operation that sets the ctime explicitly (SetCtime,
+    * SetAttr) wins: the ctime is stamped before update applies the operation.
+    */
   abstract class SimpleSet extends FileOperation {
 
     def update(inode: Inode): Inode
@@ -44,7 +47,7 @@ object SimpleBaseFile {
                            inode: Inode)
                           (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] = {
 
-      val updatedInode = update(inode)
+      val updatedInode = update(inode.update(ctime = Some(Timespec.now)))
 
       tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 
@@ -179,7 +182,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
   def flush(): Future[Unit] = enqueueOp(Flush())
 
   def prepareHardLink()(using tx: Transaction): Unit = synchronized {
-    val updatedInode = cachedInode.update(links=Some(cachedInode.links+1))
+    val updatedInode = cachedInode.update(links=Some(cachedInode.links+1), ctime=Some(Timespec.now))
     tx.overwrite(pointer.pointer, cachedInodeRevision, updatedInode.toDataBuffer)
     tx.result.foreach { _ =>
       logger.info(s"prepareHardLink - Updating cached inode with links = ${updatedInode.links}")

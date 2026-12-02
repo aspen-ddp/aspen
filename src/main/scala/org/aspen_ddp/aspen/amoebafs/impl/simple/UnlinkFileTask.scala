@@ -5,7 +5,7 @@ import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction
 import org.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, SteppedDurableTask, TaskExecutor}
 import org.aspen_ddp.aspen.common.util.{byte2int, byte2uuid, int2byte, uuid2byte}
-import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, FileInode, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, FileInode, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 
 import java.util.concurrent.atomic.AtomicReference
@@ -67,7 +67,7 @@ class UnlinkFileTask(
     given Transaction = tx
     fs.readInode(iptr).map: (inode, _, revision) =>
       val newLinks = inode.links - 1
-      tx.overwrite(iptr.pointer, revision, inode.update(links = Some(newLinks)).toArray)
+      tx.overwrite(iptr.pointer, revision, inode.update(links = Some(newLinks), ctime = Some(Timespec.now)).toArray)
       state.updated("updatedLink", int2byte(newLinks))
     .recover:
       case _: InvalidInode => state.updated("updatedLink", int2byte(-1))

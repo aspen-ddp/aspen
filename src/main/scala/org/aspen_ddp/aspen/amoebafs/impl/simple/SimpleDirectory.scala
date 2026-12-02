@@ -89,7 +89,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     val fincref = if (incref) {
       fs.readInode(pointer) map { t =>
         val (finode, _, frevision) = t
-        val updatedInode = finode.update(links=Some(finode.links+1))
+        val updatedInode = finode.update(links=Some(finode.links+1), ctime=Some(Timespec.now))
         tx.overwrite(pointer.pointer, frevision, updatedInode.toArray)
       }
     } else {

@@ -207,8 +207,9 @@ class FileInode(inodeNumber: Long,
   def setContentTree(newContents: Root): FileInode =
     new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, newContents)
 
-  def updateContent(newSize: Long, newMtime: Timespec): FileInode =
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime, newMtime, atime, oxattrs, newSize, contents)
+  /** A content change (write, truncate) updates both the mtime and the ctime */
+  def updateContent(newSize: Long, now: Timespec): FileInode =
+    new FileInode(inodeNumber, mode, uid, gid, links, now, now, atime, oxattrs, newSize, contents)
     
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,

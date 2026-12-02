@@ -18,14 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-28. ctime is never maintained
-    impl/simple/SimpleBaseFile.scala, impl/simple/SimpleFile.scala:61, 79
-    POSIX updates ctime on any inode change (chmod/chown/link/unlink/write/truncate). Only write/truncate
-    touch mtime, and nothing touches ctime unless the client sets it. This breaks tools (backup,
-    make-like) that rely on ctime.
-    Directory entry changes already set the parent directory's mtime and ctime (SimpleDirectory.prepareTouch).
-    Fix: set ctime = now in every SimpleSet/Write/Truncate/link-count update.
-
 29. Directory link counts are not POSIX
     Inode.scala:115 (DirectoryInode.init links=1), Directory.scala (create/move)
     New directories get nlink 1 and parents are not incremented for subdirectories. GNU find treats

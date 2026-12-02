@@ -17,7 +17,7 @@ class SimpleFile(override val pointer: FilePointer,
 
   import SimpleFile._
 
-  private val sfc: SimpleFileContent = new SimpleFileContent(this, osegmentSize)
+  private[simple] val sfc: SimpleFileContent = new SimpleFileContent(this, osegmentSize)
 
   override def inode: FileInode = super.inode.asInstanceOf[FileInode]
 
@@ -35,8 +35,10 @@ class SimpleFile(override val pointer: FilePointer,
     val frefreshed = if offset + nbytes > size then refresh() else Future.unit
     frefreshed.flatMap(_ => sfc.read(offset, nbytes)).map(Some(_))
 
-  /** Another writer changes the inode in the same transaction as the segments, so cached segments may be stale */
-  override protected def onForeignUpdate(): Unit = sfc.invalidateSegmentCache()
+  /** Another writer changes the inode in the same transaction as the segments and the content tree, so cached segments
+    * and tree nodes may be stale
+    */
+  override protected def onForeignUpdate(): Unit = sfc.invalidateForeignUpdate()
 
   def write(offset: Long,
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =

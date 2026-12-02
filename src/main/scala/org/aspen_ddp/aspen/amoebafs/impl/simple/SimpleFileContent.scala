@@ -42,11 +42,24 @@ class SimpleFileContent(file: SimpleFile,
     cacheGeneration += 1
     dosCache.invalidateAll()
 
+  /** Drops every cached segment and the content tree's cached nodes. Called when a refresh finds the inode changed by
+   *  another client: its truncate may have split the tree, and a warm TierCache would then still lead to the segments
+   *  moved out of the file. A truncate through this object needs no clear: `splitTree` suspends this tree's cache
+   *  until its transaction resolves, then clears it.
+   */
+  def invalidateForeignUpdate(): Unit =
+    invalidateSegmentCache()
+    rootManager.cache.clear()
+
   private val segmentSize = osegmentSize.getOrElse(fs.defaultSegmentSize)
 
-  private def contentTree: TieredKeyValueList =
-    val rootManager = new SimpleFileRootManager(fs.client, file.pointer.pointer)
-    new TieredKeyValueList(fs.client, rootManager)
+  // One root manager, and so one TierCache, for the file object's life (see invalidateForeignUpdate)
+  private val rootManager = new SimpleFileRootManager(fs.client, file.pointer.pointer)
+
+  private val contentTree: TieredKeyValueList = new TieredKeyValueList(fs.client, rootManager)
+
+  /** Changes on every clear of the content tree's cache. For tests */
+  private[simple] def contentTreeCacheGeneration: Long = rootManager.cache.generation
 
   /** If the root node has already been created, immediately return the tree.
    *  Otherwise, use a new transaction to create the root node and then
@@ -67,9 +80,7 @@ class SimpleFileContent(file: SimpleFile,
             _ <- file.refresh()
             _ <- file.inode.contents.orootObject match
               case Some(_) => Future.unit
-              case None =>
-                val rootManager = new SimpleFileRootManager(fs.client, file.pointer.pointer)
-                rootManager.createInitialNode(Map())(using tx).map(_ => ())
+              case None => rootManager.createInitialNode(Map())(using tx).map(_ => ())
           yield
             ()
 

@@ -154,7 +154,7 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override protected val fileFactory: FileFactory = new SimpleFileFactory(writeBufferSize)
 
-  override private[amoebafs] def retryStrategy: org.aspen_ddp.aspen.client.RetryStrategy = new ExponentialBackoffRetryStrategy(client)
+  override private[amoebafs] val retryStrategy: org.aspen_ddp.aspen.client.RetryStrategy = new ExponentialBackoffRetryStrategy(client)
 
   override private[amoebafs] def taskExecutor = executor
 
@@ -170,8 +170,9 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override private[amoebafs] def getObjectAllocator(id: ObjectAllocatorId) = Future.successful(defaultAllocator)
 
-  override private[amoebafs] def inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this, defaultAllocator,
-    new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer))
+  /** One table for the filesystem's life, so its allocation cursor and its tree's TierCache persist across calls */
+  override private[amoebafs] lazy val inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this,
+    defaultAllocator, new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer))
   
   override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, 1024*1024)
 

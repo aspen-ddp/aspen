@@ -22,16 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-32. Objects recreated per call; caches never hit
-    impl/simple/SimpleFileSystem.scala:150, 166-167, impl/simple/SimpleDirectory.scala:28-31,
-    impl/simple/SimpleFileContent.scala:35-37
-    `inodeTable` and `retryStrategy` are defs: each call builds a new SimpleInodeTable (new random
-    allocation cursor, new TKVL and root-manager cache) or a new strategy. SimpleDirectory.tree and
-    SimpleFileContent.contentTree also build a new root manager (and TierCache) per call, so every entry
-    lookup re-reads the inode and the root node.
-    Fix: make them vals or lazy vals. Keep one root manager per Directory/File (beware the splitTree
-    cache caveat for file content: clear the cache on truncate).
-
 33. Global serialisation in the NFS layer
     nfs/AmoebaNFS.scala:305, 331
     mkdir and move are `synchronized` on the whole AmoebaNFS, so a slow mkdir blocks all mkdirs and moves

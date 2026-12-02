@@ -140,6 +140,21 @@ class SharedFileSuite extends FilesSystemTestSuite:
       str(cached) should be ("abc")
       str(overwritten) should be ("xyz")
 
+  atest("A refresh that finds another writer's change clears the content tree's cache"):
+    for
+      (f, fptr) <- newFile()
+      local <- f.loadFile(fptr)
+      sfile = local.asInstanceOf[SimpleFile]
+      h = local.open()
+      _ <- h.write(0, List(bytes("abc")))
+      _ <- h.flush()
+      _ <- f.loadFile(fptr) // no foreign change: the cache is kept
+      before = sfile.sfc.contentTreeCacheGeneration
+      _ <- foreignWrite(f, fptr, 0, "xyz")
+      _ <- f.loadFile(fptr)
+    yield
+      sfile.sfc.contentTreeCacheGeneration should not be (before)
+
   atest("Attribute changes and handle writes go through one object without losing either"):
     for
       (f, fptr) <- newFile()

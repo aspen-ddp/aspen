@@ -25,10 +25,12 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
   override def inode: DirectoryInode = super.inode.asInstanceOf[DirectoryInode]
 
-  def tree: TieredKeyValueList = {
-    val rootManager = new SimpleDirectoryRootManager(fs.client, pointer.pointer)
-    new TieredKeyValueList(fs.client, rootManager)
-  }
+  /** One tree, and so one root manager and TierCache, for this object's life. Directory trees are never split by
+    * `splitTree`, so entries left stale by another client's changes cost only reads
+    */
+  private val contentTree = new TieredKeyValueList(fs.client, new SimpleDirectoryRootManager(fs.client, pointer.pointer))
+
+  def tree: TieredKeyValueList = contentTree
 
   override def isEmpty(): Future[Boolean] = {
     tree.foldLeft(true)( (s, t) => s && t.isEmpty)

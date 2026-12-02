@@ -91,7 +91,16 @@ object AmoebaNFS {
     */
   def stableWrite(fh: FileHandle, offset: Long, data: Array[Byte],
                   stabilityLevel: VirtualFileSystem.StabilityLevel)(using ExecutionContext): Future[Unit] =
-    val written = fh.write(offset, DataBuffer(data))
+    stableWrite(fh, offset, data, data.length, stabilityLevel)
+
+  /** WRITE: stores the first `count` bytes of `data`, which may be longer. A count beyond the data is an invalid
+    * request: it would write bytes the client never sent.
+    */
+  def stableWrite(fh: FileHandle, offset: Long, data: Array[Byte], count: Int,
+                  stabilityLevel: VirtualFileSystem.StabilityLevel)(using ExecutionContext): Future[Unit] =
+    if count < 0 || count > data.length then
+      throw new InvalException(s"WRITE count $count does not fit its ${data.length} data bytes")
+    val written = fh.write(offset, DataBuffer(ByteBuffer.wrap(data, 0, count)))
     if stabilityLevel == VirtualFileSystem.StabilityLevel.UNSTABLE then
       written
     else
@@ -600,7 +609,7 @@ class AmoebaNFS(val fs: FileSystem,
   def write(inode: Inode, data: Array[Byte], offset: Long, count: Int, stabilityLevel: VirtualFileSystem.StabilityLevel): VirtualFileSystem.WriteResult = {
     logger.info(s"write ${inode2long(inode)} offset $offset count $count")
 
-    blockingCall { stableWrite(getFileHandle(inode), offset, data, stabilityLevel) }
+    blockingCall { stableWrite(getFileHandle(inode), offset, data, count, stabilityLevel) }
 
     new VirtualFileSystem.WriteResult(stabilityLevel, count)
   }

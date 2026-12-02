@@ -22,10 +22,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-43. NFSv3 WRITE writes the whole data array but reports count
-    nfs/AmoebaNFS.scala:567-573
-    Normal clients send matching values; the server should write only `count` bytes.
-
 
 P5 - Performance / cleanup
 ==========================

@@ -18,14 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-27. Timespec stores microseconds in its nanoseconds field
-    Timespec.scala:11, 22-33
-    apply(millis) and now multiply the millisecond remainder by 1000 (it should be 1_000_000), and millis
-    divides nanoseconds by 1000 (it should be 1_000_000). The round trip through millis is consistent, so
-    NFS times are correct today. Any consumer of the raw fields (or a future nanosecond-precision setter)
-    is off by 1000x.
-    Fix: correct both factors. Persisted-data compatibility is not required.
-
 28. ctime is never maintained
     impl/simple/SimpleBaseFile.scala, impl/simple/SimpleFile.scala:61, 79
     POSIX updates ctime on any inode change (chmod/chown/link/unlink/write/truncate). Only write/truncate

@@ -8,7 +8,7 @@ case class Timespec(seconds: Long, nanoseconds: Int) {
     bb.putLong(seconds)
     bb.putInt(nanoseconds)
   }
-  def millis: Long = seconds * 1000 + nanoseconds / 1000
+  def millis: Long = seconds * 1000 + nanoseconds / 1_000_000
 }
 
 object Timespec {
@@ -19,16 +19,9 @@ object Timespec {
     new Timespec(sec, nsec)
   }
 
-  def apply(millis: Long): Timespec = {
-    val sec = millis / 1000
-    val nsec = (millis - (sec*1000)) * 1000
-    Timespec(sec, nsec.toInt)
-  }
+  /** Floor division keeps nanoseconds in [0, 1e9) for times before the epoch */
+  def apply(millis: Long): Timespec =
+    Timespec(Math.floorDiv(millis, 1000L), (Math.floorMod(millis, 1000L) * 1_000_000L).toInt)
 
-  def now: Timespec = {
-    val ts = System.currentTimeMillis()
-    val sec = ts / 1000
-    val nsec = (ts - (sec*1000)) * 1000
-    Timespec(sec, nsec.toInt)
-  }
+  def now: Timespec = Timespec(System.currentTimeMillis())
 }

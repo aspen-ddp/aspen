@@ -107,7 +107,7 @@ object DirectoryInode {
 
   /** A directory's link count is always 1, as on btrfs: subdirectories add nothing to their parent's count (their
     * ".." entries are not counted), nothing hard-links a directory (HardLinkToDirectory), and a move keeps the
-    * inode's links. rmdir relies on it: its unlink takes the count to 0, which deletes the directory. NFS clients,
+    * inode's links. rmdir relies on it: removing the entry deletes the directory in the same transaction. NFS clients,
     * GNU find and ls read nlink 1 on a directory as "unknown subdirectory count".
     */
   def init(mode: Int, uid: Int,

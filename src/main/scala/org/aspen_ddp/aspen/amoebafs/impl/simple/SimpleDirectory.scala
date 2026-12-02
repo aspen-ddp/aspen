@@ -2,11 +2,11 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, StopRetrying, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NoCache, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
-import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRevision, Value}
+import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -15,6 +15,7 @@ import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTask
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.Failure
 
 class SimpleDirectory(override val pointer: DirectoryPointer,
                       cachedInodeRevision: ObjectRevision,
@@ -32,11 +33,22 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
   def tree: TieredKeyValueList = contentTree
 
-  override def isEmpty(): Future[Boolean] = {
-    tree.foldLeft(true)( (s, t) => s && t.isEmpty)
-  }
+  /** Fails `f`'s proof that an object it read is deleted with InvalidInode when this directory is gone, as every
+    * operation on a deleted inode fails (NFS STALE). The tree's reads see the removal as a deleted inode (the
+    * object holding the root) or a deleted node, reached through a cached root. Checked on that failure only, by
+    * reading the inode: a deleted node of a directory still present keeps its own error.
+    */
+  private def goneAsInvalidInode[T](f: Future[T]): Future[T] =
+    f.recoverWith:
+      case e: InvalidObject if e.provesDeletion =>
+        fs.readInode(pointer).transform:
+          case Failure(gone: InvalidInode) => Failure(gone)
+          case _ => Failure(e)
 
-  override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] =
+  override def isEmpty(): Future[Boolean] = goneAsInvalidInode:
+    tree.foldLeft(true)( (s, t) => s && t.isEmpty)
+
+  override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] = goneAsInvalidInode:
     tree.prepareRequireEmpty()
 
   override def getContents(): Future[List[DirectoryEntry]] = {
@@ -47,30 +59,25 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       }
     }
 
-    tree.foldLeft(List[DirectoryEntry]())(scan).map(l => l.reverse)
+    goneAsInvalidInode(tree.foldLeft(List[DirectoryEntry]())(scan).map(l => l.reverse))
   }
 
-  override def getEntry(name: String): Future[Option[InodePointer]] = {
-    for {
-      ovs <- tree.get(Key(name))
-    } yield {
-      ovs.map(vs => InodePointer(vs.value.bytes))
-    }
-  }
+  override def getEntry(name: String): Future[Option[InodePointer]] = goneAsInvalidInode:
+    tree.get(Key(name)).map(_.map(vs => InodePointer(vs.value.bytes)))
 
-  override def getEntryRevision(name: String): Future[Option[(InodePointer, ObjectRevision)]] =
+  override def getEntryRevision(name: String): Future[Option[(InodePointer, ObjectRevision)]] = goneAsInvalidInode:
     tree.get(Key(name)).map(_.map(vs => (InodePointer(vs.value.bytes), vs.revision)))
 
   override def prepareRequireEntries(entries: List[(String, ObjectRevision)])(using tx: Transaction): Future[Unit] =
-    tree.prepareRequireRevisions(entries.map((name, rev) => Key(name) -> rev))
+    goneAsInvalidInode(tree.prepareRequireRevisions(entries.map((name, rev) => Key(name) -> rev)))
 
   override def prepareInsert(name: String,
                              pointer: InodePointer,
-                             incref: Boolean)(using tx: Transaction): Future[Unit] =
+                             incref: Boolean)(using tx: Transaction): Future[Unit] = goneAsInvalidInode:
     prepareInsertEntry(name, pointer, incref, renameRules = false)
 
   override def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit] =
-    prepareInsertEntry(name, pointer, incref = false, renameRules = true)
+    goneAsInvalidInode(prepareInsertEntry(name, pointer, incref = false, renameRules = true))
 
   /** With `renameRules`, an entry replaced must be of a type POSIX rename lets `pointer` replace (`checkReplaceable`) */
   private def prepareInsertEntry(name: String,
@@ -85,8 +92,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         val oldPtr = InodePointer(vs.value.bytes)
         if renameRules then
           checkReplaceable(name, pointer, oldPtr)
-        checkForDeletion(oldPtr).flatMap: _ =>
-          UnlinkFileTask.prepareTask(fs, oldPtr).map(_ => Some(vs.revision))
+        prepareUnlink(oldPtr).map(_ => Some(vs.revision))
 
     val fincref = if (incref) {
       fs.readInode(pointer) map { t =>
@@ -122,33 +128,48 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       case (_, _: DirectoryPointer) => throw IsADirectory(this.pointer, name)
       case _ =>
 
-  private def checkForDeletion(ptr: InodePointer)(using tx: Transaction): Future[Unit] =
+  /** Stages the removal of the link to `ptr` that the caller's entry change takes away. The outer future completes
+    * once staged, the inner one when the inode's resources are freed in this process.
+    *
+    * A non-directory goes through UnlinkFileTask, since other links may remain. A directory has exactly one link
+    * (see DirectoryInode.init), so `tx` itself deletes it: removes it from the inode table, deletes the inode object
+    * and enrolls the deletion of its content tree. Deleted with the entry, the directory is unusable from the commit
+    * on: every insert into it stages `prepareTouch`, whose read of the inode then fails with InvalidInode, and one
+    * staged earlier fails on the inode's revision. A directory left in place until a task deleted it would accept
+    * inserts (a create, a move into it) whose entries the content deletion then unlinks.
+    */
+  private def prepareUnlink(ptr: InodePointer)(using tx: Transaction): Future[Future[Unit]] =
     ptr match
       case dptr: DirectoryPointer =>
         // Emptiness is bound to the commit: the inode's revision, read first, covers a change of the tree's root
         // (the first entry of an empty tree writes the inode), and the tier-0 nodes' empty content locks cover an
-        // entry inserted into an existing node. An insert writes tree nodes, not the inode, so the version bump
+        // entry inserted into an existing node. An insert writes tree nodes, not the inode, so the inode's revision
         // alone would let a create commit after the emptiness read and be unlinked with the directory's content.
         for
           d <- fs.loadDirectory(dptr)
-          (_, revision) <- d.getInode()
+          (inode, revision) <- d.getInode()
           isEmpty <- d.prepareRequireEmpty()
+          _ = if !isEmpty then throw DirectoryNotEmpty(dptr)
+          // The content root enrolled is the one the deleted inode holds: the revision required below binds it
+          fcontentFreed <-
+            if inode.contents.orootObject.isDefined then DeleteDirectoryContentTask.prepareTask(fs, inode.contents)
+            else Future.successful(Future.unit)
+          _ <- fs.inodeTable.delete(dptr)
         yield
-          if !isEmpty then
-            throw DirectoryNotEmpty(dptr)
-          else
-            tx.bumpVersion(d.pointer.pointer, revision)
+          tx.bumpVersion(dptr.pointer, revision)
+          tx.setRefcount(dptr.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
+          fcontentFreed
 
-      case _ => Future.unit
+      case _ => UnlinkFileTask.prepareTask(fs, ptr).map(_.map(_ => ()))
 
   override def prepareDelete(name: String, decref: Boolean)(using tx: Transaction): Future[Future[Unit]] =
-    prepareDeleteEntry(name, decref).map(_._2)
+    goneAsInvalidInode(prepareDeleteEntry(name, decref).map(_._2))
 
   override def prepareMoveOut(name: String)(using tx: Transaction): Future[InodePointer] =
-    prepareDeleteEntry(name, decref = false).map(_._1)
+    goneAsInvalidInode(prepareDeleteEntry(name, decref = false).map(_._1))
 
   /** Stages the delete of entry `name`, returning the pointer it held as read and, with `decref`, the completion of
-    * the unlink task enrolled for it
+    * its unlink (`prepareUnlink`)
     */
   private def prepareDeleteEntry(name: String,
                                  decref: Boolean)(using tx: Transaction): Future[(InodePointer, Future[Unit])] = {
@@ -158,22 +179,15 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       case None => Future.failed(DirectoryEntryDoesNotExist(pointer, name))
       case Some(vs) =>
         val fptr = InodePointer(vs.value.bytes)
-        // Only a decref removes the inode. Without it (a move) the inode lives on under another entry, so a
+        // Only a decref removes the link. Without it (a move) the inode lives on under another entry, so a
         // non-empty directory may go and its inode is left for the move to update.
-        val fcheck = if decref then checkForDeletion(fptr) else Future.unit
-
         for
-          _ <- fcheck
           // KeyRevision of the entry as read: the pin, and a concurrent change of the entry aborts, so fptr is what
           // the commit deletes. Gone by the time the delete reads its node (a concurrent unlink), nothing is deleted
           // and the pin is missing: fail as if the entry had been absent from the start
           deleted <- tree.deleteIfPresent(key, None, List(KeyValueUpdate.KeyRevision(key, vs.revision)))
           _ <- if deleted then Future.unit else Future.failed(DirectoryEntryDoesNotExist(pointer, name))
-          ftaskComplete <- if (decref)
-            UnlinkFileTask.prepareTask(fs, fptr).map: f =>
-              f.map(_ => ())
-          else
-            Future.successful(Future.unit)
+          ftaskComplete <- if decref then prepareUnlink(fptr) else Future.successful(Future.unit)
           _ <- prepareTouch(fs, pointer)
 
         yield
@@ -190,22 +204,23 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     if oldName == newName then
       Future.unit
     else
-      val oldKey = Key(oldName)
-      val newKey = Key(newName)
-      val tr = tree
-      for
-        oold <- tr.get(oldKey)
-        onew <- tr.get(newKey)
-        old = oold.getOrElse(throw DirectoryEntryDoesNotExist(pointer, oldName))
-        _ <- onew match
-          // Both names link the same file: POSIX rename does nothing. Committed only if both entries are still as
-          // read, so the no-op is decided on one state of the directory
-          case Some(vs) if InodePointer(vs.value.bytes).number == InodePointer(old.value.bytes).number =>
-            tr.prepareRequireRevisions(List(oldKey -> old.revision, newKey -> vs.revision)).map: _ =>
-              tx.replaySafe("rename between two links of one file only checks both entries")
-          case _ => prepareRenameEntry(tr, oldKey, old, newKey, onew)
-      yield
-        ()
+      goneAsInvalidInode:
+        val oldKey = Key(oldName)
+        val newKey = Key(newName)
+        val tr = tree
+        for
+          oold <- tr.get(oldKey)
+          onew <- tr.get(newKey)
+          old = oold.getOrElse(throw DirectoryEntryDoesNotExist(pointer, oldName))
+          _ <- onew match
+            // Both names link the same file: POSIX rename does nothing. Committed only if both entries are still as
+            // read, so the no-op is decided on one state of the directory
+            case Some(vs) if InodePointer(vs.value.bytes).number == InodePointer(old.value.bytes).number =>
+              tr.prepareRequireRevisions(List(oldKey -> old.revision, newKey -> vs.revision)).map: _ =>
+                tx.replaySafe("rename between two links of one file only checks both entries")
+            case _ => prepareRenameEntry(tr, oldKey, old, newKey, onew)
+        yield
+          ()
 
   private def prepareRenameEntry(tr: TieredKeyValueList,
                                  oldKey: Key,
@@ -219,8 +234,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         case Some(vs) =>
           val iptr = InodePointer(vs.value.bytes)
           checkReplaceable(newKey.stringValue, InodePointer(old.value.bytes), iptr)
-          checkForDeletion(iptr).flatMap: _ =>
-            UnlinkFileTask.prepareTask(fs, iptr)
+          prepareUnlink(iptr)
       // One batch, so a node is updated once even when deleting the old key joins its node into the new key's.
       // Both keys are written under the state just read: the old one is deleted at its revision as read (the pin;
       // a concurrent change of it aborts, so the value moved is the one read), the new one requires its revision
@@ -256,8 +270,8 @@ object SimpleDirectory:
         val now = Timespec.now
         tx.overwrite(dptr.pointer, revision, inode.update(mtime = Some(now), ctime = Some(now)).toDataBuffer)
 
-  /** Deletes the content tree of a directory whose inode is gone, unlinking every entry still in it (a create
-    * racing the directory's removal can leave one). The tree's root is held in the task object, not the inode,
+  /** Deletes the content tree of a directory whose inode is gone, unlinking every entry still in it. The removal
+    * requires the directory empty, so normally none is; the drain keeps an entry from leaking its inode regardless. The tree's root is held in the task object, not the inode,
     * since the transaction enrolling the task deletes the inode.
     */
   object DeleteDirectoryContentTask extends DurableTaskFactory:

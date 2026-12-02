@@ -10,22 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-35. A removed directory stays usable until its UnlinkFileTask finishes
-    impl/simple/SimpleDirectory.scala:125-140 (checkForDeletion), impl/simple/UnlinkFileTask.scala
-    The rmdir transaction only deletes the entry, bumps the directory inode's version and enrolls UnlinkFileTask.
-    The inode stays in the inode table with links == 1 until the task's second step deletes it. Meanwhile
-    getDirectory succeeds and every insert path passes: prepareInsertEntry, prepareMoveIn, CreateFileTask step 2
-    and prepareTouch, which re-reads the inode, so the version bump is no conflict. DeleteDirectoryContentTask
-    then unlinks whatever arrived:
-    - `mv f d/` racing `rmdir d` (or an NFS RENAME through a handle still held for d) deletes f's data
-    - a create or mkdir in the window reports success and the new file then vanishes
-    The retry makes it likelier: if rmdir wins the first conflict, the move's next attempt reads fresh state and
-    commits. Renaming a directory over an empty directory (prepareMoveIn -> checkForDeletion + UnlinkFileTask)
-    has the same hole.
-    Fix: a directory always has exactly one link, so delete it in the removing transaction itself (inode-table
-    delete, refcount to 0, enroll DeleteDirectoryContentTask) rather than through UnlinkFileTask. A later insert's
-    prepareTouch then fails with InvalidInode (NFS STALE).
-
 36. Hard link checks the name, then replaces whatever is there
     impl/simple/SimpleDirectory.scala:236-242 -> 82-89
     prepareHardLink checks getEntry(name), then prepareInsert reads the entry again. An entry that appeared

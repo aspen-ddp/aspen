@@ -1061,15 +1061,14 @@ class DirectorySuite extends FilesSystemTestSuite:
       _ = audit.stop()
       sourceEntry <- d.getEntry(source)
       targetEntry <- d.getEntry(target)
+      // The replaced entry is unlinked: a directory, deleted by the rename itself
+      targetErr <- fs.readInode(targetPtr).failed
     yield
       sourceEntry should be (None)
       targetEntry.map(_.number) should be (Some(sourcePtr.number))
+      targetErr shouldBe an [InvalidInode]
       audit.unpinned.filterNot(PinAudit.isMark) shouldBe empty
       val built = audit.builtExceptMarks
-      // The replaced entry is unlinked: an UnlinkFileTask for the old target is enrolled
-      built.exists(_.kvOps.values.flatten.exists:
-        case i: Insert => i.value.sameElements(targetPtr.toArray)
-        case _ => false) should be (true)
       // The new key is written at the revision the rename read
       built.flatMap(_.description.requirements).exists:
         case kvu: KeyValueUpdate => kvu.requirements.contains(KeyValueUpdate.KeyRevision(Key(target), targetRevision))
@@ -1446,6 +1445,75 @@ class DirectorySuite extends FilesSystemTestSuite:
 
   atest("an rmdir does not commit over the create of the first node of the directory's tree"):
     rmdirRacingCreate(priorEntry = false)
+
+  // The rmdir's own transaction deletes the directory, so nothing can be inserted into it afterwards, through a
+  // Directory loaded before the removal or not, and nothing inserted is then unlinked with its content
+  atest("a removed directory is gone when its removal commits, and refuses inserts"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      fPtr <- createFile(rootDir, "f")
+      // The inner future (the content deletion) is not awaited: the state checked is the commit's
+      _ <- client.transact { tx =>
+        rootDir.prepareDelete("d")(using tx)
+      }
+      inodeErr <- fs.readInode(dPtr).failed
+      otable <- fs.inodeTable.lookup(dPtr.number)
+      moveErr <- Directory.move(rootDir, "f", d, "f").failed
+      createErr <- d.createFile("g", mode=0, uid=1, gid=2).failed
+      fEntry <- rootDir.getEntry("f")
+      (fInode, _, _) <- fs.readInode(fPtr)
+    yield
+      inodeErr shouldBe an [InvalidInode]
+      otable should be (None)
+      moveErr shouldBe an [InvalidInode]
+      createErr shouldBe an [InvalidInode]
+      fEntry.map(_.number) should be (Some(fPtr.number))
+      fInode.links should be (1)
+
+  // A move staged before the rmdir commits: the rmdir requires the directory's inode revision the move's insert
+  // also requires, so the move aborts and its retry finds the directory gone
+  atest("a move into a directory racing its removal fails and keeps the moved file"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      fPtr <- createFile(rootDir, "f")
+      moveTx = client.newTransaction()
+      _ <- Directory.prepareMove(rootDir, "f", d, "f")(using moveTx)
+      frm <- rootDir.delete("d")
+      _ <- frm
+      outcome <- moveTx.commit().map(_ => "committed").recover { case _ => "aborted" }
+      retryErr <- Directory.move(rootDir, "f", d, "f").failed
+      _ <- waitForTransactionsToComplete()
+      fEntry <- rootDir.getEntry("f")
+      (fInode, _, _) <- fs.readInode(fPtr)
+    yield
+      outcome should be ("aborted")
+      retryErr shouldBe an [InvalidInode]
+      fEntry.map(_.number) should be (Some(fPtr.number))
+      fInode.links should be (1)
+
+  atest("a directory renamed over an empty directory deletes the replaced one in the rename"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      bPtr <- cdir(rootDir, "b", mode=0, uid=1, gid=2)
+      b <- fs.loadDirectory(bPtr)
+      _ <- rootDir.rename("a", "b")
+      inodeErr <- fs.readInode(bPtr).failed
+      otable <- fs.inodeTable.lookup(bPtr.number)
+      createErr <- b.createFile("g", mode=0, uid=1, gid=2).failed
+      bEntry <- rootDir.getEntry("b")
+    yield
+      inodeErr shouldBe an [InvalidInode]
+      otable should be (None)
+      createErr shouldBe an [InvalidInode]
+      bEntry.map(_.number) should be (Some(aPtr.number))
 
   // ========== DIRECTORY INODE TOUCH (NFS change attribute, mtime) ==========
 

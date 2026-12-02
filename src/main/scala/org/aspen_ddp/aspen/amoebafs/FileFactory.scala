@@ -6,8 +6,6 @@ import scala.concurrent.Future
 
 trait FileFactory {
 
-  def createFileHandle(fs: FileSystem, file: File): FileHandle
-
   def createDirectory(fs: FileSystem,
                       pointer: DirectoryPointer,
                       inode: DirectoryInode,

@@ -1,15 +1,11 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.{BlockDevice, BlockDeviceInode, BlockDevicePointer, CharacterDevice, CharacterDeviceInode, CharacterDevicePointer, Directory, DirectoryInode, DirectoryPointer, FIFO, FIFOInode, FIFOPointer, File, FileFactory, FileHandle, FileInode, FilePointer, FileSystem, Symlink, SymlinkInode, SymlinkPointer, UnixSocket, UnixSocketInode, UnixSocketPointer}
+import org.aspen_ddp.aspen.amoebafs.{BlockDevice, BlockDeviceInode, BlockDevicePointer, CharacterDevice, CharacterDeviceInode, CharacterDevicePointer, Directory, DirectoryInode, DirectoryPointer, FIFO, FIFOInode, FIFOPointer, File, FileFactory, FileInode, FilePointer, FileSystem, Symlink, SymlinkInode, SymlinkPointer, UnixSocket, UnixSocketInode, UnixSocketPointer}
 
 import scala.concurrent.Future
 
-class SimpleFileFactory(val writeBufferSize: Int) extends FileFactory {
-
-  def createFileHandle(fs: FileSystem, file: File): FileHandle = {
-    new SimpleFileHandle(file, writeBufferSize)
-  }
+class SimpleFileFactory extends FileFactory {
 
   def createDirectory(fs: FileSystem,
                       pointer: DirectoryPointer,

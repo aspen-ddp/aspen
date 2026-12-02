@@ -138,7 +138,7 @@ class SimpleFileSystem(aclient: AspenClient,
                        defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
                        val numContextThreads: Int = 4,
-                       writeBufferSize: Int = 4 * 1024 * 1024) extends FileSystem {
+                       writeBufferSize: Int = 1024 * 1024) extends FileSystem {
 
   import SimpleFileSystem._
 
@@ -152,7 +152,7 @@ class SimpleFileSystem(aclient: AspenClient,
   def defaultSegmentSize: Int = NodeAllocator.fittingNodeSize(PreferredSegmentSize, defaultAllocator.maxObjectSize)
   def defaultFileIndexNodeSize(iter: Int): Int = 1024*1024
 
-  override protected val fileFactory: FileFactory = new SimpleFileFactory(writeBufferSize)
+  override protected val fileFactory: FileFactory = new SimpleFileFactory
 
   override private[amoebafs] val retryStrategy: org.aspen_ddp.aspen.client.RetryStrategy = new ExponentialBackoffRetryStrategy(client)
 
@@ -174,7 +174,8 @@ class SimpleFileSystem(aclient: AspenClient,
   override private[amoebafs] lazy val inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this,
     defaultAllocator, new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer))
   
-  override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, 1024*1024)
+  /** Writes queued on the handle beyond `writeBufferSize` bytes make its writer wait for them (SimpleFileHandle) */
+  override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, writeBufferSize)
 
   FileSystem.register(this)
 }

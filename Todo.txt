@@ -26,11 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-46. Dead / misleading code
-    - SimpleFileSystem.openFileHandle hard-codes a 1 MiB write buffer; the writeBufferSize parameters of
-      SimpleFileSystem, SimpleFileFactory and AmoebaNFS are unused, and SimpleFileFactory.createFileHandle is dead.
-    - initializeContentTree prints failures with println (impl/simple/SimpleFileContent.scala:77). Use the logger.
-
 
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0.

@@ -74,7 +74,7 @@ class SimpleFileContent(file: SimpleFile,
         val fsuccess = fs.client.transactUntilSuccessful: tx =>
 
           tx.result.failed.foreach: cause =>
-            println(s"initializeContentTree Transaction failed! $cause")
+            logger.info(s"initializeContentTree transaction failed, retrying: $cause")
 
           for
             _ <- file.refresh()

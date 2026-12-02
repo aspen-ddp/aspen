@@ -223,7 +223,6 @@ class AmoebaNFS(val fs: FileSystem,
                 ec: ExecutionContext,
                 inodeCacheMax: Int = 1000,
                 fileHandleCacheMax: Int = 250,
-                writeBufferSize: Int = 4*1024*1024,
                 readdirBatchSize: Int = 64) extends VirtualFileSystem with Logging {
 
   import AmoebaNFS._

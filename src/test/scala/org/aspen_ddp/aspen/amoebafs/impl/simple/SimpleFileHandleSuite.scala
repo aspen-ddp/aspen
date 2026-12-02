@@ -347,3 +347,17 @@ class SimpleFileHandleSuite extends FilesSystemTestSuite:
       content <- readFileContent(handle, 0, 100)
     yield
       content should be (Array[Byte](5, 6))
+
+  atest("A zero-length write past end of file changes nothing"):
+    for
+      handle <- bootFileHandle(writeBufferSize = 0)
+      _ <- handle.write(0, List(DataBuffer(Array[Byte](1, 2, 3))))
+      _ <- handle.flush()
+      (inodeBefore, revisionBefore) = handle.file.asInstanceOf[SimpleFile].inodeState
+      _ <- handle.write(100, List(DataBuffer.Empty))
+      _ <- handle.flush()
+      (inodeAfter, revisionAfter) = handle.file.asInstanceOf[SimpleFile].inodeState
+    yield
+      inodeAfter.size should be (3)
+      inodeAfter.mtime should be (inodeBefore.mtime)
+      revisionAfter should be (revisionBefore)

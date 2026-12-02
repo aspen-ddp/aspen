@@ -40,11 +40,17 @@ class SimpleFile(override val pointer: FilePointer,
     */
   override protected def onForeignUpdate(): Unit = sfc.invalidateForeignUpdate()
 
+  /** A zero-byte write changes nothing (RFC 1813), not even the size or mtime. Truncate-extend calls
+    * SimpleFileContent.write directly and is unaffected.
+    */
   def write(offset: Long,
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
-    sfc.initializeContentTree().flatMap: _ =>
-      val op = Write(this, offset, buffers)
-      enqueueOp(op).map(_ => op.remaining)
+    if buffers.forall(_.size == 0) then
+      Future.successful((offset, Nil))
+    else
+      sfc.initializeContentTree().flatMap: _ =>
+        val op = Write(this, offset, buffers)
+        enqueueOp(op).map(_ => op.remaining)
 
   def truncate(offset: Long): Future[Future[Unit]] =
     val op = Truncate(this, offset)

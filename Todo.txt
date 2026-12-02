@@ -22,13 +22,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-41. A zero-length WRITE past end of file extends the file
-    impl/simple/SimpleFileContent.scala:263-266
-    newFileSize = offset + 0 when offset > size, and the mtime is updated. RFC 1813: a count-0 WRITE changes
-    nothing.
-    Fix: a zero-byte write is a no-op (in SimpleFileHandle or SimpleFile.write). The truncate-extend path, which
-    writes zero bytes at endOffset - 1, sets the size itself and must keep working.
-
 42. setattr is not atomic
     nfs/AmoebaNFS.scala:611-647
     Each attribute is its own queued transaction, up to 7 for one SETATTR, so a failure partway leaves some

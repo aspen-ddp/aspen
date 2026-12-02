@@ -22,12 +22,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-42. setattr is not atomic
-    nfs/AmoebaNFS.scala:611-647
-    Each attribute is its own queued transaction, up to 7 for one SETATTR, so a failure partway leaves some
-    applied, and each stamps its own ctime. A combined SetAttr op exists (SimpleBaseFile) but is unused.
-    Fix: one op applying every requested attribute (size stays on the handle's queue).
-
 43. NFSv3 WRITE writes the whole data array but reports count
     nfs/AmoebaNFS.scala:567-573
     Normal clients send matching values; the server should write only `count` bytes.

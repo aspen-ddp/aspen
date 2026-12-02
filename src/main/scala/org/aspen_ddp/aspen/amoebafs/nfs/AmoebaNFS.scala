@@ -7,7 +7,7 @@ import java.util.concurrent.CompletionException
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
 import org.aspen_ddp.aspen.client.{FatalReadError, TransientReadError}
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileSystem, FileType, InodePointer, Symlink, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileSystem, FileType, InodePointer, SetAttributes, Symlink, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
@@ -649,40 +649,38 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def setattr(inode: Inode, stat: Stat): Unit = {
     val i = load(inode)
+    def opt[T](attr: Stat.StatAttribute, value: => T): Option[T] =
+      if stat.isDefined(attr) then Some(value) else None
 
-    if (stat.isDefined(Stat.StatAttribute.OWNER))
-      blockingCall { i.setUID(stat.getUid) }
+    val isDevice = i match
+      case _: BlockDevice | _: CharacterDevice => true
+      case _ => false
 
-    if (stat.isDefined(Stat.StatAttribute.GROUP))
-      blockingCall { i.setGID(stat.getGid) }
+    // Everything is checked before anything changes. st_dev identifies the containing file system and is not
+    // settable, so it is accepted and ignored on devices.
+    if stat.isDefined(Stat.StatAttribute.DEV) && !isDevice then
+      throw new InvalException("Can't set device attribute on non-device file")
+    if stat.isDefined(Stat.StatAttribute.RDEV) && !isDevice then
+      throw new InvalException("Can't set rdevice attribute on non-device file")
+    if stat.isDefined(Stat.StatAttribute.SIZE) && !i.isInstanceOf[File] then
+      throw new InvalException("Can't change size of non-regular file")
 
-    // st_dev identifies the containing file system and is not settable, so it is accepted and ignored
-    // on devices
-    if (stat.isDefined(Stat.StatAttribute.DEV)) i match {
-      case _: BlockDevice | _: CharacterDevice => ()
-      case _ => throw new InvalException("Can't set device attribute on non-device file")
-    }
+    // The size changes on the handle's queue, which orders it with the handle's buffered writes. It goes first so
+    // that explicitly given times win over the mtime and ctime the truncate stamps.
+    if stat.isDefined(Stat.StatAttribute.SIZE) then
+      blockingCall { getFileHandle(inode).truncate(stat.getSize) }
 
-    if (stat.isDefined(Stat.StatAttribute.RDEV)) i match {
-      case d: BlockDevice => blockingCall { d.setrdev(stat.getRdev) }
-      case d: CharacterDevice => blockingCall { d.setrdev(stat.getRdev) }
-      case _ => throw new InvalException("Can't set rdevice attribute on non-device file")
-    }
+    // Every other attribute changes in one transaction
+    val attrs = SetAttributes(
+      uid = opt(Stat.StatAttribute.OWNER, stat.getUid),
+      gid = opt(Stat.StatAttribute.GROUP, stat.getGid),
+      mode = opt(Stat.StatAttribute.MODE, stat.getMode),
+      rdev = opt(Stat.StatAttribute.RDEV, stat.getRdev),
+      atime = opt(Stat.StatAttribute.ATIME, Timespec(stat.getATime)),
+      mtime = opt(Stat.StatAttribute.MTIME, Timespec(stat.getMTime)),
+      ctime = opt(Stat.StatAttribute.CTIME, Timespec(stat.getCTime)))
 
-    if (stat.isDefined(Stat.StatAttribute.MODE))
-      blockingCall { i.setMode(stat.getMode) }
-
-    if (stat.isDefined(Stat.StatAttribute.SIZE)) i match {
-
-      case _: File =>
-        blockingCall { getFileHandle(inode).truncate(stat.getSize) }
-
-      case _ => throw new InvalException("Can't change size of non-regular file")
-    }
-
-    if (stat.isDefined(Stat.StatAttribute.ATIME)) blockingCall { i.setAtime(Timespec(stat.getATime)) }
-    if (stat.isDefined(Stat.StatAttribute.MTIME)) blockingCall { i.setMtime(Timespec(stat.getMTime)) }
-    if (stat.isDefined(Stat.StatAttribute.CTIME)) blockingCall { i.setCtime(Timespec(stat.getCTime)) }
+    blockingCall { i.setattr(attrs) }
   }
 
   /**

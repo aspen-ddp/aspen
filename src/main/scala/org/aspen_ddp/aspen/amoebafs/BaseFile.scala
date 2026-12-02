@@ -40,11 +40,19 @@ trait BaseFile {
 
   def flush(): Future[Unit]
 
-  def setattr(
-               newUID: Int,
-               newGID: Int,
-               ctime: Timespec,
-               mtime: Timespec,
-               atime: Timespec,
-               newMode: Int): Future[Unit]
+  /** Applies every given attribute in one transaction. rdev may be given only for a block or character device. */
+  def setattr(attrs: SetAttributes): Future[Unit]
 }
+
+/** The attributes one setattr changes; None leaves an attribute as it is. Only the permission bits of mode are set:
+  * the file type never changes.
+  */
+case class SetAttributes(uid: Option[Int] = None,
+                         gid: Option[Int] = None,
+                         mode: Option[Int] = None,
+                         rdev: Option[Int] = None,
+                         atime: Option[Timespec] = None,
+                         mtime: Option[Timespec] = None,
+                         ctime: Option[Timespec] = None):
+  def isEmpty: Boolean = this == SetAttributes()
+

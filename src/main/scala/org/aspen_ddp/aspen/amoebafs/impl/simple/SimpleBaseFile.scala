@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError, TransientReadError}
 import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, FileMode, FileSystem, Inode, InodePointer, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDeviceInode, CharacterDeviceInode, FileMode, FileSystem, Inode, InodePointer, SetAttributes, Timespec}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -81,14 +81,17 @@ object SimpleBaseFile {
     def update(inode: Inode): Inode = inode.update(atime = Some(ts))
   }
 
-  case class SetAttr(uid: Int, gid: Int, ct: Timespec, mt: Timespec, at: Timespec, mode: Int)
-    extends SimpleSet {
-
-    private val maskedMode = mode & ~FileMode.S_IFMT
+  case class SetAttr(attrs: SetAttributes) extends SimpleSet {
 
     def update(inode: Inode): Inode = {
-      inode.update(mode = Some((inode.mode & FileMode.S_IFMT) | maskedMode), uid = Some(uid), gid = Some(gid),
-        ctime = Some(ct), mtime = Some(mt), atime = Some(at))
+      val withRdev = (attrs.rdev, inode) match
+        case (Some(rdev), b: BlockDeviceInode) => b.setDeviceType(rdev)
+        case (Some(rdev), c: CharacterDeviceInode) => c.setDeviceType(rdev)
+        case _ => inode
+
+      withRdev.update(
+        mode = attrs.mode.map(m => (inode.mode & FileMode.S_IFMT) | (m & ~FileMode.S_IFMT)),
+        uid = attrs.uid, gid = attrs.gid, ctime = attrs.ctime, mtime = attrs.mtime, atime = attrs.atime)
     }
   }
 }
@@ -177,13 +180,16 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
 
   def flush(): Future[Unit] = enqueueOp(Flush())
 
-  def setattr(
-               newUID: Int,
-               newGID: Int,
-               ctime: Timespec,
-               mtime: Timespec,
-               atime: Timespec,
-               newMode: Int): Future[Unit] = enqueueOp(SetAttr(newUID, newGID, ctime, mtime, atime, newMode))
+  def setattr(attrs: SetAttributes): Future[Unit] =
+    val isDevice = inode match
+      case _: BlockDeviceInode | _: CharacterDeviceInode => true
+      case _ => false
+    if attrs.rdev.isDefined && !isDevice then
+      Future.failed(new IllegalArgumentException(s"rdev set on non-device inode ${pointer.number}"))
+    else if attrs.isEmpty then
+      Future.unit
+    else
+      enqueueOp(SetAttr(attrs))
 
   protected def enqueueOp(op: FileOperation): Future[Unit] = {
     pendingOps.add(op)

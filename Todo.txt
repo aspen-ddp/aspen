@@ -18,11 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-26. setrdev is a no-op
-    impl/simple/SimpleCharacterDevice.scala:25, impl/simple/SimpleBlockDevice.scala:26
-    `enqueueOp(SetDeviceType(rdev))` passes the current rdev instead of newrdev.
-    Fix: SetDeviceType(newrdev).
-
 27. Timespec stores microseconds in its nanoseconds field
     Timespec.scala:11, 22-33
     apply(millis) and now multiply the millisecond remainder by 1000 (it should be 1_000_000), and millis

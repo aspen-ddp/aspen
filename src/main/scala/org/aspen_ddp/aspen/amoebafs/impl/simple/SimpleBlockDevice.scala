@@ -23,6 +23,6 @@ class SimpleBlockDevice(override val pointer: BlockDevicePointer,
 
   def rdev: Int = inode.rdev
 
-  def setrdev(newrdev: Int): Future[Unit] = enqueueOp(SetDeviceType(rdev))
+  def setrdev(newrdev: Int): Future[Unit] = enqueueOp(SetDeviceType(newrdev))
 }
 

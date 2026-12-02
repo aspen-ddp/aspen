@@ -22,5 +22,5 @@ class SimpleCharacterDevice(override val pointer: CharacterDevicePointer,
 
   def rdev: Int = inode.rdev
 
-  def setrdev(newrdev: Int): Future[Unit] = enqueueOp(SetDeviceType(rdev))
+  def setrdev(newrdev: Int): Future[Unit] = enqueueOp(SetDeviceType(newrdev))
 }

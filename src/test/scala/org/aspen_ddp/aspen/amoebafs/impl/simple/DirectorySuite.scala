@@ -309,9 +309,13 @@ class DirectorySuite extends FilesSystemTestSuite:
         fprep.foreach(_ => tx.commit())
         fprep.flatMap(fresult => fresult)
       us <- fs.loadCharacterDevice(sptr)
+      _ <- us.setrdev(20)
+      reloaded <- fs.loadCharacterDevice(sptr)
+      _ <- reloaded.refresh()
     yield
       us.uid should be (1)
-      us.rdev should be (10)
+      us.rdev should be (20)
+      reloaded.rdev should be (20)
 
   atest("Test BlockDevice"):
     for
@@ -324,9 +328,13 @@ class DirectorySuite extends FilesSystemTestSuite:
         fprep.foreach(_ => tx.commit())
         fprep.flatMap(fresult => fresult)
       us <- fs.loadBlockDevice(sptr)
+      _ <- us.setrdev(20)
+      reloaded <- fs.loadBlockDevice(sptr)
+      _ <- reloaded.refresh()
     yield
       us.uid should be (1)
-      us.rdev should be (10)
+      us.rdev should be (20)
+      reloaded.rdev should be (20)
 
   atest("Test Hardlink"):
     for

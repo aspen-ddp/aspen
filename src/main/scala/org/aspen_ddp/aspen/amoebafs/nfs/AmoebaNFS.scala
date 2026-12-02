@@ -4,8 +4,8 @@ import scala.language.implicitConversions
 import java.io.IOException
 import java.nio.ByteBuffer
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
-import org.aspen_ddp.aspen.client.FatalReadError
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
+import org.aspen_ddp.aspen.client.{FatalReadError, TransientReadError}
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileMode, FileSystem, FileType, InodePointer, Symlink, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
@@ -14,7 +14,7 @@ import javax.security.auth.Subject
 import scribe.Logging
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS.given_Conversion_Long_Inode
 import org.dcache.nfs.util.UnixSubjects
-import org.dcache.nfs.status.{ExistException, InvalException, IsDirException, NoEntException, NotDirException, NotEmptyException, NotSuppException, ServerFaultException}
+import org.dcache.nfs.status.{DelayException, ExistException, InvalException, IsDirException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
 import org.dcache.nfs.v4.{NfsIdMapping, SimpleIdMap}
 import org.dcache.nfs.v4.xdr.nfsace4
 import org.dcache.nfs.vfs.{AclCheckable, DirectoryEntry, DirectoryStream, FsStat, Inode, Stat, VirtualFileSystem}
@@ -115,6 +115,10 @@ object AmoebaNFS {
       (cookie, (cookie, name, t) :: acc)
     }._2.reverse
 
+  /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
+    * NFS4ERR_STALE: the client holds a handle for it. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
+    * so the client retries rather than seeing a missing file.
+    */
   def blockingCall[T](fn: => Future[T])(using ExecutionContext): T = try {
     Await.result(fn, Duration.Inf)
   } catch {
@@ -125,6 +129,9 @@ object AmoebaNFS {
     case e: NotADirectory => throw new NotDirException(e.toString)
     case e: MoveIntoOwnSubtree => throw new InvalException(e.toString)
     case e: HardLinkToDirectory => throw new IsDirException(e.toString)
+    case e: InvalidInode => throw new StaleException(e.toString)
+    case e: CorruptedInode => throw new IOException(e.toString, e)
+    case e: TransientReadError => throw new DelayException(e.toString)
     case _: FatalReadError => throw new IOException("Fatal Aspen Read Error")
     case e: WriteFailed => throw new IOException(e.toString)
     case t: Throwable => throw t
@@ -166,12 +173,11 @@ class AmoebaNFS(val fs: FileSystem,
 
   private def getFileHandle(inode: Inode): FileHandle = fileHandles.get(inode)
 
+  /** The file of a client-held inode number. A number that names no inode is a stale handle (NFS4ERR_STALE) */
   def load(inode: Long): BaseFile = blockingCall {
     fs.lookup(inode) map {
       case Some(f) => f
-      case None => throw new NoEntException(s"no such inode $inode")
-    } recover {
-      case _: FatalReadError => throw new ServerFaultException("sumthin broke")
+      case None => throw new StaleException(s"no such inode $inode")
     }
   }
 

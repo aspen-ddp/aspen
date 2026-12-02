@@ -14,14 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-20. Errors are collapsed into ENOENT / server fault
-    FileSystem.scala:59-75, nfs/AmoebaNFS.scala:71-81, 112-119
-    FileSystem.lookup(Long) maps every failure (timeouts included) to None, so NFS reports ENOENT for
-    transient errors. InvalidInode (deleted inode, stale handle) is not mapped at all and becomes a
-    generic exception instead of NFS4ERR_STALE.
-    Fix: only "not in inode table" / InvalidInode -> None/StaleException. Propagate others (map
-    TransientReadError to NFS4ERR_DELAY/JUKEBOX).
-
 21. One vanished entry fails the whole directory listing; listing is O(n) sequential reads
     nfs/AmoebaNFS.scala:272-276
     list() calls load(iptr.number) for every entry, one blocking read at a time. An entry deleted

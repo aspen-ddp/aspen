@@ -8,7 +8,7 @@ import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode}
 import scribe.Logging
 
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
 trait FileSystem extends Logging {
@@ -53,22 +53,16 @@ trait FileSystem extends Logging {
     inodeTable.lookupRoot() flatMap { pointer => loadDirectory(pointer) }
   }
 
+  /** The file with inode number `inodeNumber`, or None when there is none: the inode table holds no such number or the
+    * inode it points to was deleted (InvalidInode). Every other failure, transient ones included, fails the future so
+    * callers can tell a missing inode from one that could not be read.
+    */
   def lookup(inodeNumber: Long): Future[Option[BaseFile]] = {
     given ExecutionContext = executionContext
-    val p = Promise[Option[BaseFile]]()
-    inodeTable.lookup(inodeNumber) onComplete {
-      case Success(oiptr) =>
-        oiptr match {
-          case Some(iptr) =>
-            lookup(iptr) onComplete {
-              case Success(bfile) => p.success(Some(bfile))
-              case Failure(_) => p.success(None)
-            }
-          case None => p.success(None)
-        }
-      case Failure(_) => p.success(None)
+    inodeTable.lookup(inodeNumber).flatMap {
+      case None => Future.successful(None)
+      case Some(iptr) => lookup(iptr).map(Some(_)).recover { case _: InvalidInode => None }
     }
-    p.future
   }
 
   def lookup(iptr: InodePointer)(using ec: ExecutionContext): Future[BaseFile] =  {

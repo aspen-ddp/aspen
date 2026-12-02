@@ -14,14 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-23. File handle cache eviction can run two handles for one file concurrently
-    nfs/AmoebaNFS.scala:100-108
-    On eviction close() flushes without waiting, and the next request opens a fresh handle. Writes still
-    queued in the evicted handle can land after newer writes through the new one, which is a reordering.
-    Evictions with handles still open also leak them (no await, errors dropped).
-    Loads of an inode now share one File (one op queue), but each handle still queues its own writes.
-    Fix: one handle per File. On eviction, have the new handle wait for the old one's flush.
-
 24. getFsStat returns fake constants
     nfs/AmoebaNFS.scala:187-194
     It reports 1 GiB total and 100 files with 50 used, so df is wrong and clients/tools may refuse to
@@ -75,13 +67,13 @@ P4 - Minor bugs
     re-check (and delete) keys >= the split key in the left tree.
 
 31. Unlinking an open file frees it immediately
-    File.scala:31-45, impl/simple/UnlinkFileTask.scala
-    POSIX keeps an unlinked file's data until the last close. Open-handle tracking exists
-    (hasOpenHandles) but nothing uses it, and buffered writes against the removed inode then fail
+    impl/simple/UnlinkFileTask.scala
+    POSIX keeps an unlinked file's data until the last close. There is no open/close tracking (NFS has no
+    close, and each File has one shared handle), and buffered writes against the removed inode then fail
     (failing the handle, item 5). NFSv3/v4 clients mostly rename-on-unlink (silly rename), so this is low
-    priority, but the dead tracking code should be removed or used.
-    Fix: on remove, flush/close and drop the cached handle for the inode (AmoebaNFS.remove). Decide
-    whether to support orphan-on-unlink.
+    priority.
+    Fix: on remove, flush the inode's handle and drop it from AmoebaNFS's handle cache. Decide whether to
+    support orphan-on-unlink.
 
 
 P5 - Performance / cleanup

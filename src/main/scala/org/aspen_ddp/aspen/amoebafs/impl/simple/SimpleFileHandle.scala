@@ -104,6 +104,8 @@ class SimpleFileHandle(
     }
   }
 
+  def failed: Boolean = synchronized { writeError.nonEmpty }
+
   /** Queued behind this handle's buffered writes, and ahead of any written after it. */
   def truncate(offset: Long): Future[Future[Unit]] = synchronized {
     writeError match

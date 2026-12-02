@@ -228,13 +228,15 @@ class AmoebaNFS(val fs: FileSystem,
 
   private val evictedFlushes = new EvictedFlushes
 
-  // evictionListener runs synchronously with the eviction, so a later get() of the same inode
-  // (e.g. by COMMIT) cannot miss the evicted handle's flush.
+  // Saves the inode read a load costs on every READ/WRITE. A handle is the file's single handle (File.open), so an
+  // evicted handle that still has writes queued is the one the next get() of its inode returns: its queued writes
+  // keep the file reachable, and so in the filesystem's file cache. Only a failed handle is replaced, and it holds no
+  // queued writes. evictionListener runs synchronously with the eviction, so a later get() of the same inode (e.g.
+  // by COMMIT) cannot miss the evicted handle's flush, nor the failure of a handle that was replaced.
   private val fileHandles: LoadingCache[Long, FileHandle] = Scaffeine().
     maximumSize(fileHandleCacheMax).
     evictionListener[Long, FileHandle]( (inode, fh, _) =>
       evictedFlushes.add(inode, fh.flush())
-      fh.close()
     ).
     build[Long, FileHandle]((inode: Long) => {
       load(inode) match {

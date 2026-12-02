@@ -171,7 +171,6 @@ class SimpleFileSystem(aclient: AspenClient,
     new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer))
   
   override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, 1024*1024)
-  override def closeFileHandle(fh: FileHandle): Unit = fh.flush()
 
   FileSystem.register(this)
 }

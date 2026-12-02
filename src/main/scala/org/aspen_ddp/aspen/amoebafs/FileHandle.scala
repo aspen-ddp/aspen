@@ -20,5 +20,6 @@ trait FileHandle {
 
   def flush(): Future[Unit]
 
-  def close(): Unit = file.close(this)
+  /** True once a write failed. A failed handle fails every later operation and holds no queued writes. */
+  def failed: Boolean
 }

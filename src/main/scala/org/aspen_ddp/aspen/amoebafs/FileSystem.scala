@@ -171,8 +171,8 @@ trait FileSystem extends Logging {
 
   protected val fileFactory: FileFactory
 
+  /** A new handle for `file`. Use File.open, which shares one handle per file. */
   def openFileHandle(file: File): FileHandle
-  def closeFileHandle(fh: FileHandle): Unit
 
   /** Size of the data objects holding a file's content when the file does not choose its own. Implementations must
     * keep it at or below the segment allocator's maxObjectSize, or writes that fill a segment fail.

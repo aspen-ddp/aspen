@@ -28,19 +28,19 @@ trait File extends BaseFile {
 
   def debugReadFully(): Future[Array[Byte]]
 
-  private var openHandles: Set[FileHandle] = Set()
+  private var handle: Option[FileHandle] = None
 
-  def open(): FileHandle = {
-    val fh = fs.openFileHandle(this)
-    synchronized { openHandles += fh }
-    fh
+  /** The file's handle. Every caller shares one, so all buffered writes to the file go through one queue and are
+    * applied in the order they were issued. A failed handle is replaced: it holds no queued writes (a failure drops
+    * them all), so the new one cannot reorder anything, and its error has already been reported to its callers.
+    */
+  def open(): FileHandle = synchronized {
+    handle match
+      case Some(fh) if !fh.failed => fh
+      case _ =>
+        val fh = fs.openFileHandle(this)
+        handle = Some(fh)
+        fh
   }
-
-  private[aspen] def close(fh: FileHandle): Unit =  {
-    synchronized { openHandles -= fh }
-    fs.closeFileHandle(fh)
-  }
-
-  private[aspen] def hasOpenHandles: Boolean = synchronized { openHandles.nonEmpty }
 
 }

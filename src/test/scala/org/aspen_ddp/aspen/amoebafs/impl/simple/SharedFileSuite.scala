@@ -1,16 +1,17 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
+import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
 import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
 import org.aspen_ddp.aspen.common.DataBuffer
 
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 
 /** Loads of one inode share a single live object, which is refreshed by every load and by reads that reach its cached
   * end of file, so changes made through another object (another client or server) become visible.
   */
 class SharedFileSuite extends FilesSystemTestSuite:
+  import FilesSystemTestSuite.GatedFile
 
   private def bytes(s: String): DataBuffer = DataBuffer(s.getBytes("UTF-8"))
 
@@ -37,6 +38,46 @@ class SharedFileSuite extends FilesSystemTestSuite:
       _ <- h.flush()
     yield
       ()
+
+  /** A file whose content writes all wait for `gate` */
+  private def gatedFile(gate: Promise[Unit]): Future[GatedFile] =
+    for
+      (f, fptr) <- newFile()
+      (inode, _, revision) <- f.readInode(fptr)
+    yield
+      new GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, gate)
+
+  atest("Every open of a file shares one handle, so writes through different opens keep their order"):
+    val gate = Promise[Unit]()
+    for
+      file <- gatedFile(gate)
+      h1 = file.open()
+      h2 = file.open()
+      _ <- h1.write(0, List(bytes("aaa")))
+      _ <- h2.write(0, List(bytes("bbb")))
+      _ = gate.success(())
+      _ <- h1.flush()
+      _ <- h2.flush()
+      content <- file.read(0, 3)
+    yield
+      h2 should be theSameInstanceAs h1
+      str(content) should be ("bbb")
+
+  atest("A failed handle is replaced by the next open"):
+    val gate = Promise[Unit]()
+    for
+      file <- gatedFile(gate)
+      h1 = file.open()
+      _ <- h1.write(0, List(bytes("aaa")))
+      queuedOpen = file.open()
+      _ = gate.failure(new RuntimeException("injected write failure"))
+      err <- recoverToExceptionIf[WriteFailed](h1.flush())
+      h2 = file.open()
+    yield
+      queuedOpen should be theSameInstanceAs h1
+      h1.failed should be (true)
+      h2 should not be theSameInstanceAs (h1)
+      h2.failed should be (false)
 
   atest("Loads, lookups and handles of one inode share one object"):
     for

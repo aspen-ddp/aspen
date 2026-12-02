@@ -135,7 +135,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       str(appended) should be ("def")
       nfsRead should be (3)
       new String(buf, "UTF-8") should be ("def")
-      pastEnd should be (-1)
+      pastEnd should be (0)
 
   atest("After a refresh, cached content another writer overwrote is not served"):
     for

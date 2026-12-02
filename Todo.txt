@@ -18,14 +18,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-39. READ past end of file returns an I/O error
-    nfs/AmoebaNFS.scala:103-112 (readHandle)
-    readHandle returns -1 when offset > size. nfs4j 0.24 turns a negative count into NfsIoException in both v3
-    (NfsServerV3 READ) and v4 (OperationREAD, via the default read(Inode, ByteBuffer, long)). POSIX requires 0
-    bytes. Seen by a client whose cached size is stale after another client truncated, or an O_DIRECT pread past
-    the end.
-    Fix: return 0; nfs4j decides EOF from the size itself.
-
 40. NFSv3 mishandles "." and ".."
     nfs/AmoebaNFS.scala:349-358 (lookup), create/mkdir/symlink/link/move
     lookup calls dir.getEntry, not Directory.lookup, so a v3 LOOKUP of ".." or "." is NOENT. nfs4j's v3

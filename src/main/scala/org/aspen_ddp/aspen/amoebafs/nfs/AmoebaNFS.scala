@@ -97,19 +97,17 @@ object AmoebaNFS {
     else
       written.flatMap(_ => fh.flush())
 
-  /** READ: copies up to `count` bytes at `offset` into `data` and yields how many, or -1 past the end of file. The
-    * file read refreshes the inode when it reaches the cached end of file, so EOF is decided only after it, against
-    * the current size: another client or server may have extended the file.
+  /** READ: copies up to `count` bytes at `offset` into `data` and yields how many: 0 at or past the end of file, as
+    * POSIX requires (nfs4j turns a negative count into an I/O error and decides EOF from the file size itself). The
+    * file read refreshes the inode when it reaches the cached end of file, so another client or server's extension of
+    * the file is seen.
     */
   def readHandle(fh: FileHandle, data: Array[Byte], offset: Long, count: Int)(using ExecutionContext): Future[Int] =
     fh.read(offset, count).map {
-      case None => -1
+      case None => 0
       case Some(db) =>
-        if db.size == 0 && offset > fh.file.size then
-          -1
-        else
-          db.asReadOnlyBuffer().get(data, 0, db.size)
-          db.size
+        db.asReadOnlyBuffer().get(data, 0, db.size)
+        db.size
     }
 
   /** COMMIT: completes once every write buffered in `fh`, and in handles evicted before it
@@ -505,8 +503,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @param data   byte array for writing.
     * @param offset file's position to read from.
     * @param count  number of bytes to read.
-    * @return number of bytes read from the file, possibly zero. -1 if EOF is
-    *         reached.
+    * @return number of bytes read from the file: zero at or past the end of file.
     * @throws IOException meh
     */
   @throws[IOException]

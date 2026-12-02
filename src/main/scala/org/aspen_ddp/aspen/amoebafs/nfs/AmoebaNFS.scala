@@ -3,6 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.nfs
 import scala.language.implicitConversions
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletionException
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
 import org.aspen_ddp.aspen.client.{FatalReadError, TransientReadError}
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
@@ -258,7 +259,24 @@ class AmoebaNFS(val fs: FileSystem,
       }
     })
 
-  private def getFileHandle(inode: Inode): FileHandle = fileHandles.get(inode)
+  /** The cached handle of `inode`, replaced if it failed: a failed handle fails every operation, and a busy file's
+    * handle may never be evicted. Its failure goes to evictedFlushes, as an evicted handle's would, so the next
+    * COMMIT still reports the writes it dropped.
+    */
+  private def getFileHandle(inode: Inode): FileHandle =
+    val fh = cachedFileHandle(inode)
+    if !fh.failed then
+      fh
+    else
+      // Conditional, so that of concurrent callers only the one that removes it records its failure
+      if fileHandles.asMap().remove(inode2long(inode), fh) then
+        evictedFlushes.add(inode2long(inode), fh.flush())
+      cachedFileHandle(inode)
+
+  /** The cache wraps a checked exception of the loader (StaleException, ...) in a CompletionException */
+  private def cachedFileHandle(inode: Inode): FileHandle =
+    try fileHandles.get(inode)
+    catch case e: CompletionException if e.getCause != null => throw e.getCause
 
   /** The file of a client-held inode number. A number that names no inode is a stale handle (NFS4ERR_STALE) */
   def load(inode: Long): BaseFile = blockingCall {
@@ -583,8 +601,14 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def commit(inode: Inode, offset: Long, count: Int): Unit =
-    val fh = getFileHandle(inode)
-    blockingCall { commitHandle(fh, evictedFlushes.drain(inode2long(inode))) }
+    // Not getFileHandle: this COMMIT reports a failed handle's error itself, so the handle is dropped afterwards
+    // rather than replaced with its failure recorded for the next COMMIT
+    val fh = cachedFileHandle(inode)
+    try
+      blockingCall { commitHandle(fh, evictedFlushes.drain(inode2long(inode))) }
+    finally
+      if fh.failed then
+        fileHandles.asMap().remove(inode2long(inode), fh)
 
   /**
     * Get file system object's attributes.

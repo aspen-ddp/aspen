@@ -1,6 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionCreationError}
+import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError, TransientReadError}
+import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, FileMode, FileSystem, Inode, InodePointer, Timespec}
 import scribe.Logging
@@ -214,12 +215,15 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
         case err: TransactionCreationError => throw StopRetrying(err)
         case _ =>
 
+      // A transient read error is retried: giving up fails the write, and with it every later write through the
+      // handle. Deletion and permanent read errors fail identically on every attempt.
       refresh().recover {
-        case err: InvalidObject => throw StopRetrying(err) // Only InvalidObject should cause a read failure, which means the object has been deleted
+        case err: TransientReadError => throw err
+        case err: InvalidInode => throw StopRetrying(err)
         case err =>
-          logger.error(s"Unexpected error encountered during inode refresh: $err")
+          logger.error(s"Inode refresh of ${pointer.number} failed: $err")
           throw StopRetrying(err)
-      }.map(_=>())
+      }
     }
 
     def attempt(): Future[(ObjectRevision, Inode, () => Future[Unit])] = {

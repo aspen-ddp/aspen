@@ -5,6 +5,9 @@ import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
 import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
 import org.aspen_ddp.aspen.common.DataBuffer
 
+import org.aspen_ddp.aspen.client.ReadTimeout
+
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{Future, Promise}
 
 /** Loads of one inode share a single live object, which is refreshed by every load and by reads that reach its cached
@@ -25,19 +28,6 @@ class SharedFileSuite extends FilesSystemTestSuite:
       fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
     yield
       (f, fptr)
-
-  /** An object for the file that bypasses the filesystem's cache, as another server's would be */
-  private def foreignFile(f: FileSystem, fptr: FilePointer): Future[SimpleFile] =
-    f.readInode(fptr).map((inode, _, revision) => new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f))
-
-  private def foreignWrite(f: FileSystem, fptr: FilePointer, offset: Long, data: String): Future[Unit] =
-    for
-      remote <- foreignFile(f, fptr)
-      h = new SimpleFileHandle(remote, 0)
-      _ <- h.write(offset, List(bytes(data)))
-      _ <- h.flush()
-    yield
-      ()
 
   /** A file whose content writes all wait for `gate` */
   private def gatedFile(gate: Promise[Unit]): Future[GatedFile] =
@@ -78,6 +68,28 @@ class SharedFileSuite extends FilesSystemTestSuite:
       h1.failed should be (true)
       h2 should not be theSameInstanceAs (h1)
       h2.failed should be (false)
+
+  atest("A transient read error refreshing the inode after a collision is retried, not a failed write"):
+    val armed = new AtomicBoolean(false)
+    for
+      f <- faultyInodeReads(iptr => if armed.getAndSet(false) then Some(new ReadTimeout(iptr.pointer)) else None)
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      local <- f.loadFile(fptr)
+      h = local.open()
+      // Creates the content tree, so the only inode read of the next write is the refresh after its collision
+      _ <- h.write(0, List(bytes("abc")))
+      _ <- h.flush()
+      // Leaves the local object's cached inode stale, so its next write collides and refreshes it
+      _ <- foreignWrite(f, fptr, 0, "def")
+      _ = armed.set(true)
+      _ <- h.write(0, List(bytes("xyz")))
+      _ <- h.flush()
+      content <- h.read(0, 3)
+    yield
+      armed.get should be (false) // the refresh consumed the fault
+      h.failed should be (false)
+      str(content) should be ("xyz")
 
   atest("Loads, lookups and handles of one inode share one object"):
     for

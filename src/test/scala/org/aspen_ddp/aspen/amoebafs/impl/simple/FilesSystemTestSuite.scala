@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.TestTransactions
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, Inode, InodePointer}
 
 import scala.concurrent.{Future, Promise}
 import scala.language.implicitConversions
@@ -35,6 +35,38 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
       fs <- SimpleFileSystem.bootstrap(client, allocator, fsName)
     yield
       fs
+
+  /** A new filesystem whose inode reads fail with `fault(iptr)` when it is defined. Becomes `fs`. */
+  def faultyInodeReads(fault: InodePointer => Option[Throwable]): Future[FileSystem] =
+    for
+      rootPool <- client.getStoragePool(radicle.poolId)
+      alloc = new PoolObjectAllocator(client, rootPool)
+      (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
+      _ <- waitForTransactionsToComplete()
+      base <- SimpleFileSystem.load(client, fsRoot, 1)
+      kvos <- client.read(fsRoot)
+    yield
+      val faulty = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1):
+        override def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] =
+          fault(iptr) match
+            case Some(err) => Future.failed(err)
+            case None => super.readInode(iptr)
+      fs = faulty
+      faulty
+
+  /** An object for the file that bypasses the filesystem's cache, as another server's would be */
+  def foreignFile(f: FileSystem, fptr: FilePointer): Future[SimpleFile] =
+    f.readInode(fptr).map((inode, _, revision) => new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f))
+
+  /** Writes `data` at `offset` through a foreign object (foreignFile), leaving the cached object's inode stale */
+  def foreignWrite(f: FileSystem, fptr: FilePointer, offset: Long, data: String): Future[Unit] =
+    for
+      remote <- foreignFile(f, fptr)
+      h = new SimpleFileHandle(remote, 0)
+      _ <- h.write(offset, List(DataBuffer(data.getBytes("UTF-8"))))
+      _ <- h.flush()
+    yield
+      ()
 
   def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
     fs <- bootstrap()

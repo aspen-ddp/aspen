@@ -14,16 +14,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-37. One transient read error permanently stops writes to a file through that server
-    impl/simple/SimpleBaseFile.scala:217-222 (onCommitFailure), nfs/AmoebaNFS.scala:249-261 (fileHandles)
-    onCommitFailure gives up (StopRetrying) if the inode refresh fails for any reason, a transient read error
-    included. The write then fails and the handle keeps that error for every later operation. File.open replaces a
-    failed handle, but AmoebaNFS's fileHandles LoadingCache never checks fh.failed, so every later WRITE, COMMIT
-    and truncate of the inode fails until the handle is evicted, which may never happen for a busy file.
-    Fix: retry transient read errors in onCommitFailure (stop only on deletion and permanent errors). In
-    getFileHandle, replace a failed handle and pass its failure to evictedFlushes so the next COMMIT still
-    reports it once.
-
 38. Directory.move can retry forever
     Directory.scala:288-294
     Unlike the other onFail handlers, move's does not turn an InvalidInode from src.refresh()/dst.refresh() into

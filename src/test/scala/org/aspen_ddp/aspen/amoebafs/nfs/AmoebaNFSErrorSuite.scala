@@ -1,16 +1,15 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
-import org.aspen_ddp.aspen.amoebafs.{FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.{FileSystem, InodePointer}
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, WriteFailed}
-import org.aspen_ddp.aspen.amoebafs.impl.simple.{FilesSystemTestSuite, SimpleFileSystem}
-import org.aspen_ddp.aspen.client.ReadTimeout
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import org.aspen_ddp.aspen.common.objects.ObjectRevision
+import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
+import org.aspen_ddp.aspen.client.{CorruptedObject, ReadTimeout}
 import org.dcache.nfs.status.{DelayException, StaleException}
-import org.dcache.nfs.vfs.{DirectoryEntry, Stat, VirtualFileSystem}
+import org.dcache.nfs.vfs.{DirectoryEntry, Inode, Stat, VirtualFileSystem}
 
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
 
@@ -19,21 +18,9 @@ import scala.jdk.CollectionConverters.*
   */
 class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
 
-  /** The bootstrapped filesystem, reloaded so that every inode read fails with `failure` */
+  /** A filesystem whose every inode read fails with `failure` */
   private def failingReads(failure: InodePointer => Throwable): Future[FileSystem] =
-    for
-      rootPool <- client.getStoragePool(radicle.poolId)
-      alloc = new PoolObjectAllocator(client, rootPool)
-      (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
-      _ <- waitForTransactionsToComplete()
-      base <- SimpleFileSystem.load(client, fsRoot, 1)
-      kvos <- client.read(fsRoot)
-    yield
-      val failing = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1):
-        override def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] =
-          Future.failed(failure(iptr))
-      fs = failing
-      failing
+    faultyInodeReads(iptr => Some(failure(iptr)))
 
   atest("an inode number the inode table does not hold looks up as None"):
     for
@@ -94,6 +81,56 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       commitErr shouldBe a [StaleException]
       writeErr shouldBe a [StaleException]
       readErr shouldBe a [StaleException]
+
+  /** A filesystem whose inode reads fail with CorruptedObject while `armed`, and a file "f" in its root, its handle
+    * cached by a write and its cached inode left stale by a foreign write: its next write through NFS collides, fails
+    * to refresh the inode, and fails the handle.
+    */
+  private def failingHandle(armed: AtomicBoolean): Future[(AmoebaNFS, Inode)] =
+    for
+      f <- faultyInodeReads(iptr => if armed.get then Some(new CorruptedObject(iptr.pointer)) else None)
+      vfs = new AmoebaNFS(f, f.executionContext)
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0x1a4, uid = 1, gid = 2)
+      inode = AmoebaNFS.long2inode(fptr.number)
+      _ <- nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](1, 2, 3)), 0, VirtualFileSystem.StabilityLevel.FILE_SYNC) }
+      _ <- foreignWrite(f, fptr, 0, "abc")
+      _ = armed.set(true)
+    yield
+      (vfs, inode)
+
+  private def write(vfs: AmoebaNFS, inode: Inode, b: Byte, level: VirtualFileSystem.StabilityLevel): Future[Unit] =
+    nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](b)), 0, level) }.map(_ => ())
+
+  atest("COMMIT reports a failed handle once, and later writes go through a new handle"):
+    val armed = new AtomicBoolean(false)
+    for
+      (vfs, inode) <- failingHandle(armed)
+      _ <- write(vfs, inode, 4, VirtualFileSystem.StabilityLevel.UNSTABLE)
+      commitErr <- nfs { vfs.commit(inode, 0, 1) }.failed
+      _ = armed.set(false)
+      _ <- write(vfs, inode, 5, VirtualFileSystem.StabilityLevel.UNSTABLE)
+      _ <- nfs { vfs.commit(inode, 0, 1) }
+      buf = new Array[Byte](3)
+      n <- nfs { vfs.read(inode, buf, 0, 3) }
+    yield
+      commitErr shouldBe an [IOException]
+      n should be (3)
+      buf.toList should be (List[Byte](5, 'b', 'c'))
+
+  atest("A WRITE replaces a failed handle, and the next COMMIT reports the failure once"):
+    val armed = new AtomicBoolean(false)
+    for
+      (vfs, inode) <- failingHandle(armed)
+      writeErr <- write(vfs, inode, 4, VirtualFileSystem.StabilityLevel.FILE_SYNC).failed
+      _ = armed.set(false)
+      _ <- write(vfs, inode, 5, VirtualFileSystem.StabilityLevel.UNSTABLE)
+      commitErr <- nfs { vfs.commit(inode, 0, 1) }.failed
+      _ <- nfs { vfs.commit(inode, 0, 1) }
+      _ <- write(vfs, inode, 6, VirtualFileSystem.StabilityLevel.FILE_SYNC)
+    yield
+      writeErr shouldBe an [IOException]
+      commitErr shouldBe an [IOException]
 
   private def awaitDeleted(f: FileSystem, inodeNumber: Long): Future[Unit] =
     f.lookup(inodeNumber).flatMap:

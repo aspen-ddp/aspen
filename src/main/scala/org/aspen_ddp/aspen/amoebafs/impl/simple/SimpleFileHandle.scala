@@ -160,7 +160,7 @@ class SimpleFileHandle(
     val pw = newest.filter(pw => pw.offset == offset + wsize || pw.endOffset == offset) match {
       case None =>
         writeCount += 1
-        logger.info(s"Queuing new write number $writeCount at offset $offset, end offset ${offset + wsize}.")
+        logger.debug(s"Queuing new write number $writeCount at offset $offset, end offset ${offset + wsize}.")
         val p = new PendingWrite(writeCount, offset, wsize, rbuffers)
         writeQueue = writeQueue.enqueue(p)
         p
@@ -172,10 +172,10 @@ class SimpleFileHandle(
         if (p.offset == offset + wsize) {
           p.reversedBuffers = p.reversedBuffers ++ rbuffers
           p.offset -= wsize
-          logger.info(s"Buffering write of $wsize bytes as Prepend to write number ${p.writeNumber} (off:$ooff, end:$oend). New (off:${p.offset}, end:${p.offset + p.nbytes})")
+          logger.debug(s"Buffering write of $wsize bytes as Prepend to write number ${p.writeNumber} (off:$ooff, end:$oend). New (off:${p.offset}, end:${p.offset + p.nbytes})")
         } else {
           p.reversedBuffers = rbuffers ++ p.reversedBuffers
-          logger.info(s"Buffering write of $wsize bytes as Append  to write number ${p.writeNumber} (off:$ooff, end:$oend). New (off:${p.offset}, end:${p.offset + p.nbytes})")
+          logger.debug(s"Buffering write of $wsize bytes as Append  to write number ${p.writeNumber} (off:$ooff, end:$oend). New (off:${p.offset}, end:${p.offset + p.nbytes})")
         }
         p
     }
@@ -183,10 +183,10 @@ class SimpleFileHandle(
     beginNextWrite()
 
     if (nbuffered < writeBufferSize) {
-      logger.info(s"Returning immediately. $nbuffered < $writeBufferSize")
+      logger.debug(s"Returning immediately. $nbuffered < $writeBufferSize")
       Future.unit
     } else {
-      logger.info(s"Returning future to write completion ! $nbuffered < $writeBufferSize")
+      logger.debug(s"Returning future to write completion ! $nbuffered < $writeBufferSize")
       pw.complete
     }
   }
@@ -227,20 +227,22 @@ class SimpleFileHandle(
       synchronized:
         readCache = None
 
-      logger.info(s"  write ${pw.writeNumber}: writeSome(offset=$offset, bufferCount=${buffers.length}, nbytes=${buffers.foldLeft(0)((sz,b) => sz+b.remaining())})")
-      val sb = new StringBuilder
-      buffers.foldLeft(offset) { (off, db) =>
-        sb.append(s"    offset $off crc: ${db.hashString}\n")
-        off + db.size
+      logger.debug(s"  write ${pw.writeNumber}: writeSome(offset=$offset, bufferCount=${buffers.length}, nbytes=${buffers.foldLeft(0)((sz,b) => sz+b.remaining())})")
+      logger.trace {
+        val sb = new StringBuilder
+        buffers.foldLeft(offset) { (off, db) =>
+          sb.append(s"    offset $off crc: ${db.hashString}\n")
+          off + db.size
+        }
+        sb.toString
       }
-      logger.info(sb.toString)
 
       file.write(offset, buffers).onComplete {
         case Success((_, Nil)) =>
           synchronized {
             nbuffered -= pw.nbytes
             ocurrentWrite = None
-            logger.info(s"Completed write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}")
+            logger.debug(s"Completed write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}")
             pw.completePromise.success(())
             beginNextWrite()
           }
@@ -253,7 +255,7 @@ class SimpleFileHandle(
       }
     }
 
-    logger.info(s"Beginning write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}, numBuffers: ${pw.reversedBuffers.size}")
+    logger.debug(s"Beginning write ${pw.writeNumber} at offset ${pw.offset}, endOffset ${pw.endOffset}, numBuffers: ${pw.reversedBuffers.size}")
     writeSome(pw.offset, pw.reversedBuffers.reverse)
   }
 

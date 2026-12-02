@@ -353,9 +353,6 @@ class AmoebaNFS(val fs: FileSystem,
     blockingCall { dir.getEntry(name) } match {
       case Some(iptr) => iptr.number
       case None =>
-        val d = getDirectory(parent)
-        val mm = Stat.S_IFDIR | 0x1ff
-        logger.info(s"   lookup throwing NoEntException. Known good mode: ${mm.toOctalString}. Actual: ${nfsStat(d).getMode.toOctalString}")
         throw new NoEntException(s"No such file $name")
     }
   }

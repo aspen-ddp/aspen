@@ -258,7 +258,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       retryCount += 1
 
       if (retryCount % 10 == 0)
-        println(s"Slow/Hung write. Retry count: $retryCount. ${op.getClass.getSimpleName}: ${op.toString}")
+        logger.warn(s"Slow/Hung write. Retry count: $retryCount. ${op.getClass.getSimpleName}: ${op.toString}")
 
       val fattempt = attempt()
 

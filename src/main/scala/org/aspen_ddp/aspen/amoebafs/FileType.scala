@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.amoebafs
 
-import org.aspen_ddp.aspen.amoebafs.error.InvalidPointer
+import org.aspen_ddp.aspen.amoebafs.error.{InvalidFileMode, InvalidPointer}
 
 object FileType extends Enumeration {
   import FileMode._
@@ -23,7 +23,7 @@ object FileType extends Enumeration {
     case S_IFDIR  => Directory
     case S_IFCHR  => CharacterDevice
     case S_IFFIFO => FIFO
-    case _        => throw InvalidPointer((mode & S_IFMT).toByte)
+    case _        => throw InvalidFileMode(mode)
   }
 
   def toMode(value: Value): Int = value match {

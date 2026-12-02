@@ -22,13 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-34. Dead / misleading code
-    - SimpleBaseFile.executeOp prints "Slow/Hung write" with println. Use the logger.
-    - SimpleFileHandle logs every write (with per-buffer hash strings) at info level. That is an expensive
-      hot path; drop it to debug/trace.
-    - AmoebaNFS.lookup re-loads the directory just to log a mode on ENOENT.
-    - InodePointer error name: FileType.fromMode throws InvalidPointer for an invalid mode.
-
 
 Backlog
 =======

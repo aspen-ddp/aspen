@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
-import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
+import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
 import org.dcache.nfs.vfs.VirtualFileSystem.StabilityLevel
 
@@ -93,6 +93,14 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
   atest("EvictedFlushes drops a completed success without a drain"):
     val ef = new EvictedFlushes
     ef.add(1, Future.unit)
+    for
+      _ <- Future.unit
+    yield
+      ef.isEmpty should be (true)
+
+  atest("EvictedFlushes forgets a flush that failed because the inode was deleted"):
+    val ef = new EvictedFlushes
+    ef.add(1, Future.failed(WriteFailed(InvalidInode(1))))
     for
       _ <- Future.unit
     yield

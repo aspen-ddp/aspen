@@ -194,7 +194,7 @@ object AmoebaNFS {
       new LazyEntrySet(super.tailSet(from, inclusive), batchSize, read)
 
   /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
-    * NFS4ERR_STALE: the client holds a handle for it. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
+    * NFS4ERR_STALE: the client holds a handle for it, and so is a handle's write that failed on one. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
     * so the client retries rather than seeing a missing file.
     */
   def blockingCall[T](fn: => Future[T])(using ExecutionContext): T = try {
@@ -211,6 +211,8 @@ object AmoebaNFS {
     case e: CorruptedInode => throw new IOException(e.toString, e)
     case e: TransientReadError => throw new DelayException(e.toString)
     case _: FatalReadError => throw new IOException("Fatal Aspen Read Error")
+    // A buffered write to an inode deleted since the handle was opened (the file was removed)
+    case e @ WriteFailed(_: InvalidInode) => throw new StaleException(e.toString)
     case e: WriteFailed => throw new IOException(e.toString)
     case t: Throwable => throw t
   }
@@ -511,6 +513,11 @@ class AmoebaNFS(val fs: FileSystem,
   /**
     * Remove a file system object from the given directory and possibly the
     * object itself.
+    *
+    * Removing the last link frees the file at once: POSIX's open-but-unlinked files are not supported. NFS has no
+    * close to tell when the last user is gone (v3 has no open state at all), and clients keep files they hold open
+    * by renaming them instead of removing them (silly rename). Later I/O through a handle still cached here reports
+    * STALE, as for any deleted inode, and buffered UNSTABLE writes fail with STALE at COMMIT.
     *
     * @param parent directory from which file system object is removed.
     * @param name   object's name in the directory.

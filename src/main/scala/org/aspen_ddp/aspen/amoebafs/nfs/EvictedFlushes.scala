@@ -1,5 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
+import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
+
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
@@ -9,7 +11,8 @@ import scala.util.{Failure, Success}
   * runs against whatever handle is cached now, so it must also wait for the evicted handles' flushes,
   * and must report their failures: otherwise a COMMIT can succeed for data that was never written.
   * A successful flush is forgotten as soon as it completes. A failed one is kept until a COMMIT
-  * (drain) reports it.
+  * (drain) reports it, unless it failed because the inode was deleted: a COMMIT of a deleted inode reports STALE
+  * when it loads the inode, before any drain, so that failure would be kept forever.
   */
 class EvictedFlushes(using ec: ExecutionContext):
   private var pending: Map[Long, List[Future[Unit]]] = Map()
@@ -19,6 +22,7 @@ class EvictedFlushes(using ec: ExecutionContext):
       pending += inode -> (flush :: pending.getOrElse(inode, Nil))
     flush.onComplete:
       case Success(_) => remove(inode, flush)
+      case Failure(WriteFailed(_: InvalidInode)) => remove(inode, flush)
       case Failure(_) => // kept for the next drain to report
 
   /** Completes when every tracked flush of `inode` has completed. Fails if any of them failed. */

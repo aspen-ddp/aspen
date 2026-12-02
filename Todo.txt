@@ -18,15 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-31. Unlinking an open file frees it immediately
-    impl/simple/UnlinkFileTask.scala
-    POSIX keeps an unlinked file's data until the last close. There is no open/close tracking (NFS has no
-    close, and each File has one shared handle), and buffered writes against the removed inode then fail
-    (failing the handle, item 5). NFSv3/v4 clients mostly rename-on-unlink (silly rename), so this is low
-    priority.
-    Fix: on remove, flush the inode's handle and drop it from AmoebaNFS's handle cache. Decide whether to
-    support orphan-on-unlink.
-
 
 P5 - Performance / cleanup
 ==========================

@@ -1,16 +1,17 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
 import org.aspen_ddp.aspen.amoebafs.{FileSystem, Inode, InodePointer}
-import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode}
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.{FilesSystemTestSuite, SimpleFileSystem}
 import org.aspen_ddp.aspen.client.ReadTimeout
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.dcache.nfs.status.{DelayException, StaleException}
-import org.dcache.nfs.vfs.{DirectoryEntry, Stat}
+import org.dcache.nfs.vfs.{DirectoryEntry, Stat, VirtualFileSystem}
 
 import java.io.IOException
-import scala.concurrent.Future
+import java.nio.ByteBuffer
+import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
 
 /** FileSystem.lookup(Long) reports a missing inode as None and fails on anything else, and the NFS layer maps a
@@ -56,15 +57,48 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
     yield
       err shouldBe a [ReadTimeout]
 
-  atest("blockingCall maps deleted, corrupted and unreadable inodes to STALE, IO and DELAY"):
+  atest("blockingCall maps deleted, corrupted and unreadable inodes, and failed writes, to STALE, IO and DELAY"):
     for
       f <- bootstrap()
       _ = fs = f
       root <- f.loadRoot()
     yield
       an [StaleException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(InvalidInode(5)))
+      an [StaleException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(WriteFailed(InvalidInode(5))))
+      an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(WriteFailed(new RuntimeException)))
       an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(CorruptedInode(5, new Exception)))
       an [DelayException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(new ReadTimeout(root.pointer.pointer)))
+
+  /** Runs a blocking VFS call off the filesystem's threads */
+  private def nfs[T](fn: => T): Future[T] = Future(blocking(fn))(using ExecutionContext.global)
+
+  atest("WRITE, COMMIT and READ through the cached handle of a removed file report STALE"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      vfs = new AmoebaNFS(f, f.executionContext)
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0x1a4, uid = 1, gid = 2)
+      inode = AmoebaNFS.long2inode(fptr.number)
+      // Caches the file's handle
+      _ <- nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](1, 2, 3)), 0, VirtualFileSystem.StabilityLevel.FILE_SYNC) }
+      _ <- nfs { vfs.remove(vfs.getRootInode, "f") }
+      // REMOVE returns once the entry is gone; the unlink task frees the inode after it
+      _ <- awaitDeleted(f, fptr.number)
+      // UNSTABLE returns before the write is attempted; its failure surfaces at COMMIT
+      _ <- nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](4)), 0, VirtualFileSystem.StabilityLevel.UNSTABLE) }
+      commitErr <- nfs { vfs.commit(inode, 0, 1) }.failed
+      writeErr <- nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](5)), 0, VirtualFileSystem.StabilityLevel.FILE_SYNC) }.failed
+      readErr <- nfs { vfs.read(inode, ByteBuffer.allocate(3), 0) }.failed
+    yield
+      commitErr shouldBe a [StaleException]
+      writeErr shouldBe a [StaleException]
+      readErr shouldBe a [StaleException]
+
+  private def awaitDeleted(f: FileSystem, inodeNumber: Long): Future[Unit] =
+    f.lookup(inodeNumber).flatMap:
+      case None => Future.unit
+      case Some(_) => Future(blocking(Thread.sleep(5)))(using ExecutionContext.global).flatMap(_ => awaitDeleted(f, inodeNumber))
 
   atest("a listing leaves out an entry whose inode was deleted after the directory was read"):
     for

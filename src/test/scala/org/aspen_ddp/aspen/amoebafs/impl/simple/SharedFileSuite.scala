@@ -1,0 +1,148 @@
+package org.aspen_ddp.aspen.amoebafs.impl.simple
+
+import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
+import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
+import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
+import org.aspen_ddp.aspen.common.DataBuffer
+
+import scala.concurrent.Future
+
+/** Loads of one inode share a single live object, which is refreshed by every load and by reads that reach its cached
+  * end of file, so changes made through another object (another client or server) become visible.
+  */
+class SharedFileSuite extends FilesSystemTestSuite:
+
+  private def bytes(s: String): DataBuffer = DataBuffer(s.getBytes("UTF-8"))
+
+  private def str(odb: Option[DataBuffer]): String = new String(odb.get.getByteArray, "UTF-8")
+
+  private def newFile(): Future[(FileSystem, FilePointer)] =
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+    yield
+      (f, fptr)
+
+  /** An object for the file that bypasses the filesystem's cache, as another server's would be */
+  private def foreignFile(f: FileSystem, fptr: FilePointer): Future[SimpleFile] =
+    f.readInode(fptr).map((inode, _, revision) => new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f))
+
+  private def foreignWrite(f: FileSystem, fptr: FilePointer, offset: Long, data: String): Future[Unit] =
+    for
+      remote <- foreignFile(f, fptr)
+      h = new SimpleFileHandle(remote, 0)
+      _ <- h.write(offset, List(bytes(data)))
+      _ <- h.flush()
+    yield
+      ()
+
+  atest("Loads, lookups and handles of one inode share one object"):
+    for
+      (f, fptr) <- newFile()
+      f1 <- f.loadFile(fptr)
+      f2 <- f.loadFile(fptr)
+      byNumber <- f.lookup(fptr.number)
+      byPointer <- f.lookup(fptr)
+      root1 <- f.loadRoot()
+      root2 <- f.loadRoot()
+    yield
+      f2 should be theSameInstanceAs f1
+      byNumber.get should be theSameInstanceAs f1
+      byPointer should be theSameInstanceAs f1
+      f1.open().file should be theSameInstanceAs f1
+      root2 should be theSameInstanceAs root1
+
+  atest("A load refreshes the shared object"):
+    for
+      (f, fptr) <- newFile()
+      local <- f.loadFile(fptr)
+      _ <- foreignWrite(f, fptr, 0, "abc")
+      reloaded <- f.loadFile(fptr)
+    yield
+      reloaded should be theSameInstanceAs local
+      local.size should be (3)
+
+  atest("A read past the cached end of file sees data another writer appended"):
+    for
+      (f, fptr) <- newFile()
+      local <- f.loadFile(fptr)
+      h = local.open()
+      _ <- h.write(0, List(bytes("abc")))
+      _ <- h.flush()
+      first <- h.read(0, 3)
+      _ <- foreignWrite(f, fptr, 3, "def")
+      appended <- h.read(3, 3)
+      buf = new Array[Byte](3)
+      nfsRead <- AmoebaNFS.readHandle(h, buf, 3, 3)
+      pastEnd <- AmoebaNFS.readHandle(h, new Array[Byte](3), 10, 3)
+    yield
+      str(first) should be ("abc")
+      str(appended) should be ("def")
+      nfsRead should be (3)
+      new String(buf, "UTF-8") should be ("def")
+      pastEnd should be (-1)
+
+  atest("After a refresh, cached content another writer overwrote is not served"):
+    for
+      (f, fptr) <- newFile()
+      local <- f.loadFile(fptr)
+      h = local.open()
+      _ <- h.write(0, List(bytes("abc")))
+      _ <- h.flush()
+      cached <- h.read(0, 3)
+      _ <- foreignWrite(f, fptr, 0, "xyz")
+      _ <- f.loadFile(fptr) // what NFS getattr does on open
+      overwritten <- h.read(0, 3)
+    yield
+      str(cached) should be ("abc")
+      str(overwritten) should be ("xyz")
+
+  atest("Attribute changes and handle writes go through one object without losing either"):
+    for
+      (f, fptr) <- newFile()
+      file <- f.loadFile(fptr)
+      h = file.open()
+      fwrite = h.write(0, List(bytes("abc"))).flatMap(_ => h.flush())
+      other <- f.loadFile(fptr)
+      fmode = other.setMode(0x1a4)
+      _ <- fwrite
+      _ <- fmode
+      (inode, _, revision) <- f.readInode(fptr)
+      content <- h.read(0, 3)
+    yield
+      other should be theSameInstanceAs file
+      inode.mode & 0xfff should be (0x1a4)
+      inode.asInstanceOf[FileInode].size should be (3)
+      file.revision should be (revision)
+      str(content) should be ("abc")
+
+  atest("Refreshes racing writes never leave the cached inode behind the stored one"):
+    for
+      (f, fptr) <- newFile()
+      file <- f.loadFile(fptr)
+      h = file.open()
+      ops = (0 until 10).toList.map: i =>
+        val fw = h.write(i, List(bytes("x"))).flatMap(_ => h.flush())
+        val fr = file.refresh()
+        fw.flatMap(_ => fr)
+      _ <- Future.sequence(ops)
+      _ <- h.flush()
+      (inode, _, revision) <- f.readInode(fptr)
+    yield
+      file.revision should be (revision)
+      file.size should be (inode.asInstanceOf[FileInode].size)
+
+  atest("A deleted file fails to load, and keeps failing"):
+    for
+      (f, fptr) <- newFile()
+      _ <- f.loadFile(fptr)
+      root <- f.loadRoot()
+      fdel <- root.delete("f")
+      _ <- fdel
+      err1 <- f.loadFile(fptr).failed
+      err2 <- f.loadFile(fptr).failed
+    yield
+      err1 shouldBe an [InvalidInode]
+      err2 shouldBe an [InvalidInode]

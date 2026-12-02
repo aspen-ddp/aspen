@@ -532,6 +532,8 @@ class DirectorySuite extends FilesSystemTestSuite:
       }
 
       fileAfterLinks <- fs.loadFile(filePtr)
+      // Loads share one object, so record the count before the delete updates it
+      linksAfterLinks = fileAfterLinks.links
 
       // Delete one link
       fdelComplete <- rootDir.delete("link1")
@@ -542,7 +544,7 @@ class DirectorySuite extends FilesSystemTestSuite:
 
     yield
       initialLinks should be (1)
-      fileAfterLinks.links should be (3)
+      linksAfterLinks should be (3)
       fileAfterDelete.links should be (2)
 
   atest("Directory isEmpty with deleted entries"):

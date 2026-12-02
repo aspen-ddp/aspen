@@ -2,6 +2,7 @@ package org.aspen_ddp.aspen.amoebafs
 
 import java.util.UUID
 
+import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, ObjectAllocatorId, RetryStrategy}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
@@ -13,8 +14,6 @@ import scala.util.{Failure, Success, Try}
 
 trait FileSystem extends Logging {
   val uuid: UUID
-
-  private var openFiles: Map[Long, File] = Map()
 
   def readInode(inodeNumber: Long): Future[(Inode, InodePointer, ObjectRevision)] = {
     given ExecutionContext = executionContext
@@ -65,52 +64,66 @@ trait FileSystem extends Logging {
     }
   }
 
-  def lookup(iptr: InodePointer)(using ec: ExecutionContext): Future[BaseFile] =  {
-    getCachedFile(iptr.number) match {
-      case Some(f) => Future.successful(f)
-      case None =>
-        iptr match {
-          case ptr: DirectoryPointer => loadDirectory(ptr)
-          case ptr: FilePointer =>
-            synchronized { openFiles.get(iptr.number) } match {
-              case Some(file) => Future.successful(file)
-              case None => loadFile(ptr)
-            }
-          case ptr: SymlinkPointer => loadSymlink(ptr)
-          case ptr: UnixSocketPointer => loadUnixSocket(ptr)
-          case ptr: FIFOPointer => loadFIFO(ptr)
-          case ptr: CharacterDevicePointer => loadCharacterDevice(ptr)
-          case ptr: BlockDevicePointer => loadBlockDevice(ptr)
-        }
-    }
+  def lookup(iptr: InodePointer)(using ec: ExecutionContext): Future[BaseFile] = iptr match {
+    case ptr: DirectoryPointer => loadDirectory(ptr)
+    case ptr: FilePointer => loadFile(ptr)
+    case ptr: SymlinkPointer => loadSymlink(ptr)
+    case ptr: UnixSocketPointer => loadUnixSocket(ptr)
+    case ptr: FIFOPointer => loadFIFO(ptr)
+    case ptr: CharacterDevicePointer => loadCharacterDevice(ptr)
+    case ptr: BlockDevicePointer => loadBlockDevice(ptr)
   }
 
+  /** The live object of `pointer`'s inode, shared by every caller that loads it while it is reachable, so that its
+    * operations are serialised by one op queue (SimpleBaseFile). A cached object is refreshed before it is returned,
+    * which costs the same single inode read as a fresh load, so callers always see the inode's current state.
+    * Fails with InvalidInode, dropping the cached object, if the inode was deleted.
+    */
   private def doLoad[
     PointerType <: InodePointer,
     InodeType <: Inode,
     FileType <: BaseFile](pointer: PointerType,
                           createFn: (FileSystem, PointerType, InodeType, ObjectRevision) => Future[FileType])(using ec: ExecutionContext): Future[FileType] = {
-    getCachedFile(pointer.number) match {
-      case Some(f) => Future.successful(f.asInstanceOf[FileType])
-      case None => synchronized {
-        loading.get(pointer.number) match {
-          case Some(f) => f.map(base => base.asInstanceOf[FileType])
-          case None =>
-            val f = readInode(pointer).flatMap { t =>
-              val (inode, _, revision) = t
-              createFn(this, pointer, inode.asInstanceOf[InodeType], revision)
-            }
-            loading += (pointer.number -> f)
-            // Successful or not: a failed load left here would fail every later load of this inode
-            f.onComplete { _ =>
-              synchronized {
-                if loading.get(pointer.number).contains(f) then
-                  loading -= pointer.number
+    val cachedOrLoading = synchronized {
+      getCachedFile(pointer) match {
+        case Some(f) => Left(f)
+        case None =>
+          loading.get(pointer.number) match {
+            case Some(f) => Right(f)
+            case None =>
+              val f = readInode(pointer).flatMap { t =>
+                val (inode, _, revision) = t
+                createFn(this, pointer, inode.asInstanceOf[InodeType], revision)
+              }.map { file =>
+                // Cached before it leaves `loading`, so no concurrent load creates a second object
+                synchronized { cacheFile(file) }
+                file
               }
-            }
-            f
-        }
+              loading += (pointer.number -> f)
+              // Successful or not: a failed load left here would fail every later load of this inode
+              f.onComplete { _ =>
+                synchronized {
+                  if loading.get(pointer.number).contains(f) then
+                    loading -= pointer.number
+                }
+              }
+              Right(f)
+          }
       }
+    }
+    cachedOrLoading match {
+      case Right(f) => f.map(_.asInstanceOf[FileType])
+      case Left(cached) =>
+        cached.refresh().transform {
+          case Success(_) => Success(cached.asInstanceOf[FileType])
+          case Failure(e: InvalidInode) =>
+            synchronized {
+              if getCachedFile(pointer).exists(_ eq cached) then
+                files.invalidate(pointer.number)
+            }
+            Failure(e)
+          case Failure(e) => Failure(e)
+        }
     }
   }
 
@@ -142,9 +155,19 @@ trait FileSystem extends Logging {
     doLoad[BlockDevicePointer, BlockDeviceInode, BlockDevice](pointer, fileFactory.createBlockDevice)
   }
 
-  protected def getCachedFile(inodeNumber: Long): Option[BaseFile] = None
-  protected def cacheFile(file: BaseFile): Unit = ()
+  /** Live file objects by inode number. Weak values keep an object exactly as long as something (a file handle, an
+    * in-flight operation) still uses it. Guarded by this, together with `loading`.
+    */
+  private val files: Cache[Long, BaseFile] = Scaffeine().weakValues().build[Long, BaseFile]()
   private var loading: Map[Long, Future[BaseFile]] = Map()
+
+  /** The cached object for `pointer`'s inode. Inode numbers can be reused after a deletion, so an object cached under
+    * the same number for a different inode object does not count.
+    */
+  private def getCachedFile(pointer: InodePointer): Option[BaseFile] =
+    files.getIfPresent(pointer.number).filter(_.pointer.pointer.id == pointer.pointer.id)
+
+  private def cacheFile(file: BaseFile): Unit = files.put(file.pointer.number, file)
 
   protected val fileFactory: FileFactory
 

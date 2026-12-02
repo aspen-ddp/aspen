@@ -120,14 +120,45 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
 
   def inodeState: (Inode, ObjectRevision) = synchronized {(cachedInode, cachedInodeRevision)}
 
+  // Bumped by every change of the cached inode. Guarded by this.
+  private var inodeGeneration: Long = 0
+
   protected def setCachedInode(newInode: Inode, newRevision:ObjectRevision): Unit = synchronized {
     cachedInode = newInode
     cachedInodeRevision = newRevision
+    inodeGeneration += 1
   }
 
-  def refresh(): Future[Unit] = synchronized {
-    fs.readInode(pointer).map(t => setCachedInode(t._1, t._3))
+  /** Re-reads the inode. A read during which the cached inode changed (an operation committed, or another refresh
+    * installed its read) is repeated rather than installed: it may predate that change, and an older inode installed
+    * over a newer one makes the next operation collide. So once this completes, the cached inode is at least as new
+    * as the stored one was when this was called.
+    */
+  def refresh(): Future[Unit] = {
+    val generation = synchronized { inodeGeneration }
+    fs.readInode(pointer).flatMap { (newInode, _, newRevision) =>
+      val result = synchronized {
+        if generation != inodeGeneration then
+          None
+        else if newRevision == cachedInodeRevision then
+          Some(false)
+        else
+          setCachedInode(newInode, newRevision)
+          Some(true)
+      }
+      result match
+        case None => refresh()
+        case Some(foreign) =>
+          if foreign then
+            onForeignUpdate()
+          Future.unit
+    }
   }
+
+  /** Called when a refresh finds that the inode changed by a transaction this object did not commit (another client,
+    * another server). Caches derived from the old state must be dropped.
+    */
+  protected def onForeignUpdate(): Unit = ()
 
   def mode: Int = inode.mode
   def uid: Int = inode.uid

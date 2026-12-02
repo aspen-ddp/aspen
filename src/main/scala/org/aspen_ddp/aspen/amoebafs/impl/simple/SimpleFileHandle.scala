@@ -2,6 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.amoebafs.{File, FileHandle}
 import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
 import scribe.Logging
@@ -65,15 +66,17 @@ class SimpleFileHandle(
   private var ocurrentWrite: Option[PendingOp] = None
   private var nbuffered: Int = 0
   private var writeCount: Int = 0
-  private var readCache: Option[(Long, DataBuffer)] = None
+  // (file revision, offset, data). Valid only while the file is at that revision: a refresh that finds a change by
+  // another writer moves it on
+  private var readCache: Option[(ObjectRevision, Long, DataBuffer)] = None
   private var writeError: Option[WriteFailed] = None
 
   // Always try to read a megabyte at a time and serve reads from the cached content if possible
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
     val odata = readCache match {
       case None => None
-      case Some((doffset, db)) =>
-        if (offset >= doffset && offset + nbytes <= doffset + db.size)
+      case Some((revision, doffset, db)) =>
+        if (revision == file.revision && offset >= doffset && offset + nbytes <= doffset + db.size)
           Some(db.slice((offset-doffset).toInt, nbytes))
         else
           None
@@ -83,12 +86,15 @@ class SimpleFileHandle(
       case Some(db) => Future.successful(Some(db))
       case None =>
         val rsize = if (nbytes > 1024*1024) nbytes else 1024*1024
+        val revision = file.revision
         file.read(offset, rsize).map {
           case None => None
 
           case Some(data) =>
             synchronized {
-              readCache = Some((offset, data))
+              // Tagged with the revision from before the read: if the read refreshed the file, the next read misses
+              // the cache once rather than serving content read under an older revision
+              readCache = Some((revision, offset, data))
               if data.size >= nbytes then
                 Some(data.slice(0, nbytes))
               else

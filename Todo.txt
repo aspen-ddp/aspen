@@ -14,23 +14,13 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-22. Cached File objects go stale and are not shared
-    FileSystem.scala:152-153 (getCachedFile always None), nfs/AmoebaNFS.scala:100-110, 373-386
-    Every load() creates a new File object with its own op queue and cached inode, so SimpleBaseFile's
-    "per-file singleton serialises ops" design does not hold. setattr via load() and writes via the
-    handle's File contend with each other (collisions/retries). The handle's File keeps its cached inode
-    (size) indefinitely: read() returns EOF at the old size after another client or server instance
-    extends the file, though getattr shows the new size.
-    Fix: implement getCachedFile/cacheFile (weak or Scaffeine cache keyed by inode number, shared by
-    handles and lookups), and refresh the inode on read paths, e.g. when offset >= cached size, or on an
-    attribute-cache timeout.
-
 23. File handle cache eviction can run two handles for one file concurrently
     nfs/AmoebaNFS.scala:100-108
     On eviction close() flushes without waiting, and the next request opens a fresh handle. Writes still
     queued in the evicted handle can land after newer writes through the new one, which is a reordering.
     Evictions with handles still open also leak them (no await, errors dropped).
-    Fix: one handle per File (item 22). On eviction, have the new handle wait for the old one's flush.
+    Loads of an inode now share one File (one op queue), but each handle still queues its own writes.
+    Fix: one handle per File. On eviction, have the new handle wait for the old one's flush.
 
 24. getFsStat returns fake constants
     nfs/AmoebaNFS.scala:187-194
@@ -114,8 +104,6 @@ P5 - Performance / cleanup
     Fix: remove the synchronized (after items 2 and 9 are fixed).
 
 34. Dead / misleading code
-    - FileSystem.openFiles is never written, so the lookup branch that consults it is dead
-      (FileSystem.scala:17, 84-87).
     - BaseFile.prepareHardLink() (SimpleBaseFile.scala:150-157) is unused. Directory.hardLink goes
       through prepareInsert.
     - SimpleBaseFile.executeOp prints "Slow/Hung write" with println. Use the logger.

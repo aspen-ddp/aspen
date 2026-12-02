@@ -89,6 +89,21 @@ object AmoebaNFS {
     else
       written.flatMap(_ => fh.flush())
 
+  /** READ: copies up to `count` bytes at `offset` into `data` and yields how many, or -1 past the end of file. The
+    * file read refreshes the inode when it reaches the cached end of file, so EOF is decided only after it, against
+    * the current size: another client or server may have extended the file.
+    */
+  def readHandle(fh: FileHandle, data: Array[Byte], offset: Long, count: Int)(using ExecutionContext): Future[Int] =
+    fh.read(offset, count).map {
+      case None => -1
+      case Some(db) =>
+        if db.size == 0 && offset > fh.file.size then
+          -1
+        else
+          db.asReadOnlyBuffer().get(data, 0, db.size)
+          db.size
+    }
+
   /** COMMIT: completes once every write buffered in `fh`, and in handles evicted before it
     * (`evicted`), is durable. Fails if any of them failed.
     */
@@ -482,17 +497,7 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def read(inode: Inode, data: Array[Byte], offset: Long, count: Int): Int = {
     logger.info(s"read ${inode2long(inode)} offset $offset count $count")
-    val fh = getFileHandle(inode)
-    if (offset > fh.file.size)
-      -1
-    else {
-      blockingCall { fh.read(offset, count) } match {
-        case None => -1
-        case Some(db) =>
-          db.asReadOnlyBuffer().get(data, 0, db.size)
-          db.size
-      }
-    }
+    blockingCall { readHandle(getFileHandle(inode), data, offset, count) }
   }
 
   /**

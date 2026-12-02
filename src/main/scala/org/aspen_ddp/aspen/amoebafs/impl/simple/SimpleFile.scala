@@ -27,8 +27,16 @@ class SimpleFile(override val pointer: FilePointer,
 
   def debugReadFully(): Future[Array[Byte]] = sfc.debugReadFully()
 
+  /** A read that reaches the cached end of file first re-reads the inode: another client or server may have extended
+    * the file. Reads within the cached size use the cached inode; other foreign changes are picked up by the next
+    * refresh, which every lookup does (NFS getattr, so close-to-open consistency holds).
+    */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] =
-    sfc.read(offset, nbytes).map(Some(_))
+    val frefreshed = if offset + nbytes > size then refresh() else Future.unit
+    frefreshed.flatMap(_ => sfc.read(offset, nbytes)).map(Some(_))
+
+  /** Another writer changes the inode in the same transaction as the segments, so cached segments may be stale */
+  override protected def onForeignUpdate(): Unit = sfc.invalidateSegmentCache()
 
   def write(offset: Long,
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =

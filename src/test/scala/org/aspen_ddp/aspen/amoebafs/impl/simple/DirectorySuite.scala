@@ -164,28 +164,16 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       initialContent.length should be (0)
 
-  atest("Insert file succeeds if file already exists"):
+  atest("Insert fails, replacing nothing, if the name exists"):
     for
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
-      initialContent <- rootDir.getContents()
-      _ <- cdir(rootDir, "foo", mode=0, uid=1, gid=2)
-      _ <- rootDir.insert("foo", rootDir.pointer)
+      fooPtr <- cdir(rootDir, "foo", mode=0, uid=1, gid=2)
+      barPtr <- cdir(rootDir, "bar", mode=0, uid=1, gid=2)
+      _ <- recoverToSucceededIf[DirectoryEntryExists](rootDir.insert("foo", barPtr))
+      entry <- rootDir.getEntry("foo")
     yield
-      initialContent.length should be (0)
-
-  atest("Insert file fails if file is a non-empty directory"):
-    for
-      fs <- bootstrap()
-      rootDir <- fs.loadRoot()
-      initialContent <- rootDir.getContents()
-      dp <- cdir(rootDir, "foo", mode = 0, uid = 1, gid = 2)
-      d <- fs.loadDirectory(dp)
-      _ <- cdir(d, "subdir", mode=0, uid=1, gid=2)
-      e <- d.isEmpty()
-      _ <- recoverToSucceededIf[DirectoryNotEmpty](rootDir.insert("foo", rootDir.pointer))
-    yield
-      initialContent.length should be(0)
+      entry.map(_.number) should be (Some(fooPtr.number))
 
   atest("Delete file fails if file does not exist"):
     for
@@ -514,29 +502,6 @@ class DirectorySuite extends FilesSystemTestSuite:
       contents.length should be (2)
       isEmpty should be (false)
 
-  atest("Insert operation with existing directory (overwrite)"):
-    for
-      fs <- bootstrap()
-      rootDir <- fs.loadRoot()
-
-      // Create initial directory
-      dir1Ptr <- cdir(rootDir, "testdir", mode=0, uid=1, gid=2)
-
-      // Create another directory to insert
-      dir2Ptr <- cdir(rootDir, "otherdir", mode=0, uid=1, gid=2)
-
-      initialContents <- rootDir.getContents()
-
-      // Insert should replace the existing entry
-      _ <- rootDir.insert("testdir", dir2Ptr)
-
-      finalContents <- rootDir.getContents()
-      entry <- rootDir.getEntry("testdir")
-    yield
-      initialContents.length should be (2)
-      finalContents.length should be (2)
-      entry.get.number should be (dir2Ptr.number)
-
   atest("Hard link reference counting edge cases"):
     for
       fs <- bootstrap()
@@ -753,6 +718,50 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       outcome should be ("refused")
       entry.map(_.number) should be (Some(targetPtr.number))
+
+  // `mv tmp target` racing `ln src target`: the link's read finds "target" absent, then the rename commits. The link
+  // must fail as POSIX link() does (EEXIST), not replace and unlink the renamed file
+  atest("a hard link whose name a concurrent change created after the link's read replaces nothing"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      (rootInode, rootRevision) <- rootDir.getInode()
+      srcPtr <- createFile(rootDir, "src")
+      targetPtr <- createFile(rootDir, "target")
+      src <- fs.loadFile(srcPtr)
+      // Only the first read of "target" is stale: any later read in the same prepare sees the committed entry
+      staleReads = new java.util.concurrent.atomic.AtomicInteger(1)
+      stale = new SimpleDirectory(rootDir.pointer, rootRevision, rootInode, fs):
+        override def tree: TieredKeyValueList =
+          val real = super.tree
+          new TieredKeyValueList(real.client, real.rootManager):
+            override def get(key: Key): Future[Option[ValueState]] =
+              if key == Key("target") && staleReads.getAndDecrement() > 0 then Future.successful(None)
+              else super.get(key)
+      tx = client.newTransaction()
+      outcome <- stale.prepareHardLink("target", src)(using tx)
+        .flatMap(_ => tx.commit()).map(_ => "committed")
+        .recover { case _: KeyAlreadyExists => "refused" }
+      entry <- rootDir.getEntry("target")
+      (srcInode, _, _) <- fs.readInode(srcPtr)
+    yield
+      outcome should be ("refused")
+      entry.map(_.number) should be (Some(targetPtr.number))
+      srcInode.links should be (1)
+
+  atest("hardLink fails with DirectoryEntryExists, replacing nothing, if the name exists"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      srcPtr <- createFile(rootDir, "src")
+      targetPtr <- createFile(rootDir, "target")
+      src <- fs.loadFile(srcPtr)
+      _ <- recoverToSucceededIf[DirectoryEntryExists](rootDir.hardLink("target", src))
+      entry <- rootDir.getEntry("target")
+      (srcInode, _, _) <- fs.readInode(srcPtr)
+    yield
+      entry.map(_.number) should be (Some(targetPtr.number))
+      srcInode.links should be (1)
 
   // The planned delete finds nothing: without the entry's KeyRevision the move's half is unpinned, so it fails as an
   // absent entry rather than with UnpinnedTransaction

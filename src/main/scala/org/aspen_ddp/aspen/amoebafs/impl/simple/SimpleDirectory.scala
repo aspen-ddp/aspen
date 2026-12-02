@@ -74,48 +74,44 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   override def prepareInsert(name: String,
                              pointer: InodePointer,
                              incref: Boolean)(using tx: Transaction): Future[Unit] = goneAsInvalidInode:
-    prepareInsertEntry(name, pointer, incref, renameRules = false)
-
-  override def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit] =
-    goneAsInvalidInode(prepareInsertEntry(name, pointer, incref = false, renameRules = true))
-
-  /** With `renameRules`, an entry replaced must be of a type POSIX rename lets `pointer` replace (`checkReplaceable`) */
-  private def prepareInsertEntry(name: String,
-                                 pointer: InodePointer,
-                                 incref: Boolean,
-                                 renameRules: Boolean)(using tx: Transaction): Future[Unit] = {
     val key = Key(name)
+    // Never replaces: a name seen absent must still be absent at commit (MustNotExist), so an entry created
+    // concurrently (a create, or a rename onto the name) aborts the insert rather than being overwritten. For the pin,
+    // see prepareTouch and the incref's inode overwrite
+    tree.get(key).flatMap:
+      case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
+      case None =>
+        for
+          _ <- if incref then prepareIncref(pointer) else Future.unit
+          _ <- tree.set(key, Value(pointer.toArray), PutRequirement.MustNotExist)
+          _ <- prepareTouch(fs, this.pointer)
+        yield ()
 
-    val fcleanupOldEntry = tree.get(key).flatMap:
-      case None => Future.successful(None)
-      case Some(vs) =>
-        val oldPtr = InodePointer(vs.value.bytes)
-        if renameRules then
-          checkReplaceable(name, pointer, oldPtr)
-        prepareUnlink(oldPtr).map(_ => Some(vs.revision))
+  private def prepareIncref(ptr: InodePointer)(using tx: Transaction): Future[Unit] =
+    fs.readInode(ptr).map: (inode, _, revision) =>
+      tx.overwrite(ptr.pointer, revision, inode.update(links = Some(inode.links + 1), ctime = Some(Timespec.now)).toArray)
 
-    val fincref = if (incref) {
-      fs.readInode(pointer) map { t =>
-        val (finode, _, frevision) = t
-        val updatedInode = finode.update(links=Some(finode.links+1), ctime=Some(Timespec.now))
-        tx.overwrite(pointer.pointer, frevision, updatedInode.toArray)
-      }
-    } else {
-      Future.unit
-    }
+  /** An entry replaced must be of a type POSIX rename lets `pointer` replace (`checkReplaceable`) */
+  override def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit] =
+    goneAsInvalidInode:
+      val key = Key(name)
 
-    // The entry's requirement follows the read above: a name seen absent must still be absent, so a concurrent
-    // create of it is never overwritten (its inode would leak), and a replaced entry must be the one unlinked.
-    // AtRevision is a pin (KeyRevision with the Insert); for an absent name the pin comes from the incref inode
-    // overwrite or the caller's other writes.
-    for {
-      oOldRevision <- fcleanupOldEntry
-      _ <- fincref
-      requirement = oOldRevision.fold(PutRequirement.MustNotExist)(rev => PutRequirement.AtRevision(rev))
-      _ <- tree.set(key, Value(pointer.toArray), requirement)
-      _ <- prepareTouch(fs, this.pointer)
-    } yield ()
-  }
+      val fcleanupOldEntry = tree.get(key).flatMap:
+        case None => Future.successful(None)
+        case Some(vs) =>
+          checkReplaceable(name, pointer, InodePointer(vs.value.bytes))
+          prepareUnlink(InodePointer(vs.value.bytes)).map(_ => Some(vs.revision))
+
+      // The entry's requirement follows the read above: a name seen absent must still be absent, so a concurrent
+      // create of it is never overwritten (its inode would leak), and a replaced entry must be the one unlinked.
+      // AtRevision is a pin (KeyRevision with the Insert); for an absent name the pin comes from prepareTouch or the
+      // caller's other writes.
+      for
+        oOldRevision <- fcleanupOldEntry
+        requirement = oOldRevision.fold(PutRequirement.MustNotExist)(rev => PutRequirement.AtRevision(rev))
+        _ <- tree.set(key, Value(pointer.toArray), requirement)
+        _ <- prepareTouch(fs, this.pointer)
+      yield ()
 
   /** POSIX rename's rule for `incoming` replacing `replaced`, the entry `name`: a directory replaces only a directory
     * (else NotADirectory, ENOTDIR) and a non-directory only a non-directory (else IsADirectory, EISDIR). Checked
@@ -250,10 +246,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   override def prepareHardLink(name: String, file: BaseFile)(using tx: Transaction): Future[Unit] =
     file.pointer match
       case dptr: DirectoryPointer => Future.failed(HardLinkToDirectory(dptr))
-      case _ =>
-        getEntry(name).flatMap:
-          case None => prepareInsert(name, file.pointer)
-          case Some(_) => throw DirectoryEntryExists(this.pointer, name)
+      case _ => prepareInsert(name, file.pointer)
 }
 
 object SimpleDirectory:

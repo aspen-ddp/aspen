@@ -10,14 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-36. Hard link checks the name, then replaces whatever is there
-    impl/simple/SimpleDirectory.scala:236-242 -> 82-89
-    prepareHardLink checks getEntry(name), then prepareInsert reads the entry again. An entry that appeared
-    between the two reads (e.g. `mv tmp target` racing `ln src target`) is bound AtRevision, replaced and
-    unlinked: the renamed file is lost where POSIX link() returns EEXIST.
-    Fix: the link inserts under MustNotExist and fails with DirectoryEntryExists. Directory.insert (unused in
-    production) has the same silent replace: remove it or give it the same rule.
-
 
 P2 - Hangs / liveness
 =====================

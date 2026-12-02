@@ -44,6 +44,9 @@ trait Directory extends BaseFile with Logging {
     */
   def prepareRequireEntries(entries: List[(String, ObjectRevision)])(using tx: Transaction): Future[Unit]
 
+  /** Stages a new entry `name` linking `pointer`, adding a link to its inode with `incref`. Never replaces: fails with
+    * DirectoryEntryExists if `name` exists, and the insert requires the name still absent at commit (POSIX link)
+    */
   def prepareInsert(name: String, pointer: InodePointer, incref: Boolean=true)(using tx: Transaction): Future[Unit]
 
   def prepareDelete(name: String, decref: Boolean=true)(using tx: Transaction): Future[Future[Unit]]
@@ -55,7 +58,7 @@ trait Directory extends BaseFile with Logging {
   def prepareMoveOut(name: String)(using tx: Transaction): Future[InodePointer]
 
   /** Stages the insert of `pointer` as entry `name` by a move: the inode keeps its links. An existing entry is
-    * replaced and unlinked as by `prepareInsert`, but only as POSIX rename allows: a directory replaces only an empty
+    * replaced and unlinked, but only as POSIX rename allows: a directory replaces only an empty
     * directory and a non-directory only a non-directory, else NotADirectory, IsADirectory or DirectoryNotEmpty.
     */
   def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit]

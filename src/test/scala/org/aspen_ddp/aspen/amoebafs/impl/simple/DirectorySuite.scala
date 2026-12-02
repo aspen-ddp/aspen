@@ -8,7 +8,7 @@ import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNod
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.network.Codec
 import org.aspen_ddp.aspen.common.util.{int2byte, uuid2byte}
@@ -709,7 +709,7 @@ class DirectorySuite extends FilesSystemTestSuite:
           val real = super.tree
           new TieredKeyValueList(real.client, real.rootManager):
             override def get(key: Key): Future[Option[ValueState]] =
-              if key == Key("target") then Future.successful(None) else super.get(key)
+              if key == DirectoryKey.entryKey("target") then Future.successful(None) else super.get(key)
       tx = client.newTransaction()
       outcome <- stale.prepareInsert("target", otherPtr, incref = false)(using tx)
         .flatMap(_ => tx.commit()).map(_ => "committed")
@@ -736,7 +736,7 @@ class DirectorySuite extends FilesSystemTestSuite:
           val real = super.tree
           new TieredKeyValueList(real.client, real.rootManager):
             override def get(key: Key): Future[Option[ValueState]] =
-              if key == Key("target") && staleReads.getAndDecrement() > 0 then Future.successful(None)
+              if key == DirectoryKey.entryKey("target") && staleReads.getAndDecrement() > 0 then Future.successful(None)
               else super.get(key)
       tx = client.newTransaction()
       outcome <- stale.prepareHardLink("target", src)(using tx)
@@ -779,7 +779,7 @@ class DirectorySuite extends FilesSystemTestSuite:
           val real = super.tree
           new TieredKeyValueList(real.client, real.rootManager):
             override def get(key: Key): Future[Option[ValueState]] =
-              if key == Key("target") then
+              if key == DirectoryKey.entryKey("target") then
                 Future.successful(Some(ValueState(org.aspen_ddp.aspen.common.objects.Value(targetPtr.toArray),
                   ObjectRevision(org.aspen_ddp.aspen.common.transaction.TransactionId(java.util.UUID.randomUUID())),
                   org.aspen_ddp.aspen.common.HLCTimestamp.now)))
@@ -819,8 +819,8 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       val ops = audit.builtExceptMarks.map(_.kvOps.values.flatten.toList)
       val moveTxs = ops.filter: o =>
-        o.exists { case d: Delete => d.key == Key("sub"); case _ => false } &&
-          o.exists { case i: Insert => i.key == Key("moved"); case _ => false }
+        o.exists { case d: Delete => d.key == DirectoryKey.entryKey("sub"); case _ => false } &&
+          o.exists { case i: Insert => i.key == DirectoryKey.entryKey("moved"); case _ => false }
       moveTxs.size should be (1)
       aEntry should be (None)
       bEntry.map(_.number) should be (Some(subPtr.number))
@@ -1037,16 +1037,15 @@ class DirectorySuite extends FilesSystemTestSuite:
       given Transaction = tx
       for
         pool <- client.getStoragePool(parent.pointer.pointer.poolId)
-        root = Root(0, LexicalKeyOrdering, None, new SinglePoolNodeAllocator(client, pool.poolId, nodeSize))
+        root = Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, pool.poolId, nodeSize))
         inode = DirectoryInode.init(0, 1, 2, Some(parent.pointer), None, root)
         fcreated <- CreateFileTask.prepareTask(parent.fs, parent.pointer, name, inode)
       yield fcreated
     }.flatMap(identity).map(_.asInstanceOf[DirectoryPointer])
 
   atest("a rename across tier-0 nodes unlinks the existing target entry"):
-    val pad = "x" * 200
-    val source = s"a$pad"
-    val target = s"z$pad"
+    val pad = "x" * 180
+    val names = (1 to 12).map(i => f"m$i%02d$pad").toList
     def fill(d: Directory, names: List[String]): Future[Unit] = names match
       case Nil => Future.unit
       case n :: rest => cdir(d, n, mode=0, uid=1, gid=2).flatMap(_ => fill(d, rest))
@@ -1055,16 +1054,17 @@ class DirectorySuite extends FilesSystemTestSuite:
       rootDir <- fs.loadRoot()
       dPtr <- smallNodeDirectory(rootDir, "d", 1024)
       d <- fs.loadDirectory(dPtr)
-      sourcePtr <- cdir(d, source, mode=0, uid=1, gid=2)
-      targetPtr <- cdir(d, target, mode=0, uid=1, gid=2)
-      _ <- fill(d, (1 to 10).map(i => f"m$i%02d$pad").toList)
+      _ <- fill(d, names)
       _ <- waitForTransactionsToComplete()
       _ <- d.refresh()
       tr = d.asInstanceOf[SimpleDirectory].tree
-      osourceNode <- tr.getContainingNode(Key(source))
-      otargetNode <- tr.getContainingNode(Key(target))
-      _ = osourceNode.get.nodeUUID should not be (otargetNode.get.nodeUUID)
-      targetRevision = otargetNode.get.get(Key(target)).get.revision
+      nodes <- Future.sequence(names.map(n => tr.getContainingNode(DirectoryKey.entryKey(n)).map(o => n -> o.get)))
+      // Entries are in hash order: the source is the first name, the target one in another node
+      source = names.head
+      target = nodes.find(_._2.nodeUUID != nodes.head._2.nodeUUID).get._1
+      sourcePtr <- d.getEntry(source).map(_.get)
+      targetPtr <- d.getEntry(target).map(_.get)
+      targetRevision = nodes.toMap.apply(target).get(DirectoryKey.entryKey(target)).get.revision
       audit = new PinAudit(client)
       _ <- d.rename(source, target)
       _ = audit.stop()
@@ -1080,7 +1080,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       val built = audit.builtExceptMarks
       // The new key is written at the revision the rename read
       built.flatMap(_.description.requirements).exists:
-        case kvu: KeyValueUpdate => kvu.requirements.contains(KeyValueUpdate.KeyRevision(Key(target), targetRevision))
+        case kvu: KeyValueUpdate => kvu.requirements.contains(KeyValueUpdate.KeyRevision(DirectoryKey.entryKey(target), targetRevision))
         case _ => false
       .should(be(true))
 
@@ -1089,7 +1089,7 @@ class DirectorySuite extends FilesSystemTestSuite:
     * node: they must be staged as one update of it
     */
   private def renameIntoJoinedNeighbor(replaceTarget: Boolean): Future[org.scalatest.Assertion] =
-    val pad = "x" * 200
+    val pad = "x" * 180
     val names = (1 to 12).map(i => f"m$i%02d$pad").toList
     def fill(d: Directory, names: List[String]): Future[Unit] = names match
       case Nil => Future.unit
@@ -1105,7 +1105,8 @@ class DirectorySuite extends FilesSystemTestSuite:
       _ <- fill(d, names)
       _ <- waitForTransactionsToComplete()
       tr = d.asInstanceOf[SimpleDirectory].tree
-      nodes <- Future.sequence(names.map(n => tr.getContainingNode(Key(n)).map(o => n -> o.get.nodeUUID)))
+      inKeyOrder = names.sortWith((a, b) => DirectoryKey.ordering.compare(DirectoryKey.entryKey(a), DirectoryKey.entryKey(b)) < 0)
+      nodes <- Future.sequence(inKeyOrder.map(n => tr.getContainingNode(DirectoryKey.entryKey(n)).map(o => n -> o.get.nodeUUID)))
       // Nodes in key order, each with the names it holds
       groups = nodes.foldLeft(List.empty[(java.util.UUID, List[String])]):
         case ((u, ns) :: rest, (n, nu)) if u == nu => (u, ns :+ n) :: rest
@@ -1115,14 +1116,20 @@ class DirectorySuite extends FilesSystemTestSuite:
       sourceGroup = groups(1)._2
       neighborGroup = groups(2)._2
       source = sourceGroup.head
-      target = if replaceTarget then neighborGroup.last else neighborGroup.head + "q"
+      // An absent target must fall in the neighbor's key range: between its first key and the next node's
+      nextMin = groups.lift(3).map(g => DirectoryKey.entryKey(g._2.head))
+      inNeighbor = (n: String) =>
+        val k = DirectoryKey.entryKey(n)
+        DirectoryKey.ordering.compare(k, DirectoryKey.entryKey(neighborGroup.head)) > 0 &&
+          nextMin.forall(m => DirectoryKey.ordering.compare(k, m) < 0)
+      target = if replaceTarget then neighborGroup.last else Iterator.from(0).map(i => s"q$i").find(inNeighbor).get
       sourcePtr <- d.getEntry(source).map(_.get)
       _ <- deleteAll(d, sourceGroup.tail)
       _ <- waitForTransactionsToComplete()
       _ <- d.refresh()
-      osourceNode <- tr.getContainingNode(Key(source))
-      otargetNode <- tr.getContainingNode(Key(target))
-      _ = osourceNode.get.keys should be (Set(Key(source)))
+      osourceNode <- tr.getContainingNode(DirectoryKey.entryKey(source))
+      otargetNode <- tr.getContainingNode(DirectoryKey.entryKey(target))
+      _ = osourceNode.get.keys should be (Set(DirectoryKey.entryKey(source)))
       _ = osourceNode.get.nodeUUID should not be (otargetNode.get.nodeUUID)
       audit = new PinAudit(client)
       _ <- d.rename(source, target)
@@ -1254,7 +1261,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       barPtr <- createFile(orig, "bar")
       fcreated <- enrollCreate(rootDir, "foo",
         DirectoryInode.init(0, 1, 2, Some(rootDir.pointer), None,
-          Root(0, LexicalKeyOrdering, None, new SinglePoolNodeAllocator(client, rootDir.pointer.pointer.poolId))))
+          Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, rootDir.pointer.pointer.poolId))))
       _ <- recoverToSucceededIf[DirectoryEntryExists](fcreated)
       _ <- waitForTransactionsToComplete()
       oentry <- rootDir.getEntry("foo")
@@ -1597,7 +1604,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       bAfter should not be (bBefore)
 
   atest("an entry change in a multi-tier directory, which leaves its root alone, writes the directory's inode"):
-    val pad = "x" * 200
+    val pad = "x" * 180
     // Splits run as finalization actions: wait for them before reading the tier
     def fill(fs: FileSystem, d: Directory, dptr: DirectoryPointer, i: Int): Future[Unit] =
       waitForTransactionsToComplete().flatMap(_ => fs.readInode(dptr)).flatMap: (inode, _, _) =>

@@ -6,11 +6,11 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator, ObjectAllocatorId, Transaction}
 import org.aspen_ddp.aspen.common.ida.IDA
-import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, LexicalKeyOrdering, Value}
+import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, Value}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, DirectoryPointer, File, FileFactory, FileHandle, FileMode, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, DirectoryKey, DirectoryPointer, File, FileFactory, FileHandle, FileMode, FileSystem}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.language.implicitConversions
@@ -63,7 +63,7 @@ object SimpleFileSystem {
         _ <- client.prepareRegisterId(FileSystem.RegistryNamespace, fsName, fileSystemUUID)
         taskRoot <- allocator.allocateKeyValueObject(Map())
         taskPool <- client.getStoragePool(taskRoot.poolId)
-        rootRoot = new Root(0, LexicalKeyOrdering, None, SinglePoolNodeAllocator.forPool(client, taskPool))
+        rootRoot = new Root(0, DirectoryKey.ordering, None, SinglePoolNodeAllocator.forPool(client, taskPool))
         rootDirInode = DirectoryInode.init(rootDirMode, 0, 0, None, Some(1), rootRoot)
         rootDirectory <- allocator.allocateDataObject(rootDirInode.toArray)
         rootDirectoryPointer = new DirectoryPointer(1, rootDirectory)

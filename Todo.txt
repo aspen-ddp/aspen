@@ -14,6 +14,13 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
+47. A create whose directory insert can never fit retries forever
+    impl/simple/CreateFileTask.scala (addToDirectory)
+    An insert whose node cannot split to fit the entry (NodeSizeExceeded: a name too long for the directory's node
+    size) fails the step, and the durable task retries it without end, so the create never completes or fails.
+    Fix: bound entry names by the node size (ENAMETOOLONG) before enrolling the task, or roll back on a permanent
+    insert failure as the "exists" path does.
+
 
 P3 - NFS protocol correctness
 =============================
@@ -25,12 +32,6 @@ P4 - Minor bugs
 
 P5 - Performance / cleanup
 ==========================
-
-45. READDIR is quadratic on large directories
-    nfs/AmoebaNFS.scala:393-403 (list)
-    Every READDIR call reads the whole directory again to compute cookies.
-    Fix: name-hash cookies allow resuming without the full listing if entries are kept or indexed in cookie
-    order (or the listing is cached per directory revision).
 
 46. Dead / misleading code
     - SimpleFileSystem.openFileHandle hard-codes a 1 MiB write buffer; the writeBufferSize parameters of

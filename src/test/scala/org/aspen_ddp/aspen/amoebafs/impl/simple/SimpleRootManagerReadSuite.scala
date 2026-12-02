@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.client.{InterceptingReader, ObjectState, ReadTimeout, TestTransactions}
 import org.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, KeyValueListPointer, NoCache, RootManager, TieredKeyValueList}
-import org.aspen_ddp.aspen.amoebafs.InodePointer
+import org.aspen_ddp.aspen.amoebafs.{DirectoryKey, InodePointer}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
 
 import scala.concurrent.Future
@@ -38,7 +38,7 @@ class SimpleRootManagerReadSuite extends FilesSystemTestSuite:
       tree = new TieredKeyValueList(client, rm)
       // What SimpleDirectory.isEmpty and getEntry do
       emptyErr <- tree.foldLeft(true)((s, t) => s && t.isEmpty).failed
-      entryErr <- tree.get(Key("foo")).failed
+      entryErr <- tree.get(DirectoryKey.entryKey("foo")).failed
     yield
       emptyErr shouldBe a [ReadTimeout]
       entryErr shouldBe a [ReadTimeout]
@@ -48,7 +48,7 @@ class SimpleRootManagerReadSuite extends FilesSystemTestSuite:
       inode <- populatedRootDirectory()
       dirRm = new SimpleDirectoryRootManager(client, inode)
       // The created file's inode, then a content tree for it with one entry
-      ofoo <- new TieredKeyValueList(client, dirRm).get(Key("foo"))
+      ofoo <- new TieredKeyValueList(client, dirRm).get(DirectoryKey.entryKey("foo"))
       filePtr = InodePointer(ofoo.get.value.bytes).pointer
       fileRm = new SimpleFileRootManager(client, filePtr)
       tx = TestTransactions.replaySafe(client.newTransaction())

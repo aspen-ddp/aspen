@@ -1,72 +1,143 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
-import org.scalatest.funsuite.AnyFunSuite
-import org.scalatest.matchers.should.Matchers
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.impl.simple.{CreateFileTask, FilesSystemTestSuite, SimpleDirectory}
+import org.aspen_ddp.aspen.client.{TestTransactions, Transaction}
+import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator, TKVLInsert}
+import org.aspen_ddp.aspen.common.objects.{Key, Value}
 
-class AmoebaNFSReaddirSuite extends AnyFunSuite with Matchers:
+import java.nio.ByteBuffer
+import scala.concurrent.{ExecutionContext, Future, blocking}
+import scala.jdk.CollectionConverters.*
 
-  private def names(n: Int): List[String] = (0 until n).map(i => s"file-$i").toList
+/** READDIR over a directory tree held in cookie order (DirectoryKey): each call walks the tree from its cookie */
+class AmoebaNFSReaddirSuite extends FilesSystemTestSuite:
 
-  private def cookies(ns: List[String]): List[(Long, String)] =
-    AmoebaNFS.cookieEntries(ns.map(_ -> ())).map((c, n, _) => (c, n))
+  /** Runs a blocking VFS call off the filesystem's threads */
+  private def nfs[T](fn: => T): Future[T] = Future(blocking(fn))(using ExecutionContext.global)
 
-  /** READDIR as nfs4j drives it: each call returns at most `pageSize` entries with cookies above the last one seen.
-    * `between` may change the directory before each continuation call.
+  /** A directory under the root whose tree has small nodes, so a few dozen entries span several tier-0 nodes */
+  private def smallNodeDirectory(): Future[Directory] =
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      fptr <- client.transact { tx =>
+        given Transaction = tx
+        for
+          pool <- client.getStoragePool(root.pointer.pointer.poolId)
+          tree = Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, pool.poolId, 1024))
+          inode = DirectoryInode.init(0x1ed, 1, 2, Some(root.pointer), None, tree)
+          fcreated <- CreateFileTask.prepareTask(f, root.pointer, "d", inode)
+        yield fcreated
+      }
+      dptr <- fptr
+      d <- f.loadDirectory(dptr.asInstanceOf[DirectoryPointer])
+    yield
+      d
+
+  private def fill(d: Directory, names: List[String]): Future[Unit] = names match
+    case Nil => Future.unit
+    case n :: rest => d.createFile(n, mode = 0, uid = 1, gid = 2).flatMap(_ => fill(d, rest))
+
+  private def names(n: Int): List[String] = (0 until n).map(i => f"file-$i%03d-${"x" * 40}").toList
+
+  /** READDIR as nfs4j drives it: pages of at most `pageSize` entries, each continuing from the previous page's last
+    * cookie. `between` runs before each continuation.
     */
-  private def readdir(initial: List[String], pageSize: Int)
-                     (between: (Int, List[String]) => List[String] = (_, d) => d): List[String] =
-    var dir = initial
-    var cookie = 0L
-    var seen = List.empty[String]
-    var page = 0
-    var done = false
-    while !done do
-      val batch = cookies(dir).filter(_._1 > cookie).take(pageSize)
-      seen = seen ++ batch.map(_._2)
-      if batch.size < pageSize then
-        done = true
-      else
-        cookie = batch.last._1
-        page += 1
-        dir = between(page, dir)
-    seen
+  private def readdir(d: Directory, pageSize: Int)
+                     (between: Int => Future[Unit] = _ => Future.unit): Future[List[(Long, String)]] =
+    def page(after: Long, n: Int, acc: List[(Long, String)]): Future[List[(Long, String)]] =
+      for
+        _ <- if n == 0 then Future.unit else between(n)
+        batch <- d.listAfter(after, pageSize)
+        seen = acc ++ batch.map((c, name, _) => (c, name))
+        all <- if batch.size < pageSize then Future.successful(seen) else page(batch.last._1, n + 1, seen)
+      yield all
+    page(0, 0, Nil)
 
-  test("Cookies are positive, unique, increasing and independent of input order"):
-    val ns = names(500)
-    val cs = cookies(ns)
-    cs.map(_._2).toSet should be (ns.toSet)
-    cs.foreach(_._1 should be > 0L)
-    cs.map(_._1).sliding(2).foreach { case List(a, b) => a should be < b; case _ => }
-    cookies(ns.reverse) should be (cs)
+  atest("Cookies are positive, unique, increasing and below nfs4j's cookie offset limit"):
+    val ns = names(40)
+    for
+      d <- smallNodeDirectory()
+      _ <- fill(d, ns)
+      listed <- d.listAfter(0, Int.MaxValue)
+    yield
+      listed.map(_._2).toSet should be (ns.toSet)
+      listed.foreach(e => e._1 should (be > 0L and be < (1L << 62)))
+      listed.map(_._1).sliding(2).foreach { case List(a, b) => a should be < b; case _ => }
+      listed.map(_._1) should be (ns.map(DirectoryKey.groupCookie).sorted)
 
-  test("Cookies leave room for nfs4j's cookie offset"):
-    cookies(names(500)).foreach(_._1 should be < (Long.MaxValue - 3))
+  atest("A paged listing returns every entry exactly once, reading from each page's cookie on"):
+    val ns = names(40)
+    for
+      d <- smallNodeDirectory()
+      _ <- fill(d, ns)
+      listed <- readdir(d, pageSize = 7)()
+      all <- d.listAfter(0, Int.MaxValue)
+    yield
+      listed should be (all.map((c, n, _) => (c, n)))
 
-  test("An entry's cookie does not change when other entries are inserted or removed"):
-    val before = cookies(names(100)).map(_.swap).toMap
-    val after = cookies(names(100).drop(30) ++ List("x", "y", "z")).map(_.swap).toMap
-    names(100).drop(30).foreach(n => after(n) should be (before(n)))
+  atest("A paged listing neither skips nor repeats entries present throughout while others change"):
+    val ns = names(40)
+    val removed = ns.slice(3, 6) ++ ns.slice(30, 32)
+    for
+      d <- smallNodeDirectory()
+      _ <- fill(d, ns)
+      before <- d.listAfter(0, Int.MaxValue)
+      listed <- readdir(d, pageSize = 7) { n =>
+        if n == 2 then
+          for
+            _ <- Future.sequence(removed.map(r => d.delete(r).flatten))
+            _ <- fill(d, List("new-a", "new-b", "new-c"))
+          yield ()
+        else Future.unit
+      }
+      after <- d.listAfter(0, Int.MaxValue)
+    yield
+      listed.map(_._2).distinct should be (listed.map(_._2))
+      ns.filterNot(removed.contains).foreach(n => listed.map(_._2) should contain (n))
+      // An entry keeps its cookie while others come and go
+      val cookies = before.map((c, n, _) => n -> c).toMap
+      after.filter(e => cookies.contains(e._2)).map((c, n, _) => c -> cookies(n)).foreach((c, was) => c should be (was))
+      after.map(_._2).toSet should be (ns.filterNot(removed.contains).toSet ++ Set("new-a", "new-b", "new-c"))
 
-  test("A paged listing returns every entry exactly once"):
-    val ns = names(97)
-    val listed = readdir(ns, pageSize = 10)()
-    listed.sorted should be (ns.sorted)
+  atest("Names sharing a group get consecutive cookies in name order, and a listing resumes inside the group"):
+    val group = 77L << DirectoryKey.IndexBits
+    def collidingKey(name: String): Key =
+      val nb = name.getBytes("UTF-8")
+      Key(ByteBuffer.allocate(8 + nb.length).putLong(group).put(nb).array())
+    for
+      d <- smallNodeDirectory()
+      fptr <- d.createFile("target", mode = 0, uid = 1, gid = 2)
+      tree = d.asInstanceOf[SimpleDirectory].tree
+      _ <- client.transact { t =>
+        given tx: Transaction = TestTransactions.replaySafe(t)
+        val inserts = List("c", "a", "b").map(n => TKVLInsert(collidingKey(n), Value(fptr.toArray), requireDoesNotExist = true))
+        tree.prepareUpdates(inserts, Nil)
+      }
+      _ <- waitForTransactionsToComplete()
+      all <- d.listAfter(0, Int.MaxValue)
+      first <- d.listAfter(0, 2)
+      rest <- d.listAfter(group, 10)
+      tail <- d.listAfter(group | 1, 10)
+    yield
+      all.filter(_._1 >> DirectoryKey.IndexBits == 77).map((c, n, _) => (c, n)) should be
+        (List((group, "a"), (group | 1, "b"), (group | 2, "c")))
+      first.map(_._2) should be (List("a", "b"))
+      rest.map(_._2).take(2) should be (List("b", "c"))
+      tail.map(_._2).head should be ("c")
 
-  test("A paged listing neither skips nor repeats entries present throughout while others change"):
-    val ns = names(97)
-    val removed = Set("file-3", "file-50", "file-90")
-    val listed = readdir(ns, pageSize = 10) { (page, dir) =>
-      if page == 2 then dir.filterNot(removed) ++ List("new-a", "new-b") else dir
-    }
-    listed.distinct should be (listed)
-    ns.filterNot(removed).foreach(n => listed should contain (n))
-
-  test("Colliding hashes get distinct cookies, and every entry is listed"):
-    val ns = List("c", "a", "b")
-    val cs = AmoebaNFS.cookieEntries(ns.map(_ -> ()), _ => 42L).map((c, n, _) => (c, n))
-    cs should be (List((42L, "a"), (43L, "b"), (44L, "c")))
-
-  test("A colliding cookie that runs into the next hash moves that entry along too"):
-    val hash = Map("a" -> 5L, "b" -> 5L, "c" -> 6L, "d" -> 9L)
-    val cs = AmoebaNFS.cookieEntries(hash.keys.toList.map(_ -> ()), hash).map((c, n, _) => (c, n))
-    cs should be (List((5L, "a"), (6L, "b"), (7L, "c"), (9L, "d")))
+  atest("NFS READDIR pages through a directory by cookie"):
+    val ns = names(40)
+    for
+      d <- smallNodeDirectory()
+      _ <- fill(d, ns)
+      vfs = new AmoebaNFS(fs, fs.executionContext, readdirBatchSize = 5)
+      dino = AmoebaNFS.long2inode(d.inodeNumber)
+      // The whole listing, then the rest after its 12th entry, as a continuation READDIR reads it
+      whole <- nfs { vfs.list(dino, null, 0L).iterator().asScala.map(e => (e.getCookie, e.getName)).toList }
+      rest <- nfs { vfs.list(dino, null, whole(11)._1).iterator().asScala.map(_.getName).toList }
+    yield
+      whole.map(_._2).sorted should be (ns.sorted)
+      rest should be (whole.drop(12).map(_._2))

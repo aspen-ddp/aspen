@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectSta
 import org.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, SteppedDurableTask, TaskExecutor}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
-import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.{DirectoryKey, DirectoryPointer, FileSystem, Inode, InodePointer}
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryExists, InvalidInode}
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -87,7 +87,7 @@ class CreateFileTask(
     val newFile = InodePointer(state("newFilePointer"))
     val rootMgr = new SimpleDirectoryRootManager(fs.client, directoryPointer.pointer)
     val tkvl = new TieredKeyValueList(fs.client, rootMgr)
-    val fkey = Key(fileName)
+    val fkey = DirectoryKey.entryKey(fileName)
 
     // The name exists or the directory is gone: free the step-1 inode instead of inserting it. Only the task state
     // and the inode table know the inode, and its content tree has no root object yet, so nothing else needs freeing

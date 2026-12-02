@@ -126,25 +126,6 @@ object AmoebaNFS {
     val current = fh.flush()
     evicted.flatMap(_ => current)
 
-  /** A READDIR cookie derived from an entry's name: the first 8 bytes of its SHA-256, kept to 62 bits so nfs4j's
-    * cookie offset cannot overflow, and never 0, which means "start of listing". Name-derived cookies stay valid
-    * while entries are inserted and deleted between READDIR calls, so no verifier is needed.
-    */
-  def nameCookie(name: String): Long =
-    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(name.getBytes("UTF-8"))
-    val hash = ByteBuffer.wrap(digest).getLong & 0x3FFFFFFFFFFFFFFFL
-    if hash == 0 then 1 else hash
-
-  /** `entries` with their READDIR cookies, in cookie order. nfs4j's DirectoryStream keeps one entry per cookie, so a
-    * name whose hash collides with an earlier one (in (hash, name) order) takes the next free value.
-    */
-  def cookieEntries[T](entries: List[(String, T)], hash: String => Long = nameCookie): List[(Long, String, T)] =
-    val sorted = entries.map((name, t) => (hash(name), name, t)).sortBy(e => (e._1, e._2))
-    sorted.foldLeft((0L, List.empty[(Long, String, T)])) { case ((prev, acc), (h, name, t)) =>
-      val cookie = math.max(h, prev + 1)
-      (cookie, (cookie, name, t) :: acc)
-    }._2.reverse
-
   /** READDIR entries for `entries` (cookie, name, pointer), their inodes read in parallel straight from the pointers.
     * An entry whose inode was deleted after the directory was read (InvalidInode) is left out, as if the listing had
     * been taken after the delete. Any other failure fails the listing.
@@ -157,38 +138,35 @@ object AmoebaNFS {
         .recover { case _: InvalidInode => None }
     }.map(_.flatten)
 
-  /** A READDIR stream over `entries` (cookie, name, pointer) that reads their inodes as nfs4j iterates it, `batchSize`
-    * entries at a time through `read`, which may leave out entries (deleted ones). nfs4j stops iterating once its
-    * reply is full, and decides EOF itself from whether the stream ran out, so a READDIR reads at most one batch
-    * beyond the entries it returns, while the stream still holds every remaining entry. Only iteration reads: other
-    * views of the set (size, first, ...) see entries without attributes, which nfs4j does not use.
+  /** A READDIR stream of the entries with cookies above `cookie`, fetched from the directory `batchSize` at a time
+    * as nfs4j iterates it (`fetch(after, max)`: up to `max` entries with cookies above `after`, in cookie order) and
+    * read through `read`, which may leave out entries (deleted ones). nfs4j stops iterating once its reply is full,
+    * and decides EOF itself from whether the stream ran out, so a READDIR reads at most one batch beyond the entries
+    * it returns. Only iteration and `tail` work: the set's other views (size, first, ...) see no entries, and nfs4j
+    * uses none of them on a VFS listing.
     */
-  def lazyDirectoryStream(entries: List[(Long, String, InodePointer)], batchSize: Int)
+  def lazyDirectoryStream(cookie: Long, batchSize: Int)
+                         (fetch: (Long, Int) => List[(Long, String, InodePointer)])
                          (read: List[(Long, String, InodePointer)] => List[DirectoryEntry]): DirectoryStream =
-    val pointers = entries.map((cookie, _, iptr) => cookie -> iptr).toMap
-    val stubs = new java.util.TreeSet[DirectoryEntry]()
-    entries.foreach((cookie, name, iptr) => stubs.add(new DirectoryEntry(name, iptr.number, null, cookie)))
-    def readStubs(batch: List[DirectoryEntry]): List[DirectoryEntry] =
-      read(batch.map(e => (e.getCookie, e.getName, pointers(e.getCookie))))
-    new DirectoryStream(DirectoryStream.ZERO_VERIFIER, new LazyEntrySet(stubs, batchSize, readStubs))
+    new DirectoryStream(DirectoryStream.ZERO_VERIFIER, new LazyEntrySet(cookie, batchSize, fetch, read))
 
-  /** Entry stubs, in cookie order, whose iterator replaces them with `read`'s entries `batchSize` stubs at a time */
-  private class LazyEntrySet(stubs: java.util.SortedSet[DirectoryEntry], batchSize: Int,
-                             read: List[DirectoryEntry] => List[DirectoryEntry])
-    extends java.util.TreeSet[DirectoryEntry](stubs):
+  /** An entry set whose iterator fetches and reads its entries `batchSize` at a time */
+  private class LazyEntrySet(cookie: Long, batchSize: Int,
+                             fetch: (Long, Int) => List[(Long, String, InodePointer)],
+                             read: List[(Long, String, InodePointer)] => List[DirectoryEntry])
+    extends java.util.TreeSet[DirectoryEntry]:
 
     override def iterator(): java.util.Iterator[DirectoryEntry] = new java.util.Iterator[DirectoryEntry]:
-      private val remaining = LazyEntrySet.super.iterator()
+      private var after = cookie
+      private var exhausted = false
       private var ready: List[DirectoryEntry] = Nil
 
       override def hasNext: Boolean =
-        while ready.isEmpty && remaining.hasNext do
-          val batch = List.newBuilder[DirectoryEntry]
-          var n = 0
-          while n < batchSize && remaining.hasNext do
-            batch += remaining.next()
-            n += 1
-          ready = read(batch.result())
+        while ready.isEmpty && !exhausted do
+          val batch = fetch(after, batchSize)
+          exhausted = batch.size < batchSize
+          batch.lastOption.foreach(last => after = last._1)
+          ready = read(batch)
         ready.nonEmpty
 
       override def next(): DirectoryEntry =
@@ -199,7 +177,8 @@ object AmoebaNFS {
         e
 
     override def tailSet(from: DirectoryEntry, inclusive: Boolean): java.util.NavigableSet[DirectoryEntry] =
-      new LazyEntrySet(super.tailSet(from, inclusive), batchSize, read)
+      val after = if inclusive then from.getCookie - 1 else from.getCookie
+      new LazyEntrySet(math.max(cookie, after), batchSize, fetch, read)
 
   /** Fails with `error` if `name` is "." or "..", which name the directory and its parent and are never entries.
     * nfs4j's v4 NameFilter rejects them, but its v3 checkFilename does not.
@@ -415,8 +394,9 @@ class AmoebaNFS(val fs: FileSystem,
 
   /**
     * Get list of file system objects in the given directory, only those with cookies greater than `cookie` (0 for
-    * the whole listing). Cookies are derived from entry names (see `nameCookie`), so they stay valid across
-    * concurrent inserts and deletes and the verifier is always zero.
+    * the whole listing). Cookies are derived from entry names (see DirectoryKey), so they stay valid across
+    * concurrent inserts and deletes and the verifier is always zero. The directory's tree holds its entries in cookie
+    * order, so each call reads only the entries it returns, from `cookie` on.
     *
     * @param inode    inode of the directory to list.
     * @param verifier opaque verifier, unused.
@@ -430,9 +410,9 @@ class AmoebaNFS(val fs: FileSystem,
 
     val dir = getDirectory(inode)
 
-    val contents = blockingCall { dir.getContents() }.map(e => e.name -> e.pointer)
-
-    lazyDirectoryStream(cookieEntries(contents).filter(_._1 > cookie), readdirBatchSize) { batch =>
+    lazyDirectoryStream(cookie, readdirBatchSize) { (after, max) =>
+      blockingCall { dir.listAfter(after, max) }
+    } { batch =>
       blockingCall { listEntries(fs, batch) }
     }
   }

@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs
 
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError}
-import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, LexicalKeyOrdering, ObjectRevision}
+import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.CreateFileTask
 import scribe.Logging
@@ -33,7 +33,13 @@ trait Directory extends BaseFile with Logging {
     */
   def prepareRequireEmpty()(using tx: Transaction): Future[Boolean]
 
+  /** Every entry, in READDIR cookie order (see DirectoryKey) */
   def getContents(): Future[List[DirectoryEntry]]
+
+  /** Up to `max` entries whose READDIR cookies (see DirectoryKey) are above `cookie`, as (cookie, name, pointer) in
+    * cookie order. Reads only the tree nodes holding them, and those on the way down to the first.
+    */
+  def listAfter(cookie: Long, max: Int): Future[List[(Long, String, InodePointer)]]
 
   def getEntry(name: String): Future[Option[InodePointer]]
 
@@ -239,7 +245,7 @@ trait Directory extends BaseFile with Logging {
     for
       // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
       pool <- fs.client.getStoragePool(pointer.pointer.poolId)
-      root = Root(0, LexicalKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
+      root = Root(0, DirectoryKey.ordering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
       fptr <- prepareCreateInode(name, DirectoryInode.init(mode, uid, gid, Some(pointer), None, root))
     yield
       fptr.map(_.asInstanceOf[DirectoryPointer])

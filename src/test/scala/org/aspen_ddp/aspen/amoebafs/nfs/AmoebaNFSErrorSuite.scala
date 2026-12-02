@@ -145,13 +145,13 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       _ <- root.createFile("a", mode = 0, uid = 1, gid = 2)
       _ <- root.createFile("b", mode = 0, uid = 1, gid = 2)
       _ <- root.createFile("c", mode = 0, uid = 1, gid = 2)
-      contents <- root.getContents()
+      contents <- root.listAfter(0, Int.MaxValue)
       unlinked <- root.delete("b")
       _ <- unlinked
       _ <- waitForTransactionsToComplete()
-      listed <- AmoebaNFS.listEntries(f, AmoebaNFS.cookieEntries(contents.map(e => e.name -> e.pointer)))
+      listed <- AmoebaNFS.listEntries(f, contents)
     yield
-      contents.map(_.name).toSet should be (Set("a", "b", "c"))
+      contents.map(_._2).toSet should be (Set("a", "b", "c"))
       listed.map(_.getName).toSet should be (Set("a", "c"))
       listed.map(_.getCookie) should be (listed.map(_.getCookie).sorted)
 
@@ -162,18 +162,26 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       _ = fs = f
       root <- f.loadRoot()
       _ <- Future.sequence((0 until n).map(i => root.createFile(s"f$i", mode = 0, uid = 1, gid = 2)))
-      contents <- root.getContents()
+      contents <- root.listAfter(0, Int.MaxValue)
     yield
-      AmoebaNFS.cookieEntries(contents.map(e => e.name -> e.pointer))
+      contents
 
   /** Entries for `batch` with attributes; `omit` names are left out, as deleted entries are */
   private def statted(batch: List[(Long, String, InodePointer)], omit: Set[String] = Set()): List[DirectoryEntry] =
     batch.filterNot(e => omit.contains(e._2)).map((c, name, iptr) => new DirectoryEntry(name, AmoebaNFS.long2inode(iptr.number), new Stat, c))
 
-  atest("a listing reads inodes one batch at a time as it is iterated"):
+  /** A fetch over `entries`, as Directory.listAfter answers it, recording each call's starting cookie */
+  private class Fetch(entries: List[(Long, String, InodePointer)]):
+    val starts = scala.collection.mutable.ListBuffer[Long]()
+    def apply(after: Long, max: Int): List[(Long, String, InodePointer)] =
+      starts += after
+      entries.filter(_._1 > after).take(max)
+
+  atest("a listing fetches and reads entries one batch at a time as it is iterated"):
     directoryOf(10).map: entries =>
+      val fetch = Fetch(entries)
       val batches = scala.collection.mutable.ListBuffer[List[String]]()
-      val stream = AmoebaNFS.lazyDirectoryStream(entries, batchSize = 3) { batch =>
+      val stream = AmoebaNFS.lazyDirectoryStream(0L, batchSize = 3)(fetch(_, _)) { batch =>
         batches += batch.map(_._2)
         statted(batch)
       }
@@ -184,21 +192,25 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       while it.hasNext do it.next()
       batches.map(_.size).toList should be (List(3, 3, 3, 1))
       batches.flatten.toList should be (entries.map(_._2))
+      // Each fetch continues from the last cookie of the one before, and a short batch ends the listing
+      fetch.starts.toList should be (List(0L, entries(2)._1, entries(5)._1, entries(8)._1))
 
   atest("a listing continues past a batch whose entries were all deleted"):
     directoryOf(6).map: entries =>
       val gone = entries.slice(2, 4).map(_._2).toSet
-      val stream = AmoebaNFS.lazyDirectoryStream(entries, batchSize = 2)(batch => statted(batch, gone))
+      val stream = AmoebaNFS.lazyDirectoryStream(0L, batchSize = 2)(Fetch(entries)(_, _))(batch => statted(batch, gone))
       stream.iterator().asScala.map(_.getName).toList should be (entries.map(_._2).filterNot(gone.contains))
 
-  atest("a tail of a listing stays lazy and starts after its cookie"):
+  atest("a listing from a cookie, or a tail of one, starts after it and stays lazy"):
     directoryOf(6).map: entries =>
       var read = 0
-      val stream = AmoebaNFS.lazyDirectoryStream(entries, batchSize = 2) { batch =>
+      def readCounted(batch: List[(Long, String, InodePointer)]): List[DirectoryEntry] =
         read += batch.size
         statted(batch)
-      }
-      val tail = stream.tail(entries(2)._1)
+      val fromCookie = AmoebaNFS.lazyDirectoryStream(entries(1)._1, batchSize = 2)(Fetch(entries)(_, _))(readCounted)
+      fromCookie.iterator().asScala.map(_.getName).toList should be (entries.drop(2).map(_._2))
+      read = 0
+      val tail = AmoebaNFS.lazyDirectoryStream(0L, batchSize = 2)(Fetch(entries)(_, _))(readCounted).tail(entries(2)._1)
       read should be (0)
       val it = tail.iterator()
       it.next().getName should be (entries(3)._2)

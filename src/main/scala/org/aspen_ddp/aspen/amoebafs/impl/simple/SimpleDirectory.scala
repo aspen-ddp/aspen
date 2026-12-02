@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, N
 import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor}
@@ -23,6 +23,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
                       fs: FileSystem) extends SimpleBaseFile(pointer, cachedInodeRevision, initialInode, fs) with Directory with Logging {
 
   import SimpleDirectory.*
+  import DirectoryKey.{entryKey, entryName}
 
   override def inode: DirectoryInode = super.inode.asInstanceOf[DirectoryInode]
 
@@ -51,30 +52,30 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] = goneAsInvalidInode:
     tree.prepareRequireEmpty()
 
-  override def getContents(): Future[List[DirectoryEntry]] = {
+  override def getContents(): Future[List[DirectoryEntry]] =
+    listAfter(0, Int.MaxValue).map(_.map((_, name, iptr) => DirectoryEntry(name, iptr)))
 
-    def scan(sum: List[DirectoryEntry], m: Map[Key, ValueState]): List[DirectoryEntry] = {
-      m.foldLeft(sum) { (s, t) =>
-        DirectoryEntry(t._1.stringValue, InodePointer(t._2.value.bytes)) :: s
-      }
-    }
-
-    goneAsInvalidInode(tree.foldLeft(List[DirectoryEntry]())(scan).map(l => l.reverse))
-  }
+  override def listAfter(cookie: Long, max: Int): Future[List[(Long, String, InodePointer)]] = goneAsInvalidInode:
+    val cookieOf = DirectoryKey.CookieAssigner(cookie)
+    val listed = scala.collection.mutable.ListBuffer[(Long, String, InodePointer)]()
+    def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
+      cookieOf(key).foreach(c => listed += ((c, entryName(key), InodePointer(vs.value.bytes))))
+      Future.unit
+    tree.foreachFrom(DirectoryKey.groupKey(cookie), visit, () => listed.size >= max).map(_ => listed.toList)
 
   override def getEntry(name: String): Future[Option[InodePointer]] = goneAsInvalidInode:
-    tree.get(Key(name)).map(_.map(vs => InodePointer(vs.value.bytes)))
+    tree.get(entryKey(name)).map(_.map(vs => InodePointer(vs.value.bytes)))
 
   override def getEntryRevision(name: String): Future[Option[(InodePointer, ObjectRevision)]] = goneAsInvalidInode:
-    tree.get(Key(name)).map(_.map(vs => (InodePointer(vs.value.bytes), vs.revision)))
+    tree.get(entryKey(name)).map(_.map(vs => (InodePointer(vs.value.bytes), vs.revision)))
 
   override def prepareRequireEntries(entries: List[(String, ObjectRevision)])(using tx: Transaction): Future[Unit] =
-    goneAsInvalidInode(tree.prepareRequireRevisions(entries.map((name, rev) => Key(name) -> rev)))
+    goneAsInvalidInode(tree.prepareRequireRevisions(entries.map((name, rev) => entryKey(name) -> rev)))
 
   override def prepareInsert(name: String,
                              pointer: InodePointer,
                              incref: Boolean)(using tx: Transaction): Future[Unit] = goneAsInvalidInode:
-    val key = Key(name)
+    val key = entryKey(name)
     // Never replaces: a name seen absent must still be absent at commit (MustNotExist), so an entry created
     // concurrently (a create, or a rename onto the name) aborts the insert rather than being overwritten. For the pin,
     // see prepareTouch and the incref's inode overwrite
@@ -94,7 +95,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   /** An entry replaced must be of a type POSIX rename lets `pointer` replace (`checkReplaceable`) */
   override def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit] =
     goneAsInvalidInode:
-      val key = Key(name)
+      val key = entryKey(name)
 
       val fcleanupOldEntry = tree.get(key).flatMap:
         case None => Future.successful(None)
@@ -169,7 +170,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     */
   private def prepareDeleteEntry(name: String,
                                  decref: Boolean)(using tx: Transaction): Future[(InodePointer, Future[Unit])] = {
-    val key = Key(name)
+    val key = entryKey(name)
 
     def onptr(ovs: Option[ValueState]): Future[(InodePointer, Future[Unit])] = ovs match
       case None => Future.failed(DirectoryEntryDoesNotExist(pointer, name))
@@ -201,8 +202,8 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       Future.unit
     else
       goneAsInvalidInode:
-        val oldKey = Key(oldName)
-        val newKey = Key(newName)
+        val oldKey = entryKey(oldName)
+        val newKey = entryKey(newName)
         val tr = tree
         for
           oold <- tr.get(oldKey)
@@ -229,7 +230,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         case None => Future.unit
         case Some(vs) =>
           val iptr = InodePointer(vs.value.bytes)
-          checkReplaceable(newKey.stringValue, InodePointer(old.value.bytes), iptr)
+          checkReplaceable(entryName(newKey), InodePointer(old.value.bytes), iptr)
           prepareUnlink(iptr)
       // One batch, so a node is updated once even when deleting the old key joins its node into the new key's.
       // Both keys are written under the state just read: the old one is deleted at its revision as read (the pin;

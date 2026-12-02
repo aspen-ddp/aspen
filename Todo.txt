@@ -14,18 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-25. POSIX permission rules nfs4j's PseudoFs cannot enforce
-    nfs/AmoebaNFS.scala
-    The NFSv3 and v4 servers wrap AmoebaNFS in nfs4j's PseudoFs, which checks Unix mode/uid/gid and the export
-    options on every operation. It does not cover:
-    - the sticky bit (S_ISVTX) on remove/rename: only the entry's owner, the directory's owner or root may do them
-    - chgrp by a non-root owner only to a group they belong to (PseudoFs checks only WRITE_ATTRIBUTES)
-    - clearing setuid/setgid on write and on chown by non-root
-    - setgid directories: new entries inherit the directory's gid, and new subdirectories inherit the setgid bit
-    - a non-owner with write permission setting atime/mtime to "now" (PseudoFs requires the owner)
-    AmoebaNFS cannot do these itself because remove/move/setattr/write do not receive the caller's subject.
-    Fix: a subject-aware layer (a custom NFSv4 OperationFactory plus an NfsServerV3 subclass), or nfs4j support.
-
 
 P4 - Minor bugs
 ===============

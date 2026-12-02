@@ -6,7 +6,7 @@ import java.util.UUID
 import org.aspen_ddp.aspen.client.tkvl.*
 import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
 import org.aspen_ddp.aspen.common.objects.*
-import org.aspen_ddp.aspen.amoebafs.DirectoryInode
+import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, Inode, Timespec}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
@@ -91,7 +91,7 @@ class SimpleDirectoryRootManager(client: AspenClient,
         catch case cause: Throwable => throw new InvalidRoot(cause)
 
       val nextRoot = inode.contents.copy(tier = newTier, orootObject = onewRoot)
-      tx.overwrite(inodePointer, inodeDos.revision, inode.setContentTree(nextRoot).toArray)
+      tx.overwrite(inodePointer, inodeDos.revision, touched(inode.setContentTree(nextRoot)).toArray)
 
   override def createInitialNode(contents: Map[Key,Value])(using tx: Transaction): Future[Unit] = {
     for {
@@ -109,7 +109,7 @@ class SimpleDirectoryRootManager(client: AspenClient,
     } yield {
       val dinode = DirectoryInode(client, dos.data)
       val newRoot = Root(0, root.ordering, Some(rptr), root.nodeAllocator)
-      val newInode = dinode.setContentTree(newRoot)
+      val newInode = touched(dinode.setContentTree(newRoot))
 
       RootManager.updateInitialRoot(inodePointer, tx):
         tx.overwrite(inodePointer, dos.revision, newInode.toArray)
@@ -118,6 +118,13 @@ class SimpleDirectoryRootManager(client: AspenClient,
 }
 
 object SimpleDirectoryRootManager extends RootManagerFactory {
+  /** A root change is a change of the directory's content: its write of the inode carries the mtime and ctime update
+    * that `SimpleDirectory.prepareTouch` would otherwise stage, since a transaction writes the inode only once.
+    */
+  private def touched(inode: DirectoryInode): Inode =
+    val now = Timespec.now
+    inode.update(mtime = Some(now), ctime = Some(now))
+
   val typeUUID: UUID = UUID.fromString("52887CBE-0D2B-43C8-80FA-999DA177392D")
 
   def apply(client: AspenClient, bb: ByteBuffer): SimpleDirectoryRootManager = {

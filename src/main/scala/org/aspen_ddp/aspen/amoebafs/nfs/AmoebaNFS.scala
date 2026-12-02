@@ -8,6 +8,7 @@ import org.aspen_ddp.aspen.client.FatalReadError
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileMode, FileSystem, FileType, InodePointer, Symlink, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import javax.security.auth.Subject
 import scribe.Logging
@@ -41,12 +42,19 @@ object AmoebaNFS {
 
   def nfsFileType(pointer: InodePointer): Int = FileType.toMode(pointer.ftype)
 
+  /** The NFSv4 change attribute of an inode at `revision`. Every write of an inode gives it a new revision (directory
+    * entry changes write the directory's inode too), and nfs4j does not advertise change_attr_type, so clients only
+    * compare the value for equality: a hash of the revision's UUID serves.
+    */
+  def changeId(revision: ObjectRevision): Long =
+    revision.lastUpdateTxUUID.getMostSignificantBits ^ revision.lastUpdateTxUUID.getLeastSignificantBits
+
   def nfsStat(file: BaseFile): Stat = {
     val stats: Stat = new Stat
 
     stats.setMode(file.mode)
     stats.setNlink(file.links)
-    stats.setGeneration(0L)
+    stats.setGeneration(changeId(file.revision))
     stats.setIno(file.pointer.number)
     stats.setATime(file.atime.millis)
     stats.setMTime(file.mtime.millis)

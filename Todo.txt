@@ -14,16 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-19. NFSv4 change attribute is always 0
-    nfs/AmoebaNFS.scala:48 (nfsStat)
-    nfs4j's FATTR4_CHANGE is stat.getGeneration(), which is hard-coded to 0. NFSv4 clients use change
-    to validate their attribute/data/directory caches, so changes by other clients (or other server
-    instances) are never noticed.
-    Fix: setGeneration to a value that changes on every inode update, e.g. a counter persisted in the
-    inode, the HLC timestamp of the inode's last write, or a hash of the inode's ObjectRevision. Bump it
-    for directory content changes too. Today those do not write the directory inode, so either touch it
-    (cost: collisions on hot dirs) or derive it from the tree root node's revision.
-
 20. Errors are collapsed into ENOENT / server fault
     FileSystem.scala:59-75, nfs/AmoebaNFS.scala:71-81, 112-119
     FileSystem.lookup(Long) maps every failure (timeouts included) to None, so NFS reports ENOENT for
@@ -91,6 +81,7 @@ P4 - Minor bugs
     POSIX updates ctime on any inode change (chmod/chown/link/unlink/write/truncate). Only write/truncate
     touch mtime, and nothing touches ctime unless the client sets it. This breaks tools (backup,
     make-like) that rely on ctime.
+    Directory entry changes already set the parent directory's mtime and ctime (SimpleDirectory.prepareTouch).
     Fix: set ctime = now in every SimpleSet/Write/Truncate/link-count update.
 
 29. Directory link counts are not POSIX

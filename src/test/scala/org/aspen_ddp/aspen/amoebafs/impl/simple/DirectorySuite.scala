@@ -1369,3 +1369,82 @@ class DirectorySuite extends FilesSystemTestSuite:
 
   atest("an rmdir does not commit over the create of the first node of the directory's tree"):
     rmdirRacingCreate(priorEntry = false)
+
+  // ========== DIRECTORY INODE TOUCH (NFS change attribute, mtime) ==========
+
+  /** The directory's inode revision, mtime and ctime as stored */
+  private def dirTimes(fs: FileSystem, dptr: DirectoryPointer): Future[(ObjectRevision, Long, Long)] =
+    fs.readInode(dptr).map((inode, _, revision) => (revision, inode.mtime.millis, inode.ctime.millis))
+
+  /** Runs `op` and checks that it wrote directory `dptr`'s inode with mtime and ctime no earlier than its start */
+  private def touches[T](fs: FileSystem, dptr: DirectoryPointer)(op: => Future[T]): Future[T] =
+    for
+      (before, _, _) <- dirTimes(fs, dptr)
+      start = System.currentTimeMillis()
+      result <- op
+      (after, mtime, ctime) <- dirTimes(fs, dptr)
+    yield
+      after should not be (before)
+      mtime should be >= start
+      ctime should be >= start
+      result
+
+  atest("every entry change writes the directory's inode, updating its mtime and ctime"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dptr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dptr)
+      // The first entry also creates the tree's root node, a write of the inode by the tree itself
+      _ <- touches(fs, dptr)(createFile(d, "first"))
+      fptr <- touches(fs, dptr)(createFile(d, "second"))
+      _ <- touches(fs, dptr)(cdir(d, "sub", mode=0, uid=1, gid=2))
+      _ <- touches(fs, dptr)(d.rename("second", "renamed"))
+      f <- fs.loadFile(fptr)
+      _ <- touches(fs, dptr)(fs.client.transact { tx =>
+        given Transaction = tx
+        d.prepareHardLink("link", f)
+      })
+      _ <- touches(fs, dptr)(d.delete("link").flatMap(identity))
+      _ <- touches(fs, dptr)(d.insert("inserted", fptr))
+    yield
+      succeed
+
+  atest("a cross-directory move writes both directories' inodes"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      bPtr <- cdir(rootDir, "b", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      b <- fs.loadDirectory(bPtr)
+      _ <- createFile(a, "f")
+      _ <- createFile(b, "g")
+      (bBefore, _, _) <- dirTimes(fs, bPtr)
+      _ <- touches(fs, aPtr)(Directory.move(a, "f", b, "f"))
+      (bAfter, _, _) <- dirTimes(fs, bPtr)
+    yield
+      bAfter should not be (bBefore)
+
+  atest("an entry change in a multi-tier directory, which leaves its root alone, writes the directory's inode"):
+    val pad = "x" * 200
+    // Splits run as finalization actions: wait for them before reading the tier
+    def fill(fs: FileSystem, d: Directory, dptr: DirectoryPointer, i: Int): Future[Unit] =
+      waitForTransactionsToComplete().flatMap(_ => fs.readInode(dptr)).flatMap: (inode, _, _) =>
+        if inode.asInstanceOf[DirectoryInode].contents.tier > 0 then
+          Future.unit
+        else if i >= 50 then
+          Future.failed(new Exception("the directory's tree never grew a second tier"))
+        else
+          createFile(d, f"m$i%02d$pad").flatMap(_ => fill(fs, d, dptr, i + 1))
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dptr <- smallNodeDirectory(rootDir, "d", 1024)
+      d <- fs.loadDirectory(dptr)
+      _ <- fill(fs, d, dptr, 0)
+      _ <- touches(fs, dptr)(createFile(d, s"z$pad"))
+      _ <- touches(fs, dptr)(d.delete(s"m00$pad").flatMap(identity))
+      (inode, _, _) <- fs.readInode(dptr)
+    yield
+      inode.asInstanceOf[DirectoryInode].contents.tier should be > 0

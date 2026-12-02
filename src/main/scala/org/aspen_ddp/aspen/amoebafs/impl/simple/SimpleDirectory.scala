@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, N
 import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryInode, DirectoryPointer, FileSystem, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor}
@@ -105,6 +105,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       _ <- fincref
       requirement = oOldRevision.fold(PutRequirement.MustNotExist)(rev => PutRequirement.AtRevision(rev))
       _ <- tree.set(key, Value(pointer.toArray), requirement)
+      _ <- prepareTouch(fs, this.pointer)
     } yield ()
   }
 
@@ -171,6 +172,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
               f.map(_ => ())
           else
             Future.successful(Future.unit)
+          _ <- prepareTouch(fs, pointer)
 
         yield
           (fptr, ftaskComplete)
@@ -225,6 +227,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         case None => TKVLInsert(newKey, old.value, requireDoesNotExist = true)
         case Some(vs) => TKVLInsert(newKey, old.value, requiredRevision = Some(vs.revision))
       _ <- tr.prepareUpdates(List(newInsert), Nil, List(oldKey -> old.revision))
+      _ <- prepareTouch(fs, pointer)
     yield
       ()
 
@@ -238,6 +241,19 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 }
 
 object SimpleDirectory:
+  /** Stages the update of directory `dptr`'s mtime and ctime for a change of its entries, so its inode revision (the
+    * NFS change attribute) and mtime move with its content. Staged last, after the tree operation: the tree may write
+    * the inode itself (a change of its root), and that write already sets both times, so the inode is not written
+    * twice. The overwrite at the revision read is a pin.
+    */
+  def prepareTouch(fs: FileSystem, dptr: DirectoryPointer)(using tx: Transaction, ec: ExecutionContext): Future[Unit] =
+    if tx.updates(dptr.pointer) then
+      Future.unit
+    else
+      fs.readInode(dptr).map: (inode, _, revision) =>
+        val now = Timespec.now
+        tx.overwrite(dptr.pointer, revision, inode.update(mtime = Some(now), ctime = Some(now)).toDataBuffer)
+
   /** Deletes the content tree of a directory whose inode is gone, unlinking every entry still in it (a create
     * racing the directory's removal can leave one). The tree's root is held in the task object, not the inode,
     * since the transaction enrolling the task deletes the inode.

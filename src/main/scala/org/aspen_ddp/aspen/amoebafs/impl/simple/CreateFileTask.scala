@@ -100,6 +100,10 @@ class CreateFileTask(
         tx.setRefcount(newFile.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
         state.updated(outcome, Array[Byte](1))
 
+    // After the insert, which may write the inode itself (the directory's first entry)
+    def touch(): Future[Map[String, Array[Byte]]] =
+      SimpleDirectory.prepareTouch(fs, directoryPointer).map(_ => state)
+
     // An insert that loses a race aborts on MustNotExist; the step's retry then reads the entry and rolls back
     val value = Value(newFile.toArray)
     tkvl.getContainingNode(fkey).transformWith:
@@ -107,9 +111,9 @@ class CreateFileTask(
       case Failure(e: InvalidObject) if e.provesDeletion && e.pointer.id == directoryPointer.pointer.id =>
         rollback("directoryGone")
       case Failure(e) => Future.failed(e)
-      case Success(None) => tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
+      case Success(None) => tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist).flatMap(_ => touch())
       case Success(Some(node)) => node.get(fkey) match
-        case None => node.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
+        case None => node.set(fkey, value, requirement = PutRequirement.MustNotExist).flatMap(_ => touch())
         case Some(_) => rollback("exists")
 
   val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]] =

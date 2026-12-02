@@ -26,12 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-44. Extending a file with no content tree wastes a transaction attempt
-    impl/simple/SimpleFileContent.scala:156-161, 222-236
-    Truncate-extend of an empty file reaches allocateNewSegment -> initializeContentTree(), which commits its
-    own transaction writing the inode, so the enclosing Truncate op always collides once.
-    Fix: initialize the content tree before enqueueing the Truncate, as SimpleFile.write does.
-
 45. READDIR is quadratic on large directories
     nfs/AmoebaNFS.scala:393-403 (list)
     Every READDIR call reads the whole directory again to compute cookies.

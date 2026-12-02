@@ -22,6 +22,18 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       extends SimpleFile(pointer, cachedInodeRevision, initialInode, fs, osegmentSize):
     def testEnqueueOp(op: SimpleBaseFile.FileOperation): Future[Unit] = enqueueOp(op)
 
+    /** Preparation attempts of every op enqueued through this file, the first included */
+    val opAttempts = new java.util.concurrent.atomic.AtomicInteger(0)
+
+    override protected def enqueueOp(op: SimpleBaseFile.FileOperation): Future[Unit] =
+      val counted = new SimpleBaseFile.FileOperation:
+        def prepareTransaction(pointer: DataObjectPointer, revision: ObjectRevision, inode: Inode)
+                              (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
+          opAttempts.incrementAndGet()
+          op.prepareTransaction(pointer, revision, inode)
+      counted.result.onComplete(op.promise.complete)
+      super.enqueueOp(counted)
+
   def boot(osegmentSize: Option[Int]=None): Future[TestSimpleFile] = for
     fs <- bootstrap()
 
@@ -222,6 +234,17 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       a <- readFully(file)
       _ <- fcomplete
     yield
+      file.inode.size should be(6)
+      a should be(Array[Byte](0, 0, 0, 0, 0, 0))
+
+  atest("Truncate extending a file with no content tree commits on its first attempt"):
+    for
+      file <- boot(Some(5))
+      fcomplete <- file.truncate(6)
+      _ <- fcomplete
+      a <- readFully(file)
+    yield
+      file.opAttempts.get should be(1)
       file.inode.size should be(6)
       a should be(Array[Byte](0, 0, 0, 0, 0, 0))
 

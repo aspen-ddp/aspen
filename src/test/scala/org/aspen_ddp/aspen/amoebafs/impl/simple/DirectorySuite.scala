@@ -1283,3 +1283,35 @@ class DirectorySuite extends FilesSystemTestSuite:
       linkEntry should be (None)
       aInode.links should be (1)
       aInode.oparent.map(_.number) should be (Some(rootDir.pointer.number))
+
+  /** An rmdir of `d` staged while it is empty, then a create in `d` committed before the rmdir commits. With
+    * `priorEntry`, `d`'s tree already has a node (an entry was created and removed), so the create writes only that
+    * node, not the inode
+    */
+  private def rmdirRacingCreate(priorEntry: Boolean): Future[org.scalatest.Assertion] =
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      _ <- if priorEntry then createFile(d, "old").flatMap(_ => d.delete("old")).flatMap(identity) else Future.unit
+      (dInode, _) <- d.getInode()
+      tx = client.newTransaction()
+      _ <- rootDir.prepareDelete("d")(using tx)
+      fPtr <- createFile(d, "f")
+      outcome <- tx.commit().map(_ => "committed").recover { case _ => "aborted" }
+      dEntry <- rootDir.getEntry("d")
+      fEntry <- d.getEntry("f")
+      (fInode, _, _) <- fs.readInode(fPtr)
+    yield
+      dInode.contents.orootObject.isDefined should be (priorEntry)
+      outcome should be ("aborted")
+      dEntry.map(_.number) should be (Some(dPtr.number))
+      fEntry.map(_.number) should be (Some(fPtr.number))
+      fInode.links should be (1)
+
+  atest("an rmdir does not commit over a create into an existing node of the directory's tree"):
+    rmdirRacingCreate(priorEntry = true)
+
+  atest("an rmdir does not commit over the create of the first node of the directory's tree"):
+    rmdirRacingCreate(priorEntry = false)

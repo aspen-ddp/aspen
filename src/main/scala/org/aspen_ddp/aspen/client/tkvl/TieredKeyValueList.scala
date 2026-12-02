@@ -103,6 +103,28 @@ class TieredKeyValueList(val client: AspenClient,
         val reqs = group.map((k, rev, _) => KeyValueUpdate.KeyRevision(k, rev))
         t.update(group.head._3.pointer, None, None, reqs, Nil)
 
+  /** KeyValue-object trees only. Requires, at commit, that the tree still holds no entries, writing nothing: every
+    * tier-0 node, read fresh, gets a requirement-only update with an empty `FullContentLock`. An entry inserted after
+    * the read fails it at commit (`ContentMismatch`), and an insert still in flight collides with it. Inserts writing
+    * to a node not read here cannot occur: a new tier-0 node comes only from a split, which writes a node locked here,
+    * and a node removed since the read fails every requirement on it. Yields false, staging nothing, if a node read
+    * holds an entry.
+    *
+    * The root's host object is not guarded: an empty tree with no root node stages nothing, and the insert that
+    * creates the first node, like any change of root, writes the host object. A caller that relies on the tree staying
+    * empty must require that object's revision as read before this call. The transaction must not otherwise update
+    * the tree's nodes. No pin.
+    */
+  def prepareRequireEmpty()(using t: Transaction): Future[Boolean] =
+    engine.foldLeft(Option(List.empty[KeyValueListNode]), write = true): (acc, node) =>
+      val kvn = kvNode(node)
+      acc.flatMap(nodes => if kvn.contents.isEmpty then Some(kvn :: nodes) else None)
+    .map:
+      case None => false
+      case Some(nodes) =>
+        nodes.foreach(n => t.update(n.pointer, None, Some(KeyValueUpdate.FullContentLock(Nil)), Nil, Nil))
+        true
+
   /** KeyValue-object trees only: the requirements are key-value requirements on the containing node */
   def delete(key: Key, 
              requiredRevision: Option[ObjectRevision],

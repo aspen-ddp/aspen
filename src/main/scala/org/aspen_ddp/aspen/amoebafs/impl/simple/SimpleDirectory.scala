@@ -34,6 +34,9 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     tree.foldLeft(true)( (s, t) => s && t.isEmpty)
   }
 
+  override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] =
+    tree.prepareRequireEmpty()
+
   override def getContents(): Future[List[DirectoryEntry]] = {
 
     def scan(sum: List[DirectoryEntry], m: Map[Key, ValueState]): List[DirectoryEntry] = {
@@ -119,16 +122,18 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   private def checkForDeletion(ptr: InodePointer)(using tx: Transaction): Future[Unit] =
     ptr match
       case dptr: DirectoryPointer =>
+        // Emptiness is bound to the commit: the inode's revision, read first, covers a change of the tree's root
+        // (the first entry of an empty tree writes the inode), and the tier-0 nodes' empty content locks cover an
+        // entry inserted into an existing node. An insert writes tree nodes, not the inode, so the version bump
+        // alone would let a create commit after the emptiness read and be unlinked with the directory's content.
         for
           d <- fs.loadDirectory(dptr)
           (_, revision) <- d.getInode()
-          isEmpty <- d.isEmpty()
+          isEmpty <- d.prepareRequireEmpty()
         yield
           if !isEmpty then
             throw DirectoryNotEmpty(dptr)
           else
-            // Use this to ensure that no entries are added to the directory
-            // while we're in the process of deleting it
             tx.bumpVersion(d.pointer.pointer, revision)
 
       case _ => Future.unit

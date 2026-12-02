@@ -110,6 +110,11 @@
   containing node, `KeyNotAtRevision` at once if a node read differs. It is no pin, so a transaction made only of it
   needs `replaySafe` (harmless: it writes nothing). Used for decisions that change nothing, such as amoebafs rename
   between two links of one file.
+- `TieredKeyValueList.prepareRequireEmpty` (KV only) binds "the tree is empty" to a commit: a requirement-only update
+  with an empty `FullContentLock` on every tier-0 node, read fresh. An insert into any node fails it (a key insert
+  moves no object revision, so a revision requirement or lock would not), and new tier-0 nodes come only from splits
+  of locked ones. It does not guard the root's host object, which the caller must require (amoebafs rmdir bumps the
+  inode, which the first node's creation rewrites). No pin.
 - Conditional insert, both kinds: `TKVLInsert(replaces = Some(held => ...))` is a `Checked` put. Given the value the
   node holding the key holds, the function returns the value to write (`BatchOp.Put.resolve`; the held one written
   again moves the key's revision) or `None`, and `ListBatch.assign` drops the put (no write, no requirement); an

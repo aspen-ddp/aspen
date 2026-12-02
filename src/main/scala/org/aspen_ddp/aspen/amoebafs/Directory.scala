@@ -25,6 +25,13 @@ trait Directory extends BaseFile with Logging {
 
   def isEmpty(): Future[Boolean]
 
+  /** Stages a requirement, writing nothing, that the directory still has no entries when `tx` commits, so an entry
+    * inserted concurrently aborts it. Yields false, staging nothing, if it has entries now. Guards the content tree's
+    * nodes only: the caller must also require the inode's revision as read before this call (a first entry, or any
+    * change of the tree's root, writes the inode).
+    */
+  def prepareRequireEmpty()(using tx: Transaction): Future[Boolean]
+
   def getContents(): Future[List[DirectoryEntry]]
 
   def getEntry(name: String): Future[Option[InodePointer]]

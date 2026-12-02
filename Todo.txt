@@ -7,19 +7,6 @@ Paths are relative to src/main/scala/org/aspen_ddp/aspen/amoebafs/ unless noted.
 P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P4 = minor bugs, P5 = perf/cleanup.
 
 
-P1 - Data loss / corruption
-===========================
-
-11. rmdir racing a create silently deletes the newly created file
-    impl/simple/SimpleDirectory.scala:119-132
-    checkForDeletion's bumpVersion on the directory inode does not conflict with an entry insert, because
-    inserts write tree nodes, not the inode. A create committed after isEmpty() is read is later
-    unlinked by DeleteDirectoryContentTask, though the create returned success. (POSIX: rmdir fails
-    ENOTEMPTY.)
-    Fix: bind emptiness to the commit. Require the root node's revision (or full-content lock) of the
-    directory's tier-0 tree in the rmdir transaction.
-
-
 P2 - Hangs / liveness
 =====================
 

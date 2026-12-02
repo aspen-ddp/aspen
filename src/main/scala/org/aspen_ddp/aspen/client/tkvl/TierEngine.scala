@@ -73,8 +73,9 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
   /** Descends to the tier-0 node containing `key` and hands it to `f`. An empty tree yields `empty`. Only the
     * descent is retried by the safety net, not `f`.
     */
-  private def withContainingNode[A](key: Key, empty: => A)(f: ListNode => Future[A]): Future[A] =
-    containingNode(key).flatMap:
+  private def withContainingNode[A](key: Key, empty: => A, write: Boolean = false)
+                                   (f: ListNode => Future[A]): Future[A] =
+    containingNode(key, write).flatMap:
       case None => Future.successful(empty)
       case Some(node) => f(node)
 
@@ -88,16 +89,16 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     getContainingNode(key).map(_.flatMap(_.get(key)))
 
   /** Hands every tier-0 node to `fn`, left to right, starting from `z`. An empty tree yields `z`. A failing read
-    * or a throwing `fn` fails the result.
+    * or a throwing `fn` fails the result. With `write`, the walk reads with the client from a fresh root (`writeRoot`).
     */
-  def foldLeft[B](z: B)(fn: (B, ListNode) => B): Future[B] =
+  def foldLeft[B](z: B, write: Boolean = false)(fn: (B, ListNode) => B): Future[B] =
     def fold(acc: B, node: ListNode): Future[B] =
       val next = fn(acc, node)
       node.link match
         case None => Future.successful(next)
         case Some(link) => readRight(node, link, "foldLeft").flatMap(fold(next, _))
 
-    withContainingNode(Key.AbsoluteMinimum, z)(node => Future.delegate(fold(z, node)))
+    withContainingNode(Key.AbsoluteMinimum, z, write)(node => Future.delegate(fold(z, node)))
 
   /** Visits every entry in the tree, in ascending key order. Exactly `foreachFrom(Key.AbsoluteMinimum, fn)`:
     * every KeyOrdering compares every key as greater than or equal to the empty key.

@@ -10,21 +10,124 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
+48. A read racing a write can re-cache the pre-write segment
+    impl/simple/SimpleFileContent.scala (readSegment, Write's updateDos)
+    readSegment captures cacheGeneration, reads segment S at its old revision, then puts it in dosCache if the
+    generation is unchanged. Writes never bump the generation, so if a write to S commits and its updateDos puts the
+    new state before the read's map runs, the read overwrites it with the old state. Later reads of S return
+    pre-write data until the entry expires (expireAfterAccess 10 s, so indefinitely while hot); the next write to S
+    collides once and recovers. Fix: bump the generation in updateDos (under the same lock) or invalidate instead of
+    put.
+
+49. Moving a directory can lose a concurrent change to its inode
+    Directory.scala:235 (prepareSetParentDirectory)
+    Reads `inode` and `revision` in two separate synchronized calls. A commit landing between them pairs the older
+    inode contents with the newer revision, so the overwrite passes its revision check and discards the concurrent
+    change (mode, owner, times). Fix: read both at once via inodeState.
+
+
 
 P2 - Hangs / liveness
 =====================
+
+50. Moving an empty directory into itself retries forever
+    Directory.scala (prepareMoveEntry, prepareRequireNotAncestor)
+    move(src, "x", dst = x, ...) with x empty: prepareSetParentDirectory overwrites x's inode, then prepareMoveIn on
+    x's empty tree creates its initial node, which overwrites the same inode again (RootAlreadyModified). That error
+    is not in move's stop list, and the MoveIntoOwnSubtree check runs only after it, so the move retries without
+    end. Fix: fail with MoveIntoOwnSubtree before staging anything when the moved directory is dst (ideally run the
+    whole ancestor walk before staging writes).
+
+51. A file op failing permanently in prepareTransaction stalls its op queue (verify)
+    impl/simple/SimpleBaseFile.scala (executeOp, onCommitFailure)
+    Only TransactionCreationError, InvalidInode and refresh failures stop the retry. An error prepareTransaction
+    raises on every attempt (e.g. InvalidObject/BrokenTree reading a content segment or tree) is retried forever
+    while the refresh keeps succeeding, blocking every later op on the file. Confirm the retry has no cap, then
+    stop on errors that cannot clear.
+
 
 
 P3 - NFS protocol correctness
 =============================
 
+52. NFSv3 READDIR returns no "." and ".." entries (verify against a v3 mount)
+    nfs/AmoebaNFS.scala (list)
+    nfs4j's v4 READDIR skips/synthesizes them, but its v3 READDIR and READDIRPLUS pass the VFS list through as is,
+    so `ls -a` on a vers=3 mount lacks them. Fix: emit "." and ".." with cookies 1 and 2 when listing from cookie 0,
+    as nfs4j's LocalFileSystem does (v4 drops them), or declare v3 unsupported.
+
+53. Negative or huge offsets and sizes reach the file system unchecked
+    nfs/AmoebaNFS.scala (read, write, setattr SIZE)
+    nfs4j does not validate v3 READ/WRITE offsets or SETATTR sizes; a uint64 >= 2^63 arrives as a negative Long.
+    SimpleFile.truncate then takes the shrink path and stores a negative size; a negative write offset is likewise
+    unguarded. Fix: InvalException for negative values (FBigException over a maximum) before touching the handle.
+
+54. COMMIT can drop a write failure that lands just after its flush
+    nfs/AmoebaNFS.scala:607 (commit)
+    The finally removes the handle whenever fh.failed, even when this COMMIT's flush succeeded. A queued write that
+    fails after the flush but before the finally is then dropped without evictedFlushes.add, so a later COMMIT on
+    the fresh handle reports success for lost data. Fix: remove the handle only when this COMMIT failed; otherwise
+    record the failure as getFileHandle does.
+
+
 
 P4 - Minor bugs
 ===============
 
+55. rename(x, x) succeeds when x does not exist
+    Directory.scala (rename), impl/simple/SimpleDirectory.scala (prepareRename)
+    Both return before looking up the entry; POSIX requires ENOENT. Fix: look the entry up first.
+
+56. A malformed file handle gives SERVERFAULT instead of BADHANDLE/STALE
+    nfs/AmoebaNFS.scala:40 (inode2long)
+    A file id under 8 bytes throws BufferUnderflowException; one over 8 bytes is silently truncated, aliasing
+    another inode. Fix: require exactly 8 bytes, else StaleException.
+
+57. Truncate.deleteComplete never completes if the content delete fails
+    impl/simple/SimpleFile.scala (Truncate.prepareTransaction)
+    Only `fdeleteComplete.foreach(p.success)`; a failed delete leaves the future pending forever. Fix:
+    p.completeWith(fdeleteComplete).
+
+58. Small POSIX/NFS mismatches
+    - Rename/move does not update the moved inode's ctime (parents are updated). Optional: costs an extra inode
+      overwrite per rename.
+    - SETATTR size on a directory returns INVAL; ISDIR is expected (nfs/AmoebaNFS.scala setattr).
+
+
 
 P5 - Performance / cleanup
 ==========================
+
+59. Per-operation logger.info on the NFS hot path
+    nfs/AmoebaNFS.scala (create, lookup, list, read, write, getattr, ...)
+    Every READ/WRITE/GETATTR/LOOKUP builds and writes an info line (getattr interpolates the whole Stat), and
+    logging is configured at Trace. Fix: debug level.
+
+60. Every handle read near EOF refreshes the inode
+    impl/simple/SimpleFileHandle.scala (read) -> SimpleFile.read
+    The handle reads at least 1 MiB, and SimpleFile.read refreshes when offset + nbytes > size, so every read of a
+    file under 1 MiB, and every tail read, costs an extra inode read. Fix: decide the refresh on the caller's
+    nbytes; use the read-ahead size only for the content read.
+
+61. Truncate-extend rewrites an existing segment with its own data
+    impl/simple/SimpleFileContent.scala (truncate -> write(endOffset - 1, Empty))
+    When the target segment exists this overwrites it unchanged (a segment-sized write and a collision risk);
+    reads already zero-fill past a short segment. Fix: skip the segment write for a pure extend.
+
+62. NFS handle cache does not save the inode read it claims to
+    nfs/AmoebaNFS.scala (fileHandles) and FileSystem.doLoad
+    nfs4j's PseudoFs calls getattr before READ/WRITE, and getattr loads (inode-table lookup + refresh), so each
+    READ/WRITE still pays two reads. Revisit the comment or the getattr path.
+
+63. Failed flushes can stay in EvictedFlushes forever
+    nfs/EvictedFlushes.scala
+    An entry drains only on a COMMIT of that inode; with no later COMMIT it lives for the process lifetime. Fix:
+    expire or cap entries.
+
+64. Dead code
+    - impl/simple/SimpleFileContent.scala: unused imports; WriteResult's trivial updateDos wrapper.
+    - impl/simple/SimpleFile.scala: Write.prepareTransaction's unused finode and totalSize.
+
 
 
 Outside AmoebaFS (nfs4j limitations, noted only)

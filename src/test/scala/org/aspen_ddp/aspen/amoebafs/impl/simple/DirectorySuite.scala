@@ -1341,6 +1341,22 @@ class DirectorySuite extends FilesSystemTestSuite:
       gone shouldBe an [InvalidInode]
       result should be (None)
 
+  atest("a cross-directory move into a removed directory fails with InvalidInode instead of retrying forever"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      _ <- createFile(rootDir, "f")
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      frm <- rootDir.delete("d")
+      _ <- frm
+      _ <- waitForTransactionsToComplete()
+      err <- Directory.move(rootDir, "f", d, "g").failed
+      oentry <- rootDir.getEntry("f")
+    yield
+      err shouldBe an [InvalidInode]
+      oentry.map(_.number) should not be (None)
+
   atest("a move of a directory into its own subtree fails with MoveIntoOwnSubtree and changes nothing"):
     for
       fs <- bootstrap()

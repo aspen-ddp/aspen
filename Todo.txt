@@ -14,14 +14,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-38. Directory.move can retry forever
-    Directory.scala:288-294
-    Unlike the other onFail handlers, move's does not turn an InvalidInode from src.refresh()/dst.refresh() into
-    StopRetrying. If the attempt itself fails with a raw InvalidObject (the directory's tree reading a deleted
-    inode or root node), every attempt fails the same way and the retry never stops; the NFS RENAME blocks in
-    blockingCall(Duration.Inf).
-    Fix: recover InvalidInode from the refreshes as StopRetrying, as rename/insert/retryUntilSuccessfulOr do.
-
 
 P3 - NFS protocol correctness
 =============================

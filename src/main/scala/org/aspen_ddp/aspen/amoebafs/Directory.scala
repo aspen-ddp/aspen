@@ -289,12 +289,15 @@ object Directory:
       case e: FatalReadError => throw StopRetrying(e)
       case e: TransactionCreationError => throw StopRetrying(e)
       case _ =>
-        for
+        val checked = for
           _ <- Future.sequence(List(src.refresh(), dst.refresh()))
           oldf <- src.getEntry(oldName)
         yield
           if oldf.isEmpty then
             throw StopRetrying(DirectoryEntryDoesNotExist(src.pointer, oldName))
+        // A removed directory stops the retry, as in the other onFail handlers: no later attempt can commit
+        checked.recover:
+          case e: InvalidInode => throw StopRetrying(e)
 
     src.fs.client.transactUntilSuccessfulWithRecovery(onFail): tx =>
       prepareMove(src, oldName, dst, newName)(using tx)

@@ -3,23 +3,24 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import org.aspen_ddp.aspen.client.tkvl.{PutRequirement, TieredKeyValueList}
-import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, Transaction}
 import org.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, SteppedDurableTask, TaskExecutor}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, FileSystem, Inode, InodePointer}
-import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryExists
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryExists, InvalidInode}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.language.implicitConversions
+import scala.util.{Failure, Success}
 
 object CreateFileTask extends DurableTaskFactory:
   val typeUUID: UUID = UUID.fromString("48A4F255-7B78-4D7F-B8AB-D9301B8CDA40")
 
-  private val FileSystemUUIDKey  = Key(1)
-  private val DirectoryInodeKey  = Key(2)
-  private val InodeKey           = Key(3)
-  private val FileNameKey        = Key(4)
+  private[simple] val FileSystemUUIDKey  = Key(1)
+  private[simple] val DirectoryInodeKey  = Key(2)
+  private[simple] val InodeKey           = Key(3)
+  private[simple] val FileNameKey        = Key(4)
 
   def createTask(client: AspenClient,
                  pointer: DurableTaskPointer,
@@ -52,6 +53,7 @@ object CreateFileTask extends DurableTaskFactory:
     fileSystem.taskExecutor.prepareTask(this, istate).map: fresult =>
       fresult.map:
         case Some(iptr: InodePointer) => iptr
+        case Some(e: InvalidInode) => throw e
         case _ => throw DirectoryEntryExists(directoryPointer, fileName)
 
 
@@ -68,7 +70,12 @@ class CreateFileTask(
 ) extends SteppedDurableTask(taskPointer, fs.client):
 
   override def resultFromState(state: Map[String, Array[Byte]]): Option[AnyRef] =
-    if state.contains("exists") then None else Some(InodePointer(state("newFilePointer")))
+    if state.contains("exists") then
+      None
+    else if state.contains("directoryGone") then
+      Some(InvalidInode(directoryPointer.number))
+    else
+      Some(InodePointer(state("newFilePointer")))
 
   def allocateInode(tx: Transaction, state: Map[String, Array[Byte]], stepRevision: ObjectRevision): Future[Map[String, Array[Byte]]] =
     given Transaction = tx
@@ -82,24 +89,28 @@ class CreateFileTask(
     val tkvl = new TieredKeyValueList(fs.client, rootMgr)
     val fkey = Key(fileName)
 
-    // The name exists: free the step-1 inode instead of replacing the entry. Only the task state and the inode
-    // table know the inode, and its content tree has no root object yet, so nothing else needs freeing
-    def rollback(): Future[Map[String, Array[Byte]]] =
+    // The name exists or the directory is gone: free the step-1 inode instead of inserting it. Only the task state
+    // and the inode table know the inode, and its content tree has no root object yet, so nothing else needs freeing
+    def rollback(outcome: String): Future[Map[String, Array[Byte]]] =
       for
         (_, _, revision) <- fs.readInode(newFile)
         _ <- fs.inodeTable.delete(newFile)
       yield
         tx.bumpVersion(newFile.pointer, revision)
         tx.setRefcount(newFile.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
-        state.updated("exists", Array[Byte](1))
+        state.updated(outcome, Array[Byte](1))
 
     // An insert that loses a race aborts on MustNotExist; the step's retry then reads the entry and rolls back
     val value = Value(newFile.toArray)
-    tkvl.getContainingNode(fkey).flatMap:
-      case None => tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
-      case Some(node) => node.get(fkey) match
+    tkvl.getContainingNode(fkey).transformWith:
+      // Only proof of deletion: any other failure of the directory read is retried
+      case Failure(e: InvalidObject) if e.provesDeletion && e.pointer.id == directoryPointer.pointer.id =>
+        rollback("directoryGone")
+      case Failure(e) => Future.failed(e)
+      case Success(None) => tkvl.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
+      case Success(Some(node)) => node.get(fkey) match
         case None => node.set(fkey, value, requirement = PutRequirement.MustNotExist).map(_ => state)
-        case Some(_) => rollback()
+        case Some(_) => rollback("exists")
 
   val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]] =
     Array(allocateInode, addToDirectory)

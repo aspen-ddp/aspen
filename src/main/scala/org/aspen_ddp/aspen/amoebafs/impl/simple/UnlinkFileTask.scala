@@ -62,14 +62,15 @@ class UnlinkFileTask(
   val iptr: InodePointer
 ) extends SteppedDurableTask(taskPointer, fs.client):
 
+  /** An inode already gone has no link to remove: the step records that and step 2 skips the deletion */
   def decrementLinkCount(tx: Transaction, state: Map[String, Array[Byte]], stepRevision: ObjectRevision): Future[Map[String, Array[Byte]]] =
     given Transaction = tx
-    for
-      (inode, _, revision) <- fs.readInode(iptr)
-    yield
+    fs.readInode(iptr).map: (inode, _, revision) =>
       val newLinks = inode.links - 1
       tx.overwrite(iptr.pointer, revision, inode.update(links = Some(newLinks)).toArray)
       state.updated("updatedLink", int2byte(newLinks))
+    .recover:
+      case _: InvalidInode => state.updated("updatedLink", int2byte(-1))
 
   /** Once the last link is gone: removes the inode from the inode table, deletes the inode object and enrolls the
     * deletion of the content the inode owns, all in the step's transaction, so the content task is enrolled exactly

@@ -10,16 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P2 - Hangs / liveness
 =====================
 
-16. CreateFileTask retries forever when the parent directory was removed, and leaks the new inode
-    impl/simple/CreateFileTask.scala:66-85, ../compute/SteppedDurableTask.scala:67-75
-    If rmdir commits between step 1 (inode allocated, links=1) and step 2, step 2's root-manager read of
-    the deleted directory inode fails with InvalidObject. SteppedDurableTask retries every non-StopRetrying
-    failure indefinitely (backoff capped at 60 s). The task never finishes and the inode is never freed.
-    UnlinkFileTask has the same exposure if its inode is unexpectedly gone.
-    Fix: map InvalidObject of the parent to StopRetrying after deleting the step-1 inode (as step 2 already
-    does when the name exists). For UnlinkFileTask, treat InvalidInode in step 1 as "already
-    done".
-
 17. Tasks resumed at startup can run before the FileSystem is registered
     impl/simple/SimpleFileSystem.scala:112-126, ../compute/impl/SimpleTaskExecutor.scala (constructor)
     SimpleTaskExecutor's constructor starts asynchronous reads that call createTask for pending tasks.

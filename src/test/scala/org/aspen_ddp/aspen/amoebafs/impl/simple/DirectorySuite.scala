@@ -3,11 +3,11 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import java.nio.charset.StandardCharsets
 import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import org.aspen_ddp.aspen.client.Transaction
+import org.aspen_ddp.aspen.client.{TestTransactions, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.network.Codec
@@ -1201,6 +1201,60 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       inode.links should be (1)
       oentry.map(_.number) should be (Some(filePtr.number))
+
+  // An rmdir that commits between a create's two steps: step 2 finds the directory gone, frees the step-1 inode and
+  // finishes, rather than retrying forever
+  atest("a create whose directory was removed after its first step fails and frees the new inode"):
+    val fileInode = FileInode.init(0, 1, 2, Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(client, radicle.poolId)))
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      frm <- rootDir.delete("d")
+      _ <- frm
+      _ <- waitForTransactionsToComplete()
+      // The state a CreateFileTask's committed step 1 leaves: the inode is allocated and in the inode table
+      allocTx = TestTransactions.replaySafe(client.newTransaction())
+      newPtr <- fs.inodeTable.prepareInodeAllocation(fileInode)(using allocTx)
+      _ <- allocTx.commit()
+      fdone <- client.transact { tx =>
+        fs.taskExecutor.prepareTask(CreateFileTask, List(
+          SteppedDurableTask.StepStateKey ->
+            Codec.encodeSteppedDurableTaskState(1, Map("newFilePointer" -> newPtr.toArray)),
+          CreateFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
+          CreateFileTask.DirectoryInodeKey -> dPtr.toArray,
+          CreateFileTask.InodeKey -> fileInode.toArray,
+          CreateFileTask.FileNameKey -> "f".getBytes(StandardCharsets.UTF_8)))(using tx)
+      }
+      result <- fdone
+      _ <- waitForTransactionsToComplete()
+      oiptr <- fs.inodeTable.lookup(newPtr.number)
+      inodeErr <- fs.readInode(newPtr).failed
+    yield
+      result should be (Some(InvalidInode(dPtr.number)))
+      oiptr should be (None)
+      inodeErr shouldBe an [InvalidInode]
+
+  // An unlink whose inode is already gone has no link to remove, and finishes rather than retrying forever
+  atest("an unlink of an inode that is already gone finishes"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "f")
+      fdel <- rootDir.delete("f")
+      _ <- fdel
+      _ <- waitForTransactionsToComplete()
+      gone <- fs.readInode(filePtr).failed
+      fdone <- client.transact { tx =>
+        fs.taskExecutor.prepareTask(UnlinkFileTask, List(
+          SteppedDurableTask.StepStateKey -> Codec.encodeSteppedDurableTaskState(0, Map()),
+          UnlinkFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
+          UnlinkFileTask.InodePointerKey -> filePtr.toArray))(using tx)
+      }
+      result <- fdone
+    yield
+      gone shouldBe an [InvalidInode]
+      result should be (None)
 
   atest("a move of a directory into its own subtree fails with MoveIntoOwnSubtree and changes nothing"):
     for

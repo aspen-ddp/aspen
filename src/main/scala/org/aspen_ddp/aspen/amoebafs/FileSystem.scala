@@ -34,8 +34,7 @@ trait FileSystem extends Logging {
             logger.error(s"Undecodable Inode: $iptr, $cause")
             Failure(CorruptedInode(iptr.number, cause))
 
-      case Failure(_: InvalidObject) =>
-        // Probably deleted
+      case Failure(e: InvalidObject) if e.provesDeletion =>
         Failure(InvalidInode(iptr.number))
 
       case Failure(e: CorruptedObject) =>

@@ -10,19 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P2 - Hangs / liveness
 =====================
 
-17. Tasks resumed at startup can run before the FileSystem is registered
-    impl/simple/SimpleFileSystem.scala:112-126, ../compute/impl/SimpleTaskExecutor.scala (constructor)
-    SimpleTaskExecutor's constructor starts asynchronous reads that call createTask for pending tasks.
-    The amoebafs factories do `FileSystem.getRegisteredFileSystem(fsUUID).get`, but the SimpleFileSystem
-    is constructed and registered only after the executor exists. If a read completes first, the
-    NoSuchElementException is lost in the foreach and the pending Create/Unlink/Delete* task is not
-    resumed for the life of the process (leaked inodes, undeleted content).
-    Related (compute): resumed tasks are never hooked to deallocateTask, so their objects are never
-    reused, and they re-run on every restart.
-    Fix: register the filesystem before tasks resume (create the executor with a "start resuming"
-    call made after registration), or make the factories wait on a registration future. Hook
-    task.completed -> deallocateTask for resumed tasks too.
-
 
 P3 - NFS protocol correctness
 =============================

@@ -10,18 +10,27 @@ import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{uuid2byte, byte2uuid}
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
 
 object SimpleTaskExecutor:
 
   val TaskTypeKey = Key(UUID.fromString("f13fbfd4-85fa-449c-b279-9859ee5e7de0"))
 
+  /** With `resume` false, the executor resumes its pending tasks only once `resumeTasks` is called: for an owner
+    * whose task factories need it set up first (an amoebafs FileSystem registered, say)
+    */
   def apply(client: AspenClient,
             taskStateAllocator: ObjectAllocator,
-            executorObject: KeyValueObjectPointer): Future[SimpleTaskExecutor] =
+            executorObject: KeyValueObjectPointer,
+            resume: Boolean = true): Future[SimpleTaskExecutor] =
 
     given ExecutionContext = client.clientContext
 
-    client.read(executorObject).map(kvos => new SimpleTaskExecutor(client, taskStateAllocator, kvos))
+    client.read(executorObject).map: kvos =>
+      val executor = new SimpleTaskExecutor(client, taskStateAllocator, kvos)
+      if resume then
+        executor.resumeTasks()
+      executor
 
   def createNewExecutor(client: AspenClient,
                         executorAllocator: ObjectAllocator,
@@ -34,7 +43,9 @@ object SimpleTaskExecutor:
       executor <- executorAllocator.allocateKeyValueObject(Map())
       kvos <- client.read(executor)
     yield
-      (executor, new SimpleTaskExecutor(client, taskStateAllocator, kvos))
+      val ex = new SimpleTaskExecutor(client, taskStateAllocator, kvos)
+      ex.resumeTasks()
+      (executor, ex)
 
 
 class SimpleTaskExecutor(val client: AspenClient,
@@ -57,25 +68,42 @@ class SimpleTaskExecutor(val client: AspenClient,
   def shutdown(): Unit = synchronized:
     active.values.foreach(_.stop())
 
-  synchronized:
-    kvos.contents.valuesIterator.foreach: vs =>
-      val taskPointer = DurableTaskPointer(KeyValueObjectPointer(vs.value.bytes))
-      client.read(taskPointer.kvPointer).foreach: kvos =>
-        synchronized:
-          if kvos.contents.isEmpty || !kvos.contents.contains(TaskTypeKey) then
-            inactive = (taskPointer, kvos.revision) :: inactive
-          else
-            val taskType = byte2uuid(kvos.contents(TaskTypeKey).value.bytes)
+  private var resumed = false
 
-            client.typeRegistry.getType[DurableTaskFactory](taskType) match
-              case None =>
-                // Neither resumed nor reusable: the task is pending state this client cannot interpret,
-                // and reusing it would overwrite that state.
-                logger.error(s"Task ${taskPointer.kvPointer} has unregistered type $taskType; it is neither resumed nor reused")
+  /** Resumes the pending tasks the executor object lists, once (later calls do nothing). Each resumed task's object is
+    * freed for reuse when it completes, as a prepared one's is. Called by `SimpleTaskExecutor.apply` unless its owner
+    * defers it until the tasks' factories can run.
+    */
+  def resumeTasks(): Unit = synchronized:
+    if !resumed then
+      resumed = true
+      kvos.contents.valuesIterator.foreach: vs =>
+        val taskPointer = DurableTaskPointer(KeyValueObjectPointer(vs.value.bytes))
+        client.read(taskPointer.kvPointer).onComplete:
+          case Failure(err) =>
+            logger.error(s"Task ${taskPointer.kvPointer} could not be read; it is neither resumed nor reused", err)
+          case Success(kvos) => resume(taskPointer, kvos)
 
-              case Some(dtt) =>
-                val task = dtt.createTask(client, taskPointer, kvos.revision, kvos.contents, this)
-                active += taskPointer -> task
+  private def resume(taskPointer: DurableTaskPointer, kvos: KeyValueObjectState): Unit = synchronized:
+    if kvos.contents.isEmpty || !kvos.contents.contains(TaskTypeKey) then
+      inactive = (taskPointer, kvos.revision) :: inactive
+    else
+      val taskType = byte2uuid(kvos.contents(TaskTypeKey).value.bytes)
+
+      client.typeRegistry.getType[DurableTaskFactory](taskType) match
+        case None =>
+          // Neither resumed nor reusable: the task is pending state this client cannot interpret,
+          // and reusing it would overwrite that state.
+          logger.error(s"Task ${taskPointer.kvPointer} has unregistered type $taskType; it is neither resumed nor reused")
+
+        case Some(dtt) =>
+          try
+            val task = dtt.createTask(client, taskPointer, kvos.revision, kvos.contents, this)
+            active += taskPointer -> task
+            task.completed.foreach: _ =>
+              deallocateTask(taskPointer)
+          catch case err: Throwable =>
+            logger.error(s"Task ${taskPointer.kvPointer} of type $taskType could not be resumed", err)
 
   /** Completes when the latest allocation started at this executor has finished, successfully or not */
   private var allocationChain: Future[Unit] = Future.unit

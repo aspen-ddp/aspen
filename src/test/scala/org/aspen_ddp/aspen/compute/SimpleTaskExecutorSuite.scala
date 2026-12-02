@@ -4,9 +4,10 @@ import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.util.UUID
 
 import org.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
-import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, RegisteredTypeFactory, TypeRegistry}
+import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, RegisteredTypeFactory, TypeRegistry}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import org.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import org.aspen_ddp.aspen.common.util.uuid2byte
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
@@ -40,10 +41,45 @@ object SimpleTaskExecutorSuite:
         val taskPointer: DurableTaskPointer = pointer
         val completed: Future[Option[AnyRef]] = Future.successful(None)
 
+  /** Counts the tasks it creates; each completes at once */
+  object CountingTaskFactory extends DurableTaskFactory:
+    val typeUUID: UUID = UUID.fromString("e4a2c9b1-7d3f-4e58-a6b0-91c2d8f4e3a7")
+    val created = new java.util.concurrent.atomic.AtomicInteger(0)
+
+    def createTask(client: AspenClient,
+                   pointer: DurableTaskPointer,
+                   revision: ObjectRevision,
+                   state: Map[Key, KeyValueObjectState.ValueState],
+                   taskExecutor: TaskExecutor): DurableTask =
+      created.incrementAndGet()
+      new DurableTask:
+        val taskPointer: DurableTaskPointer = pointer
+        val completed: Future[Option[AnyRef]] = Future.successful(None)
+
+  /** Writes a pending task of `factory` into `executorRoot`, the state a process that crashed before running it
+    * leaves. Returns the task object.
+    */
+  def enrollPending(client: AspenClient,
+                    allocator: ObjectAllocator,
+                    executorRoot: KeyValueObjectPointer,
+                    factory: DurableTaskFactory,
+                    state: List[(Key, Array[Byte])] = Nil)(using ExecutionContext): Future[KeyValueObjectPointer] =
+    val tx = client.newTransaction()
+    val contents = ((SimpleTaskExecutor.TaskTypeKey -> uuid2byte(factory.typeUUID)) :: state)
+      .map((k, v) => k -> Value(v)).toMap
+    for
+      root <- client.read(executorRoot)
+      taskPtr <- allocator.allocateKeyValueObject(contents)(using tx)
+      // The required revision pins the transaction
+      _ = tx.update(executorRoot, Some(root.revision), None, Nil, List(Insert(Key(UUID.randomUUID()), taskPtr.toArray)))
+      _ <- tx.commit()
+    yield
+      taskPtr
+
 class SimpleTaskExecutorSuite extends IntegrationTestSuite:
   import SimpleTaskExecutorSuite.*
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = List(PendingTaskFactory, CompletingTaskFactory)
+  override def userTypeFactories: List[RegisteredTypeFactory] = List(PendingTaskFactory, CompletingTaskFactory, CountingTaskFactory)
 
   /** The test client with a registry that lacks PendingTaskFactory. A second TClient cannot be built (replies
    *  reach only the TestNetwork's own client), so this forwards everything else to it.
@@ -216,3 +252,46 @@ class SimpleTaskExecutorSuite extends IntegrationTestSuite:
       net.pendingUnknownCommits should be (0)
       root.contents.size should be (1)
       task.contents(PendingTaskFactory.MarkerKey).value.bytes.toList should be (List[Byte](1))
+
+  private def newExecutorRoot()(using ExecutionContext): Future[(ObjectAllocator, KeyValueObjectPointer)] =
+    for
+      pool <- client.getStoragePool(radicle.poolId)
+      allocator = new PoolObjectAllocator(client, pool)
+      tx0 = client.newTransaction()
+      kvos <- client.read(radicle)
+      executorRoot <- allocator.allocateKeyValueObject(Map())(using tx0)
+      _ = tx0.bumpVersion(radicle, kvos.revision)
+      _ <- tx0.commit()
+      _ <- waitForTransactionsToComplete()
+    yield
+      (allocator, executorRoot)
+
+  atest("a task resumed at startup has its object freed for reuse when it completes"):
+    given ExecutionContext = executionContext
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      taskPtr <- enrollPending(client, allocator, executorRoot, CompletingTaskFactory)
+      _ <- waitForTransactionsToComplete()
+      // A restarted process
+      _ <- SimpleTaskExecutor(client, allocator, executorRoot)
+      _ <- awaitDeallocated(taskPtr)
+    yield
+      succeed
+
+  atest("an executor created without resume resumes its pending tasks only at resumeTasks"):
+    given ExecutionContext = executionContext
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      taskPtr <- enrollPending(client, allocator, executorRoot, CountingTaskFactory)
+      _ <- waitForTransactionsToComplete()
+      before = CountingTaskFactory.created.get
+      executor <- SimpleTaskExecutor(client, allocator, executorRoot, resume = false)
+      _ <- client.read(taskPtr) // lets any read the constructor issued settle
+      _ <- waitForTransactionsToComplete()
+      deferred = CountingTaskFactory.created.get - before
+      _ = executor.resumeTasks()
+      _ = executor.resumeTasks() // a second call resumes nothing more
+      _ <- awaitDeallocated(taskPtr)
+    yield
+      deferred should be (0)
+      CountingTaskFactory.created.get - before should be (1)

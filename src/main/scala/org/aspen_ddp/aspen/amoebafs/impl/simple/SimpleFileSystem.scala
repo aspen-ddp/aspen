@@ -18,7 +18,7 @@ import scala.language.implicitConversions
 object SimpleFileSystem {
 
   private val FileSystemUUIDKey    = Key(1)
-  private val TaskExecutorRootKey  = Key(2)
+  private[simple] val TaskExecutorRootKey  = Key(2)
   private val InodeTableRootKey    = Key(3)
 
   /** Segment size used when the segment allocator's pool allows it (see defaultSegmentSize) */
@@ -119,9 +119,13 @@ object SimpleFileSystem {
       rootPool <- client.getStoragePool(kvos.pointer.poolId)
       defaultAllocator = new PoolObjectAllocator(client, rootPool)
       executorRoot = KeyValueObjectPointer(kvos.contents(TaskExecutorRootKey).value.bytes)
-      executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot)
+      // The task factories look the filesystem up in the registry, so its pending tasks resume only once the
+      // constructor has registered it
+      executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot, resume = false)
     yield
-      new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor, numContextThreads)
+      val fs = new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor, numContextThreads)
+      executor.resumeTasks()
+      fs
 
   }
 }

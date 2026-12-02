@@ -110,9 +110,11 @@ trait FileSystem extends Logging {
               createFn(this, pointer, inode.asInstanceOf[InodeType], revision)
             }
             loading += (pointer.number -> f)
-            f.foreach { _ =>
+            // Successful or not: a failed load left here would fail every later load of this inode
+            f.onComplete { _ =>
               synchronized {
-                loading -= pointer.number
+                if loading.get(pointer.number).contains(f) then
+                  loading -= pointer.number
               }
             }
             f

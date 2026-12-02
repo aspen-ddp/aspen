@@ -10,12 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P2 - Hangs / liveness
 =====================
 
-13. FileSystem.doLoad caches failed loads forever
-    FileSystem.scala:97-122
-    `loading -= pointer.number` runs only on success (f.foreach). A failed load (e.g. ReadTimeout) stays
-    in `loading`, and every later load of that inode in this process returns the same failure.
-    Fix: f.onComplete { _ => synchronized { loading -= pointer.number } }.
-
 14. SimpleFileContent.read never completes if a segment read fails
     impl/simple/SimpleFileContent.scala:105-123
     recurse() runs the for-comprehension for its side effect, and a failure of readSegment (or of the

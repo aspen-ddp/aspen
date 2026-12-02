@@ -18,6 +18,13 @@ AmoebaFS: POSIX permission rules nfs4j's PseudoFs cannot enforce
   AmoebaNFS cannot do these itself because remove/move/setattr/write do not receive the caller's subject.
   Fix: a subject-aware layer (a custom NFSv4 OperationFactory plus an NfsServerV3 subclass), or nfs4j support.
 
+AmoebaFS: truncate's splitTree can race outstanding split/join finalization actions
+  impl/simple/SimpleFileContent.scala (truncate), client/tkvl/TieredKeyValueList.scala (splitTree doc)
+  TKVL documents that a split racing outstanding split/join finalization can leave errant content in the left
+  tree. A truncate right after heavy writes could keep (or resurrect) segments past the new end.
+  No good solution at present. Candidates: wait for the tree's pending finalizations before splitting, or have the
+  truncate re-check (and delete) keys >= the split key in the left tree.
+
 vdisk (native TCMU frontend) follow-ups:
 - LockState.Fenced is learned only when a commit fails; part 3 (ALUA) needs an active fence check.
 - TMR ring entries are logged and otherwise ignored (no abort of in-flight commands). Revisit with part 3.

@@ -7,9 +7,11 @@ import org.aspen_ddp.aspen.client.ReadTimeout
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.dcache.nfs.status.{DelayException, StaleException}
+import org.dcache.nfs.vfs.{DirectoryEntry, Stat}
 
 import java.io.IOException
 import scala.concurrent.Future
+import scala.jdk.CollectionConverters.*
 
 /** FileSystem.lookup(Long) reports a missing inode as None and fails on anything else, and the NFS layer maps a
   * deleted inode to NFS4ERR_STALE and a transient read failure to NFS4ERR_DELAY rather than ENOENT.
@@ -81,3 +83,53 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       contents.map(_.name).toSet should be (Set("a", "b", "c"))
       listed.map(_.getName).toSet should be (Set("a", "c"))
       listed.map(_.getCookie) should be (listed.map(_.getCookie).sorted)
+
+  /** A root directory holding `n` files, as (cookie, name, pointer) in cookie order */
+  private def directoryOf(n: Int): Future[List[(Long, String, InodePointer)]] =
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      _ <- Future.sequence((0 until n).map(i => root.createFile(s"f$i", mode = 0, uid = 1, gid = 2)))
+      contents <- root.getContents()
+    yield
+      AmoebaNFS.cookieEntries(contents.map(e => e.name -> e.pointer))
+
+  /** Entries for `batch` with attributes; `omit` names are left out, as deleted entries are */
+  private def statted(batch: List[(Long, String, InodePointer)], omit: Set[String] = Set()): List[DirectoryEntry] =
+    batch.filterNot(e => omit.contains(e._2)).map((c, name, iptr) => new DirectoryEntry(name, AmoebaNFS.long2inode(iptr.number), new Stat, c))
+
+  atest("a listing reads inodes one batch at a time as it is iterated"):
+    directoryOf(10).map: entries =>
+      val batches = scala.collection.mutable.ListBuffer[List[String]]()
+      val stream = AmoebaNFS.lazyDirectoryStream(entries, batchSize = 3) { batch =>
+        batches += batch.map(_._2)
+        statted(batch)
+      }
+      val it = stream.iterator()
+      val firstFour = (1 to 4).map(_ => it.next().getName).toList
+      firstFour should be (entries.take(4).map(_._2))
+      batches.map(_.size).toList should be (List(3, 3))
+      while it.hasNext do it.next()
+      batches.map(_.size).toList should be (List(3, 3, 3, 1))
+      batches.flatten.toList should be (entries.map(_._2))
+
+  atest("a listing continues past a batch whose entries were all deleted"):
+    directoryOf(6).map: entries =>
+      val gone = entries.slice(2, 4).map(_._2).toSet
+      val stream = AmoebaNFS.lazyDirectoryStream(entries, batchSize = 2)(batch => statted(batch, gone))
+      stream.iterator().asScala.map(_.getName).toList should be (entries.map(_._2).filterNot(gone.contains))
+
+  atest("a tail of a listing stays lazy and starts after its cookie"):
+    directoryOf(6).map: entries =>
+      var read = 0
+      val stream = AmoebaNFS.lazyDirectoryStream(entries, batchSize = 2) { batch =>
+        read += batch.size
+        statted(batch)
+      }
+      val tail = stream.tail(entries(2)._1)
+      read should be (0)
+      val it = tail.iterator()
+      it.next().getName should be (entries(3)._2)
+      read should be (2)
+      it.asScala.map(_.getName).toList should be (entries.drop(4).map(_._2))

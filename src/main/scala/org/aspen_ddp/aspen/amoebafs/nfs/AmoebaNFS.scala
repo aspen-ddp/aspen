@@ -127,6 +127,50 @@ object AmoebaNFS {
         .recover { case _: InvalidInode => None }
     }.map(_.flatten)
 
+  /** A READDIR stream over `entries` (cookie, name, pointer) that reads their inodes as nfs4j iterates it, `batchSize`
+    * entries at a time through `read`, which may leave out entries (deleted ones). nfs4j stops iterating once its
+    * reply is full, and decides EOF itself from whether the stream ran out, so a READDIR reads at most one batch
+    * beyond the entries it returns, while the stream still holds every remaining entry. Only iteration reads: other
+    * views of the set (size, first, ...) see entries without attributes, which nfs4j does not use.
+    */
+  def lazyDirectoryStream(entries: List[(Long, String, InodePointer)], batchSize: Int)
+                         (read: List[(Long, String, InodePointer)] => List[DirectoryEntry]): DirectoryStream =
+    val pointers = entries.map((cookie, _, iptr) => cookie -> iptr).toMap
+    val stubs = new java.util.TreeSet[DirectoryEntry]()
+    entries.foreach((cookie, name, iptr) => stubs.add(new DirectoryEntry(name, iptr.number, null, cookie)))
+    def readStubs(batch: List[DirectoryEntry]): List[DirectoryEntry] =
+      read(batch.map(e => (e.getCookie, e.getName, pointers(e.getCookie))))
+    new DirectoryStream(DirectoryStream.ZERO_VERIFIER, new LazyEntrySet(stubs, batchSize, readStubs))
+
+  /** Entry stubs, in cookie order, whose iterator replaces them with `read`'s entries `batchSize` stubs at a time */
+  private class LazyEntrySet(stubs: java.util.SortedSet[DirectoryEntry], batchSize: Int,
+                             read: List[DirectoryEntry] => List[DirectoryEntry])
+    extends java.util.TreeSet[DirectoryEntry](stubs):
+
+    override def iterator(): java.util.Iterator[DirectoryEntry] = new java.util.Iterator[DirectoryEntry]:
+      private val remaining = LazyEntrySet.super.iterator()
+      private var ready: List[DirectoryEntry] = Nil
+
+      override def hasNext: Boolean =
+        while ready.isEmpty && remaining.hasNext do
+          val batch = List.newBuilder[DirectoryEntry]
+          var n = 0
+          while n < batchSize && remaining.hasNext do
+            batch += remaining.next()
+            n += 1
+          ready = read(batch.result())
+        ready.nonEmpty
+
+      override def next(): DirectoryEntry =
+        if !hasNext then
+          throw new java.util.NoSuchElementException
+        val e = ready.head
+        ready = ready.tail
+        e
+
+    override def tailSet(from: DirectoryEntry, inclusive: Boolean): java.util.NavigableSet[DirectoryEntry] =
+      new LazyEntrySet(super.tailSet(from, inclusive), batchSize, read)
+
   /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
     * NFS4ERR_STALE: the client holds a handle for it. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
     * so the client retries rather than seeing a missing file.
@@ -156,7 +200,8 @@ class AmoebaNFS(val fs: FileSystem,
                 ec: ExecutionContext,
                 inodeCacheMax: Int = 1000,
                 fileHandleCacheMax: Int = 250,
-                writeBufferSize: Int = 4*1024*1024) extends VirtualFileSystem with Logging {
+                writeBufferSize: Int = 4*1024*1024,
+                readdirBatchSize: Int = 64) extends VirtualFileSystem with Logging {
 
   import AmoebaNFS._
   import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS.given_Conversion_Inode_Long
@@ -340,11 +385,9 @@ class AmoebaNFS(val fs: FileSystem,
 
     val contents = blockingCall { dir.getContents() }.map(e => e.name -> e.pointer)
 
-    val entries = blockingCall { listEntries(fs, cookieEntries(contents).filter(_._1 > cookie)) }
-
-    import scala.jdk.CollectionConverters._
-
-    new DirectoryStream(DirectoryStream.ZERO_VERIFIER, entries.asJavaCollection)
+    lazyDirectoryStream(cookieEntries(contents).filter(_._1 > cookie), readdirBatchSize) { batch =>
+      blockingCall { listEntries(fs, batch) }
+    }
   }
 
   /**

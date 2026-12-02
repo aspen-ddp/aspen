@@ -63,3 +63,21 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       an [StaleException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(InvalidInode(5)))
       an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(CorruptedInode(5, new Exception)))
       an [DelayException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(new ReadTimeout(root.pointer.pointer)))
+
+  atest("a listing leaves out an entry whose inode was deleted after the directory was read"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      _ <- root.createFile("a", mode = 0, uid = 1, gid = 2)
+      _ <- root.createFile("b", mode = 0, uid = 1, gid = 2)
+      _ <- root.createFile("c", mode = 0, uid = 1, gid = 2)
+      contents <- root.getContents()
+      unlinked <- root.delete("b")
+      _ <- unlinked
+      _ <- waitForTransactionsToComplete()
+      listed <- AmoebaNFS.listEntries(f, AmoebaNFS.cookieEntries(contents.map(e => e.name -> e.pointer)))
+    yield
+      contents.map(_.name).toSet should be (Set("a", "b", "c"))
+      listed.map(_.getName).toSet should be (Set("a", "c"))
+      listed.map(_.getCookie) should be (listed.map(_.getCookie).sorted)

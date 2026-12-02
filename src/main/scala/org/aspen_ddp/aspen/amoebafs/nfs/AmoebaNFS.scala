@@ -115,6 +115,18 @@ object AmoebaNFS {
       (cookie, (cookie, name, t) :: acc)
     }._2.reverse
 
+  /** READDIR entries for `entries` (cookie, name, pointer), their inodes read in parallel straight from the pointers.
+    * An entry whose inode was deleted after the directory was read (InvalidInode) is left out, as if the listing had
+    * been taken after the delete. Any other failure fails the listing.
+    */
+  def listEntries(fs: FileSystem, entries: List[(Long, String, InodePointer)])
+                 (using ExecutionContext): Future[List[DirectoryEntry]] =
+    Future.traverse(entries) { (entryCookie, name, iptr) =>
+      fs.lookup(iptr)
+        .map(file => Some(new DirectoryEntry(name, iptr.number, nfsStat(file), entryCookie)))
+        .recover { case _: InvalidInode => None }
+    }.map(_.flatten)
+
   /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
     * NFS4ERR_STALE: the client holds a handle for it. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
     * so the client retries rather than seeing a missing file.
@@ -328,10 +340,7 @@ class AmoebaNFS(val fs: FileSystem,
 
     val contents = blockingCall { dir.getContents() }.map(e => e.name -> e.pointer)
 
-    val entries = cookieEntries(contents).filter(_._1 > cookie).map { (entryCookie, name, iptr) =>
-      val file = load(iptr.number)
-      new DirectoryEntry(name, iptr.number, nfsStat(file), entryCookie)
-    }
+    val entries = blockingCall { listEntries(fs, cookieEntries(contents).filter(_._1 > cookie)) }
 
     import scala.jdk.CollectionConverters._
 

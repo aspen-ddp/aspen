@@ -14,13 +14,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-21. One vanished entry fails the whole directory listing; listing is O(n) sequential reads
-    nfs/AmoebaNFS.scala:272-276
-    list() calls load(iptr.number) for every entry, one blocking read at a time. An entry deleted
-    concurrently throws NoEntException and fails the whole READDIR.
-    Fix: load in parallel (Future.traverse) from the iptr already in hand (fs.lookup(iptr), skipping
-    the inode-table hop), and skip or error-attribute entries that fail.
-
 22. Cached File objects go stale and are not shared
     FileSystem.scala:152-153 (getCachedFile always None), nfs/AmoebaNFS.scala:100-110, 373-386
     Every load() creates a new File object with its own op queue and cached inode, so SimpleBaseFile's

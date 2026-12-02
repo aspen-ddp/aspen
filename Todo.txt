@@ -22,12 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-33. Global serialisation in the NFS layer
-    nfs/AmoebaNFS.scala:305, 331
-    mkdir and move are `synchronized` on the whole AmoebaNFS, so a slow mkdir blocks all mkdirs and moves
-    server-wide. The transactions already provide the needed isolation.
-    Fix: remove the synchronized (after items 2 and 9 are fixed).
-
 34. Dead / misleading code
     - SimpleBaseFile.executeOp prints "Slow/Hung write" with println. Use the logger.
     - SimpleFileHandle logs every write (with per-buffer hash strings) at info level. That is an expensive

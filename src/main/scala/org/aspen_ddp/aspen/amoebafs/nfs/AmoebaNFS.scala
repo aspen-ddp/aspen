@@ -427,7 +427,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def mkdir(parent: Inode, name: String, subject: Subject, mode: Int): Inode = synchronized {
+  def mkdir(parent: Inode, name: String, subject: Subject, mode: Int): Inode = {
     logger.info(s"mkdir in dir ${inode2long(parent)} name $name mode ${mode.toOctalString}")
 
     val pdir = getDirectory(parent)
@@ -453,7 +453,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def move(src: Inode, oldName: String, dest: Inode, newName: String): Boolean = synchronized {
+  def move(src: Inode, oldName: String, dest: Inode, newName: String): Boolean = {
     val s = getDirectory(src)
     val d = getDirectory(dest)
 

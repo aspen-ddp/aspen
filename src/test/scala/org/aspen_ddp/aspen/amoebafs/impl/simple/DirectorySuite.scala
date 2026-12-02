@@ -47,6 +47,29 @@ class DirectorySuite extends FilesSystemTestSuite:
       newContent.length should be (1)
       newContent.head.name should be ("foo")
 
+  atest("Directory link counts are always 1"):
+    def links(fs: FileSystem, ptrs: DirectoryPointer*): Future[List[Int]] =
+      Future.sequence(ptrs.toList.map(p => fs.readInode(p).map(_._1.links)))
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      bPtr <- cdir(a, "b", mode=0, uid=1, gid=2)
+      cPtr <- cdir(rootDir, "c", mode=0, uid=1, gid=2)
+      created <- links(fs, rootDir.pointer, aPtr, bPtr, cPtr)
+      c <- fs.loadDirectory(cPtr)
+      _ <- Directory.move(a, "b", c, "b")
+      moved <- links(fs, rootDir.pointer, aPtr, bPtr, cPtr)
+      _ <- c.refresh()
+      fdeleted <- c.delete("b")
+      _ <- fdeleted
+      removed <- links(fs, rootDir.pointer, aPtr, cPtr)
+    yield
+      created should be (List(1, 1, 1, 1))
+      moved should be (List(1, 1, 1, 1))
+      removed should be (List(1, 1, 1))
+
   atest("Change Directory UID"):
     for
       fs <- bootstrap()

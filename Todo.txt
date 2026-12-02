@@ -18,13 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-29. Directory link counts are not POSIX
-    Inode.scala:115 (DirectoryInode.init links=1), Directory.scala (create/move)
-    New directories get nlink 1 and parents are not incremented for subdirectories. GNU find treats
-    nlink 1 as "unknown", which is harmless, but values like 2 are wrong.
-    Fix: either keep 1 consistently (document it) or implement 2 + subdirectory count, including
-    adjustment on move/rmdir.
-
 30. Truncate's splitTree can race outstanding split/join finalization actions
     impl/simple/SimpleFileContent.scala:153, client/tkvl/TieredKeyValueList.scala:36-55
     TKVL documents that a split racing outstanding split/join finalization can leave errant content in
@@ -63,8 +56,6 @@ P5 - Performance / cleanup
     Fix: remove the synchronized (after items 2 and 9 are fixed).
 
 34. Dead / misleading code
-    - BaseFile.prepareHardLink() (SimpleBaseFile.scala:150-157) is unused. Directory.hardLink goes
-      through prepareInsert.
     - SimpleBaseFile.executeOp prints "Slow/Hung write" with println. Use the logger.
     - SimpleFileHandle logs every write (with per-buffer hash strings) at info level. That is an expensive
       hot path; drop it to debug/trace.

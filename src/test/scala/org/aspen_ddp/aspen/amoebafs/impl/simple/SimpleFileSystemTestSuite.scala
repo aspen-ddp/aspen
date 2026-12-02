@@ -56,25 +56,6 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
     }
   }
 
-  atest("Prepare hardlink") {
-    for {
-      fs <- bootstrap()
-      (rootInode, rootPointer, rootRevision) <- fs.readInode(1)
-      dir = new SimpleDirectory(rootPointer.asInstanceOf[DirectoryPointer],
-        rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)
-      nlinks1 = dir.links
-      tx = client.newTransaction()
-      _ = dir.prepareHardLink()(using tx)
-      _ <- tx.commit()
-      _ <- async_sleep(1) // Cached Inode is updated via a .foreach on the commit future so we need to wait a bit
-      nlinks2 = dir.links
-    } yield {
-      rootInode.fileType should be (FileType.Directory)
-      nlinks1 should be (1)
-      nlinks2 should be (2)
-    }
-  }
-
   atest("Create File") {
     for {
       fs <- bootstrap()

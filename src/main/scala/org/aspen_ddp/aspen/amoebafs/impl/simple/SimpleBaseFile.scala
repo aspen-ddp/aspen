@@ -63,10 +63,6 @@ object SimpleBaseFile {
     def update(inode: Inode): Inode = inode.update(gid = Some(gid))
   }
 
-  case class SetLinks(links: Int) extends SimpleSet {
-    def update(inode: Inode): Inode = inode.update(links = Some(links))
-  }
-
   case class SetMode(newMode: Int) extends SimpleSet {
     private val maskedMode = newMode & ~FileMode.S_IFMT
     def update(inode: Inode): Inode = inode.update(mode = Some((inode.mode & FileMode.S_IFMT) | maskedMode))
@@ -174,21 +170,11 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
   def setMode(newMode: Int): Future[Unit] = enqueueOp(SetMode(newMode))
   def setUID(uid: Int): Future[Unit] = enqueueOp(SetUID(uid))
   def setGID(gid: Int): Future[Unit] = enqueueOp(SetGID(gid))
-  def setLinks(links: Int): Future[Unit] = enqueueOp(SetLinks(links))
   def setCtime(ts: Timespec): Future[Unit] = enqueueOp(SetCtime(ts))
   def setMtime(ts: Timespec): Future[Unit] = enqueueOp(SetMtime(ts))
   def setAtime(ts: Timespec): Future[Unit] = enqueueOp(SetAtime(ts))
 
   def flush(): Future[Unit] = enqueueOp(Flush())
-
-  def prepareHardLink()(using tx: Transaction): Unit = synchronized {
-    val updatedInode = cachedInode.update(links=Some(cachedInode.links+1), ctime=Some(Timespec.now))
-    tx.overwrite(pointer.pointer, cachedInodeRevision, updatedInode.toDataBuffer)
-    tx.result.foreach { _ =>
-      logger.info(s"prepareHardLink - Updating cached inode with links = ${updatedInode.links}")
-      setCachedInode(updatedInode, tx.revision)
-    }
-  }
 
   def setattr(
                newUID: Int,

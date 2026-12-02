@@ -1,6 +1,5 @@
 package org.aspen_ddp.aspen.amoebafs
 
-import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import scala.concurrent.Future
@@ -24,6 +23,7 @@ trait BaseFile {
   def ctime: Timespec
   def mtime: Timespec
   def atime: Timespec
+  /** Always 1 for a directory (see DirectoryInode.init) */
   def links: Int
 
   def setMode(newMode: Int): Future[Unit]
@@ -39,8 +39,6 @@ trait BaseFile {
   def setAtime(ts: Timespec): Future[Unit]
 
   def flush(): Future[Unit]
-
-  def prepareHardLink()(using tx: Transaction): Unit
 
   def setattr(
                newUID: Int,

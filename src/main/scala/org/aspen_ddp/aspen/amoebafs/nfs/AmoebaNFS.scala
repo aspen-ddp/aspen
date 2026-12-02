@@ -60,7 +60,7 @@ object AmoebaNFS {
     val stats: Stat = new Stat
 
     stats.setMode(file.mode)
-    stats.setNlink(file.links)
+    stats.setNlink(file.links) // Always 1 for a directory (see DirectoryInode.init)
     stats.setGeneration(changeId(file.revision))
     stats.setIno(file.pointer.number)
     stats.setATime(file.atime.millis)

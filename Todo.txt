@@ -10,14 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P2 - Hangs / liveness
 =====================
 
-15. FileSystem.readInode never completes if the inode fails to decode
-    FileSystem.scala:33-36
-    `Inode(client, dos.data)` runs inside the onComplete callback. An exception (an unknown mode ->
-    InvalidPointer, a truncated buffer) escapes into the executor and pload is never completed.
-    Fix: wrap the decode in Try and fail pload (map to CorruptedObject/InvalidInode). The same pattern
-    applies to prepareRootUpdate in both root managers (SimpleFileRootManager.scala:100-111,
-    SimpleDirectoryRootManager.scala:105-120): decode outside any try.
-
 16. CreateFileTask retries forever when the parent directory was removed, and leaks the new inode
     impl/simple/CreateFileTask.scala:66-85, ../compute/SteppedDurableTask.scala:67-75
     If rmdir commits between step 1 (inode allocated, links=1) and step 2, step 2's root-manager read of

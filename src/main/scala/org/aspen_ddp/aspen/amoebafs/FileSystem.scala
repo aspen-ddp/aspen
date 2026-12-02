@@ -5,11 +5,11 @@ import java.util.UUID
 import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, ObjectAllocatorId, RetryStrategy}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
-import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 trait FileSystem extends Logging {
   val uuid: UUID
@@ -25,31 +25,29 @@ trait FileSystem extends Logging {
   }
   def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] = {
     given ExecutionContext = executionContext
-    //client.read(iptr.pointer).map { dos =>
-    //  (Inode(client, dos.data), dos.revision)
-    //}
-    val pload = Promise[(Inode, InodePointer, ObjectRevision)]()
 
-    client.read(iptr.pointer) onComplete {
+    client.read(iptr.pointer).transform {
       case Success(dos) =>
-        pload.success((Inode(client, dos.data), iptr, dos.revision))
+        Try(Inode(client, dos.data)) match
+          case Success(inode) => Success((inode, iptr, dos.revision))
+          case Failure(cause) =>
+            logger.error(s"Undecodable Inode: $iptr, $cause")
+            Failure(CorruptedInode(iptr.number, cause))
 
       case Failure(_: InvalidObject) =>
         // Probably deleted
-        pload.failure(InvalidInode(iptr.number))
+        Failure(InvalidInode(iptr.number))
 
       case Failure(e: CorruptedObject) =>
         // ObjectPointers encode logical location and stores migrate transparently, so a corrupted read
         // is not evidence of a stale pointer. Nothing to re-resolve through the inode table.
-        pload.failure(e)
         logger.error(s"Corrupted Inode: $iptr")
+        Failure(e)
 
       case Failure(cause) =>
-        pload.failure(cause)
         logger.error(s"Unexpected error encountered during load of inode $iptr, $cause")
+        Failure(cause)
     }
-
-    pload.future
   }
 
   def loadRoot()(using ec: ExecutionContext): Future[Directory] = {

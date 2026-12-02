@@ -8,8 +8,8 @@ import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, ObjectAllocator
 import org.aspen_ddp.aspen.common.objects.*
 import org.aspen_ddp.aspen.amoebafs.DirectoryInode
 
-import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.{Failure, Success, Try}
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
 
 /** `readWith` reads the inode and the root node for the tree's read paths (the client when None), as in
   * KVObjectRootManager. Writes always read with the client (`forWrites`). Not encoded.
@@ -82,26 +82,16 @@ class SimpleDirectoryRootManager(client: AspenClient,
     arr
   }
 
-  override def prepareRootUpdate(newTier: Int, 
-                                 onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] = {
-    val p = Promise[Unit]()
+  /** A malformed inode fails the update with InvalidRoot carrying the decode failure as its cause. */
+  override def prepareRootUpdate(newTier: Int,
+                                 onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+    client.read(inodePointer).map: inodeDos =>
+      val inode =
+        try DirectoryInode(client, inodeDos.data)
+        catch case cause: Throwable => throw new InvalidRoot(cause)
 
-    client.read(inodePointer).onComplete {
-      case Failure(err) => p.failure(err)
-      case Success(inodeDos) =>
-        val inode = DirectoryInode(client, inodeDos.data)
-
-        val root = inode.contents
-
-        val nextRoot = root.copy(tier = newTier, orootObject = onewRoot)
-        val newInode = inode.setContentTree(nextRoot)
-
-        tx.overwrite(inodePointer, inodeDos.revision, newInode.toArray)
-        p.success(())
-    }
-
-    p.future
-  }
+      val nextRoot = inode.contents.copy(tier = newTier, orootObject = onewRoot)
+      tx.overwrite(inodePointer, inodeDos.revision, inode.setContentTree(nextRoot).toArray)
 
   override def createInitialNode(contents: Map[Key,Value])(using tx: Transaction): Future[Unit] = {
     for {

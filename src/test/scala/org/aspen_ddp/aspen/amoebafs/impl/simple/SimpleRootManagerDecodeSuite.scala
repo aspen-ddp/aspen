@@ -79,4 +79,29 @@ class SimpleRootManagerDecodeSuite extends IntegrationTestSuite {
     yield
       assertInvalidRoot(result)
   }
+
+  /** prepareRootUpdate decodes the inode it rewrites, and must fail the same way */
+  private def prepareRootUpdateResult(rm: org.aspen_ddp.aspen.client.tkvl.RootManager): Future[Try[Unit]] =
+    given tx: Transaction = TestTransactions.replaySafe(client.newTransaction())
+    withTimeout("prepareRootUpdate", rm.prepareRootUpdate(1, None).transform(Success(_)))
+
+  private def assertInvalidRootUpdate(result: Try[Unit]): Assertion =
+    withClue(s"expected an InvalidRoot carrying a cause, got $result: "):
+      result.failed.toOption.collect { case e: InvalidRoot => e.getCause != null } should be (Some(true))
+
+  atest("SimpleFileRootManager.prepareRootUpdate fails when the inode cannot be decoded") {
+    for
+      dp <- allocateUndecodableInode()
+      result <- prepareRootUpdateResult(new SimpleFileRootManager(client, dp))
+    yield
+      assertInvalidRootUpdate(result)
+  }
+
+  atest("SimpleDirectoryRootManager.prepareRootUpdate fails when the inode cannot be decoded") {
+    for
+      dp <- allocateUndecodableInode()
+      result <- prepareRootUpdateResult(new SimpleDirectoryRootManager(client, dp))
+    yield
+      assertInvalidRootUpdate(result)
+  }
 }

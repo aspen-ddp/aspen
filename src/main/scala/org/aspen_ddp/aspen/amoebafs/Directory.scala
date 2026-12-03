@@ -375,6 +375,10 @@ object Directory:
     for
       iptr <- src.prepareMoveOut(oldName)
       _ <- iptr match
+        // Fails before staging any write of the moved inode: moving into itself would also overwrite it in
+        // prepareMoveIn (an empty tree's first node), and that collision would retry forever
+        case dptr: DirectoryPointer if dptr.number == dst.pointer.number =>
+          Future.failed(MoveIntoOwnSubtree(dptr))
         case dptr: DirectoryPointer =>
           for
             moved <- src.fs.loadDirectory(dptr)

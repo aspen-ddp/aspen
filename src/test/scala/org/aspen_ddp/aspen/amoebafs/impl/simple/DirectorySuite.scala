@@ -1419,6 +1419,24 @@ class DirectorySuite extends FilesSystemTestSuite:
       ax should be (None)
       aInode.oparent.map(_.number) should be (Some(rootDir.pointer.number))
 
+  // Moving into itself both rewrites the directory's parent and creates its empty tree's first node, two overwrites of
+  // one inode, so the check must fail before either is staged
+  atest("a move of an empty directory into itself fails with MoveIntoOwnSubtree and changes nothing"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      aPtr <- cdir(rootDir, "a", mode=0, uid=1, gid=2)
+      a <- fs.loadDirectory(aPtr)
+      err <- Directory.move(rootDir, "a", a, "x").failed
+      aEntry <- rootDir.getEntry("a")
+      ax <- a.getEntry("x")
+      (aInode, _) <- a.getInode()
+    yield
+      err shouldBe an [MoveIntoOwnSubtree]
+      aEntry.map(_.number) should be (Some(aPtr.number))
+      ax should be (None)
+      aInode.oparent.map(_.number) should be (Some(rootDir.pointer.number))
+
   atest("a directory moves deeper below an ancestor of it that is the source directory"):
     for
       fs <- bootstrap()

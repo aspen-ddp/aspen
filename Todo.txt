@@ -13,14 +13,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-50. Moving an empty directory into itself retries forever
-    Directory.scala (prepareMoveEntry, prepareRequireNotAncestor)
-    move(src, "x", dst = x, ...) with x empty: prepareSetParentDirectory overwrites x's inode, then prepareMoveIn on
-    x's empty tree creates its initial node, which overwrites the same inode again (RootAlreadyModified). That error
-    is not in move's stop list, and the MoveIntoOwnSubtree check runs only after it, so the move retries without
-    end. Fix: fail with MoveIntoOwnSubtree before staging anything when the moved directory is dst (ideally run the
-    whole ancestor walk before staging writes).
-
 51. A file op failing permanently in prepareTransaction stalls its op queue (verify)
     impl/simple/SimpleBaseFile.scala (executeOp, onCommitFailure)
     Only TransactionCreationError, InvalidInode and refresh failures stop the retry. An error prepareTransaction

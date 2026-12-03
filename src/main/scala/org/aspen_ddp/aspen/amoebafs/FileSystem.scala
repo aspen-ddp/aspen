@@ -66,7 +66,7 @@ trait FileSystem extends Logging {
     * inode it points to was deleted (InvalidInode). Every other failure, transient ones included, fails the future so
     * callers can tell a missing inode from one that could not be read.
     *
-    * A live object already has the inode's pointer, so it is refreshed without reading the inode table: an inode leaves
+    * A live object, or a pointer seen before, saves reading the inode table: an inode leaves
     * the table in the transaction that deletes it, so one that can still be read is still the table's. If it was
     * deleted, the table is read, since another inode may have reused the number.
     */
@@ -81,9 +81,9 @@ trait FileSystem extends Logging {
       case Some(iptr) => load(iptr)
     }
 
-    files.getIfPresent(inodeNumber) match {
+    files.getIfPresent(inodeNumber).map(_.pointer).orElse(seenPointers.getIfPresent(inodeNumber)) match {
       case None => loadFromTable()
-      case Some(live) => load(live.pointer).flatMap {
+      case Some(iptr) => load(iptr).flatMap {
         case None => loadFromTable()
         case found => Future.successful(found)
       }
@@ -110,6 +110,7 @@ trait FileSystem extends Logging {
     InodeType <: Inode,
     FileType <: BaseFile](pointer: PointerType,
                           createFn: (FileSystem, PointerType, InodeType, ObjectRevision) => Future[FileType])(using ec: ExecutionContext): Future[FileType] = {
+    sawPointer(pointer)
     val cachedOrLoading = synchronized {
       getCachedFile(pointer) match {
         case Some(f) => Left(f)
@@ -186,6 +187,13 @@ trait FileSystem extends Logging {
     */
   private val files: Cache[Long, BaseFile] = Scaffeine().weakValues().build[Long, BaseFile]()
   private var loading: Map[Long, Future[BaseFile]] = Map()
+
+  /** Pointers by inode number, for lookups by number. NFS clients name a file by its number from the LOOKUP, CREATE or
+    * READDIR on, and each of those has its pointer. One may be of an inode deleted since
+    */
+  private val seenPointers: Cache[Long, InodePointer] = Scaffeine().maximumSize(64 * 1024).build[Long, InodePointer]()
+
+  private[amoebafs] def sawPointer(pointer: InodePointer): Unit = seenPointers.put(pointer.number, pointer)
 
   /** The cached object for `pointer`'s inode. Inode numbers can be reused after a deletion, so an object cached under
     * the same number for a different inode object does not count.

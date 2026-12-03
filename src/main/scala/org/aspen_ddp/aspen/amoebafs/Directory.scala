@@ -35,7 +35,9 @@ trait Directory extends BaseFile {
   def lookup(name: String): Future[Option[InodePointer]] = name match
     case "." => Future.successful(Some(pointer))
     case ".." => getInode().map( _._1.oparent.orElse(Some(pointer)) )
-    case _ => getEntry(name)
+    case _ => getEntry(name).map: oentry =>
+      oentry.foreach(fs.sawPointer)
+      oentry
 
   def isEmpty(): Future[Boolean]
 
@@ -102,7 +104,9 @@ trait Directory extends BaseFile {
     getEntry(name).map(_.exists(_.number == inode.number))
 
   private def retryCreation[T <: InodePointer](name: String)(prepare: Transaction => Future[T]): Future[T] =
-    Directory.retrying(this)(prepare)(links(name, _))
+    Directory.retrying(this)(prepare)(links(name, _)).map: created =>
+      fs.sawPointer(created)
+      created
 
   def insert(name: String, fpointer: InodePointer, incref: Boolean=true): Future[Unit] =
     Directory.retrying(this)(tx => prepareInsert(name, fpointer, incref)(using tx))(_ => links(name, fpointer))

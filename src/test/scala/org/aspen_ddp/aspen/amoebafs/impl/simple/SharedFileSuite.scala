@@ -279,6 +279,31 @@ class SharedFileSuite extends FilesSystemTestSuite:
       local.size should be (3)
       after should be (before)
 
+  // As an NFS client does: it has the number from the LOOKUP or CREATE before
+  atest("A lookup by number of a file created or looked up before does not read the inode table"):
+    val tableReads = new AtomicInteger(0)
+    for
+      f <- interceptedTable: (number, lookup) =>
+        tableReads.incrementAndGet()
+        lookup(number)
+      root <- f.loadRoot()
+      created <- root.createFile("created", mode = 0, uid = 1, gid = 2)
+      other <- SimpleFileSystem.load(client, "test-fs")
+      otherRoot <- other.loadRoot()
+      foreign <- otherRoot.createFile("foreign", mode = 0, uid = 1, gid = 2)
+      _ <- root.lookup("foreign")
+      before = tableReads.get
+      foundCreated <- f.lookup(created.number)
+      foundForeign <- f.lookup(foreign.number)
+      after = tableReads.get
+      _ <- root.delete("created")
+      deleted <- f.lookup(created.number)
+    yield
+      foundCreated.map(_.pointer.pointer.id) should be (Some(created.pointer.id))
+      foundForeign.map(_.pointer.pointer.id) should be (Some(foreign.pointer.id))
+      after should be (before)
+      deleted should be (None)
+
   atest("A lookup by number of a live file that was deleted finds the inode that reused its number"):
     val reused = new java.util.concurrent.ConcurrentHashMap[Long, InodePointer]()
     for

@@ -21,12 +21,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-95. Loading a file by number reads the inode table although the pointer was just read (measured: 3 reads instead of 1)
-    FileSystem.scala (lookup), nfs/AmoebaNFS.scala (lookup, create)
-    NFS LOOKUP and CREATE have the InodePointer and return only its number. The next operation on the handle looks it up
-    in the inode table again, unless the file object happens to be live.
-    Fix: a bounded cache of number to InodePointer, filled by lookups, creates and listings. As for live objects, a
-    pointer whose inode is gone falls back to the table.
 96. Cached content is lost with the file object, and only 250 files are kept (from reading the code)
     nfs/AmoebaNFS.scala (fileHandleCacheMax), impl/simple/ContentCache.scala (FilePart)
     Pages belong to one file object, which is kept only by the handle cache. Rereading more than 250 small files

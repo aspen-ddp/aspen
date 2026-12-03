@@ -111,6 +111,39 @@ class DirectorySuite extends FilesSystemTestSuite:
       newDir.uid should be (5)
       newDir2.uid should be (5)
 
+  atest("Setting a directory's parent pairs its cached inode with that inode's own revision"):
+    /** A directory object whose `inode` getter lets a refresh land just after it reads, as a commit can between two
+      * separate reads of the cached state */
+    class RacingDirectory(ptr: DirectoryPointer, rev: ObjectRevision, ino: DirectoryInode, fs: FileSystem)
+        extends SimpleDirectory(ptr, rev, ino, fs):
+      @volatile var afterInodeRead: () => Unit = () => ()
+      override def inode: DirectoryInode =
+        val i = super.inode
+        val hook = afterInodeRead
+        afterInodeRead = () => ()
+        hook()
+        i
+      def landRefresh(i: Inode, r: ObjectRevision): Unit = setCachedInode(i, r)
+
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      xPtr <- cdir(rootDir, "x", mode=0, uid=1, gid=2)
+      pPtr <- cdir(rootDir, "p", mode=0, uid=1, gid=2)
+      parent <- fs.loadDirectory(pPtr)
+      (staleInode, staleRevision) <- fs.loadDirectory(xPtr).flatMap(_.getInode())
+      racing = new RacingDirectory(xPtr, staleRevision, staleInode, fs)
+      // Another client changes x's mode; the racing object learns of it only between its reads
+      _ <- fs.loadDirectory(xPtr).flatMap(_.setMode(FileMode.S_IRWXU))
+      (newInode, _, newRevision) <- fs.readInode(xPtr)
+      _ = racing.afterInodeRead = () => racing.landRefresh(newInode, newRevision)
+      tx = fs.client.newTransaction()
+      _ = racing.prepareSetParentDirectory(parent)(using tx)
+      _ <- tx.commit().transform(scala.util.Success(_))
+      (storedInode, _, _) <- fs.readInode(xPtr)
+    yield
+      (storedInode.mode & ~FileMode.S_IFMT) should be (FileMode.S_IRWXU)
+
   atest("Change multiple metadata attributes"):
     val u = 6
     val g = 7

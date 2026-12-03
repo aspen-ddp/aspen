@@ -232,6 +232,9 @@ trait Directory extends BaseFile with Logging {
       prepareCreateBlockDevice(name, mode, uid, gid, rdev)
 
   def prepareSetParentDirectory(parent: Directory)(using tx: Transaction, ec: ExecutionContext): Unit =
+    // One read of the cached state: an inode paired with a later revision would pass the overwrite's revision check and
+    // discard the change that revision made
+    val (inode, revision) = inodeState
     val updatedInode = inode.asInstanceOf[DirectoryInode].setParentDirectory(Some(parent.pointer)).update(ctime = Some(Timespec.now))
 
     tx.overwrite(pointer.pointer, revision, updatedInode.toDataBuffer)

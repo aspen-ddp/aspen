@@ -11,6 +11,9 @@ trait BaseFile {
   def inode: Inode
   def revision: ObjectRevision
 
+  /** The cached inode and its revision, read together. Pair an inode with a revision only through this */
+  def inodeState: (Inode, ObjectRevision)
+
   def inodeNumber: Long = pointer.number
 
   def refresh(): Future[Unit]

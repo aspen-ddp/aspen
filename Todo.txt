@@ -10,14 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-49. Moving a directory can lose a concurrent change to its inode
-    Directory.scala:235 (prepareSetParentDirectory)
-    Reads `inode` and `revision` in two separate synchronized calls. A commit landing between them pairs the older
-    inode contents with the newer revision, so the overwrite passes its revision check and discards the concurrent
-    change (mode, owner, times). Fix: read both at once via inodeState.
-
-
-
 P2 - Hangs / liveness
 =====================
 

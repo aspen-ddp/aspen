@@ -774,6 +774,9 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
   /** Client mode: our current relay hosts. Blocks until `loops(0)` answers. */
   private[quic] def relaysForTests: Set[HostId] = loops(0).submit(() => relays).get()
 
+  /** Client mode: the hosts gossip sent now would be handed to */
+  private[quic] def gossipTargetsForTests: List[HostId] = gossipTargets
+
   /** Client mode: subscribes to `hostId`'s gossip as a relay renewal would, whether or not it is one of our relays */
   private[quic] def subscribeForTests(hostId: HostId): Unit = sendToHostId(hostId, GossipSubscribe(clientId))
 
@@ -1287,14 +1290,16 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     if membership.isDefined then
       spreadClientGossip(m)
     else
-      val chosen = relays
-      val targets =
-        if chosen.nonEmpty then
-          chosen.toList
-        else
-          Random.shuffle(metadataManager.resolvedHostEntries.toList).sortBy(e => !e.isOnline)
-            .take(GossipHostsWithoutRelays).map(_.hostId)
-      targets.foreach(sendToHostId(_, m))
+      gossipTargets.foreach(sendToHostId(_, m))
+
+  /** Client mode, any thread. The hosts to hand our own gossip to */
+  private def gossipTargets: List[HostId] =
+    val chosen = relays
+    if chosen.nonEmpty then
+      chosen.toList
+    else
+      Random.shuffle(metadataManager.resolvedHostEntries.toList.filterNot(_.knownWrong)).sortBy(e => !e.isOnline)
+        .take(GossipHostsWithoutRelays).map(_.hostId)
 
   /** Host mode, any thread. To the other hosts, which forward it to their subscribers, and to ours. */
   private def spreadClientGossip(m: ClientGossip): Unit =

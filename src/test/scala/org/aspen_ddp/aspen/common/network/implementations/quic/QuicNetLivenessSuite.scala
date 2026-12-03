@@ -451,16 +451,26 @@ class QuicNetLivenessSuite extends AnyFunSuite with Matchers with BeforeAndAfter
     shouldReceive(m, receiver)
 
   test("a host drops oversized client gossip"):
+    awaitOnline()
+    val receiver = subscribedClient()
     fx.a.net.dispatchForTests(clientGossip(ClientGossip.MaxDataSize + 1))
     val ok = clientGossip(ClientGossip.MaxDataSize)
     fx.a.net.dispatchForTests(ok)
-    shouldReceive(ok, fx.a)
+    // Sent first, an oversized message that was spread would normally also arrive first, and fail this
+    shouldReceive(ok, fx.a, fx.b, receiver)
 
   test("a client without relays sends gossip to hosts it knows"):
     val c = fx.client(QuicConfig(idleTimeout = Some(IdleTimeout), gossip = GossipConfig.ForTests.copy(relayCount = 0)))
     val m = clientGossip(10)
     c.net.clientMessenger.sendClientGossip(m)
     shouldReceive(m, fx.a, fx.b)
+
+  test("a client without relays sends no gossip to a host known to have a wrong address"):
+    val c = fx.client(QuicConfig(idleTimeout = Some(IdleTimeout), gossip = GossipConfig.ForTests.copy(relayCount = 0)))
+    c.net.gossipTargetsForTests.toSet shouldBe Set(fx.hostIdA, fx.hostIdB)
+    c.net.dispatchForTests(WrongHost(fx.hostIdA, HostId(UUID.randomUUID())))
+    entryFor(c.net, fx.hostIdA).knownWrong shouldBe true
+    c.net.gossipTargetsForTests shouldBe List(fx.hostIdB)
 
   test("hosts ignore forwarded gossip and liveness reports"):
     awaitOnline()

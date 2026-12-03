@@ -762,7 +762,8 @@ abstract class BaseAspenClient(
     if data.length > ClientGossip.MaxDataSize then
       throw new IllegalArgumentException(
         s"Gossip data is limited to ${ClientGossip.MaxDataSize} bytes, not ${data.length}")
-    val msg = ClientGossip(UUID.randomUUID(), messageType, data)
+    // Copied: the network may hold the message after this returns, and the caller may reuse its array
+    val msg = ClientGossip(UUID.randomUUID(), messageType, data.clone())
     // Before the send: a relay's echo can arrive at once
     gossipDispatcher.recordSent(msg.messageId)
     messenger.sendClientGossip(msg)

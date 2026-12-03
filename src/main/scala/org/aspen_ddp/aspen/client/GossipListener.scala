@@ -15,7 +15,8 @@ import java.util.UUID
   *  - Any client with credentials for the system can send any type: treat `data` as untrusted input.
   *
   * `onGossipReceived` runs on the client's ExecutionContext, possibly concurrently with itself and in no guaranteed
-  * order. It should not block for long. An exception it throws is logged and affects no other listener.
+  * order. It should not block for long: the client's own reads and transactions run on the same few threads. An
+  * exception it throws is logged and affects no other listener.
   */
 trait GossipListener:
   /** The message types to receive: a fixed random UUID per type, chosen by the application. Read once, when the

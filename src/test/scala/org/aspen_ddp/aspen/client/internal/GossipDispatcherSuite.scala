@@ -136,6 +136,13 @@ class GossipDispatcherSuite extends AnyFunSuite with Matchers:
       client.receiveClientGossip(message(T1, 3))
       r.received shouldBe List(T1 -> Seq[Byte](3))
 
+  test("changing the array after sendGossip does not change the message"):
+    withClient: (client, messenger) =>
+      val data = Array[Byte](1, 2)
+      client.sendGossip(T1, data)
+      data(0) = 99
+      messenger.gossip.map(_.data.toSeq) shouldBe List(Seq[Byte](1, 2))
+
   test("sendGossip accepts 8192 bytes and refuses 8193"):
     withClient: (client, messenger) =>
       client.sendGossip(T1, new Array[Byte](8192))

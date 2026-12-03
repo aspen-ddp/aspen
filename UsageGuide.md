@@ -153,8 +153,8 @@ Delivery is best-effort, and code using gossip has to be written with that in mi
 * **A short-lived process must let its messages leave before it exits**, by calling
   `NetworkPlugin.awaitPendingMessagesSent` and then `shutdown`. Otherwise the message may never be sent.
 
-Listeners run on the client's ExecutionContext, possibly several at once and in no guaranteed order, and should not block
-for long. An exception thrown by one is logged and affects no other. A listener stays registered for the life of the
+Listeners run on the client's ExecutionContext, possibly several at once and in no guaranteed order. They should not
+block for long, since the client's own reads and transactions run on the same few threads. An exception thrown by one is logged and affects no other. A listener stays registered for the life of the
 client.
 
 This example runs as a test (`src/test/scala/org/aspen_ddp/aspen/examples/GossipSuite.scala`).

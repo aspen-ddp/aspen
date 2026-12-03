@@ -98,10 +98,6 @@ object SimpleFile:
                            inode: Inode)
                           (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
 
-      val finode = inode.asInstanceOf[FileInode]
-
-      val totalSize = buffers.foldLeft(0)((sz, db) => sz + db.size)
-
       file.sfc.write(offset, buffers).map: result =>
         val updatedInode = inode.asInstanceOf[FileInode].updateContent(result.newFileSize, Timespec.now)
 
@@ -109,7 +105,7 @@ object SimpleFile:
 
         oremaining = Some((result.remainingOffset, result.remainingData))
 
-        (updatedInode, result.postCommitOp)
+        (updatedInode, () => Future.successful(result.postCommitOp()))
 
 
 

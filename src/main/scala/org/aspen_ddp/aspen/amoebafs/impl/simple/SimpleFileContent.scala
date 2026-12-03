@@ -3,12 +3,11 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import java.nio.ByteBuffer
 import java.util.UUID
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, InvalidObject, KeyValueObjectState, RegisteredTypeFactory, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, Transaction}
 import org.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
-import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, Value}
-import org.aspen_ddp.aspen.common.util.{Varint, db2string}
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRefcount, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor}
-import org.aspen_ddp.aspen.amoebafs.{FileInode, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.FileSystem
 import scribe.Logging
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TieredKeyValueList}
@@ -260,18 +259,16 @@ class SimpleFileContent(file: SimpleFile,
         case Some(dos) => updateExistingSegment(dos)
     yield
       // Bumping the generation stops a read that fetched the segment before this commit from caching it over this state
-      def updateDos(): Future[Unit] =
-        synchronized:
-          cacheGeneration += 1
-          dosCache.put(segment.segmentBeginOffset, dos)
-        Future.unit
+      def updateSegmentCache(): Unit = synchronized:
+        cacheGeneration += 1
+        dosCache.put(segment.segmentBeginOffset, dos)
 
       val newFileSize = if offset + nwrite > file.inode.size then
         offset + nwrite
       else
         file.inode.size
 
-      WriteResult(newFileSize, offset + nwrite, remaining, updateDos)
+      WriteResult(newFileSize, offset + nwrite, remaining, updateSegmentCache)
 
 
 object SimpleFileContent:
@@ -279,7 +276,7 @@ object SimpleFileContent:
   case class WriteResult(newFileSize: Long,
                          remainingOffset: Long,
                          remainingData: List[DataBuffer],
-                         postCommitOp: () => Future[Unit])
+                         postCommitOp: () => Unit)
 
   case class SegmentOffset(segmentBeginOffset: Long, offsetWithinSegment: Int)
 

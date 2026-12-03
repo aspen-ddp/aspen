@@ -26,10 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-64. Dead code
-    - impl/simple/SimpleFileContent.scala: unused imports; WriteResult's trivial updateDos wrapper.
-    - impl/simple/SimpleFile.scala: Write.prepareTransaction's unused finode and totalSize.
-
 
 
 Outside AmoebaFS (nfs4j limitations, noted only)

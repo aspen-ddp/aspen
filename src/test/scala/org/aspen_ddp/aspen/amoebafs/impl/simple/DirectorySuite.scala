@@ -1290,6 +1290,22 @@ class DirectorySuite extends FilesSystemTestSuite:
       oinode should be (None)
 
   // The content task must not depend on the inode the same unlink step deletes
+  atest("unlinking a file frees its content also if the outcome of the unlink is unknown"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "f")
+      file <- fs.loadFile(filePtr)
+      _ <- file.write(0, DataBuffer(Array[Byte](1, 2, 3)))
+      _ <- waitForTransactionsToComplete()
+      (inode, _, _) <- fs.readInode(filePtr)
+      contentRoot = inode.asInstanceOf[FileInode].contents.rootKeyValuePointer.get
+      ffreed <- reportedUnknown(rootDir)(rootDir.delete("f"))
+      _ <- ffreed
+      oroot <- client.readOptional(contentRoot)
+    yield
+      oroot should be (None)
+
   atest("unlinking a directory frees its content tree"):
     for
       fs <- bootstrap()

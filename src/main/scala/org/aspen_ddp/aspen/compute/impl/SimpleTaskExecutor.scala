@@ -102,10 +102,7 @@ class SimpleTaskExecutor(val client: AspenClient,
 
         case Some(dtt) =>
           try
-            val task = dtt.createTask(client, taskPointer, kvos.revision, kvos.contents, this)
-            active += taskPointer -> task
-            task.completed.foreach: _ =>
-              deallocateTask(taskPointer, TaskEnrollment(client, taskPointer, kvos.contents))
+            run(taskPointer, kvos, dtt)
           catch case err: Throwable =>
             logger.error(s"Task ${taskPointer.kvPointer} of type $taskType could not be resumed", err)
 
@@ -191,7 +188,10 @@ class SimpleTaskExecutor(val client: AspenClient,
               active -= task
               inactive = (task, tx.revision) :: inactive
 
-  /** The task's write requires the reused object's revision, as this executor last saw it, which pins `tx` */
+  /** The task's write requires the reused object's revision, as this executor last saw it, which pins `tx`. The task
+    * runs if `tx` commits, also if this client is told that the outcome is unknown. If it does not, the inner
+    * future fails as `tx` did
+    */
   override def prepareTask(taskType: DurableTaskFactory,
                            initialState: List[(Key, Array[Byte])])
                           (using tx: Transaction): Future[Future[Option[AnyRef]]] = synchronized:
@@ -211,23 +211,33 @@ class SimpleTaskExecutor(val client: AspenClient,
     yield
       tx.update(taskPointer.kvPointer, Some(taskRevision), None, Nil, ins)
 
-      // Not written by this transaction. Re-read: a stale revision would fail every later use. Free again only if it
-      // still holds no task; if one is there (the transaction committed after all, or another writer used the object)
-      // it is dropped from this executor's lists, since reusing it at its new revision would overwrite that task
-      tx.result.failed.foreach: _ =>
-        client.read(taskPointer.kvPointer).foreach: kvos =>
-          if !kvos.contents.contains(TaskTypeKey) then
-            synchronized:
-              inactive = (taskPointer, kvos.revision) :: inactive
-          else
-            logger.warn(s"Task object ${taskPointer.kvPointer.id} holds a task after a failed prepare; not reused")
+      tx.result.transformWith:
+        case Success(_) => client.read(taskPointer.kvPointer).flatMap(run(taskPointer, _, taskType))
+        case Failure(err) =>
+          // The transaction may have committed all the same (TransactionOutcomeUnknown), and then nothing else runs the
+          // task until an executor next starts up. Settled, so that the read shows it
+          client.settledReader.read(taskPointer.kvPointer).transformWith:
+            case Success(kvos) => kvos.contents.get(TaskTypeKey) match
+              case None =>
+                // Free again, at the revision just read: a stale one would fail every later use
+                synchronized:
+                  inactive = (taskPointer, kvos.revision) :: inactive
+                Future.failed(err)
+              case Some(vs) if vs.revision == tx.revision => run(taskPointer, kvos, taskType)
+              case Some(_) =>
+                // Dropped from this executor's lists, since reusing the object would overwrite the task
+                logger.warn(s"Task object ${taskPointer.kvPointer.id} holds another writer's task; not reused")
+                Future.failed(err)
+            case Failure(readErr) =>
+              logger.warn(s"Task object ${taskPointer.kvPointer.id} could not be read after a failed prepare; not reused", readErr)
+              Future.failed(err)
 
-      tx.result.flatMap: _ =>
-        client.read(taskPointer.kvPointer).flatMap: kvos =>
-          synchronized:
-            val task = taskType.createTask(client, taskPointer, kvos.revision, kvos.contents, this)
-
-            active += taskPointer -> task
-            task.completed.foreach: _ =>
-              deallocateTask(taskPointer, TaskEnrollment(client, taskPointer, kvos.contents))
-            task.completed
+  /** Runs the task that `kvos`, its object's state, holds. The object is freed for reuse when the task completes */
+  private def run(taskPointer: DurableTaskPointer,
+                  kvos: KeyValueObjectState,
+                  taskType: DurableTaskFactory): Future[Option[AnyRef]] = synchronized:
+    val task = taskType.createTask(client, taskPointer, kvos.revision, kvos.contents, this)
+    active += taskPointer -> task
+    task.completed.foreach: _ =>
+      deallocateTask(taskPointer, TaskEnrollment(client, taskPointer, kvos.contents))
+    task.completed

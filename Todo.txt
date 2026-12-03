@@ -21,13 +21,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-100. Deleted content can stay allocated until a server next loads the filesystem (reproduced)
-    ../compute/impl/SimpleTaskExecutor.scala (prepareTask)
-    If a delete or truncate commits but its outcome is unknown to the server, the executor finds the enrolled content
-    deletion in the task object, logs a warning and leaves it. From the code, the same goes for the tasks of a server
-    that crashed while others keep running. Nothing is lost for good: each load resumes every pending task.
-    Fix: after an unknown outcome, resume the task if the object holds the one this call enrolled.
-
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
   reports rawdev 0.

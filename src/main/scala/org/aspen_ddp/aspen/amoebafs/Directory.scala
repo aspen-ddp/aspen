@@ -126,7 +126,7 @@ trait Directory extends BaseFile {
 
   /** Deletes entry `name` and, with `decref`, removes its link to its inode. Fails with DirectoryEntryDoesNotExist if
     * there is no such entry. The outer future completes once both are done, the inner one when the resources of an
-    * inode that lost its last link are freed, or fails if this process does not know whether the delete committed.
+    * inode that lost its last link are freed, or fails if this process could not find out whether the delete committed.
     */
   def delete(name: String, decref: Boolean=true): Future[Future[Unit]] =
     Directory.retrying(this)(tx => prepareDelete(name, decref)(using tx)):

@@ -4,7 +4,7 @@ import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.util.UUID
 
 import org.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
-import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, RegisteredTypeFactory, TypeRegistry}
+import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, RegisteredTypeFactory, TransactionOutcomeUnknown, TypeRegistry}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.util.uuid2byte
@@ -325,6 +325,42 @@ class SimpleTaskExecutorSuite extends IntegrationTestSuite:
       Future(Thread.sleep(5))(using ExecutionContext.global)
         .flatMap(_ => waitForTransactionsToComplete())
         .flatMap(_ => eventually(cond, until))
+
+  atest("a task whose enrollment committed but was reported Unknown runs, and its object is freed for reuse"):
+    given ExecutionContext = executionContext
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      executor <- SimpleTaskExecutor(client, allocator, executorRoot)
+      before = CountingTaskFactory.created.get
+      tx = client.newTransaction()
+      _ = net.reportCommitAsUnknown(_.transactionId == tx.id)
+      fcompleted <- executor.prepareTask(CountingTaskFactory, Nil)(using tx)
+      _ <- recoverToSucceededIf[TransactionOutcomeUnknown](tx.commit())
+      completed <- fcompleted
+      root <- client.read(executorRoot)
+      taskPtr = KeyValueObjectPointer(root.contents.values.head.value.bytes)
+      _ <- awaitDeallocated(taskPtr)
+      _ <- eventually(executor.inactiveCount == 1)
+    yield
+      completed should be (None)
+      CountingTaskFactory.created.get - before should be (1)
+      executor.activeCount should be (0)
+
+  atest("a task whose enrollment aborted does not run, and its object is free for reuse"):
+    given ExecutionContext = executionContext
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      executor <- SimpleTaskExecutor(client, allocator, executorRoot)
+      before = CountingTaskFactory.created.get
+      tx = client.newTransaction()
+      fcompleted <- executor.prepareTask(CountingTaskFactory, Nil)(using tx)
+      _ = tx.abort(new Exception("not wanted"))
+      err <- fcompleted.failed
+      _ <- eventually(executor.inactiveCount == 1)
+    yield
+      err.getMessage should be ("not wanted")
+      CountingTaskFactory.created.get should be (before)
+      executor.activeCount should be (0)
 
   // The second executor is another server's: it starts while the first still runs the task, so both run it
   atest("a task that another executor finished and replaced leaves the new task alone"):

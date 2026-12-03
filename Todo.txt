@@ -1,34 +1,6 @@
 TODO
 ====
 
-Add optional inode, directory, and data object allocator UUIDs to the inode object.
-  - When allocating an inode object, look up the ObjectAllocator UUID by starting with the current directory
-    then chaining up through the parent directories until a UUID is found.
-  - When allocating a directory, the TKVL Root for the directory should use the directory ObjectAllocator UUID for
-    allocating TKVL nodes. Chain up like for the inode
-  - When allocating objects to hold file data, use the data ObjectAllocator UUID. Chain up like for inode
-  - Use a cache to prevent repeated chain lookups for heavy allocations
-  - Use Gossip messages and listeners for cache invalidation
-    - When changing an allocator, send a gossip message containing the changed path
-    - AmoebaFS clients should listen for this message and drop the cached allocator UUIDs for anything affected
-    - The cache must be timed as invalidation messages are only best-effort. Start with a 1 minute duration
-  - Add a set-allocator command to the amoebafs CLI
-    - arguments: [options] <filesystem-name> <path>
-    - options:
-      --inode <object-allocator-name-or-uuid>
-      --directory <object-allocator-name-or-uuid>
-      --data <object-allocator-name-or-uuid>
-    - At least one option must be provided
-    - Special case "none" for the allocator uuid. When provided, remove any existing entry so that lookups will
-      chain up. This use of "none" overrides an object allocator named "none". Ensure the CLI help specifies this.
-    - Send the cache expiry Gossip message to alert running AmoebaFS clients
-  - Add a show-allocator <filesystem-name> <path>
-    - Shows the names and UUIDs of the allocators used for the specified path
-    - Also, show the path at which the allocators are defined. So, if the request is for /foo/bar/baz/bish and the
-      allocators are set on /foo/bar, the output should clearly indicate that
-  - Let a directory also name the FileImplementation for new files and the one for new directories below it, with the
-    same chaining, cache, invalidation and CLI treatment. FileSystem.newInodeImplementation is where it is decided
-
 Re-evaluate the need for settled reads in AmoebaFS
   - Tight cross-server coordination is not a design goal. Short, transient inconsistencies between servers may be
     tolerable

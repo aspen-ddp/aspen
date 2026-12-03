@@ -18,9 +18,6 @@ dCache NFS library. In the future though, it could be extended to support all
 kinds of features. To name a few:
 
 * UnionFS style system. Read-only root w/ CopyOnWrite to writable layers
-* Customizing the AllocationGroups used for each directory. Which would enable:
-  * Geo-location of directory content
-  * Per-directory control over backing media (NVMe vs 5400rpm hdd)
 * All writes to NVMe w/ background migration to slower media
 * Track hot/cold data and migrate between storage media
 * Geo-dispersed base FS with per-site cache for hot files
@@ -35,3 +32,49 @@ functionality is implemented but it has seen little practical testing. It
 consists of about 3k lines of code and is a good example of how to use
 Aspen. Please refer to the [Readme](README.md) and 
 [Architecture](Architecture.md) documents for additional information.
+
+## Directory settings
+
+By default, everything in a filesystem is stored in the pool it was created in. Settings
+on a directory choose other storage pools or allocation groups for what is created in and
+below it, for example to keep one subtree on NVMe and another on spinning disks. They
+also choose the implementations of new files and directories.
+
+| Setting | Option | Applies to | Taken when |
+|---|---|---|---|
+| Inode allocator | `set-allocator --inode` | The inodes of all file types | The inode is created |
+| Directory allocator | `set-allocator --directory` | The trees of directories, and the index trees of files | The directory or file is created |
+| Data allocator | `set-allocator --data` | The content of files | The file is created |
+| File implementation | `set-implementation --file` | Regular files | The file is created |
+| Directory implementation | `set-implementation --directory` | Directories | The directory is created |
+
+* Each setting is independent. The nearest directory that has it applies, starting with the
+  one the new entry is created in. Without any, the filesystem's pool and the `simple`
+  implementations are used
+* Settings affect only what is created afterwards. The directory's own inode and tree stay
+  where they are, and an existing file keeps its data allocator, also when it grows
+* A moved directory inherits from its new ancestors for what is created in it from then on
+* An allocator is given by the name or UUID of a storage pool or allocation group. File
+  content needs a pool, or a group with a fixed IDA
+* An implementation is `simple` or a type UUID, which all servers of the filesystem must have
+* `none` removes a setting, so that the parent directory's applies again. An allocator that
+  is named `none` can be given by its UUID
+* A creation fails if its setting cannot be used, for example when a group has no pools. It
+  never falls back to another allocator or implementation
+
+Running servers usually follow a change at once, but it can take them up to a minute.
+
+Paths are absolute within the filesystem, and symlinks in them are not followed. To store
+everything new below `/foo/bar` on NVMe, except for the content of files, which goes to
+spinning disks in the whole filesystem:
+```
+$ ./amoebafs set-allocator --inode nvme --directory nvme aspen-client-config.yaml myfs /foo/bar
+$ ./amoebafs set-allocator --data archive-hdd aspen-client-config.yaml myfs /
+$ ./amoebafs show-allocator aspen-client-config.yaml myfs /foo/bar/baz
+Inode:      pool   nvme         5c0c7a52-52e1-4d0b-9b0e-0d6b6d1f3c11  set on /foo/bar
+Directory:  pool   nvme         5c0c7a52-52e1-4d0b-9b0e-0d6b6d1f3c11  set on /foo/bar
+Data:       group  archive-hdd  91ab3f0e-7c36-4a53-8f4d-2b1f0a9c6e77  set on /
+```
+`show-allocator` shows what a new entry in a directory gets, and where each setting comes
+from. For a file, it shows what the file itself uses. `show-implementation` does the same for
+the implementations.

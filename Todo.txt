@@ -19,12 +19,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-80. The mtime reported for an accepted write is not the one stored
-    FileHandle.scala (PendingChanges.lastChange), impl/simple/SimpleFile.scala (Write, Truncate)
-    GETATTR reports when the write was accepted, but applying it stamps the time of the attempt that commits. The mtime
-    and ctime so move once more after the last write, with no change made (make, rsync and backup tools compare them).
-    Fix: queue the acceptance time with each write and truncate, and stamp that.
-
 P5 - Performance / cleanup
 ==========================
 

@@ -14,13 +14,15 @@ trait File extends BaseFile {
   /** Whatever of the `nbytes` at `offset` the file holds */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]]
 
+  /** @param time when the write was made: the mtime it gives the file, however much later it is applied */
   def write(offset: Long,
-            buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])]
+            buffers: List[DataBuffer],
+            time: Timespec = Timespec.now): Future[(Long, List[DataBuffer])]
 
   /** Outer future completes when the Inode and index have been updated to the new size. Inner future completes
-    * when the background data deletion operation is done, and fails if that fails
+    * when the background data deletion operation is done, and fails if that fails. `time` as in `write`
     */
-  def truncate(offset: Long): Future[Future[Unit]]
+  def truncate(offset: Long, time: Timespec = Timespec.now): Future[Future[Unit]]
 
   def write(offset: Long,
             buffer: DataBuffer): Future[(Long, List[DataBuffer])] = {

@@ -50,21 +50,22 @@ class SimpleFile(override val pointer: FilePointer,
 
   /** A zero-byte write changes nothing (RFC 1813), not even the size or mtime */
   def write(offset: Long,
-            buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
+            buffers: List[DataBuffer],
+            time: Timespec = Timespec.now): Future[(Long, List[DataBuffer])] =
     if buffers.forall(_.size == 0) then
       Future.successful((offset, Nil))
     else
       sfc.initializeContentTree().flatMap: _ =>
-        val op = Write(this, offset, buffers)
+        val op = Write(this, offset, buffers, time)
         enqueueOp(op).map(_ => op.remaining)
 
-  def truncate(offset: Long): Future[Future[Unit]] =
-    val op = Truncate(this, offset)
+  def truncate(offset: Long, time: Timespec = Timespec.now): Future[Future[Unit]] =
+    val op = Truncate(this, offset, time)
     enqueueOp(op).map(_ => op.deleteComplete)
 
 
 object SimpleFile:
-  case class Truncate(file: SimpleFile, offset: Long) extends FileOperation:
+  case class Truncate(file: SimpleFile, offset: Long, time: Timespec) extends FileOperation:
 
     private val p = Promise[Unit]()
 
@@ -79,13 +80,13 @@ object SimpleFile:
         tx.result.foreach: _ =>
           p.completeWith(fdeleteComplete)
 
-        val updatedInode = inode.asInstanceOf[FileInode].updateContent(offset, Timespec.now)
+        val updatedInode = inode.asInstanceOf[FileInode].updateContent(offset, time)
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 
         // Runs before the op completes, so no later read or write sees a truncated segment
         (updatedInode, () => Future.successful(file.sfc.invalidateSegmentCache()))
 
-  case class Write(file: SimpleFile, offset: Long, buffers: List[DataBuffer]) extends FileOperation:
+  case class Write(file: SimpleFile, offset: Long, buffers: List[DataBuffer], time: Timespec) extends FileOperation:
     /** Set by each attempt's preparation. Attempts run one at a time, so once the op completes this holds the
       * committed attempt's (remainingOffset, remainingData)
       */
@@ -99,7 +100,7 @@ object SimpleFile:
                           (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
 
       file.sfc.write(offset, buffers).map: result =>
-        val updatedInode = inode.asInstanceOf[FileInode].updateContent(result.newFileSize, Timespec.now)
+        val updatedInode = inode.asInstanceOf[FileInode].updateContent(result.newFileSize, time)
 
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 

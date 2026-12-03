@@ -8,7 +8,7 @@ import scala.concurrent.Future
   * They are part of the file to every reader (POSIX): only a crash may lose them.
   *
   * @param sequence differs for every different set of pending changes
-  * @param lastChange when the latest of them was accepted: the file's mtime and ctime until they are applied
+  * @param lastChange when the latest of them was accepted: the mtime the file has now and once they are applied
   * @param sizeAfter the file's size once they are applied, from its size without them. Applying a change that is
   *                  already part of that size again makes no difference
   */

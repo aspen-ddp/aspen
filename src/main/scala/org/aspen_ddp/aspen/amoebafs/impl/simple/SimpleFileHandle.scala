@@ -22,7 +22,8 @@ object SimpleFileHandle {
   private class PendingWrite(val writeNumber: Int,
                              var offset: Long,
                              var nbytes: Int,
-                             var reversedBuffers: List[DataBuffer]) extends PendingOp {
+                             var reversedBuffers: List[DataBuffer],
+                             var time: Timespec) extends PendingOp {
 
     val completePromise: Promise[Unit] = Promise()
 
@@ -36,7 +37,7 @@ object SimpleFileHandle {
   /** A barrier: applied after every write queued before it and before every write queued after it. The
     * promise carries the file's background-deletion future.
     */
-  private class PendingTruncate(val offset: Long) extends PendingOp {
+  private class PendingTruncate(val offset: Long, val time: Timespec) extends PendingOp {
 
     val truncatePromise: Promise[Future[Unit]] = Promise()
 
@@ -112,8 +113,8 @@ class SimpleFileHandle(
     writeError match
       case Some(err) => Future.failed(err)
       case None =>
-        val pt = new PendingTruncate(offset)
         changeAccepted()
+        val pt = new PendingTruncate(offset, lastChange)
         writeQueue = writeQueue.enqueue(pt)
         beginNextWrite()
         pt.truncatePromise.future
@@ -163,7 +164,7 @@ class SimpleFileHandle(
       case None =>
         writeCount += 1
         logger.debug(s"Queuing new write number $writeCount at offset $offset, end offset ${offset + wsize}.")
-        val p = new PendingWrite(writeCount, offset, wsize, rbuffers)
+        val p = new PendingWrite(writeCount, offset, wsize, rbuffers, lastChange)
         writeQueue = writeQueue.enqueue(p)
         p
 
@@ -171,6 +172,7 @@ class SimpleFileHandle(
         val ooff = p.offset
         val oend = p.offset + p.nbytes
         p.nbytes += wsize
+        p.time = lastChange
         if (p.offset == offset + wsize) {
           p.reversedBuffers = p.reversedBuffers ++ rbuffers
           p.offset -= wsize
@@ -214,7 +216,7 @@ class SimpleFileHandle(
     * lost, and the writes queued behind it are still applied in order.
     */
   private def beginTruncate(pt: PendingTruncate): Unit =
-    file.truncate(pt.offset).onComplete { result =>
+    file.truncate(pt.offset, pt.time).onComplete { result =>
       synchronized {
         ocurrentWrite = None
         pt.truncatePromise.complete(result)
@@ -235,7 +237,7 @@ class SimpleFileHandle(
         sb.toString
       }
 
-      file.write(offset, buffers).onComplete {
+      file.write(offset, buffers, pw.time).onComplete {
         case Success((_, Nil)) =>
           synchronized {
             nbuffered -= pw.nbytes

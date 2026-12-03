@@ -7,7 +7,7 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.TestTransactions
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 
 import scala.concurrent.{Future, Promise}
 import scala.language.implicitConversions
@@ -16,8 +16,8 @@ object FilesSystemTestSuite:
   /** Every content write waits for `gate`; a failed gate fails the write. */
   class GatedFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem,
                   val gate: Promise[Unit]) extends SimpleFile(pointer, revision, inode, fs):
-    override def write(offset: Long, buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
-      gate.future.flatMap(_ => super.write(offset, buffers))(using fs.executionContext)
+    override def write(offset: Long, buffers: List[DataBuffer], time: Timespec): Future[(Long, List[DataBuffer])] =
+      gate.future.flatMap(_ => super.write(offset, buffers, time))(using fs.executionContext)
 
 class FilesSystemTestSuite  extends IntegrationTestSuite {
   import FilesSystemTestSuite.GatedFile

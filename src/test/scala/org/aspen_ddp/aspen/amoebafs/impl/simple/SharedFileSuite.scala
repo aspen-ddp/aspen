@@ -67,6 +67,52 @@ class SharedFileSuite extends FilesSystemTestSuite:
       h2 should be theSameInstanceAs h1
       str(content) should be ("bbb")
 
+  /** Returns once the clock shows a later time than any read before */
+  private def nextMillisecond(): Unit =
+    val start = System.currentTimeMillis()
+    while System.currentTimeMillis() <= start do Thread.sleep(1)
+
+  atest("The times reported for an accepted write or truncate are those stored once it is applied"):
+    val gate = Promise[Unit]()
+    for
+      file <- gatedFile(gate)
+      h = file.open()
+      _ <- h.write(0, List(bytes("aaa")))
+      accepted = AmoebaNFS.nfsStat(file)
+      _ = nextMillisecond()
+      _ = gate.success(())
+      _ <- h.flush()
+      applied = AmoebaNFS.nfsStat(file)
+      ftruncated = h.truncate(1)
+      truncating = AmoebaNFS.nfsStat(file)
+      _ <- ftruncated
+      truncated = AmoebaNFS.nfsStat(file)
+    yield
+      applied.getMTime should be (accepted.getMTime)
+      applied.getCTime should be (accepted.getCTime)
+      truncated.getMTime should be (truncating.getMTime)
+      truncated.getCTime should be (truncating.getCTime)
+
+  atest("A change of attributes after a write was accepted keeps its ctime, reported and stored"):
+    val gate = Promise[Unit]()
+    for
+      file <- gatedFile(gate)
+      h = file.open()
+      _ <- h.write(0, List(bytes("aaa")))
+      accepted = AmoebaNFS.nfsStat(file)
+      _ = nextMillisecond()
+      _ <- file.setMode(0x1a4)
+      changed = file.ctime.millis
+      pending = AmoebaNFS.nfsStat(file)
+      _ = gate.success(())
+      _ <- h.flush()
+      applied = AmoebaNFS.nfsStat(file)
+    yield
+      changed should be > accepted.getCTime
+      pending.getCTime should be (changed)
+      applied.getCTime should be (changed)
+      applied.getMTime should be (accepted.getMTime)
+
   atest("A failed handle is replaced by the next open"):
     val gate = Promise[Unit]()
     for

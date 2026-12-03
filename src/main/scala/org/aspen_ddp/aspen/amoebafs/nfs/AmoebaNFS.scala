@@ -102,7 +102,7 @@ object AmoebaNFS {
     stats.setIno(file.pointer.number)
     stats.setATime(inode.atime.millis)
     stats.setMTime(pending.fold(inode.mtime)(_.lastChange).millis)
-    stats.setCTime(pending.fold(inode.ctime)(_.lastChange).millis)
+    stats.setCTime(pending.fold(inode.ctime)(p => inode.ctime.max(p.lastChange)).millis)
     stats.setUid(inode.uid)
     stats.setGid(inode.gid)
 

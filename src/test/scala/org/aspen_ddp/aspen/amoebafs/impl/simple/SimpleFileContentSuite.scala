@@ -75,6 +75,19 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       remainingData should be (Nil)
       a should be (w)
 
+  atest("The first write to a file is one transaction"):
+    for
+      file <- boot()
+      audit = new PinAudit(client)
+      _ <- file.write(0, Array[Byte](5))
+      first = audit.touching(file.pointer.pointer).size
+      fresh <- foreignFile(file.fs, file.pointer)
+      a <- readFully(fresh)
+      _ = audit.stop()
+    yield
+      first should be (1)
+      a should be (Array[Byte](5))
+
   atest("Read past end of file returns empty DataBuffer"):
     val w = Array[Byte](5)
     for

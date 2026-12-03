@@ -285,7 +285,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
   /** To be called after an attempt to change the file, prepared against the inode at `failedRevision`, failed with
     * `foo`: refreshes the inode for the next attempt, or fails with StopRetrying if every attempt would fail
     */
-  private[simple] def refreshForRetry(foo: Throwable, failedRevision: ObjectRevision): Future[Unit] = {
+  private def refreshForRetry(foo: Throwable, failedRevision: ObjectRevision): Future[Unit] = {
     // Fails identically on every attempt: an oversized write, a ranged write past the end, ...
     foo match
       case err: TransactionCreationError => throw StopRetrying(err)

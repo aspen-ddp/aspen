@@ -21,12 +21,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-94. The first write to a file is two transactions
-    impl/simple/SimpleFileContent.scala (initializeContentTree)
-    One creates the content tree's root node, outside the file's operation queue, and one writes the data. So a new
-    small file costs three transactions instead of two.
-    Fix: the Write that finds no tree stages the root node, holding its segment's entry, and the inode naming it.
-    initializeContentTree and its retry loop go away.
 95. Loading a file by number reads the inode table although the pointer was just read (measured: 3 reads instead of 1)
     FileSystem.scala (lookup), nfs/AmoebaNFS.scala (lookup, create)
     NFS LOOKUP and CREATE have the InodePointer and return only its number. The next operation on the handle looks it up

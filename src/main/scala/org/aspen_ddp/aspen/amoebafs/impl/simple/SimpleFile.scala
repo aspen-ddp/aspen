@@ -55,9 +55,8 @@ class SimpleFile(override val pointer: FilePointer,
     if buffers.forall(_.size == 0) then
       Future.successful((offset, Nil))
     else
-      sfc.initializeContentTree().flatMap: _ =>
-        val op = Write(this, offset, buffers, time)
-        enqueueOp(op).map(_ => op.remaining)
+      val op = Write(this, offset, buffers, time)
+      enqueueOp(op).map(_ => op.remaining)
 
   def truncate(offset: Long, time: Timespec = Timespec.now): Future[Future[Unit]] =
     val op = Truncate(this, offset, time)
@@ -100,7 +99,8 @@ object SimpleFile:
                           (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
 
       file.sfc.write(offset, buffers).map: result =>
-        val updatedInode = inode.asInstanceOf[FileInode].updateContent(result.newFileSize, time)
+        val resized = inode.asInstanceOf[FileInode].updateContent(result.newFileSize, time)
+        val updatedInode = result.onewRoot.fold(resized)(resized.setContentTree)
 
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 

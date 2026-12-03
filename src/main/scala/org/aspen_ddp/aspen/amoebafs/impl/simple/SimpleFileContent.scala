@@ -10,7 +10,6 @@ import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevisio
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 import org.aspen_ddp.aspen.amoebafs.FileSystem
 import org.aspen_ddp.aspen.amoebafs.impl.simple.ContentCache.Page
-import scribe.Logging
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TieredKeyValueList}
 
@@ -31,7 +30,7 @@ import scala.util.{Failure, Success}
   */
 class SimpleFileContent(file: SimpleFile,
                         osegmentSize: Option[Int]=None,
-                        opageSize: Option[Int]=None) extends Logging:
+                        opageSize: Option[Int]=None):
 
   import SimpleFileContent.*
 
@@ -88,38 +87,6 @@ class SimpleFileContent(file: SimpleFile,
   /** Changes on every clear of the content tree's cache. For tests */
   private[simple] def contentTreeCacheGeneration: Long = rootManager.cache.generation
 
-  /** If the root node has already been created, immediately return the tree.
-   *  Otherwise, use a new transaction to create the root node and then
-   *  refresh the file to update the cached inode state. This prevents
-   *  duplicated attempts to update the inode object on the first write. Once
-   *  for creating the root node and once for updating the inode mtime
-   */
-  def initializeContentTree()(using ec: ExecutionContext): Future[TieredKeyValueList] =
-    file.inode.contents.orootObject match
-      case Some(_) => Future.successful(contentTree)
-      case None =>
-        // The inode revision the latest attempt prepared against. Attempts run one at a time
-        @volatile var attemptRevision = file.revision
-
-        // Stops once the file is deleted or unreadable, as the file's operations do
-        val fsuccess = fs.client.transactUntilSuccessfulWithRecovery(file.refreshForRetry(_, attemptRevision)): tx =>
-
-          tx.result.failed.foreach: cause =>
-            logger.info(s"initializeContentTree transaction failed, retrying: $cause")
-
-          for
-            _ <- file.refresh()
-            _ = attemptRevision = file.revision
-            _ <- file.inode.contents.orootObject match
-              case Some(_) => Future.unit
-              case None => rootManager.createInitialNode(Map())(using tx).map(_ => ())
-          yield
-            ()
-
-        fsuccess.flatMap: _ =>
-          file.refresh().map: _ =>
-            contentTree
-
   def getSegmentOffset(offset: Long): SegmentOffset = 
     val offsetWithinSegment = (offset % segmentSize).toInt
     SegmentOffset(offset - offsetWithinSegment, offsetWithinSegment)
@@ -129,6 +96,7 @@ class SimpleFileContent(file: SimpleFile,
     val generation = synchronized(cacheGeneration)
     segments.getIfPresent(segmentOffset) match
       case Some(segment) => Future.successful(Some(segment))
+      case None if file.inode.contents.orootObject.isEmpty => Future.successful(None)
       case None => contentTree.get(Key(segmentOffset)).map(_.map: vs =>
         val segment = Segment(DataObjectPointer(vs.value.bytes), None)
         synchronized:
@@ -296,21 +264,29 @@ class SimpleFileContent(file: SimpleFile,
           tx.overwrite(existing.pointer, page.revision, DataBuffer(bb))
           (bb.capacity, remaining)
 
-    def allocateNewSegment(): Future[(DataObjectPointer, List[DataBuffer])] =
+    /** Also yields the content tree's new root if this is the file's first segment. The inode names it, and is written by
+      * the caller, as a transaction writes an object only once
+      */
+    def allocateNewSegment(): Future[(DataObjectPointer, Option[Root], List[DataBuffer])] =
+      val key = Key(segment.segmentBeginOffset)
+      val root = file.inode.contents
       val bb = ByteBuffer.allocate(writeEnd)
       bb.position(segment.offsetWithinSegment)
       val remaining = fill(bb)
 
       for
-        tree <- initializeContentTree()
         alloc <- fs.defaultSegmentAllocator()
         ptr <- alloc.allocateDataObject(DataBuffer(bb))
-        _ <- tree.set(
-          Key(segment.segmentBeginOffset),
-          Value(ptr.toArray),
-          PutRequirement.MustNotExist)
+        onewRoot <- root.orootObject match
+          case Some(_) => contentTree.set(key, Value(ptr.toArray), PutRequirement.MustNotExist).map(_ => None)
+          case None =>
+            for
+              nodeAlloc <- root.nodeAllocator.getAllocatorForTier(0)
+              node <- nodeAlloc.allocateKeyValueObject(Map(key -> Value(ptr.toArray)))
+            yield
+              Some(root.copy(tier = 0, orootObject = Some(node)))
       yield
-        (ptr, remaining)
+        (ptr, onewRoot, remaining)
 
     // The outcome may be unknown, or the segment not as cached
     tx.result.failed.foreach(_ => dropWritten(None))
@@ -328,13 +304,13 @@ class SimpleFileContent(file: SimpleFile,
 
     for
       osegment <- findSegment(segment.segmentBeginOffset)
-      (pointer, length, remaining) <- osegment match
-        case None => allocateNewSegment().map((ptr, remaining) => (ptr, writeEnd, remaining))
-        case Some(s) => updateExistingSegment(s).map((length, remaining) => (s.pointer, length, remaining))
+      (pointer, length, onewRoot, remaining) <- osegment match
+        case None => allocateNewSegment().map((ptr, onewRoot, remaining) => (ptr, writeEnd, onewRoot, remaining))
+        case Some(s) => updateExistingSegment(s).map((length, remaining) => (s.pointer, length, None, remaining))
     yield
       val newFileSize = math.max(offset + nwrite, file.inode.size)
 
-      WriteResult(newFileSize, offset + nwrite, remaining,
+      WriteResult(newFileSize, onewRoot, offset + nwrite, remaining,
         () => dropWritten(Some(Segment(pointer, Some((tx.revision, length))))))
 
 
@@ -346,7 +322,9 @@ object SimpleFileContent:
   /** @param stored the object's revision and length, once a write through this object has set them */
   private case class Segment(pointer: DataObjectPointer, stored: Option[(ObjectRevision, Int)])
 
+  /** @param onewRoot the root the inode must name from now on, if the write created the content tree */
   case class WriteResult(newFileSize: Long,
+                         onewRoot: Option[Root],
                          remainingOffset: Long,
                          remainingData: List[DataBuffer],
                          postCommitOp: () => Unit)

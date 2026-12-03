@@ -2691,6 +2691,10 @@ object Main {
               "The transfer is not safe right now: the store is not Active, the destination host is " +
               "offline, or moving it would take the pool below its redundancy floor. " +
               "Use --force to transfer anyway")
+            // --force is not suggested: it skips this check, but the store still would not fit
+            case StartResult.NoRoom => Left(
+              "The target device does not have room for the store beside the stores it is already receiving. " +
+              "Choose another device")
             case StartResult.RolledBack => Left(
               "A competing transfer took the pool to its redundancy floor, so this transfer was " +
               "rolled back. Retry later, or use --force to transfer anyway")

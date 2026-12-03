@@ -42,7 +42,8 @@ for example NVMe for one subtree and spinning disks for another (`Amoebafs.md`).
 
 - A file keeps the data allocator it was created with, also when it grows later (decided). Files have no parent, and can
   have links in several directories, so they could not chain up
-- A setting on `/foo` applies to what is created in `/foo` and below it. `/foo`'s own inode and tree stay as they are
+- A setting on `/foo` applies to what is created in `/foo` and below it. `/foo`'s own inode and tree stay as they are.
+  The same holds for `/`, whose inode and tree are always in the filesystem's pool
 - A moved directory inherits from its new ancestors for what is created in it from then on
 
 ## Design
@@ -85,6 +86,9 @@ and sends one gossip message: the filesystem's UUID and the UUID of the director
 that filesystem loaded drops that entry. Descendants need nothing, since their walks pass through it. Malformed
 messages and those of other filesystems are ignored.
 
+Each `FileSystem` registers its own listener when it is loaded. Listeners cannot be unregistered, so it refers only to the
+cache and not to the `FileSystem`. A process loads one filesystem, so a registry shared by several is not worth having.
+
 A server that moves a directory drops the moved directory's entry itself. Moves send no gossip: they are ordinary
 operations, and gossip is for rare events. Other servers follow them when the entry expires.
 
@@ -97,7 +101,9 @@ file just created by another server could be missing from a lookup, and a file's
 
 - A tree whose node allocator is not exactly the pool holding its inode is read with the settled reader wherever the
   result is shown to a caller or decides an error (such as `DirectoryEntryExists`)
-- A tree in its inode's pool is read as today, so filesystems without settings keep their speed
+- A group never counts as the inode's pool, even if it has only that pool as a member
+- A tree in its inode's pool is read as today. The filesystem's default allocator is always a pool, so filesystems without
+  settings keep their speed
 - Write paths keep ordinary reads and a cache of their own, as `SimpleInodeTable` does with its two trees: their
   requirements catch stale reads. Whatever clears a tree's cache must clear both
 
@@ -105,7 +111,7 @@ Segments are already read with settled reads.
 
 Whether a file's segments support ranged I/O depends on the IDA of its data allocator, not of the filesystem's pool. So a
 data allocator must have one fixed IDA: a pool, or a group with the `ExactMatch` policy. Setting any other group
-is refused. A group's policy and IDA never change. Inode and directory allocators can be any pool or group.
+is refused. A group's policy and IDA never change, and the default is a pool, so creations need not check again. Inode and directory allocators can be any pool or group.
 
 Node sizes are fitted to the chosen allocator (`NodeAllocator.nodeSizeLimit`), as they are to the parent's pool
 today. Index and directory trees keep their preferred sizes.

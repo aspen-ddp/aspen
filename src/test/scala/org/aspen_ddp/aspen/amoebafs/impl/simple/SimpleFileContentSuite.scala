@@ -5,8 +5,10 @@ import org.aspen_ddp.aspen.client.TestTransactions
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, Inode}
 import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction}
+import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
+import org.aspen_ddp.aspen.compute.{DurableTaskFactory, TaskExecutor}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.language.implicitConversions
@@ -34,8 +36,9 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       counted.result.onComplete(op.promise.complete)
       super.enqueueOp(counted)
 
-  def boot(osegmentSize: Option[Int]=None): Future[TestSimpleFile] = for
-    fs <- bootstrap()
+  def boot(osegmentSize: Option[Int]=None,
+           filesystem: => Future[FileSystem]=bootstrap()): Future[TestSimpleFile] = for
+    fs <- filesystem
 
     rootDir <- fs.loadRoot()
 
@@ -274,6 +277,39 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
     yield
       file.inode.size should be(3)
       a should be(Array[Byte](1, 2, 3))
+
+  atest("a truncate whose content delete fails reports the failure rather than hanging"):
+    case class DeleteFailure() extends Exception("content delete failed")
+
+    /** Runs tasks as `base` does, but reports each content delete failed once it has run */
+    class FailingTaskExecutor(base: TaskExecutor) extends TaskExecutor:
+      def prepareTask(taskType: DurableTaskFactory, initialState: List[(Key, Array[Byte])])
+                     (using tx: Transaction): Future[Future[Option[AnyRef]]] =
+        base.prepareTask(taskType, initialState).map: fcomplete =>
+          if taskType == SimpleFileContent.DeleteFileContentTask then
+            fcomplete.flatMap(_ => Future.failed(DeleteFailure()))
+          else
+            fcomplete
+
+    def failingDeletes(): Future[FileSystem] =
+      for
+        rootPool <- client.getStoragePool(radicle.poolId)
+        alloc = new PoolObjectAllocator(client, rootPool)
+        (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
+        _ <- waitForTransactionsToComplete()
+        base <- SimpleFileSystem.load(client, fsRoot, 1)
+        kvos <- client.read(fsRoot)
+      yield
+        new SimpleFileSystem(client, kvos, base.ida, alloc, new FailingTaskExecutor(base.taskExecutor), 1)
+
+    for
+      file <- boot(Some(5), failingDeletes())
+      _ <- file.write(0, Array[Byte](1, 2, 3, 4, 5))
+      fcomplete <- file.truncate(3)
+      err <- fcomplete.failed
+    yield
+      err shouldBe a[DeleteFailure]
+      file.inode.size should be(3)
 
   atest("Truncate then extend reads zeros, not cached truncated segments"):
     val w = Array[Byte](1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)

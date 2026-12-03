@@ -17,7 +17,7 @@ trait File extends BaseFile {
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])]
 
   /** Outer future completes when the Inode and index have been updated to the new size. Inner future completes
-    * when the background data deletion operation is done
+    * when the background data deletion operation is done, and fails if that fails
     */
   def truncate(offset: Long): Future[Future[Unit]]
 

@@ -21,11 +21,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-57. Truncate.deleteComplete never completes if the content delete fails
-    impl/simple/SimpleFile.scala (Truncate.prepareTransaction)
-    Only `fdeleteComplete.foreach(p.success)`; a failed delete leaves the future pending forever. Fix:
-    p.completeWith(fdeleteComplete).
-
 58. Small POSIX/NFS mismatches
     - Rename/move does not update the moved inode's ctime (parents are updated). Optional: costs an extra inode
       overwrite per rename.

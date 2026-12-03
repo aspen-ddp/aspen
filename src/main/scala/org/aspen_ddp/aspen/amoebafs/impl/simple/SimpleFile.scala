@@ -76,7 +76,7 @@ object SimpleFile:
       file.sfc.truncate(offset).map: fdeleteComplete =>
 
         tx.result.foreach: _ =>
-          fdeleteComplete.foreach(_ => p.success(()))
+          p.completeWith(fdeleteComplete)
 
         val updatedInode = inode.asInstanceOf[FileInode].updateContent(offset, Timespec.now)
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)

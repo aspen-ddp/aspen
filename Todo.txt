@@ -18,11 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-91. The content cache's byte bound ignores the cost of an entry (reproduced)
-    impl/simple/ContentCache.scala (weigher)
-    A page weighs its data only. Empty pages (a file extended past a short segment) weigh 0 and are never evicted: a
-    cache bounded to 100 KB still held 1,000,000 of them. Pages of tiny files take several times their weight in heap.
-    Fix: weigh data.size plus a fixed overhead (e.g. 512 bytes).
 92. Changing the attributes of, or moving, a directory competes with the changes of its entries (reproduced)
     Directory.scala (inTurn, prepareSetParentDirectory), impl/simple/SimpleBaseFile.scala (executeOp)
     Every create in a directory moves its inode's revision. A setMode does not take turns with them, and its retry

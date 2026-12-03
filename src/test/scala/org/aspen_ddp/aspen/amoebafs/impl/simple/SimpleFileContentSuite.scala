@@ -8,7 +8,7 @@ import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
-import org.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation}
+import org.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, TransactionId}
 import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.compute.{DurableTaskFactory, TaskExecutor}
 
@@ -411,6 +411,13 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       held should be (SimpleFileContent.PreferredPageSize.toLong)
       large.get.getByteArray should be (data.slice(200_000, 900_000))
 
+  test("Pages with little or no data count against the content cache's bound"):
+    val cache = new ContentCache(100_000)
+    val part = new cache.FilePart
+    val empty = ContentCache.Page(ObjectRevision(TransactionId(java.util.UUID.randomUUID())), DataBuffer.Empty)
+    (1 to 10_000).foreach(i => part.put(i, empty))
+    (1 to 10_000).count(i => part.get(i).isDefined) should (be > 0 and be < 1000)
+
   atest("The content cached for all files together is bounded"):
     def writeAndRead(root: Directory, name: String): Future[List[Byte]] =
       for
@@ -427,12 +434,12 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       _ <- waitForTransactionsToComplete()
       base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
-      small = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, contentCacheBytes = 250)
+      small = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, contentCacheBytes = 2000)
       root <- small.loadRoot()
       contents <- Future.sequence((1 to 8).map(i => writeAndRead(root, "f" * i)))
     yield
       contents.toList should be ((1 to 8).map(i => List.fill(100)(i.toByte)).toList)
-      small.contentCache.heldBytes should (be > 0L and be <= 250L)
+      small.contentCache.heldBytes should (be > 0L and be < 800L)
 
   atest("A read racing a write does not cache the segment from before the write"):
     val w1 = Array[Byte](1, 2, 3, 4, 5)

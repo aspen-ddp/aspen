@@ -4,17 +4,17 @@ import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
-/** The cached content pages of all files of a filesystem, bounded by their total size. One cache for all, since a bound
+/** The cached content pages of all files of a filesystem, bounded by the memory they take. One cache for all, since a bound
   * per file adds up over the hundreds of files a server keeps open.
   */
 class ContentCache(maxBytes: Long):
 
-  import ContentCache.{Key, Page}
+  import ContentCache.{EntryOverhead, Key, Page}
 
   // Evicts on the caller's thread, so the bound holds when a put returns
   private val cache: Cache[Key, Page] = Scaffeine()
     .maximumWeight(maxBytes)
-    .weigher[Key, Page]((_, page) => page.data.size)
+    .weigher[Key, Page]((_, page) => page.data.size + EntryOverhead)
     .executor(_.run())
     .build[Key, Page]()
 
@@ -43,6 +43,11 @@ class ContentCache(maxBytes: Long):
 object ContentCache:
   /** Content of a segment at `revision`. Shorter than a full page where the segment ends: zeros follow */
   case class Page(revision: ObjectRevision, data: DataBuffer)
+
+  /** About what an entry takes besides its data. Without it, tiny pages would take several times the bound, and empty
+    * ones would never be evicted
+    */
+  private val EntryOverhead = 512
 
   private case class Key(owner: Object, offset: Long)
 

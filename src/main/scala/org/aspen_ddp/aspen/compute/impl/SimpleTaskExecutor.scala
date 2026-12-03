@@ -7,8 +7,10 @@ import org.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPo
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, TaskEnrollment, TaskExecutor}
 import scribe.Logging
-import org.aspen_ddp.aspen.common.util.{uuid2byte, byte2uuid}
+import org.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
+import org.aspen_ddp.aspen.common.util.{byte2uuid, runSequentially, uuid2byte}
 
+import scala.concurrent.duration.Duration
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
@@ -71,8 +73,20 @@ class SimpleTaskExecutor(val client: AspenClient,
   private[compute] def activeCount: Int = synchronized(active.size)
   private[compute] def inactiveCount: Int = synchronized(inactive.size)
 
+  private var takeOverTimer: ScheduledTask = NoTask
+
   def shutdown(): Unit = synchronized:
+    takeOverTimer.cancel()
     active.values.foreach(_.stop())
+
+  /** Looks every `period` for tasks that another process enrolled and nobody runs (`takeOverTasks`). For an executor
+    * object that several processes share: one that dies leaves its tasks to the others. Every task type enrolled must
+    * allow two processes to run the same task.
+    */
+  def takeOverTasksEvery(period: Duration): Unit = synchronized:
+    takeOverTimer.cancel()
+    takeOverTimer = client.backgroundTaskManager.scheduleNonConcurrentPollingTask("take-over-tasks", period):
+      takeOverTasks()
 
   private var resumed = false
 
@@ -89,6 +103,42 @@ class SimpleTaskExecutor(val client: AspenClient,
           case Failure(err) =>
             logger.error(s"Task ${taskPointer.kvPointer} could not be read; it is neither resumed nor reused", err)
           case Success(kvos) => resume(taskPointer, kvos)
+
+  /** The tasks that the last `takeOverTasks` found and this executor was not running */
+  private var foundPending: Map[DurableTaskPointer, TaskEnrollment] = Map.empty
+
+  /** Runs the tasks that this executor does not run and that the previous call found too. The process that enrolled one
+    * has had the time between the calls to finish it, so it is most likely dead. If it is only slow, both run the task, as
+    * when a process starts up (see TaskEnrollment).
+    */
+  private[compute] def takeOverTasks(): Future[Unit] =
+    def pendingTask(taskPointer: DurableTaskPointer): Future[Option[(DurableTaskPointer, KeyValueObjectState)]] =
+      if synchronized(active.contains(taskPointer)) then
+        Future.successful(None)
+      else
+        client.read(taskPointer.kvPointer).map: kvos =>
+          if kvos.contents.contains(TaskTypeKey) then Some((taskPointer, kvos)) else None
+        .recover:
+          case err =>
+            logger.warn(s"Task ${taskPointer.kvPointer} could not be read; it is not taken over for now: $err")
+            None
+
+    client.read(executorObject).flatMap: root =>
+      val taskPointers = root.contents.valuesIterator.map(vs => DurableTaskPointer(KeyValueObjectPointer(vs.value.bytes)))
+      runSequentially(taskPointers.toList)(pendingTask)
+    .map: found =>
+      synchronized:
+        val pending = found.flatten.filterNot((taskPointer, _) => active.contains(taskPointer))
+        val (abandoned, recent) = pending.partition: (taskPointer, kvos) =>
+          foundPending.get(taskPointer).exists(_.isCurrent(kvos))
+        foundPending = recent.map((ptr, kvos) => ptr -> TaskEnrollment(client, ptr, kvos.contents)).toMap
+        abandoned.foreach: (taskPointer, kvos) =>
+          logger.info(s"Taking over task ${taskPointer.kvPointer.id}, which another process left pending")
+          // Once free again, it is listed with its new revision
+          inactive = inactive.filterNot(_._1 == taskPointer)
+          resume(taskPointer, kvos)
+    .recover:
+      case err => logger.warn(s"Looking for tasks to take over failed: $err")
 
   private def resume(taskPointer: DurableTaskPointer, kvos: KeyValueObjectState): Unit = synchronized:
     if kvos.contents.isEmpty || !kvos.contents.contains(TaskTypeKey) then

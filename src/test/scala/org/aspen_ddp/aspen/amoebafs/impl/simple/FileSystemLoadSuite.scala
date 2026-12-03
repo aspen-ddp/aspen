@@ -6,9 +6,11 @@ import org.aspen_ddp.aspen.client.{ReadTimeout, TestTransactions}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.compute.SimpleTaskExecutorSuite
+import org.scalatest.Assertion
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
+import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.util.Failure
 
 /** Inode loads complete, failed or not. FileSystem.doLoad shares one in-flight load per inode, and a finished load,
@@ -65,6 +67,13 @@ class FileSystemLoadSuite extends FilesSystemTestSuite:
           .flatMap(_ => awaitDeleted(ptr, until))
 
   atest("a task left pending in the filesystem's executor is resumed when the filesystem loads"):
+    pendingDeletionIsRun(loadedBefore = false)
+
+  atest("a task that a server left pending when it died is taken over by one already running"):
+    pendingDeletionIsRun(loadedBefore = true)
+
+  /** @param loadedBefore whether the server that is to run the task loads the filesystem before the task is enrolled */
+  private def pendingDeletionIsRun(loadedBefore: Boolean): Future[Assertion] =
     for
       rootPool <- client.getStoragePool(radicle.poolId)
       alloc = new PoolObjectAllocator(client, rootPool)
@@ -79,13 +88,18 @@ class FileSystemLoadSuite extends FilesSystemTestSuite:
       tree <- client.read(contents.orootObject.get.asInstanceOf[KeyValueObjectPointer])
       segment = DataObjectPointer(tree.contents.head._2.value.bytes)
       before <- client.readOptional(segment)
+      _ <-
+        if loadedBefore then
+          SimpleFileSystem.load(client, fsRoot, takeOverPeriod = Duration(20, MILLISECONDS))
+        else
+          Future.unit
       // A deletion of the file's content a crashed process enrolled but never ran
       kvos <- client.read(fsRoot)
       executorRoot = KeyValueObjectPointer(kvos.contents(SimpleFileSystem.TaskExecutorRootKey).value.bytes)
       _ <- SimpleTaskExecutorSuite.enrollPending(client, alloc, executorRoot, SimpleFileContent.DeleteFileContentTask,
         List(SimpleFileContent.DeleteFileContentTask.RootPointerKey -> contents.encode()))
       _ <- waitForTransactionsToComplete()
-      _ <- SimpleFileSystem.load(client, fsRoot)
+      _ <- if loadedBefore then Future.unit else SimpleFileSystem.load(client, fsRoot)
       _ <- awaitDeleted(segment)
     yield
       before should not be None

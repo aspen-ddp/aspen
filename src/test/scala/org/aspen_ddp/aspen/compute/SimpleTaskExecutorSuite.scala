@@ -387,6 +387,59 @@ class SimpleTaskExecutorSuite extends IntegrationTestSuite:
       attempts should be (List(1, 2, 1, 1, 1, 1))
       root.contents.size should be (2)
 
+  atest("a task that nobody runs is taken over once two looks have found it, and its object is freed for reuse"):
+    given ExecutionContext = executionContext
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      executor <- SimpleTaskExecutor(client, allocator, executorRoot)
+      taskPtr <- enrollPending(client, allocator, executorRoot, GatedTaskFactory)
+      _ <- waitForTransactionsToComplete()
+      _ <- executor.takeOverTasks()
+      afterOne = GatedTaskFactory.tasksIn(taskPtr).size
+      _ <- executor.takeOverTasks()
+      afterTwo = GatedTaskFactory.tasksIn(taskPtr).size
+      // Running here now
+      _ <- executor.takeOverTasks()
+      afterThree = GatedTaskFactory.tasksIn(taskPtr).size
+      _ = GatedTaskFactory.tasksIn(taskPtr).head.success(None)
+      _ <- awaitDeallocated(taskPtr)
+      _ <- eventually(executor.inactiveCount == 1)
+      _ <- executor.takeOverTasks()
+      _ <- executor.takeOverTasks()
+    yield
+      (afterOne, afterTwo, afterThree) should be ((0, 1, 1))
+      GatedTaskFactory.tasksIn(taskPtr).size should be (1)
+      (executor.activeCount, executor.inactiveCount) should be ((0, 1))
+
+  // A server that works on enrolls task after task in the same object
+  atest("a task enrolled since the last look is not taken over"):
+    given ExecutionContext = executionContext
+    def enroll(executor: SimpleTaskExecutor): Future[Unit] =
+      val tx = client.newTransaction()
+      executor.prepareTask(GatedTaskFactory, Nil)(using tx).flatMap(_ => tx.commit()).map(_ => ())
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      other <- SimpleTaskExecutor(client, allocator, executorRoot)
+      executor <- SimpleTaskExecutor(client, allocator, executorRoot)
+      _ <- enroll(other)
+      root <- client.read(executorRoot)
+      taskPtr = KeyValueObjectPointer(root.contents.values.head.value.bytes)
+      _ <- eventually(GatedTaskFactory.tasksIn(taskPtr).size == 1)
+      _ <- waitForTransactionsToComplete()
+      _ <- executor.takeOverTasks()
+      _ = GatedTaskFactory.tasksIn(taskPtr).head.success(None)
+      _ <- eventually(other.inactiveCount == 1)
+      _ <- enroll(other)
+      _ <- eventually(GatedTaskFactory.tasksIn(taskPtr).size == 2)
+      _ <- waitForTransactionsToComplete()
+      _ <- executor.takeOverTasks()
+      active = executor.activeCount
+      _ <- executor.takeOverTasks()
+    yield
+      active should be (0)
+      // Two looks have now found the second task
+      executor.activeCount should be (1)
+
   // The second executor is another server's: it starts while the first still runs the task, so both run it
   atest("a task that another executor finished and replaced leaves the new task alone"):
     given ExecutionContext = executionContext

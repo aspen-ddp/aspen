@@ -21,13 +21,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-102. Content whose server died before freeing it waits until a server next loads the filesystem (reproduced)
-    ../compute/impl/SimpleTaskExecutor.scala (resumeTasks)
-    What item 100 left. An executor looks for pending tasks only once, when it starts, so a server that keeps
-    running never takes over the content deletions of one that died.
-    Fix: look again now and then (every 10 minutes, say), and resume a task that this executor does not run and that
-    was already there, with the same enrollment, the time before. Running one that another server is still at is safe.
-
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
   reports rawdev 0.

@@ -11,6 +11,7 @@ import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, DirectoryKey, DirectoryPointer, File, FileFactory, FileHandle, FileMode, FileSystem}
 
+import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.language.implicitConversions
 
@@ -22,6 +23,11 @@ object SimpleFileSystem {
 
   /** Segment size used when the segment allocator's pool allows it (see defaultSegmentSize) */
   val PreferredSegmentSize: Int = 4 * 1024 * 1024
+
+  /** Each look reads every task object of the filesystem, as many as it has had deletions running at once. Space that a
+    * dead server was freeing can wait
+    */
+  private val TakeOverPeriod: Duration = Duration(10, MINUTES)
 
   /** Create a new filesystem and register it under `fsName`.
    *
@@ -110,8 +116,12 @@ object SimpleFileSystem {
       fs
   }
 
+  /** @param takeOverPeriod how often to look for content deletions that another server left behind when it died. One is
+    *                       taken over once two looks have found it
+    */
   def load(client: AspenClient,
-           fsRoot: KeyValueObjectPointer): Future[SimpleFileSystem] = {
+           fsRoot: KeyValueObjectPointer,
+           takeOverPeriod: Duration = TakeOverPeriod): Future[SimpleFileSystem] = {
     given ExecutionContext = client.clientContext
 
     for
@@ -121,6 +131,7 @@ object SimpleFileSystem {
       executorRoot = KeyValueObjectPointer(kvos.contents(TaskExecutorRootKey).value.bytes)
       executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot)
     yield
+      executor.takeOverTasksEvery(takeOverPeriod)
       new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor)
   }
 }

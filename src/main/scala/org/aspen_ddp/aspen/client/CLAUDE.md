@@ -56,3 +56,7 @@
   `SimpleTaskExecutor.prepareTask` re-reads the task object (settled) when its transaction fails, and runs the task if
   the object holds the one that transaction enrolled. If the object is free but has a newer revision, another process's
   executor uses it, and this one drops it
+- Processes that share an executor object (AmoebaFS servers) call `SimpleTaskExecutor.takeOverTasksEvery`: an executor
+  runs a task it finds with the same enrollment at two looks in a row and does not run itself, since its process most
+  likely died. So every task type enrolled there must allow two processes to run one task (`TaskEnrollment`). AmoebaFS
+  does not use system tasks for this: they take about twice the transactions per delete, all in one cluster-wide tree

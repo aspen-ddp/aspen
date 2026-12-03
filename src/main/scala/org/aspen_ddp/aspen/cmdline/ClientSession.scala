@@ -14,7 +14,7 @@ import scribe.Logging
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.ExecutionContext
-import scala.concurrent.duration.{Duration, MILLISECONDS, SECONDS}
+import scala.concurrent.duration.{Duration, SECONDS}
 
 /** Hands received client responses to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
 class NetworkBridge extends MessageHandler with Logging {

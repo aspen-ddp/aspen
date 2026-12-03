@@ -1,13 +1,5 @@
 package org.aspen_ddp.aspen.cmdline
 
-import org.aspen_ddp.aspen.AspenError
-import org.aspen_ddp.aspen.amoebafs.FileSystem
-import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleFileSystem
-import org.aspen_ddp.aspen.amoebafs.nfs.{AmoebaNFS, AmoebaNFSOperationExecutor}
-import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import org.aspen_ddp.aspen.client.internal.SimpleAspenClient
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import org.aspen_ddp.aspen.client.tkvl.KeyValueListNode
 import org.aspen_ddp.aspen.client.*
 import org.aspen_ddp.aspen.common.eventlog.{Event, EventLogEntry, EventLogReader}
 import org.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
@@ -22,10 +14,8 @@ import org.aspen_ddp.aspen.common.objects.*
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import org.aspen_ddp.aspen.common.store.StoreId
-import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate.DoesNotExist
-import org.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads, YamlFormat, atomicWrite}
-import org.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, Radicle}
+import org.aspen_ddp.aspen.common.util.{BackgroundTaskManager, atomicWrite}
+import org.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import org.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import org.aspen_ddp.aspen.server.crl.simple.SimpleCRL
 import org.aspen_ddp.aspen.server.store.Bootstrap
@@ -35,25 +25,18 @@ import org.aspen_ddp.aspen.vdisk.{DiskCatalog, DiskHandle, DiskInfo, VDiskError}
 import org.aspen_ddp.aspen.vdisk.tcmu.{LinuxTcmuKernel, TcmuEvent, TcmuNetlink, TcmuService}
 import org.aspen_ddp.aspen.vdisk.tcmu.dbus.{HandlerLogic, TcmuDbusService}
 import org.aspen_ddp.aspen.vdisk.tcmu.sys.{Libc, Linux}
-import org.aspen_ddp.aspen.server.store.backend.{Backend, BackendConfig, DefaultBackendOpener, FsifConfig, RocksDBConfig, StoreCreation}
+import org.aspen_ddp.aspen.server.store.backend.{BackendConfig, DefaultBackendOpener, FsifConfig, RocksDBConfig, StoreCreation}
 import org.aspen_ddp.aspen.server.store.backend.rocksdb.RocksDBBackend
 import org.aspen_ddp.aspen.server.store.cache.{HostObjectCache, ObjectCache}
 import org.aspen_ddp.aspen.server.transaction.SimpleTransactionDriver
 import org.aspen_ddp.aspen.server.transfer.StoreTransferManager
 import org.aspen_ddp.aspen.server.*
-import org.dcache.nfs.ExportFile
-import org.dcache.nfs.v4.xdr.nfs4_prot
-import org.dcache.nfs.v4.NFSServerV41
-import org.dcache.oncrpc4j.rpc.{OncRpcProgram, OncRpcSvcBuilder}
-import org.yaml.snakeyaml.error.YAMLException
 import scopt.OptionDef
 
-import java.io.StringReader
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
-import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
-import java.util.concurrent.{Executors, TimeoutException}
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration.{DAYS, Duration, FiniteDuration, HOURS, MILLISECONDS, MINUTES, SECONDS}
@@ -83,9 +66,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
   // user how long an un-notified host may take to pick up a new device, so the two cannot
   // drift.
   val CheckStorageDevicesPeriod: Duration = Duration(1, HOURS)
-  /** How many NFS operations the amoebafs server runs at once. Each blocks its thread for its whole Aspen I/O, so the
-    * library's default of two per CPU would let a few slow ones hold up the rest, lease renewals included. */
-  val NfsWorkerThreads: Int = 256
 
   /** How long transfer-store waits for the hosts' online state before giving up on the safety check. */
   val LivenessTimeout: Duration = Duration(10, SECONDS)
@@ -310,24 +290,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         validate(x => if x >= 1 then success else failure("--device-hang-threshold must be at least 1"))
     )
 
-  private def amoebafsArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
-      networkCacheDirOption(p,
-        "Directory in which to cache network lookups across restarts. It must not be shared by two AmoebaFS processes"),
-
-      p.opt[os.Path]("exports").valueName("<file>").
-        text(s"NFS export table in exports(5) syntax, as nfs4j parses it. Default: ${AmoebaFSDefaultExports.trim}").
-        action((x, c) => c.copy(exportsFile = Some(x))),
-
-      arg[String]("<filesystem-name>").text("Name of the filesystem to serve. It must already exist; create one with create-filesystem").
-        action( (x, c) => c.copy(fsName=x)).
-        validate( x => if (x.nonEmpty) success else failure("Filesystem name must not be empty"))
-    )
-
   private def vdiskServerArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
     List(
@@ -456,20 +418,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
       opt[Unit]("metadata").text("Make this a metadata group: only metadata pools and metadata groups may join it").
         action((_, c) => c.copy(newGroupMetadata = true)),
-    )
-
-  private def createFilesystemArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
-      arg[String]("<filesystem-name>").text("Name of the new filesystem").
-        action((x, c) => c.copy(fsName = x)).
-        validate(x => if (x.nonEmpty) success else failure("Filesystem name must not be empty")),
-
-      arg[String]("<pool-name>").text("Name of the storage pool to allocate the filesystem in").
-        action((x, c) => c.copy(poolName = x)),
     )
 
   private def sizeArg(p: ArgParser, name: String, text: String): OptionDef[?, Args] =
@@ -791,8 +739,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                      c.outputClientConfig.getOrElse(os.pwd / ClientConfig.configFilename))),
     Command("host", "Starts an Aspen Storage Host, logging to the terminal and <host-directory>/logs/host.log", hostArgs,
       c => run_host(c.hostDirectory, c.loadJars, c.storeThreads, deviceIoConfig(c))),
-    Command("amoebafs", "Launches an AmoebaFS NFS server", amoebafsArgs,
-      c => run_amoebafs(c.session, c.fsName, c.client.networkCacheDir, c.exportsFile)),
     Command("create-pool", "Creates a new storage pool", createPoolArgs,
       c =>
         val ida = createIDA(c)
@@ -812,8 +758,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
           else (IDAPolicy.ExactMatch, Some(createIDA(c)))
         create_allocation_group(c.session, c.newGroupName, c.newGroupLevel, c.maxSliceSize, policy, ida,
                                 c.newGroupMetadata)),
-    Command("create-filesystem", "Creates a new AmoebaFS filesystem", createFilesystemArgs,
-      c => create_filesystem(c.session, c.fsName, c.poolName)),
     Command("vdisk-server", "Serves virtual disks to the Linux kernel's TCMU target (requires root)", vdiskServerArgs,
       c => run_vdisk_server(c.session, c.client.networkCacheDir)),
     Command("create-disk", "Creates a new virtual disk", createDiskArgs,
@@ -866,8 +810,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c => list_entries(c.session, "Allocation Groups", _.listAllocationGroups(), _.uuid)),
     Command("list-device-sets", "Lists all storage device sets", configOnlyArgs,
       c => list_entries(c.session, "Device Sets", _.listStorageDeviceSets(), _.uuid)),
-    Command("list-filesystems", "Lists all AmoebaFS filesystems", configOnlyArgs,
-      c => list_entries(c.session, "Filesystems", _.listRegisteredIds(FileSystem.RegistryNamespace), identity)),
     Command("list-devices", "Lists all storage devices for a host", listDevicesArgs,
       c => list_devices(c.session, c.hostName)),
     Command("show-host", "Displays the full state of a host", showArgs("Host name or UUID"),
@@ -958,45 +900,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       case _ => throw new Exception(s"Invalid IDA type: ${args.idaType}")
 
   /** QUIC settings for a host (`ohost` defined) or a client command. A client command gets a single event loop. */
-  def create_filesystem(session: ClientSession,
-                        fsName: String,
-                        poolName: String): Int = {
-
-    configureLogging()
-
-    val (client, network, radicle) = createAspenClient(session)
-
-    network.startIoThread(client)
-
-    given ExecutionContext = client.clientContext
-
-    val f = for
-      poolId <- client.getStoragePoolId(poolName)
-      pool <- client.getStoragePool(poolId)
-      allocator = new PoolObjectAllocator(client, pool)
-      (fsId, _) <- SimpleFileSystem.create(client, allocator, fsName)
-    yield fsId
-
-    // Translate the known failure modes into human-readable messages. Unlike create-pool,
-    // SimpleFileSystem.create makes a single transaction attempt with no retry strategy, so
-    // KeyAlreadyExists arrives unwrapped straight from the registry's prepareRegister.
-    def reportError(cause: Throwable): Unit = cause match
-      case _: KeyAlreadyExists =>
-        println(s"Error: a filesystem named '$fsName' already exists")
-      // getStoragePoolId throws this when the name is not registered.
-      case _: NoSuchElementException =>
-        println(s"Error: storage pool '$poolName' not found")
-      case e =>
-        println(s"Error creating filesystem: ${e.getMessage}")
-
-    awaitAndReport(f):
-      case Success(fsId) =>
-        println("******************************************")
-        println(s"* New Filesystem Created: $fsId")
-        println("******************************************")
-      case Failure(err) => reportError(err)
-  }
-
   /** Translates the known disk failures into messages; None for anything else */
   private def diskErrorMessage(cause: Throwable): Option[String] = cause match
     case VDiskError.DiskAlreadyExists(n) => Some(s"a disk named '$n' already exists")
@@ -1165,79 +1068,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                 log.error(s"tcmu: $event failed: $e")
                 send(event, -Linux.EIO)
     throw IllegalStateException("unreachable")
-
-  /** The amoebafs export table without --exports. The filesystem's root directory is created 0755 root:root, so root
-    * is not squashed: client root administers the top level (creating home directories, chown) as on a local
-    * filesystem. nfs4j's PseudoFs enforces Unix permissions for every other user.
-    */
-  final val AmoebaFSDefaultExports = "/ *(rw,no_root_squash)\n"
-
-  def run_amoebafs(session: ClientSession, fsName: String, onetworkCacheDir: Option[os.Path] = None,
-                   oexportsFile: Option[os.Path] = None): Int = {
-    val exports = oexportsFile match
-      case None => AmoebaFSDefaultExports
-      case Some(path) =>
-        try os.read(path)
-        catch case err: Exception =>
-          println(s"Error reading exports file $path: ${err.getMessage}")
-          return 1
-
-    configureLogging()
-
-    val (client, network, radicle) = createAspenClient(session, onetworkCacheDir,
-      org.aspen_ddp.aspen.amoebafs.impl.StaticTypeRegistry.factories)
-
-    network.startIoThread(client)
-
-    // Load only. Creating a filesystem is an explicit act -- create-filesystem -- so that a
-    // typo in the name serves an empty new filesystem instead of the one that was wanted.
-    //
-    // awaitAndReport isn't usable here: this path has to keep the loaded filesystem rather
-    // than just report on it, and it never returns to the caller once the server is up.
-    val fs = Await.ready(SimpleFileSystem.load(client, fsName),
-                         Duration(10000, MILLISECONDS)).value.get match
-      case Success(fs) => fs
-      case Failure(_: NoSuchElementException) =>
-        println(s"Error: filesystem '$fsName' not found")
-        return 1
-      case Failure(err) =>
-        println(s"Error loading filesystem '$fsName': ${err.getMessage}")
-        return 1
-
-    val sched = Executors.newScheduledThreadPool(10)
-    val ec = ExecutionContext.fromExecutorService(sched)
-
-    val vfs = new AmoebaNFS(fs, ec)
-
-    // NFSv4 only: v4 clients connect to port 2049 directly, so nothing is published to rpcbind. NFSv3 is not
-    // served; AmoebaNFS relies on the v4 server's handling of "." and ".." in READDIR and of entry names.
-    val nfsSvc = new OncRpcSvcBuilder().
-      withPort(2049).
-      withTCP.
-      withWorkerThreadIoStrategy.
-      withWorkerThreadPoolSize(NfsWorkerThreads).
-      build
-
-    val exportFile = new ExportFile(new StringReader(exports))
-
-    val nfs4 = new NFSServerV41.Builder().
-      withExportTable(exportFile).
-      withVfs(vfs).
-      //withOperationFactory(new MDSOperationFactory).
-      withOperationExecutor(new AmoebaNFSOperationExecutor(vfs)).
-      build
-
-    nfsSvc.register(new OncRpcProgram(nfs4_prot.NFS4_PROGRAM, nfs4_prot.NFS_V4), nfs4)
-    nfsSvc.start()
-
-    println("AmoebaFS NFS server started...")
-
-    // The NFS server is meant to run indefinitely. Blocking the main thread is what keeps
-    // the process alive; every worker thread in the system is a daemon thread.
-    Thread.currentThread.join()
-
-    0 // unreachable
-  }
 
   private def createHostNetwork(bootstrapConfig: BootstrapConfig.Config,
                                 onRefresh: (String, BootstrapConfig.Config) => Unit,

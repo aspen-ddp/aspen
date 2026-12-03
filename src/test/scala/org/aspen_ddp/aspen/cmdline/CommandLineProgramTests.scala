@@ -3,6 +3,8 @@ package org.aspen_ddp.aspen.cmdline
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import java.io.OutputStream
+
 /** The help and parser tests every program built on CommandLineProgram must pass, for its suite to mix in and register
   * with programTests.
   */
@@ -20,6 +22,14 @@ trait CommandLineProgramTests extends AnyFunSuite with Matchers:
   protected def emptyFile(p: os.Path): String =
     os.write(p, "")
     p.toString
+
+  /** Parses a command whose first argument is a client config file, which exists and is empty */
+  protected def parseClientCommand[A <: ProgramArgs[A]](program: CommandLineProgram[A], cmd: String,
+                                                        args: String*): Option[A] =
+    withTempDir("parse-cmd"): dir =>
+      val cfg = emptyFile(dir / "aspen-client-config.yaml")
+      Console.withErr(OutputStream.nullOutputStream()):
+        program.buildParser.parse(Seq(cmd, cfg) ++ args, program.emptyArgs)
 
   /** `withoutClientConfig` names the commands that take no client config file. */
   protected def programTests[A <: ProgramArgs[A]](program: CommandLineProgram[A],

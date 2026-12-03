@@ -1,7 +1,6 @@
 package org.aspen_ddp.aspen.cmdline
 
 import java.io.OutputStream
-import org.aspen_ddp.aspen.TestTLS
 import org.aspen_ddp.aspen.client.BootstrapFetcher
 import org.aspen_ddp.aspen.common.metadata.*
 import org.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
@@ -14,7 +13,7 @@ import org.aspen_ddp.aspen.common.util.YamlFormat
 import org.aspen_ddp.aspen.common.HLCTimestamp
 import org.aspen_ddp.aspen.common.network.tls.{CertificateVerifier, Pem}
 import org.aspen_ddp.aspen.server.crl.AdmissionTier
-import org.aspen_ddp.aspen.server.{BootstrapHttpServer, HostConfig, StorageDeviceManager, StoreConfig, UserJarLoader}
+import org.aspen_ddp.aspen.server.{HostConfig, StorageDeviceManager, StoreConfig, UserJarLoader}
 import org.aspen_ddp.aspen.server.store.backend.{FsifConfig, RocksDBConfig}
 import org.yaml.snakeyaml.parser.ParserException
 
@@ -228,11 +227,11 @@ class MainSuite extends CommandLineProgramTests:
 
   private val poolArgs = Seq("mypool", "Replication", "3", "2", "2", "myset")
 
-  private def parseCmd(cmd: String, args: String*): Option[Main.Args] =
-    withTempDir("parse-cmd"): dir =>
-      val cfgs = emptyFile(dir / "bootstrap.yaml")
-      Console.withErr(OutputStream.nullOutputStream()):
-        Main.buildParser.parse(Seq(cmd, cfgs) ++ args, Main.Args())
+  private def parseCmd(cmd: String, args: String*): Option[Main.Args] = parseClientCommand(Main, cmd, args*)
+
+  test("aspen no longer takes the AmoebaFS commands"):
+    Main.Commands.map(_.name).toSet.intersect(Set("amoebafs", "create-filesystem", "list-filesystems")) shouldBe empty
+    parseCmd("list-filesystems") shouldBe None
 
   test("event-log parses its options as HLC bounds, a type and a limit"):
     val bare = parseCmd("event-log").getOrElse(fail("event-log did not parse"))

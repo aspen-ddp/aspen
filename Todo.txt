@@ -22,11 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-81. All file I/O is whole-segment: a 4 KiB synchronous write into a full segment rewrites 4 MiB on every replica
-    impl/simple/SimpleFileContent.scala (updateExistingSegment, readSegment)
-    Small random reads fetch 4 MiB likewise. Fix: tx.rangedWrites / append and client.readRanges where the pool's IDA
-    supports them (Replication, RandomAccessReedSolomon), as vdisk does; whole segments for classic Reed-Solomon.
-
 82. Concurrent READs of one uncached segment each fetch it (measured: four 1 MiB READs, four 4 MiB reads)
     impl/simple/SimpleFileContent.scala (readSegment)
     This is the normal case: NFS clients read ahead with parallel READs. Each also repeats the tree lookup.

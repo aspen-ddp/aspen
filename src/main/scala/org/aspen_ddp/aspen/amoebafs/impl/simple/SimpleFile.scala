@@ -13,11 +13,11 @@ class SimpleFile(override val pointer: FilePointer,
                  initialInode: FileInode,
                  fs: FileSystem,
                  osegmentSize: Option[Int]=None,
-                 otierNodeSize: Option[Int]=None) extends SimpleBaseFile(pointer, cachedInodeRevision, initialInode, fs) with File:
+                 opageSize: Option[Int]=None) extends SimpleBaseFile(pointer, cachedInodeRevision, initialInode, fs) with File:
 
   import SimpleFile._
 
-  private[simple] val sfc: SimpleFileContent = new SimpleFileContent(this, osegmentSize)
+  private[simple] val sfc: SimpleFileContent = new SimpleFileContent(this, osegmentSize, opageSize)
 
   override def inode: FileInode = super.inode.asInstanceOf[FileInode]
 

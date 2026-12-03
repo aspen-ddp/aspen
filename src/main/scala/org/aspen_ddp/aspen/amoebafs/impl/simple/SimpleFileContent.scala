@@ -2,11 +2,14 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import java.nio.ByteBuffer
 import java.util.UUID
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, StopRetrying, Transaction}
-import org.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
-import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRefcount, ObjectRevision, Value}
+import com.github.blemale.scaffeine.{Cache, Scaffeine}
+import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, RangedWrite, RangedWriteState, StopRetrying, Transaction}
+import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.ida.AppendableIDA
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 import org.aspen_ddp.aspen.amoebafs.FileSystem
+import org.aspen_ddp.aspen.amoebafs.impl.simple.ContentCache.Page
 import scribe.Logging
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TieredKeyValueList}
@@ -16,29 +19,46 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.language.implicitConversions
 import scala.util.{Failure, Success}
 
+/** A file's content: data objects (segments) of up to `segmentSize` bytes, found by their file offset in a tree. A
+  * segment may be shorter than the part of the file it covers, or missing: the rest is zeros.
+  *
+  * Content is read and cached in pages. Where the pool's IDA supports ranged I/O, a read fetches only the pages it needs
+  * and a write sends only its own bytes. Classic Reed-Solomon has whole-object I/O only, so there a page is a segment.
+  *
+  * What is cached is never older than the file's cached inode, as every change of the content writes the inode too:
+  * this object's changes drop what they replace before they complete, and a refresh that finds another writer's change
+  * drops everything. A transaction prepared from it requires both the inode's and the segment's revision.
+  */
 class SimpleFileContent(file: SimpleFile,
-                        osegmentSize: Option[Int]=None) extends Logging:
+                        osegmentSize: Option[Int]=None,
+                        opageSize: Option[Int]=None) extends Logging:
 
   import SimpleFileContent.*
 
   private val fs = file.fs.asInstanceOf[SimpleFileSystem]
 
-  private val segmentCache = new fs.contentCache.FilePart
+  private val rangedIO: Boolean = fs.ida.isInstanceOf[AppendableIDA]
 
-  // Bumped by invalidateSegmentCache and by every committed write's cache update. A segment read that started under an
+  private val pages = new fs.contentCache.FilePart
+
+  /** Segments by file offset. Saves a tree lookup per read, and a read of the revision and length per append */
+  private val segments: Cache[Long, Segment] = Scaffeine().maximumSize(256).executor(_.run()).build[Long, Segment]()
+
+  // Bumped by invalidateSegmentCache and by every committed write's cache update. A read that started under an
   // older generation may hold content from before a truncate or write and must not be cached. Guarded by this.
   private var cacheGeneration: Long = 0
 
-  /** Runs after a segment read completes and before its result may be cached. For tests that race a write against it */
+  /** Runs after a read of pages completes and before its result may be cached. For tests that race a write against it */
   @volatile private[simple] var beforeSegmentCachePut: () => Future[Unit] = () => Future.unit
 
-  /** Drops every cached segment. A committed truncate moves all segments past the truncation
+  /** Drops all cached content. A committed truncate moves all segments past the truncation
    *  point to a deleted tree, so invalidating only the truncated segment is not enough: a later
    *  extension would otherwise read the old segments back instead of zeros.
    */
   def invalidateSegmentCache(): Unit = synchronized:
     cacheGeneration += 1
-    segmentCache.invalidateAll()
+    segments.invalidateAll()
+    pages.invalidateAll()
 
   /** Drops every cached segment and the content tree's cached nodes. Called when a refresh finds the inode changed by
    *  another client: its truncate may have split the tree, and a warm TierCache would then still lead to the segments
@@ -50,6 +70,8 @@ class SimpleFileContent(file: SimpleFile,
     rootManager.cache.clear()
 
   private val segmentSize = osegmentSize.getOrElse(fs.defaultSegmentSize)
+
+  private val pageSize = if rangedIO then math.min(opageSize.getOrElse(PreferredPageSize), segmentSize) else segmentSize
 
   // One root manager, and so one TierCache, for the file object's life (see invalidateForeignUpdate)
   private val rootManager = new SimpleFileRootManager(fs.client, file.pointer.pointer)
@@ -95,59 +117,73 @@ class SimpleFileContent(file: SimpleFile,
     val offsetWithinSegment = (offset % segmentSize).toInt
     SegmentOffset(offset - offsetWithinSegment, offsetWithinSegment)
 
-  private def readSegment(segmentOffset: Long)
-                         (using ec: ExecutionContext): Future[Option[DataObjectState]] =
+  /** The segment at `segmentOffset`, or None if the file has none there (a hole) */
+  private def findSegment(segmentOffset: Long)(using ExecutionContext): Future[Option[Segment]] =
     val generation = synchronized(cacheGeneration)
-    segmentCache.get(segmentOffset) match
-      case Some(dos) => Future.successful(Some(dos))
-      case None => contentTree.get(Key(segmentOffset)).flatMap:
-        case None => Future.successful(None)
-        case Some(vs) => fs.client.read(DataObjectPointer(vs.value.bytes)).flatMap: dos =>
-          beforeSegmentCachePut().map: _ =>
+    segments.getIfPresent(segmentOffset) match
+      case Some(segment) => Future.successful(Some(segment))
+      case None => contentTree.get(Key(segmentOffset)).map(_.map: vs =>
+        val segment = Segment(DataObjectPointer(vs.value.bytes), None)
+        synchronized:
+          if generation == cacheGeneration then
+            segments.put(segmentOffset, segment)
+        segment)
+
+  /** The pages at `offsets`, all of the segment at `segmentOffset`, in order. Empty if it is a hole */
+  private def readPages(segmentOffset: Long, offsets: List[Long])(using ExecutionContext): Future[List[Page]] =
+    val generation = synchronized(cacheGeneration)
+    val cached = offsets.map(pages.get)
+    if cached.forall(_.isDefined) then
+      Future.successful(cached.flatten)
+    else
+      val missing = offsets.zip(cached).collect { case (offset, None) => offset }
+      findSegment(segmentOffset).flatMap:
+        case None => Future.successful(Nil)
+        case Some(segment) =>
+          for
+            fetched <- fetchPages(segment.pointer, missing.map(offset => (offset - segmentOffset).toInt))
+            _ <- beforeSegmentCachePut()
+          yield
+            val found = missing.zip(fetched).toMap
             synchronized:
               if generation == cacheGeneration then
-                segmentCache.put(segmentOffset, dos)
-            Some(dos)
+                found.foreach(pages.put)
+            offsets.zip(cached).map((offset, opage) => opage.getOrElse(found(offset)))
+
+  /** Reads the pages at `offsets` within the object. Settled: after another server's write is seen in the inode, a plain
+    * read of the segment could still return, and the cache then keep, its content from before
+    */
+  private def fetchPages(pointer: DataObjectPointer, offsets: List[Int])(using ExecutionContext): Future[List[Page]] =
+    if rangedIO then
+      fs.client.settledReader.readRanges(pointer, offsets.map((_, pageSize))).map(_.map(range => Page(range.revision, range.data)))
+    else
+      fs.client.settledReader.read(pointer).map(dos => List(Page(dos.revision, dos.data)))
 
   def read(offset: Long, nbytes: Int)(using ec: ExecutionContext): Future[DataBuffer] =
     val fileSize = file.inode.size
 
-    if offset >= fileSize then
+    if offset >= fileSize || nbytes == 0 then
       Future.successful(DataBuffer.Empty)
     else
-      val nread = if offset + nbytes > fileSize then
-        (fileSize - offset).toInt
-      else
-        nbytes
-        
-      val rbuff = ByteBuffer.allocate(nread)
+      val end = math.min(offset + nbytes, fileSize)
+      val result = new Array[Byte]((end - offset).toInt)
 
-      def writeBuff(so: SegmentOffset, db: DataBuffer, nput: Int): Int =
-        val maxWrite = segmentSize - so.offsetWithinSegment
-        val nwrite =  if nput <= maxWrite then nput else maxWrite
-        val putDb = db.zappend(so.offsetWithinSegment + nwrite).slice(so.offsetWithinSegment)
-        
-        rbuff.put(putDb.slice(0, nwrite).asReadOnlyBuffer())
-        
-        nwrite
+      def copyOverlap(pageOffset: Long, page: Page): Unit =
+        val from = math.max(offset, pageOffset)
+        val until = math.min(end, pageOffset + page.data.size)
+        if from < until then
+          page.data.slice((from - pageOffset).toInt, (until - from).toInt).asReadOnlyBuffer()
+            .get(result, (from - offset).toInt, (until - from).toInt)
 
-      // Reads the segments one at a time. Any failure, of the tree lookup or of a segment
-      // read, fails the returned future.
-      def readFrom(so: SegmentOffset, numRemaining: Int): Future[Unit] =
-        if numRemaining == 0 then
-          Future.unit
-        else
-          Future.delegate(readSegment(so.segmentBeginOffset)).flatMap: odos =>
-            val db = odos match
-              case None => DataBuffer.Empty
-              case Some(dos) => dos.data
-            val nwrite = if numRemaining > segmentSize then segmentSize else numRemaining
-            val nwritten = writeBuff(so, db, nwrite)
-            readFrom(getSegmentOffset(so.segmentBeginOffset + segmentSize), numRemaining - nwritten)
+      val segmentOffsets = (getSegmentOffset(offset).segmentBeginOffset until end by segmentSize).toList
+      val fpages = Future.traverse(segmentOffsets): segmentOffset =>
+        // Pages start at multiples of the page size within their segment
+        val from = math.max(offset - segmentOffset, 0L)
+        val until = math.min(end - segmentOffset, segmentSize.toLong)
+        val offsets = (from - from % pageSize until until by pageSize).map(segmentOffset + _).toList
+        readPages(segmentOffset, offsets).map(_.zip(offsets).foreach((page, pageOffset) => copyOverlap(pageOffset, page)))
 
-      readFrom(getSegmentOffset(offset), nread).map: _ =>
-        rbuff.position(0)
-        DataBuffer(rbuff)
+      fpages.map(_ => DataBuffer(result))
 
   def debugReadFully()(using ec: ExecutionContext): Future[Array[Byte]] = 
     read(0, file.inode.size.toInt).map(_.getByteArray)
@@ -169,15 +205,22 @@ class SimpleFileContent(file: SimpleFile,
     else
       tx.result.failed.foreach(_ => invalidateSegmentCache())
       val segment = getSegmentOffset(endOffset)
+
+      // A segment that ends before the new size stays as it is: zeros follow its end
+      def shorten(pointer: DataObjectPointer): Future[Unit] =
+        val keep = segment.offsetWithinSegment
+        val fkept =
+          if rangedIO then
+            fs.client.readRange(pointer, 0, Some(keep)).map(range => (range.revision, range.data))
+          else
+            fs.client.read(pointer).map(dos => (dos.revision, dos.data.slice(0, math.min(keep, dos.data.size))))
+        fkept.map: (revision, kept) =>
+          if kept.size == keep then
+            tx.overwrite(pointer, revision, kept)
+
       for
-        odos <- readSegment(segment.segmentBeginOffset)
-        _ = odos.map: dos =>
-            val newDb = if dos.data.size >= segment.offsetWithinSegment then
-              dos.data.slice(0, segment.offsetWithinSegment)
-            else
-              dos.data.zappend(segment.offsetWithinSegment)
-            tx.overwrite(dos.pointer, dos.revision, newDb)
-            segmentCache.invalidate(segment.segmentBeginOffset)
+        osegment <- findSegment(segment.segmentBeginOffset)
+        _ <- osegment.fold(Future.unit)(s => shorten(s.pointer))
         newRoot <- contentTree.splitTree(Key(segment.segmentBeginOffset), true)
         fcomplete <- DeleteFileContentTask.prepareTask(fs, newRoot)
       yield
@@ -193,86 +236,93 @@ class SimpleFileContent(file: SimpleFile,
     val maxWrite = segmentSize - segment.offsetWithinSegment
     val nwrite = if nbytes <= maxWrite then nbytes else maxWrite
 
-    def updateExistingSegment(dos: DataObjectState): Future[(DataObjectState,List[DataBuffer])] =
-      val bbSize = if dos.data.size >= segment.offsetWithinSegment + nwrite then
-        dos.data.size
+    val writeEnd = segment.offsetWithinSegment + nwrite
+
+    /** Copies the written bytes to `bb`'s position, and rewinds it. Yields those beyond this segment */
+    def fill(bb: ByteBuffer): List[DataBuffer] =
+      val remaining = rfill(bb, buffers)
+      bb.position(0)
+      remaining
+
+    /** Yields the segment's length after the write */
+    def updateExistingSegment(existing: Segment): Future[(Int, List[DataBuffer])] =
+      if rangedIO then
+        val data = new Array[Byte](nwrite)
+        val remaining = fill(ByteBuffer.wrap(data))
+        val write = RangedWrite(segment.offsetWithinSegment, data)
+        existing.stored match
+          case Some((revision, length)) if write.offset == 0 && nwrite >= length =>
+            tx.overwrite(existing.pointer, revision, DataBuffer(data))
+            Future.successful((nwrite, remaining))
+          case stored =>
+            val fstate = stored match
+              // Replaces no bytes, so none are needed to compute the stores' deltas
+              case Some((revision, length)) if write.offset >= length =>
+                Future.successful(RangedWriteState.fromRanges(existing.pointer, revision, length, Nil))
+              case _ => fs.client.readRangedWriteState(existing.pointer, List(write))
+            fstate.map: state =>
+              tx.rangedWrite(state, write, zeroFill = true)
+              (math.max(state.length, writeEnd), remaining)
       else
-        segment.offsetWithinSegment + nwrite
+        // A page is the whole segment
+        readPages(segment.segmentBeginOffset, List(segment.segmentBeginOffset)).map: content =>
+          val page = content.head
+          val bb = ByteBuffer.allocate(math.max(page.data.size, writeEnd))
+          bb.put(page.data)
+          bb.position(segment.offsetWithinSegment)
+          val remaining = fill(bb)
+          tx.overwrite(existing.pointer, page.revision, DataBuffer(bb))
+          (bb.capacity, remaining)
 
-      val bb = ByteBuffer.allocate(bbSize)
-
-      bb.put(dos.data)
+    def allocateNewSegment(): Future[(DataObjectPointer, List[DataBuffer])] =
+      val bb = ByteBuffer.allocate(writeEnd)
       bb.position(segment.offsetWithinSegment)
-      val remaining = rfill(bb, buffers)
-
-      bb.position(0)
-      val db = DataBuffer(bb)
-
-      val newDos = new DataObjectState(
-        dos.pointer,
-        tx.revision,
-        ObjectRefcount(0, 1),
-        HLCTimestamp.now,
-        HLCTimestamp.now,
-        dos.ida,
-        dos.ida.calculateEncodedSegmentLength(db.size),
-        db)
-
-      tx.overwrite(dos.pointer, dos.revision, db)
-
-      Future.successful(newDos, remaining)
-
-    def allocateNewSegment(): Future[(DataObjectState,List[DataBuffer])] =
-      val bb = ByteBuffer.allocate(segment.offsetWithinSegment + nwrite)
-      bb.position(segment.offsetWithinSegment)
-      val remaining = rfill(bb, buffers)
-      bb.position(0)
-      val db = DataBuffer(bb)
+      val remaining = fill(bb)
 
       for
         tree <- initializeContentTree()
         alloc <- fs.defaultSegmentAllocator()
-        ptr <- alloc.allocateDataObject(db)
+        ptr <- alloc.allocateDataObject(DataBuffer(bb))
         _ <- tree.set(
           Key(segment.segmentBeginOffset),
           Value(ptr.toArray),
           PutRequirement.MustNotExist)
       yield
-        val dos = new DataObjectState(
-          ptr,
-          tx.revision,
-          ObjectRefcount(0, 1),
-          HLCTimestamp.now,
-          HLCTimestamp.now,
-          fs.ida,
-          fs.ida.calculateEncodedSegmentLength(db.size),
-          db)
+        (ptr, remaining)
 
-        (dos, remaining)
+    // The outcome may be unknown, or the segment not as cached
+    tx.result.failed.foreach(_ => dropWritten(None))
 
-    tx.result.failed.foreach: _ =>
-      segmentCache.invalidate(segment.segmentBeginOffset)
+    /** Replaces what is cached of the segment, and drops the pages written. The new generation stops a read that fetched
+      * them before this commit from caching them over it
+      */
+    def dropWritten(written: Option[Segment]): Unit = synchronized:
+      cacheGeneration += 1
+      written match
+        case Some(s) => segments.put(segment.segmentBeginOffset, s)
+        case None => segments.invalidate(segment.segmentBeginOffset)
+      val firstPage = segment.offsetWithinSegment - segment.offsetWithinSegment % pageSize
+      (firstPage until writeEnd by pageSize).foreach(p => pages.invalidate(segment.segmentBeginOffset + p))
 
     for
-      odos <- readSegment(segment.segmentBeginOffset)
-      (dos, remaining) <- odos match
-        case None => allocateNewSegment()
-        case Some(dos) => updateExistingSegment(dos)
+      osegment <- findSegment(segment.segmentBeginOffset)
+      (pointer, length, remaining) <- osegment match
+        case None => allocateNewSegment().map((ptr, remaining) => (ptr, writeEnd, remaining))
+        case Some(s) => updateExistingSegment(s).map((length, remaining) => (s.pointer, length, remaining))
     yield
-      // Bumping the generation stops a read that fetched the segment before this commit from caching it over this state
-      def updateSegmentCache(): Unit = synchronized:
-        cacheGeneration += 1
-        segmentCache.put(segment.segmentBeginOffset, dos)
+      val newFileSize = math.max(offset + nwrite, file.inode.size)
 
-      val newFileSize = if offset + nwrite > file.inode.size then
-        offset + nwrite
-      else
-        file.inode.size
-
-      WriteResult(newFileSize, offset + nwrite, remaining, updateSegmentCache)
+      WriteResult(newFileSize, offset + nwrite, remaining,
+        () => dropWritten(Some(Segment(pointer, Some((tx.revision, length))))))
 
 
 object SimpleFileContent:
+
+  /** Small enough for random reads of a few KiB, large enough that a sequential reader of small pieces reads ahead */
+  val PreferredPageSize: Int = 128 * 1024
+
+  /** @param stored the object's revision and length, once a write through this object has set them */
+  private case class Segment(pointer: DataObjectPointer, stored: Option[(ObjectRevision, Int)])
 
   case class WriteResult(newFileSize: Long,
                          remainingOffset: Long,

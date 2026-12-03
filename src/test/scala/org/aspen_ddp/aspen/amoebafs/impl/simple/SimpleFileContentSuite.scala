@@ -8,6 +8,8 @@ import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
+import org.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation}
+import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.compute.{DurableTaskFactory, TaskExecutor}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -368,6 +370,46 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       before.get.getByteArray should be(w)
       file.inode.size should be(15)
       a.get.getByteArray should be(Array[Byte](1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+  private def segmentPointer(file: SimpleFile, offset: Long): Future[DataObjectPointer] =
+    new TieredKeyValueList(client, new SimpleFileRootManager(client, file.pointer.pointer)).get(Key(offset))
+      .map(ovs => DataObjectPointer(ovs.get.value.bytes))
+
+  atest("Writes into an existing segment send only the bytes written"):
+    val size = 100_000
+    for
+      file <- boot()
+      _ <- file.write(0, new Array[Byte](size))
+      segment <- segmentPointer(file, 0)
+      audit = new PinAudit(client)
+      _ <- file.write(size, Array[Byte](1, 2, 3)) // extends it
+      _ <- file.write(10, Array[Byte](4, 5, 6)) // overwrites some of it
+      _ = audit.stop()
+      tail <- file.read(size - 1, 10)
+      head <- file.read(9, 5)
+    yield
+      val operations = audit.touching(segment).flatMap(_.description.requirements).collect:
+        case du: DataUpdate if du.objectPointer.id == segment.id => du.operation
+      operations.size should be (2)
+      operations should not contain DataUpdateOperation.Overwrite
+      tail.get.getByteArray should be (Array[Byte](0, 1, 2, 3))
+      head.get.getByteArray should be (Array[Byte](0, 4, 5, 6, 0))
+
+  atest("A small read fetches a page, not the segment"):
+    val data = Array.tabulate[Byte](1_000_000)(i => (i % 251).toByte)
+    for
+      file <- boot()
+      cache = file.fs.asInstanceOf[SimpleFileSystem].contentCache
+      _ <- file.write(0, data)
+      fresh <- foreignFile(file.fs, file.pointer)
+      before = cache.heldBytes
+      small <- fresh.read(300_000, 10)
+      held = cache.heldBytes - before
+      large <- fresh.read(200_000, 700_000)
+    yield
+      small.get.getByteArray should be (data.slice(300_000, 300_010))
+      held should be (SimpleFileContent.PreferredPageSize.toLong)
+      large.get.getByteArray should be (data.slice(200_000, 900_000))
 
   atest("The content cached for all files together is bounded"):
     def writeAndRead(root: Directory, name: String): Future[List[Byte]] =

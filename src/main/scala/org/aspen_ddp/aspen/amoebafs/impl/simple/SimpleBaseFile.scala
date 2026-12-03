@@ -1,6 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError, TransientReadError}
+import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError, TransientReadError}
+import org.aspen_ddp.aspen.client.tkvl.{BrokenTree, CorruptedLinkedList, InvalidRoot}
 import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDeviceInode, CharacterDeviceInode, FileMode, FileSystem, Inode, InodePointer, SetAttributes, Timespec}
@@ -212,14 +213,16 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
 
   private def executeOp(op: FileOperation): Unit = {
 
-    def onCommitFailure(foo: Throwable): Future[Unit] = {
-      //println(s"OnCommitFailure: $foo")
-      //foo.printStackTrace()
+    // The inode revision the latest attempt prepared against. Attempts run one at a time.
+    @volatile var attemptRevision: ObjectRevision = revision
 
+    def onCommitFailure(foo: Throwable): Future[Unit] = {
       // Fails identically on every attempt: an oversized write, a ranged write past the end, ...
       foo match
         case err: TransactionCreationError => throw StopRetrying(err)
         case _ =>
+
+      val failedRevision = attemptRevision
 
       // A transient read error is retried: giving up fails the write, and with it every later write through the
       // handle. Deletion and permanent read errors fail identically on every attempt.
@@ -229,6 +232,17 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
         case err =>
           logger.error(s"Inode refresh of ${pointer.number} failed: $err")
           throw StopRetrying(err)
+      }.map { _ =>
+        // A preparation that read a missing, corrupt or broken object (a content segment, a tree node) clears only if
+        // the file changed: another client's truncate deletes segments a stale cache still names, and the refresh that
+        // finds its change drops those caches. Unchanged, the next attempt reads the same objects and fails the same
+        // way, forever, holding up every later operation on the file.
+        foo match
+          case _: FatalReadError | _: BrokenTree | _: CorruptedLinkedList | _: InvalidRoot
+            if revision == failedRevision =>
+            logger.error(s"Operation on inode ${pointer.number} failed permanently: $foo")
+            throw StopRetrying(foo)
+          case _ =>
       }
     }
 
@@ -238,6 +252,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       tx.note(s"FileOperation: ${op.getClass.getSimpleName}: ${op.toString}")
 
       val (ainode, arevision) = inodeState
+      attemptRevision = arevision
 
       def commit(): Future[ObjectRevision] = {
         // An empty transaction commits immediately and successfully, leaving the inode

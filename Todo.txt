@@ -13,15 +13,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-51. A file op failing permanently in prepareTransaction stalls its op queue (verify)
-    impl/simple/SimpleBaseFile.scala (executeOp, onCommitFailure)
-    Only TransactionCreationError, InvalidInode and refresh failures stop the retry. An error prepareTransaction
-    raises on every attempt (e.g. InvalidObject/BrokenTree reading a content segment or tree) is retried forever
-    while the refresh keeps succeeding, blocking every later op on the file. Confirm the retry has no cap, then
-    stop on errors that cannot clear.
-
-
-
 P3 - NFS protocol correctness
 =============================
 

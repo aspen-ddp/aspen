@@ -5,20 +5,31 @@ import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
 import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
 import org.aspen_ddp.aspen.common.DataBuffer
 
-import org.aspen_ddp.aspen.client.ReadTimeout
+import org.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.amoebafs.Inode
+import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
 
-import java.util.concurrent.atomic.AtomicBoolean
-import scala.concurrent.{Future, Promise}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 
 /** Loads of one inode share a single live object, which is refreshed by every load and by reads that reach its cached
   * end of file, so changes made through another object (another client or server) become visible.
   */
 class SharedFileSuite extends FilesSystemTestSuite:
   import FilesSystemTestSuite.GatedFile
+  import SharedFileSuite.ScriptedOpFile
 
   private def bytes(s: String): DataBuffer = DataBuffer(s.getBytes("UTF-8"))
 
   private def str(odb: Option[DataBuffer]): String = new String(odb.get.getByteArray, "UTF-8")
+
+  private def scriptedFile(): Future[(FileSystem, FilePointer, ScriptedOpFile)] =
+    for
+      (f, fptr) <- newFile()
+      (inode, _, revision) <- f.readInode(fptr)
+    yield
+      (f, fptr, new ScriptedOpFile(fptr, revision, inode.asInstanceOf[FileInode], f))
 
   private def newFile(): Future[(FileSystem, FilePointer)] =
     for
@@ -214,3 +225,46 @@ class SharedFileSuite extends FilesSystemTestSuite:
     yield
       err1 shouldBe an [InvalidInode]
       err2 shouldBe an [InvalidInode]
+
+  atest("An operation whose preparation fails permanently on an unchanged inode fails, and later operations run"):
+    val attempts = new AtomicInteger(0)
+    for
+      (f, fptr, file) <- scriptedFile()
+      err <- file.scriptedOp: _ =>
+        attempts.incrementAndGet()
+        Future.failed(new InvalidObject(fptr.pointer, provesDeletion = true))
+      .failed
+      _ <- file.setUID(42)
+    yield
+      err shouldBe an [InvalidObject]
+      attempts.get should be (1)
+      file.inode.uid should be (42)
+
+  atest("An operation whose preparation fails permanently is retried when the refresh finds the file changed"):
+    val attempts = new AtomicInteger(0)
+    for
+      (f, fptr, file) <- scriptedFile()
+      _ <- file.scriptedOp: tx =>
+        if attempts.incrementAndGet() == 1 then
+          // Another client changed the file: the stale state this attempt read may be what failed it
+          foreignWrite(f, fptr, 0, "abc").flatMap: _ =>
+            Future.failed(new InvalidObject(fptr.pointer, provesDeletion = true))
+        else
+          Future.unit
+    yield
+      attempts.get should be (2)
+      file.size should be (3)
+
+object SharedFileSuite:
+  /** A file whose scriptedOp runs `prepare` as an operation's preparation, then stamps the inode */
+  class ScriptedOpFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem)
+    extends SimpleFile(pointer, revision, inode, fs):
+
+    def scriptedOp(prepare: Transaction => Future[Unit]): Future[Unit] =
+      enqueueOp(new FileOperation:
+        def prepareTransaction(pointer: DataObjectPointer, revision: ObjectRevision, inode: Inode)
+                              (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
+          prepare(tx).map: _ =>
+            val updated = inode.update(ctime = Some(org.aspen_ddp.aspen.amoebafs.Timespec.now))
+            tx.overwrite(pointer, revision, updated.toDataBuffer)
+            (updated, () => Future.unit))

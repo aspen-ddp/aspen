@@ -278,7 +278,7 @@ object AmoebaNFS {
   */
 class AmoebaNFS(val fs: FileSystem,
                 ec: ExecutionContext,
-                fileHandleCacheMax: Int = 250,
+                fileHandleCacheMax: Int = 4096,
                 readdirBatchSize: Int = 64) extends VirtualFileSystem with Logging {
 
   import AmoebaNFS._
@@ -294,6 +294,9 @@ class AmoebaNFS(val fs: FileSystem,
   // Saves READ, WRITE and COMMIT a load of their own, and keeps the file objects in use live, so that loading them by
   // number skips the inode table (FileSystem.lookup). Each READ and WRITE still refreshes the inode once, for the
   // getattrs nfs4j makes around it (sharingLoads): that is what makes other servers' changes visible.
+  //
+  // A file's cached content can be found only while its file object is live, so the limit also bounds how many files
+  // are reread from the content cache. An idle handle takes about 3 KB.
   //
   // A handle is the file's single handle (File.open), so an evicted handle that still has writes queued is the one the
   // next get() of its inode returns: its queued writes keep the file reachable, and so in the filesystem's file cache.

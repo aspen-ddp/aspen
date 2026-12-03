@@ -21,13 +21,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-96. Cached content is lost with the file object, and only 250 files are kept (from reading the code)
-    nfs/AmoebaNFS.scala (fileHandleCacheMax), impl/simple/ContentCache.scala (FilePart)
-    Pages belong to one file object, which is kept only by the handle cache. Rereading more than 250 small files
-    fetches all of them again, however empty the 512 MiB content cache is. The low limit dates from when every handle
-    pinned up to 21 MiB (item 79).
-    Fix: raise the limit to a few thousand, after measuring the heap an idle handle takes.
-
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
   reports rawdev 0.

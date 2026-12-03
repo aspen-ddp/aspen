@@ -5,8 +5,8 @@ import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import scala.concurrent.Future
 
-/** An implementation of one file type. Each inode holds the `typeUUID` of its own, so a filesystem can mix several. Every
-  * server of a filesystem must have an implementation registered before any creates inodes with it.
+/** An implementation of one file type. Each inode holds the `typeUUID` of its own, so a filesystem can mix several.
+  * Every server of a filesystem must have an implementation registered before any creates inodes with it.
   *
   * Extended through the trait of its file type, which also has a `createInode`: it yields the initial inode of a new
   * file in the directory `parent`. The inode holds this `typeUUID` and is numbered when it is allocated.
@@ -44,7 +44,8 @@ trait FIFOImplementation extends FileImplementation[FIFOPointer, FIFOInode, FIFO
   final val fileType: FileType.Value = FileType.FIFO
   def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FIFOInode]
 
-trait CharacterDeviceImplementation extends FileImplementation[CharacterDevicePointer, CharacterDeviceInode, CharacterDevice]:
+trait CharacterDeviceImplementation
+  extends FileImplementation[CharacterDevicePointer, CharacterDeviceInode, CharacterDevice]:
   final val fileType: FileType.Value = FileType.CharacterDevice
   def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int, rdev: Int):
     Future[CharacterDeviceInode]

@@ -73,7 +73,9 @@ class FileImplementationSuite extends FilesSystemTestSuite:
   /** Whether `mixedFileSystem` creates files and directories of the Other implementations */
   @volatile private var other = false
 
-  /** A new filesystem, "test-fs", whose new files and directories are of the implementation `other` says. Becomes `fs` */
+  /** A new filesystem, "test-fs", whose new files and directories are of the implementation `other` says.
+    * Becomes `fs`
+    */
   private def mixedFileSystem(): Future[FileSystem] =
     for
       rootPool <- client.getStoragePool(radicle.poolId)
@@ -221,9 +223,11 @@ class FileImplementationSuite extends FilesSystemTestSuite:
         emptyDirectoryTree(f, root.pointer)))
       err <- root.delete("d").failed
       d <- root.getEntry("d")
+      (inode, _, _) <- f.readInode(ptr)
     yield
       err shouldBe an [UnknownFileImplementation]
       d.map(_.number) should be (Some(ptr.number))
+      inode.typeUUID should be (unregistered)
 
   atest("a file is opened with its own implementation's handle"):
     for

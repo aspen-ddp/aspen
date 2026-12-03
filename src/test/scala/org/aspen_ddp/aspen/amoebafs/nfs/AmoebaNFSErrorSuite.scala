@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.amoebafs.{FileSystem, InodePointer}
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownFileImplementation, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
 import org.aspen_ddp.aspen.client.{CorruptedObject, ReadTimeout}
-import org.dcache.nfs.status.{DelayException, NameTooLongException, StaleException}
+import org.dcache.nfs.status.{DelayException, NameTooLongException, NfsIoException, StaleException}
 import org.dcache.nfs.util.UnixSubjects
 import org.dcache.nfs.vfs.{DirectoryEntry, Inode, Stat, VirtualFileSystem}
 
@@ -71,7 +71,7 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       an [StaleException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(WriteFailed(InvalidInode(5))))
       an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(WriteFailed(new RuntimeException)))
       an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(CorruptedInode(5, new Exception)))
-      an [IOException] should be thrownBy
+      an [NfsIoException] should be thrownBy
         AmoebaNFS.blockingCall(Future.failed(UnknownFileImplementation(5, new UUID(1, 2))))
       an [DelayException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(new ReadTimeout(root.pointer.pointer)))
 

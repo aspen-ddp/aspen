@@ -28,8 +28,8 @@ class InodeSuite extends AnyFunSuite with Matchers:
 
   // uid -2 is nobody, 4294967294 unsigned
   private def file(root: Root = fullRoot, xattrs: Option[KeyValueObjectPointer] = Some(kvPointer)): FileInode =
-    new FileInode(typeUUID, Long.MinValue, FileMode.S_IFREG | 0xfff, -2, Int.MinValue, Int.MaxValue, ctime, mtime, atime,
-      xattrs, Long.MaxValue, Long.MinValue, -1, root)
+    new FileInode(typeUUID, Long.MinValue, FileMode.S_IFREG | 0xfff, -2, Int.MinValue, Int.MaxValue, ctime, mtime,
+      atime, xattrs, Long.MaxValue, Long.MinValue, -1, root)
 
   private def directory(oparent: Option[DirectoryPointer], root: Root): DirectoryInode =
     new DirectoryInode(typeUUID, -1, FileMode.S_IFDIR | 0x1ed, 0, 0, 1, ctime, mtime, atime, None, oparent, root)

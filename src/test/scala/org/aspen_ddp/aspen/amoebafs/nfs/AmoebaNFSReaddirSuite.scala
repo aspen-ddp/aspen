@@ -27,7 +27,8 @@ class AmoebaNFSReaddirSuite extends FilesSystemTestSuite:
         for
           pool <- client.getStoragePool(root.pointer.pointer.poolId)
           tree = Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, pool.poolId, 1024))
-          inode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, 0x1ed, 1, 2, Some(root.pointer), None, tree)
+          inode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, 0x1ed, 1, 2, Some(root.pointer), None,
+            tree)
           dptr <- root.prepareCreateInode("d", inode)
         yield dptr
       }

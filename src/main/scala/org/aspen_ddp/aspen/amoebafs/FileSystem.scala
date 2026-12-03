@@ -3,7 +3,8 @@ package org.aspen_ddp.aspen.amoebafs
 import java.util.UUID
 
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, RegisteredTypeFactory, RetryStrategy}
+import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, RegisteredTypeFactory,
+  RetryStrategy}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownFileImplementation}
@@ -100,8 +101,8 @@ trait FileSystem extends Logging {
     case ptr: BlockDevicePointer => loadBlockDevice(ptr)
   }
 
-  /** The registered implementation `inode` names. Fails with UnknownFileImplementation if its UUID is not registered, or
-    * not for an implementation of its file type
+  /** The registered implementation `inode` names. Fails with UnknownFileImplementation if its UUID is not registered,
+    * or not for an implementation of its file type
     */
   private[amoebafs] def implementationOf(inode: Inode): Try[FileImplementation[InodePointer, Inode, BaseFile]] =
     client.typeRegistry.getType[RegisteredTypeFactory](inode.typeUUID) match

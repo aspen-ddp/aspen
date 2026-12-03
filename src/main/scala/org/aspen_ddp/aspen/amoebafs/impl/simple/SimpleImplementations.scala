@@ -36,7 +36,8 @@ object SimpleImplementations:
   object Directory extends DirectoryImplementation:
     val typeUUID: UUID = UUID.fromString("dc5f19da-5eea-492d-a5da-59e469abbb98")
 
-    def load(fs: FileSystem, pointer: DirectoryPointer, inode: DirectoryInode, revision: ObjectRevision): Future[Directory] =
+    def load(fs: FileSystem, pointer: DirectoryPointer, inode: DirectoryInode,
+             revision: ObjectRevision): Future[Directory] =
       Future.successful(new SimpleDirectory(pointer, revision, inode, fs))
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[DirectoryInode] =
@@ -69,7 +70,8 @@ object SimpleImplementations:
   object UnixSocket extends UnixSocketImplementation:
     val typeUUID: UUID = UUID.fromString("61bd98d9-dd1b-4bd5-b673-cfb856987b45")
 
-    def load(fs: FileSystem, pointer: UnixSocketPointer, inode: UnixSocketInode, revision: ObjectRevision): Future[UnixSocket] =
+    def load(fs: FileSystem, pointer: UnixSocketPointer, inode: UnixSocketInode,
+             revision: ObjectRevision): Future[UnixSocket] =
       Future.successful(new SimpleUnixSocket(pointer, inode, revision, fs))
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[UnixSocketInode] =
@@ -87,7 +89,8 @@ object SimpleImplementations:
   object CharacterDevice extends CharacterDeviceImplementation:
     val typeUUID: UUID = UUID.fromString("28805152-4023-4e1a-80cf-b2012d9cf7ef")
 
-    def load(fs: FileSystem, pointer: CharacterDevicePointer, inode: CharacterDeviceInode, revision: ObjectRevision): Future[CharacterDevice] =
+    def load(fs: FileSystem, pointer: CharacterDevicePointer, inode: CharacterDeviceInode,
+             revision: ObjectRevision): Future[CharacterDevice] =
       Future.successful(new SimpleCharacterDevice(pointer, inode, revision, fs))
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int, rdev: Int):
@@ -97,7 +100,8 @@ object SimpleImplementations:
   object BlockDevice extends BlockDeviceImplementation:
     val typeUUID: UUID = UUID.fromString("a492d241-310f-4bf2-b66e-31735b112c66")
 
-    def load(fs: FileSystem, pointer: BlockDevicePointer, inode: BlockDeviceInode, revision: ObjectRevision): Future[BlockDevice] =
+    def load(fs: FileSystem, pointer: BlockDevicePointer, inode: BlockDeviceInode,
+             revision: ObjectRevision): Future[BlockDevice] =
       Future.successful(new SimpleBlockDevice(pointer, inode, revision, fs))
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int, rdev: Int):

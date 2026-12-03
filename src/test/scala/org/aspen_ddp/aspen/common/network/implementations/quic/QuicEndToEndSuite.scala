@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.common.network.implementations.quic
 
 import io.netty.util.ResourceLeakDetector
 import org.aspen_ddp.aspen.client.{AspenClient, Transaction}
-import org.aspen_ddp.aspen.cmdline.Main
+import org.aspen_ddp.aspen.cmdline.{ClientSession, Main}
 import org.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import org.aspen_ddp.aspen.common.ida.Replication
 import org.aspen_ddp.aspen.common.network.NetworkPlugin
@@ -92,8 +92,8 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
       try
         host.network shouldBe a [QuicNet]
 
-        val session = Main.openClientSession(tmp / "aspen-client-config.yaml", None)
-        val (client, network, _) = Main.createAspenClient(session)
+        val session = ClientSession.open(tmp / "aspen-client-config.yaml", None)
+        val (client, network, _) = ClientSession.createAspenClient(session)
         try
           network shouldBe a [QuicNet]
           network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe 1 // a client command's single loop

@@ -1,0 +1,187 @@
+package org.aspen_ddp.aspen.cmdline
+
+import io.netty.handler.codec.quic.Quic
+import org.aspen_ddp.aspen.client.*
+import org.aspen_ddp.aspen.client.internal.SimpleAspenClient
+import org.aspen_ddp.aspen.common.Radicle
+import org.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
+import org.aspen_ddp.aspen.common.network.*
+import org.aspen_ddp.aspen.common.network.implementations.quic.{QuicConfig, QuicNet, TlsCredentials}
+import org.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
+import org.aspen_ddp.aspen.common.util.DaemonThreads
+import scribe.Logging
+
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.{Duration, MILLISECONDS, SECONDS}
+
+/** Hands received client responses to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
+class NetworkBridge extends MessageHandler with Logging {
+  var oclient: Option[AspenClient] = None
+
+  def onClientResponseReceived(msg: ClientResponse): Unit =
+    //logger.trace(s"**** Recieved ClientResponse: $msg. $oclient")
+    oclient.foreach(_.receiveClientResponse(msg))
+  def onClientRequestReceived(msg: ClientRequest): Unit = ()
+  def onTransactionMessageReceived(msg: TxMessage): Unit = ()
+  def onHostMessageReceived(msg: HostMessage): Unit = ()
+}
+
+/** What a client command starts from: its client config and the bootstrap config fetched
+ *  with it. `clientConfig` is the config as last written, cached host list included.
+ */
+case class ClientSession(clientConfigFile: os.Path,
+                         clientConfig: ClientConfig.Config,
+                         bootstrapYaml: String,
+                         bootstrapConfig: BootstrapConfig.Config)
+
+object ClientSession:
+
+  // How long a terminating command waits for outbound messages to leave the network plugin, and
+  // how long the plugin's transport is then given to put them on the wire before the process
+  // exits. Both apply whichever NetworkPlugin --network selected.
+  val NotificationDrainTimeout: Duration = Duration(5, SECONDS)
+  val NotificationSendLinger: Duration = Duration(1, SECONDS)
+
+  /** Client commands get by on a single event loop */
+  val ClientQuicConfig: QuicConfig = QuicConfig(eventLoopThreads = 1)
+
+  val HeartbeatPeriod: Duration = Duration(10, SECONDS)
+
+  // Set by createClientNetwork so main can drain outbound messages before System.exit. Plain rather
+  // than volatile because it is thread-confined: every command builds its network by a direct
+  // call on the main thread, and main reads it back on that same thread. A command that built
+  // one from a callback would need this made volatile, or the drain would see None and skip.
+  private var onetwork: Option[NetworkPlugin] = None
+
+  /** Loads the client config, fetches the bootstrap config, and refreshes the cached bootstrap
+   *  hosts from it. A cache that cannot be written is a warning, not a failure: the fetched
+   *  config is just as usable.
+   */
+  def open(clientConfigFile: os.Path,
+           bootstrapHost: Option[ClientConfig.BootstrapEndpoint]): ClientSession =
+    val clientConfig =
+      try ClientConfig.load(clientConfigFile)
+      catch
+        case e: java.io.IOException =>
+          throw ConfigError(s"Cannot read client config $clientConfigFile: ${e.getMessage}")
+    val fetched = BootstrapFetcher.fetch(clientConfig, bootstrapHost)
+    val current = refreshCachedHosts(clientConfigFile, clientConfig, fetched.config)
+    ClientSession(clientConfigFile, current, fetched.yaml, fetched.config)
+
+  /** Returns the client config as last written: `current` unless this call wrote a new one. */
+  private def refreshCachedHosts(clientConfigFile: os.Path,
+                                 current: ClientConfig.Config,
+                                 fetched: BootstrapConfig.Config): ClientConfig.Config =
+    ClientConfig.updateCachedHosts(clientConfigFile, current, fetched) match
+      case ClientConfig.CacheUpdate.Unchanged => current
+      case ClientConfig.CacheUpdate.Updated =>
+        current.copy(bootstrapHosts = ClientConfig.endpointsOf(fetched))
+      case ClientConfig.CacheUpdate.Failed(t) =>
+        Console.err.println(
+          s"Warning: could not update cached bootstrap hosts in $clientConfigFile: ${t.getMessage}")
+        current
+
+  /** Fails with a ConfigError when native QUIC cannot load on this platform */
+  def requireQuic(available: Boolean, cause: => Throwable): Unit =
+    if !available then
+      throw ConfigError(s"QUIC is not available on this platform ($cause)")
+
+  private def createClientNetwork(bootstrapConfig: BootstrapConfig.Config,
+                                  onRefresh: (String, BootstrapConfig.Config) => Unit,
+                                  tls: TlsCredentials,
+                                  onetworkCacheDir: Option[os.Path]): (NetworkBridge, NetworkPlugin) =
+    val bridge = new NetworkBridge
+    val cache: NetworkCache = onetworkCacheDir match
+      case Some(dir) => NetworkCache.open(dir, bootstrapConfig.aspenSystemId)
+      case None => NetworkCache.NoCache
+    requireQuic(Quic.isAvailable, Quic.unavailabilityCause())
+    val net = new QuicNet(bootstrapConfig, onRefresh, None, None, HeartbeatPeriod, bridge, tls, ClientQuicConfig,
+      networkCache = cache)
+    onetwork = Some(net)
+    (bridge, net)
+
+  /** Builds the client every client command uses. Bootstrap configs the network refreshes while
+   *  the client runs -- amoebafs runs indefinitely -- keep the cached host list current too.
+   */
+  def createAspenClient(session: ClientSession,
+                        onetworkCacheDir: Option[os.Path] = None,
+                        userTypeFactories: List[RegisteredTypeFactory] = Nil): (AspenClient, NetworkPlugin, KeyValueObjectPointer) =
+    // Compared against what was last written rather than what the session started with, so a
+    // host set that moves and then moves back is written both times. Refreshes are serialized
+    // on the reference so two cannot both compare against the same stale config.
+    val latest = AtomicReference(session.clientConfig)
+
+    val onRefresh: (String, BootstrapConfig.Config) => Unit = (_, fetched) =>
+      latest.synchronized:
+        latest.set(refreshCachedHosts(session.clientConfigFile, latest.get, fetched))
+
+    val tls = TlsCredentials.fromPem(session.bootstrapConfig.caCertificate,
+                                     session.clientConfig.credentials.certificate,
+                                     session.clientConfig.credentials.privateKey)
+
+    val (bridge, network) = createClientNetwork(session.bootstrapConfig, onRefresh, tls, onetworkCacheDir)
+    createAspenClient(session.bootstrapConfig, bridge, network, userTypeFactories)
+
+  /** Builds a client on an existing network and connects `bridge` to it. Hosts use this with their own network. */
+  def createAspenClient(bootstrapConfig: BootstrapConfig.Config,
+                        bridge: NetworkBridge,
+                        network: NetworkPlugin,
+                        userTypeFactories: List[RegisteredTypeFactory]): (AspenClient, NetworkPlugin, KeyValueObjectPointer) = {
+
+    val txStatusCacheDuration = Duration(10, SECONDS)
+    // A dropped read request or reply costs this long. A retry asks every store again, so it can't be so short that
+    // ordinary reads under load repeat
+    val initialReadDelay = Duration(2, SECONDS)
+    val maxReadDelay = Duration(6, SECONDS)
+    val txRetransmitDelay = Duration(1, SECONDS)
+    val allocationRetransmitDelay = Duration(5, SECONDS)
+
+    val sched = Executors.newScheduledThreadPool(3, DaemonThreads.factory("aspen-client"))
+    val ec: ExecutionContext = ExecutionContext.fromExecutorService(sched)
+
+    // Supplied offline because the bootstrap pool's own configuration object cannot be read
+    // without it. See SimpleAspenClient.resolveIda.
+    val bootstrapIda = bootstrapConfig.bootstrapIDA
+
+    val ret = (new SimpleAspenClient(network.clientMessenger, network.clientId, ec, Radicle.pointer,
+      bootstrapIda,
+      txStatusCacheDuration,
+      initialReadDelay,
+      maxReadDelay,
+      txRetransmitDelay,
+      allocationRetransmitDelay,
+      userTypeFactories),  network, Radicle.pointer)
+
+    bridge.oclient = Some(ret._1)
+
+    ret
+  }
+
+  /** Gives outbound messages a chance to leave the process before it exits.
+   *
+   *  aspen's CheckStorageDevice nudges are why this exists: a command that sends one and then
+   *  exits would otherwise abandon it, costing the receiving host up to its periodic check.
+   *  Commands that sent nothing pass through without waiting, and one that builds no client
+   *  network at all (bootstrap) skips it entirely.
+   *
+   *  Never affects the exit code. A timeout means messages may still be held, which is a
+   *  latency report rather than a command failure: the receiving host's periodic check remains
+   *  the correctness guarantee.
+   *
+   *  Servers block forever and never reach here.
+   *
+   *  `unconfirmedMessage` is printed when messages may still be held.
+   */
+  private[cmdline] def drainAndShutdown(unconfirmedMessage: => String): Unit =
+    onetwork.foreach: net =>
+      // Nothing here may change the exit code, and the network plugin's shutdown() may race
+      // its own IO threads' use of the connections it closes, so swallow whatever comes back:
+      // the command's result is already decided and the process is on its way out.
+      try
+        if !net.awaitPendingMessagesSent(NotificationDrainTimeout) then
+          println(unconfirmedMessage)
+        net.shutdown(NotificationSendLinger)
+      catch
+        case _: Throwable => ()

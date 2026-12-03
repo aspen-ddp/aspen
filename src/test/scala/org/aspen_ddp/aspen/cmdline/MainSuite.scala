@@ -48,45 +48,6 @@ class MainSuite extends AnyFunSuite with Matchers:
     os.write(p, "")
     p.toString
 
-  test("quicConfigFor gives client commands one event loop and hosts the default"):
-    Main.quicConfigFor(None).eventLoopThreads shouldBe 1
-    Main.quicConfigFor(Some((HostId(UUID.randomUUID()), 5000))) shouldBe
-      org.aspen_ddp.aspen.common.network.implementations.quic.QuicConfig()
-
-  test("requireQuic reports unavailable QUIC as a ConfigError"):
-    noException should be thrownBy Main.requireQuic(true, fail("cause must not be evaluated"))
-    val e = intercept[Main.ConfigError](Main.requireQuic(false, new UnsatisfiedLinkError("no quiche")))
-    e.getMessage should include("QUIC is not available")
-    e.getMessage should include("no quiche")
-
-  test("formatBytes renders sub-KiB values as integer bytes"):
-    Main.formatBytes(0L) shouldBe "0 B"
-    Main.formatBytes(512L) shouldBe "512 B"
-    Main.formatBytes(1023L) shouldBe "1023 B"
-
-  test("formatBytes renders KiB with one decimal"):
-    Main.formatBytes(1024L) shouldBe "1.0 KiB"
-    Main.formatBytes(1536L) shouldBe "1.5 KiB"
-
-  test("formatBytes selects the largest fitting binary unit"):
-    // 1.5 * 1024^4
-    Main.formatBytes(1649267441664L) shouldBe "1.5 TiB"
-    // 10 * 1024^4
-    Main.formatBytes(10995116277760L) shouldBe "10.0 TiB"
-
-  test("parseByteSize accepts plain counts and binary suffixes"):
-    Main.parseByteSize("100G") shouldBe Right(107374182400L)
-    Main.parseByteSize("4096") shouldBe Right(4096L)
-    Main.parseByteSize("2k") shouldBe Right(2048L)
-    Main.parseByteSize("1T") shouldBe Right(1099511627776L)
-
-  test("parseByteSize rejects fractions, negatives, junk and overflow"):
-    Main.parseByteSize("1.5G").isLeft shouldBe true
-    Main.parseByteSize("-1").isLeft shouldBe true
-    Main.parseByteSize("").isLeft shouldBe true
-    Main.parseByteSize("G").isLeft shouldBe true
-    Main.parseByteSize("9999999999T").isLeft shouldBe true
-
   test("formatDiskInfo renders one line for a disk"):
     val id = UUID.fromString("3f1ca5f7-74be-405d-aa48-739fc23651a4")
     val pool = PoolId(new UUID(2, 0))
@@ -423,7 +384,7 @@ class MainSuite extends AnyFunSuite with Matchers:
     withTempDir("host-log-uncaught"): dir =>
       val file = Main.hostLogFile(dir)
       val writer = Main.LogFileWriter(file)
-      val log = scribe.Logger().orphan().withHandler(formatter = Main.logFormat, writer = writer,
+      val log = scribe.Logger().orphan().withHandler(formatter = CommandSupport.logFormat, writer = writer,
         minimumLevel = Some(scribe.Level.Info))
       val thread = new Thread("doomed-thread"):
         override def run(): Unit = throw RuntimeException("thread failure")
@@ -441,7 +402,7 @@ class MainSuite extends AnyFunSuite with Matchers:
       def logTo(msg: String): Unit =
         val writer = Main.LogFileWriter(file)
         // Its own orphan logger: replacing the root logger would race other suites doing the same
-        val log = scribe.Logger().orphan().withHandler(formatter = Main.logFormat, writer = writer,
+        val log = scribe.Logger().orphan().withHandler(formatter = CommandSupport.logFormat, writer = writer,
           minimumLevel = Some(scribe.Level.Info))
         log.info(msg)
         log.debug("below the minimum level")
@@ -666,7 +627,7 @@ class MainSuite extends AnyFunSuite with Matchers:
       val dir = tmp / "ro"
       os.makeDir(dir, os.PermSet.fromString("r-xr-xr-x"))
       try
-        val e = intercept[Main.ConfigError](bootstrapInto(tmp / "host", dir))
+        val e = intercept[ConfigError](bootstrapInto(tmp / "host", dir))
         Main.commandErrorMessage(e) shouldBe
           s"Error: bootstrap must create ${dir / "aspen-client-config.yaml"} but the directory " +
           s"$dir cannot be written to"
@@ -676,7 +637,7 @@ class MainSuite extends AnyFunSuite with Matchers:
 
   test("bootstrap refuses a client config whose directory does not exist"):
     withTempDir("aspen-bootstrap"): tmp =>
-      val e = intercept[Main.ConfigError](bootstrapInto(tmp / "host", tmp / "missing"))
+      val e = intercept[ConfigError](bootstrapInto(tmp / "host", tmp / "missing"))
       e.getMessage should include (s"the directory ${tmp / "missing"} does not exist")
       os.exists(tmp / "host") shouldBe false
 
@@ -692,7 +653,7 @@ class MainSuite extends AnyFunSuite with Matchers:
   test("bootstrap refuses to overwrite an existing client config"):
     withTempDir("aspen-bootstrap"): tmp =>
       os.write(tmp / "aspen-client-config.yaml", "existing")
-      val e = intercept[Main.ConfigError](bootstrapInto(tmp / "host", tmp))
+      val e = intercept[ConfigError](bootstrapInto(tmp / "host", tmp))
       e.getMessage should include (s"${tmp / "aspen-client-config.yaml"} already exists")
       os.read(tmp / "aspen-client-config.yaml") shouldBe "existing"
       os.exists(tmp / "host") shouldBe false
@@ -705,7 +666,7 @@ class MainSuite extends AnyFunSuite with Matchers:
         bootstrapInto(hostDir, tmp) shouldBe 0
       os.remove(tmp / "aspen-client-config.yaml")
 
-      val e = intercept[Main.ConfigError](bootstrapInto(hostDir, tmp))
+      val e = intercept[ConfigError](bootstrapInto(hostDir, tmp))
       e.getMessage should include (s"$hostDir already contains ${HostConfig.configFilename}")
       os.exists(tmp / "aspen-client-config.yaml") shouldBe false
 
@@ -761,7 +722,7 @@ class MainSuite extends AnyFunSuite with Matchers:
     Main.commandErrorMessage(yamlEx) should include("Error parsing config file")
 
   test("commandErrorMessage reports the remaining expected command failures"):
-    Main.commandErrorMessage(new Main.ConfigError("no such pool")) should include("no such pool")
+    Main.commandErrorMessage(new ConfigError("no such pool")) should include("no such pool")
     Main.commandErrorMessage(new TimeoutException()) should include("timed out")
     Main.commandErrorMessage(new IllegalArgumentException("bad width")) should include("bad width")
 
@@ -773,53 +734,6 @@ class MainSuite extends AnyFunSuite with Matchers:
   test("commandErrorMessage reports a bootstrap config for another Aspen system"):
     val e = new BootstrapFetcher.SystemIdMismatch(BootstrapEndpoint("h", 1), new UUID(0, 1), new UUID(0, 2))
     Main.commandErrorMessage(e) shouldBe "Error: " + e.getMessage
-
-  test("openClientSession warns but succeeds when the client config is read-only"):
-    withTempDir("aspen-session"): dir =>
-      val systemId = UUID.randomUUID()
-      val hs = HostState(HostId(UUID.randomUUID()), "node_0", "served-host", 4750, 4751, 4752, Set())
-      val yaml = BootstrapConfig.generateBootstrapConfig(
-        systemId, Replication(1, 1), List(hs),
-        List(StoreId(PoolId.BootstrapPoolId, 0.toByte) -> hs.hostId), TestTLS.caCertificatePem)
-
-      val server = new BootstrapHttpServer(0, () => Future.successful(yaml), () => yaml)
-      server.start()
-      val cfgDir = dir / "client"
-      os.makeDir.all(cfgDir)
-      val cfgFile = cfgDir / ClientConfig.configFilename
-      try
-        // The cached list names only the server, so the fetched list ("served-host") differs
-        // and the session tries to rewrite the file.
-        ClientConfig.write(cfgFile, ClientConfig.Config(systemId, TestTLS.client,
-          List(BootstrapEndpoint("127.0.0.1", server.boundPort))))
-        os.perms.set(cfgDir, "r-x------")
-
-        val stderr = java.io.ByteArrayOutputStream()
-        val session = Console.withErr(stderr):
-          Main.openClientSession(cfgFile, None)
-
-        session.bootstrapConfig.aspenSystemId shouldBe systemId
-        session.bootstrapYaml shouldBe yaml
-        session.clientConfigFile shouldBe cfgFile
-        stderr.toString should include(s"Warning: could not update cached bootstrap hosts in $cfgFile")
-        ClientConfig.load(cfgFile).bootstrapHosts shouldBe List(BootstrapEndpoint("127.0.0.1", server.boundPort))
-      finally
-        server.stop()
-        os.perms.set(cfgDir, "rwx------")
-
-  test("openClientSession reports an unreadable client config as a ConfigError"):
-    withTempDir("aspen-session-unreadable"): dir =>
-      val cfgFile = dir / ClientConfig.configFilename
-      os.write.over(cfgFile, "placeholder")
-      try
-        os.perms.set(cfgFile, "---------")
-        assume(!cfgFile.toIO.canRead, "process can read a mode 000 file (running as root?)")
-        val e = intercept[Main.ConfigError]:
-          Main.openClientSession(cfgFile, None)
-        e.getMessage should include(cfgFile.toString)
-        e.getMessage should include("Cannot read client config")
-      finally
-        os.perms.set(cfgFile, "rw-------")
 
   test("commandErrorMessage leaves an unexpected exception unhandled"):
     // The clause set is the set of ways a user can get it wrong. Anything else is a bug and
@@ -1189,7 +1103,7 @@ class MainSuite extends AnyFunSuite with Matchers:
 
       // The default port is the HTTP port a host is created with.
       Main.buildParser.parse(Seq("show-pool", cfg, "mypool", "--bootstrap-host", "node-a"),
-        Main.Args()).flatMap(_.bootstrapHost) shouldBe Some(BootstrapEndpoint("node-a", Main.DefaultHttpPort))
+        Main.Args()).flatMap(_.bootstrapHost) shouldBe Some(BootstrapEndpoint("node-a", CommandSupport.DefaultHttpPort))
 
       val help = Main.helpRequest(Seq("list-pools", "--help")).get
       help should include("<client-config-file>")

@@ -47,8 +47,6 @@ import org.dcache.nfs.v4.NFSServerV41
 import org.dcache.oncrpc4j.rpc.{OncRpcProgram, OncRpcSvcBuilder}
 import org.yaml.snakeyaml.error.YAMLException
 import scopt.OptionDef
-import scribe.Logging
-import scribe.format.{FormatterInterpolator, classNameSimple, dateFull, line, mdc, messages, methodName}
 
 import java.io.StringReader
 import java.nio.charset.StandardCharsets
@@ -65,12 +63,14 @@ import scala.util.control.NonFatal
 import scala.language.implicitConversions
 
 
+import ClientSession.createAspenClient
+import CommandSupport.*
+
 object Main {
 
   // Default listening ports for a newly created host. Shared by every subcommand that
   // creates one so the ports a host is given do not depend on which command created it.
   val DefaultDataPort: Int = 4750
-  val DefaultHttpPort: Int = 4751
   val DefaultStoreTransferPort: Int = 4752
 
   // How often a running host rescans for storage devices it has not yet loaded. run_host()
@@ -85,20 +85,8 @@ object Main {
   /** How long transfer-store waits for the hosts' online state before giving up on the safety check. */
   val LivenessTimeout: Duration = Duration(10, SECONDS)
 
-  // How long a terminating command waits for outbound messages to leave the network plugin, and
-  // how long the plugin's transport is then given to put them on the wire before the process
-  // exits. Both apply whichever NetworkPlugin --network selected.
-  val NotificationDrainTimeout: Duration = Duration(5, SECONDS)
-  val NotificationSendLinger: Duration = Duration(1, SECONDS)
-
   // event-log waits this much past the read's own timeout, which fails the read first (with a message, not a trace)
   val EventLogAwaitMargin: FiniteDuration = FiniteDuration(10, SECONDS)
-
-  // Set by createNetwork so main can drain outbound messages before System.exit. Plain rather
-  // than volatile because it is thread-confined: every command builds its network by a direct
-  // call on the main thread, and main reads it back on that same thread. A command that built
-  // one from a callback would need this made volatile, or the drain would see None and skip.
-  private var onetwork: Option[NetworkPlugin] = None
 
   case class Args(mode:String="",
                   hostDirectory:os.Path=null,
@@ -163,15 +151,11 @@ object Main {
                   deviceHangThreshold:Int=HealthProbe.Config().hangThreshold.toSeconds.toInt,
                   outputClientConfig:Option[os.Path]=None)
 
-  class ConfigError(msg: String) extends AspenError(msg)
-
   /** The `host` command's device I/O configuration, from its `--device-*` flags */
   def deviceIoConfig(cfg: Args): DeviceIo.Config =
     DeviceIo.Config(dataThreads = cfg.deviceIoThreads, readBound = cfg.deviceReadBound,
       probe = HealthProbe.Config(interval = Duration(cfg.deviceProbeInterval, SECONDS),
         hangThreshold = Duration(cfg.deviceHangThreshold, SECONDS)))
-
-  private case class GroupNotFound(name: String) extends Exception(s"allocation group '$name' not found")
 
   private case class HostNotFound(hostname: String)
     extends Exception(s"host '$hostname' not found")
@@ -179,32 +163,16 @@ object Main {
   private case class EntityNotFound(kind: String, ref: String)
     extends Exception(s"$kind '$ref' not found")
 
-  class NetworkBridge extends MessageHandler with Logging {
-    var oclient: Option[AspenClient] = None
+  /** Hands received messages to the host as well as to its client */
+  class HostNetworkBridge extends NetworkBridge:
     var ohost: Option[Host] = None
 
-    def onClientResponseReceived(msg: ClientResponse): Unit =
-      //logger.trace(s"**** Recieved ClientResponse: $msg. $oclient")
-      oclient.foreach(_.receiveClientResponse(msg))
-    def onClientRequestReceived(msg: ClientRequest): Unit =
+    override def onClientRequestReceived(msg: ClientRequest): Unit =
       ohost.foreach(_.receiveClientRequest(msg))
-    def onTransactionMessageReceived(msg: TxMessage): Unit =
+    override def onTransactionMessageReceived(msg: TxMessage): Unit =
       ohost.foreach(_.receiveTransactionMessage(msg))
-    def onHostMessageReceived(msg: HostMessage): Unit =
+    override def onHostMessageReceived(msg: HostMessage): Unit =
       ohost.foreach(_.receiveHostMessage(msg))
-  }
-
-  /** One line per record, the same on the terminal and in a log file. */
-  val logFormat: scribe.format.Formatter = formatter"$dateFull $classNameSimple.$methodName:$line $messages$mdc"
-
-  /** Logs to the terminal and, when `logFile` is given, also appends to that file. */
-  def configureLogging(logFile: Option[os.Path] = None): Unit =
-    val terminal = scribe.Logger.root
-      .clearHandlers()
-      .withHandler(formatter = logFormat, minimumLevel = Some(scribe.Level.Trace))
-    logFile.fold(terminal)(f => terminal.withHandler(formatter = logFormat, writer = LogFileWriter(f),
-        minimumLevel = Some(scribe.Level.Trace)))
-      .replace()
 
   /** Appends each record's plain text (no terminal colors) to `file`, creating it and its directory if needed.
    *  Every record is flushed: a crash-only host is stopped with kill -9, which would lose anything buffered.
@@ -224,47 +192,6 @@ object Main {
   /** Logs an exception that would otherwise reach only stderr, and so not the host log. */
   def logUncaughtExceptions(log: scribe.Logger): Thread.UncaughtExceptionHandler =
     (thread, err) => log.error(s"Uncaught exception on thread ${thread.getName}", err)
-
-  /** Awaits `f` and then runs `report` on the calling thread.
-   *
-   * Reporting on this thread rather than in an onComplete callback matters because all of
-   * Aspen's worker threads are daemon threads: as soon as a command returns, the process
-   * exits and anything still queued on the client's ExecutionContext is lost.
-   *
-   * Returns the process exit code: 0 if the future succeeded, 1 if it failed.
-   */
-  private def awaitAndReport[T](f: Future[T], timeout: Duration = Duration(30, SECONDS))
-                               (report: Try[T] => Unit): Int =
-    val result = Await.ready(f, timeout).value.get
-    report(result)
-    if result.isSuccess then 0 else 1
-
-  /** Gives outbound messages a chance to leave the process before it exits.
-   *
-   *  CheckStorageDevice nudges are why this exists: a command that sends one and then exits
-   *  would otherwise abandon it, costing the receiving host up to CheckStorageDevicesPeriod.
-   *  Commands that sent nothing pass through without waiting, and bootstrap -- which builds no
-   *  network at all -- skips it entirely.
-   *
-   *  Never affects the exit code. A timeout means messages may still be held, which is a
-   *  latency report rather than a command failure: the receiving host's periodic check remains
-   *  the correctness guarantee.
-   *
-   *  run_host() blocks in joinIoThread and run_amoebafs() in Thread.currentThread.join(); neither
-   *  reaches here.
-   */
-  private def drainAndShutdown(): Unit =
-    onetwork.foreach: net =>
-      // Nothing here may change the exit code, and the network plugin's shutdown() may race
-      // its own IO threads' use of the connections it closes, so swallow whatever comes back:
-      // the command's result is already decided and the process is on its way out.
-      try
-        if !net.awaitPendingMessagesSent(NotificationDrainTimeout) then
-          println("Could not confirm all notifications left this process. Affected hosts will " +
-                  s"act on their next periodic check, within $CheckStorageDevicesPeriod.")
-        net.shutdown(NotificationSendLinger)
-      catch
-        case _: Throwable => ()
 
   /** Maps a command failure the CLI reports as a one-line message onto that message.
    *
@@ -1145,7 +1072,7 @@ object Main {
       case Some(cfg) =>
         // A def so that only the commands that reach a running system fetch the bootstrap config.
         def session: ClientSession =
-          openClientSession(cfg.clientConfigFile, cfg.bootstrapHost)
+          ClientSession.open(cfg.clientConfigFile, cfg.bootstrapHost)
 
         try
           //println(s"Config file: $config")
@@ -1230,7 +1157,9 @@ object Main {
     // All of Aspen's threads are daemon threads, so the process would exit here anyway.
     // The explicit exit is what carries the status code out to the shell. The drain first is
     // what keeps a nudge sent moments ago from dying with the process.
-    drainAndShutdown()
+    ClientSession.drainAndShutdown(
+      "Could not confirm all notifications left this process. Affected hosts will " +
+      s"act on their next periodic check, within $CheckStorageDevicesPeriod.")
     System.exit(exitCode)
   }
 
@@ -1287,137 +1216,6 @@ object Main {
       case _ => throw new Exception(s"Invalid IDA type: ${args.idaType}")
 
   /** QUIC settings for a host (`ohost` defined) or a client command. A client command gets a single event loop. */
-  def quicConfigFor(ohost: Option[(HostId, Int)]): QuicConfig =
-    if ohost.isEmpty then
-      QuicConfig(eventLoopThreads = 1)
-    else
-      QuicConfig()
-
-  /** Fails with a ConfigError when native QUIC cannot load on this platform */
-  def requireQuic(available: Boolean, cause: => Throwable): Unit =
-    if !available then
-      throw ConfigError(s"QUIC is not available on this platform ($cause)")
-
-  def createNetwork(bootstrapConfig: BootstrapConfig.Config,
-                    onRefresh: (String, BootstrapConfig.Config) => Unit,
-                    ohost: Option[(HostId, Int)],
-                    oclientId: Option[ClientId],
-                    tls: TlsCredentials,
-                    ohostDir: Option[os.Path] = None,
-                    onetworkCacheDir: Option[os.Path] = None): (NetworkBridge, NetworkPlugin) = {
-    val b = new NetworkBridge
-
-    val heartbeatPeriod = Duration(10, SECONDS)
-    val cache: NetworkCache = (ohostDir, onetworkCacheDir) match
-      case (Some(hostDir), _) =>
-        NetworkCache.open(NetworkCache.directoryFor(hostDir), bootstrapConfig.aspenSystemId)
-      case (None, Some(dir)) =>
-        NetworkCache.open(dir, bootstrapConfig.aspenSystemId)
-      case (None, None) => NetworkCache.NoCache
-    requireQuic(Quic.isAvailable, Quic.unavailabilityCause())
-    val net: NetworkPlugin = new QuicNet(bootstrapConfig, onRefresh, oclientId, ohost, heartbeatPeriod, b, tls,
-      quicConfigFor(ohost),
-      storeAvailabilityCacheFile = ohostDir.map(StoreAvailabilityTracker.cacheFile),
-      networkCache = cache)
-    onetwork = Some(net)
-    (b, net)
-  }
-
-  /** What a client command starts from: its client config and the bootstrap config fetched
-   *  with it. `clientConfig` is the config as last written, cached host list included.
-   */
-  case class ClientSession(clientConfigFile: os.Path,
-                           clientConfig: ClientConfig.Config,
-                           bootstrapYaml: String,
-                           bootstrapConfig: BootstrapConfig.Config)
-
-  /** Loads the client config, fetches the bootstrap config, and refreshes the cached bootstrap
-   *  hosts from it. A cache that cannot be written is a warning, not a failure: the fetched
-   *  config is just as usable.
-   */
-  def openClientSession(clientConfigFile: os.Path,
-                        bootstrapHost: Option[ClientConfig.BootstrapEndpoint]): ClientSession =
-    val clientConfig =
-      try ClientConfig.load(clientConfigFile)
-      catch
-        case e: java.io.IOException =>
-          throw ConfigError(s"Cannot read client config $clientConfigFile: ${e.getMessage}")
-    val fetched = BootstrapFetcher.fetch(clientConfig, bootstrapHost)
-    val current = refreshCachedHosts(clientConfigFile, clientConfig, fetched.config)
-    ClientSession(clientConfigFile, current, fetched.yaml, fetched.config)
-
-  /** Returns the client config as last written: `current` unless this call wrote a new one. */
-  private def refreshCachedHosts(clientConfigFile: os.Path,
-                                 current: ClientConfig.Config,
-                                 fetched: BootstrapConfig.Config): ClientConfig.Config =
-    ClientConfig.updateCachedHosts(clientConfigFile, current, fetched) match
-      case ClientConfig.CacheUpdate.Unchanged => current
-      case ClientConfig.CacheUpdate.Updated =>
-        current.copy(bootstrapHosts = ClientConfig.endpointsOf(fetched))
-      case ClientConfig.CacheUpdate.Failed(t) =>
-        Console.err.println(
-          s"Warning: could not update cached bootstrap hosts in $clientConfigFile: ${t.getMessage}")
-        current
-
-  /** Builds the client every client command uses. Bootstrap configs the network refreshes while
-   *  the client runs -- amoebafs runs indefinitely -- keep the cached host list current too.
-   */
-  def createAspenClient(session: ClientSession,
-                        onetworkCacheDir: Option[os.Path] = None,
-                        userTypeFactories: List[RegisteredTypeFactory] = Nil): (AspenClient, NetworkPlugin, KeyValueObjectPointer) =
-    // Compared against what was last written rather than what the session started with, so a
-    // host set that moves and then moves back is written both times. Refreshes are serialized
-    // on the reference so two cannot both compare against the same stale config.
-    val latest = AtomicReference(session.clientConfig)
-
-    val onRefresh: (String, BootstrapConfig.Config) => Unit = (_, fetched) =>
-      latest.synchronized:
-        latest.set(refreshCachedHosts(session.clientConfigFile, latest.get, fetched))
-
-    val tls = TlsCredentials.fromPem(session.bootstrapConfig.caCertificate,
-                                     session.clientConfig.credentials.certificate,
-                                     session.clientConfig.credentials.privateKey)
-
-    createAspenClient(session.bootstrapConfig, onRefresh, tls, None, onetworkCacheDir, userTypeFactories)
-
-  def createAspenClient(bootstrapConfig: BootstrapConfig.Config,
-                        onRefresh: (String, BootstrapConfig.Config) => Unit,
-                        tls: TlsCredentials,
-                        onnet: Option[(NetworkBridge, NetworkPlugin)],
-                        onetworkCacheDir: Option[os.Path],
-                        userTypeFactories: List[RegisteredTypeFactory]): (AspenClient, NetworkPlugin, KeyValueObjectPointer) = {
-
-    val (networkBridge, nnet) = onnet.getOrElse(createNetwork(bootstrapConfig, onRefresh, None, None, tls, None, onetworkCacheDir))
-
-    val txStatusCacheDuration = Duration(10, SECONDS)
-    // A dropped read request or reply costs this long. A retry asks every store again, so it can't be so short that
-    // ordinary reads under load repeat
-    val initialReadDelay = Duration(2, SECONDS)
-    val maxReadDelay = Duration(6, SECONDS)
-    val txRetransmitDelay = Duration(1, SECONDS)
-    val allocationRetransmitDelay = Duration(5, SECONDS)
-
-    val sched = Executors.newScheduledThreadPool(3, DaemonThreads.factory("aspen-client"))
-    val ec: ExecutionContext = ExecutionContext.fromExecutorService(sched)
-
-    // Supplied offline because the bootstrap pool's own configuration object cannot be read
-    // without it. See SimpleAspenClient.resolveIda.
-    val bootstrapIda = bootstrapConfig.bootstrapIDA
-
-    val ret = (new SimpleAspenClient(nnet.clientMessenger, nnet.clientId, ec, Radicle.pointer,
-      bootstrapIda,
-      txStatusCacheDuration,
-      initialReadDelay,
-      maxReadDelay,
-      txRetransmitDelay,
-      allocationRetransmitDelay,
-      userTypeFactories),  nnet, Radicle.pointer)
-
-    networkBridge.oclient = Some(ret._1)
-
-    ret
-  }
-
   def create_filesystem(session: ClientSession,
                         fsName: String,
                         poolName: String): Int = {
@@ -1757,7 +1555,20 @@ object Main {
     0 // unreachable
   }
 
-
+  private def createHostNetwork(bootstrapConfig: BootstrapConfig.Config,
+                                onRefresh: (String, BootstrapConfig.Config) => Unit,
+                                hostId: HostId,
+                                dataPort: Int,
+                                tls: TlsCredentials,
+                                hostDir: os.Path): (HostNetworkBridge, NetworkPlugin) =
+    val bridge = new HostNetworkBridge
+    val cache = NetworkCache.open(NetworkCache.directoryFor(hostDir), bootstrapConfig.aspenSystemId)
+    ClientSession.requireQuic(Quic.isAvailable, Quic.unavailabilityCause())
+    val net = new QuicNet(bootstrapConfig, onRefresh, None, Some((hostId, dataPort)), ClientSession.HeartbeatPeriod,
+      bridge, tls, QuicConfig(),
+      storeAvailabilityCacheFile = Some(StoreAvailabilityTracker.cacheFile(hostDir)),
+      networkCache = cache)
+    (bridge, net)
 
   /** A host started by startHost.
    *
@@ -1775,7 +1586,7 @@ object Main {
   /** Starts the `host` command: blocks forever once the host is running. */
   def run_host(hostDir: os.Path, loadJars: Option[String], storeThreads: Option[Int],
                ioConfig: DeviceIo.Config = DeviceIo.Config()): Int = {
-    configureLogging(Some(hostLogFile(hostDir)))
+    configureLogging(Some(LogFileWriter(hostLogFile(hostDir))))
     Thread.setDefaultUncaughtExceptionHandler(logUncaughtExceptions(scribe.Logger.root))
 
     val h = startHost(hostDir, loadJars, storeThreads, ioConfig)
@@ -1855,14 +1666,10 @@ object Main {
     val objectCacheFactory: (StoreId, ExecutionContext) => ObjectCache =
       new HostObjectCache(hostCfg.objectCacheBytes).forStore
 
-    val (networkBridge, nnet) = createNetwork(bootstrapCfg, onBootstrapConfigRefreshed,
-                                              Some((hostCfg.hostId, hostCfg.dataPort)), None, tls,
-                                              Some(hostDir))
+    val (networkBridge, nnet) = createHostNetwork(bootstrapCfg, onBootstrapConfigRefreshed,
+                                                  hostCfg.hostId, hostCfg.dataPort, tls, hostDir)
 
-    val (client, network, _) = createAspenClient(bootstrapCfg, onBootstrapConfigRefreshed, tls,
-                                                 Some((networkBridge, nnet)), None, userTypeFactories)
-
-    networkBridge.oclient = Some(client)
+    val (client, network, _) = createAspenClient(bootstrapCfg, networkBridge, nnet, userTypeFactories)
 
     val txFinalizerFactory = new RegisteredTransactionFinalizerFactory(client)
     val txHeartbeatPeriod = Duration(1, SECONDS)
@@ -2975,41 +2782,10 @@ object Main {
     a == "localhost" || a.startsWith("127.") || a == "::1" || a == "[::1]" ||
       a == "0.0.0.0" || a == "[::]"
 
-  /** Parse a byte count with an optional K, M, G or T binary suffix */
-  private[cmdline] def parseByteSize(s: String): Either[String, Long] =
-    val t = s.trim
-    val (digits, shift) = t.lastOption.map(_.toUpper) match
-      case Some('K') => (t.init, 10)
-      case Some('M') => (t.init, 20)
-      case Some('G') => (t.init, 30)
-      case Some('T') => (t.init, 40)
-      case _ => (t, 0)
-    if digits.isEmpty || !digits.forall(_.isDigit) then
-      Left(s"Invalid size '$s': expected a byte count with an optional K, M, G or T suffix")
-    else
-      Try(digits.toLong).toOption.filter(n => n <= (Long.MaxValue >> shift)).map(_ << shift) match
-        case Some(v) => Right(v)
-        case None => Left(s"Size '$s' is too large")
-
   /** One line describing a disk */
   private[cmdline] def formatDiskInfo(d: DiskInfo): String =
     val g = d.geometry
     s"${d.name}  ${formatBytes(g.size)}  block ${g.logicalBlockSize}  object ${g.blockObjectSize}  ${d.diskId}"
-
-  /** Format a byte count using binary units (powers of 1024). Sub-KiB values are
-   *  rendered as whole bytes; larger values use one decimal place and the largest
-   *  unit that keeps the value >= 1.0. */
-  private[cmdline] def formatBytes(n: Long): String =
-    val units = Array("KiB", "MiB", "GiB", "TiB", "PiB")
-    if n < 1024L then
-      s"$n B"
-    else
-      var value = n.toDouble / 1024.0
-      var idx = 0
-      while value >= 1024.0 && idx < units.length - 1 do
-        value /= 1024.0
-        idx += 1
-      f"$value%.1f ${units(idx)}"
 
   /** Parse the period arguments of `system-rebalance-period`.
    *
@@ -3342,34 +3118,5 @@ object Main {
       case Success(text)              => println(text)
       case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
       case Failure(err)               => println(s"Error showing allocation group: ${err.getMessage}")
-
-  def list_entries[A](session: ClientSession,
-                      title: String,
-                      fetch: AspenClient => Future[List[(String, A)]],
-                      idToUuid: A => UUID): Int =
-
-    configureLogging()
-
-    val (client, network, _) = createAspenClient(session)
-
-    network.startIoThread(client)
-
-    given ExecutionContext = client.clientContext
-
-    val f = fetch(client)
-
-    awaitAndReport(f):
-      case Success(entries) =>
-        if entries.isEmpty then
-          println(s"No $title found")
-        else
-          // Sort by name explicitly for a deterministic listing order, independent
-          // of the underlying registry's iteration order.
-          val sorted = entries.sortBy(_._1)
-          val width = sorted.map(_._1.length).max
-          println(title)
-          sorted.foreach { (name, id) => println(s"  ${name.padTo(width, ' ')}  ${idToUuid(id)}") }
-      case Failure(err) =>
-        println(s"Error listing ${title.toLowerCase}: ${err.getMessage}")
 
 }

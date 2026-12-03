@@ -33,15 +33,24 @@ class InodeSuite extends AnyFunSuite with Matchers:
     new FileInode(typeUUID, Long.MinValue, FileMode.S_IFREG | 0xfff, -2, Int.MinValue, Int.MaxValue, ctime, mtime,
       atime, xattrs, Long.MaxValue, Long.MinValue, -1, root, dataAllocator, 12345)
 
-  private def directory(oparent: Option[DirectoryPointer], root: Root): DirectoryInode =
-    new DirectoryInode(typeUUID, -1, FileMode.S_IFDIR | 0x1ed, 0, 0, 1, ctime, mtime, atime, None, oparent, root)
+  private val settings = DirectorySettings(
+    inodeAllocator = Some(PoolObjectAllocatorId(PoolId(new UUID(13, -14)))),
+    directoryAllocator = Some(GroupObjectAllocatorId(AllocationGroupId(new UUID(-15, 16)))),
+    dataAllocator = Some(PoolObjectAllocatorId(PoolId(new UUID(17, 18)))),
+    fileImplementation = Some(new UUID(-19, 20)),
+    directoryImplementation = Some(new UUID(21, -22)))
+
+  private def directory(oparent: Option[DirectoryPointer], root: Root,
+                        settings: DirectorySettings = DirectorySettings()): DirectoryInode =
+    new DirectoryInode(typeUUID, -1, FileMode.S_IFDIR | 0x1ed, 0, 0, 1, ctime, mtime, atime, None, oparent, root,
+      settings)
 
   private def symlink(target: Array[Byte]): SymlinkInode =
     new SymlinkInode(typeUUID, 1, FileMode.S_IFLNK, 1, 2, 1, ctime, mtime, atime, None, target)
 
   private val inodes: Seq[Inode] = Seq(
     file(), file(emptyRoot, None),
-    directory(Some(parent), fullRoot), directory(None, emptyRoot),
+    directory(Some(parent), fullRoot), directory(None, emptyRoot), directory(Some(parent), fullRoot, settings),
     symlink("target".getBytes), symlink(Array[Byte](-1, 0, -128)), symlink(Array.emptyByteArray),
     UnixSocketInode.init(typeUUID, 0x1ff, 1, 2),
     FIFOInode.init(typeUUID, 0, 0, 0),
@@ -50,7 +59,7 @@ class InodeSuite extends AnyFunSuite with Matchers:
 
   private def typeFields(inode: Inode): Any = inode match
     case f: FileInode => (f.size, f.version, f.lastStep, f.contents.encode().toSeq, f.dataAllocator, f.segmentSize)
-    case d: DirectoryInode => (d.oparent.map(_.toArray.toSeq), d.contents.encode().toSeq)
+    case d: DirectoryInode => (d.oparent.map(_.toArray.toSeq), d.contents.encode().toSeq, d.settings)
     case s: SymlinkInode => s.content.toSeq
     case c: CharacterDeviceInode => c.rdev
     case b: BlockDeviceInode => b.rdev
@@ -122,6 +131,44 @@ class InodeSuite extends AnyFunSuite with Matchers:
     for case inode: FileInode <- updated do
       inode.dataAllocator should be (dataAllocator)
       inode.segmentSize should be (12345)
+
+  test("each setting of a directory survives a round trip on its own"):
+    val single = Seq(
+      DirectorySettings(inodeAllocator = settings.inodeAllocator),
+      DirectorySettings(directoryAllocator = settings.directoryAllocator),
+      DirectorySettings(dataAllocator = settings.dataAllocator),
+      DirectorySettings(fileImplementation = settings.fileImplementation),
+      DirectorySettings(directoryImplementation = settings.directoryImplementation))
+    for s <- single do
+      DirectoryInode(null, directory(None, emptyRoot, s).toDataBuffer).settings should be (s)
+
+  test("every other update of a directory keeps its settings"):
+    val dir = directory(Some(parent), fullRoot, settings)
+    val updated = Seq(
+      dir.setParentDirectory(None),
+      dir.setContentTree(emptyRoot),
+      dir.update(mode = Some(0x1ff | FileMode.S_IFDIR), uid = Some(2), inodeNumber = Some(5)))
+    for case inode: DirectoryInode <- updated do
+      inode.settings should be (settings)
+
+  test("setting a directory's settings changes nothing else"):
+    val dir = directory(Some(parent), fullRoot)
+    fields(dir.setSettings(settings)) should be (fields(directory(Some(parent), fullRoot, settings)))
+    fields(dir.setSettings(settings).setSettings(DirectorySettings())) should be (fields(dir))
+
+  test("a directory setting of the wrong length is rejected"):
+    val m = codec.Inode.parseFrom(directory(None, emptyRoot, settings).toArray)
+    def rejects(length: Int)(set: (codec.DirectoryContent, ByteString) => codec.DirectoryContent): Unit =
+      withClue(s"$length bytes: "):
+        val bytes = ByteString.copyFrom(new Array[Byte](length))
+        an [Exception] should be thrownBy decode(m.withDirectory(set(m.getDirectory, bytes)))
+    for length <- Seq(0, 16, 18) do
+      rejects(length)(_.withInodeAllocator(_))
+      rejects(length)(_.withDirectoryAllocator(_))
+      rejects(length)(_.withDataAllocator(_))
+    for length <- Seq(0, 15, 17) do
+      rejects(length)(_.withFileImplementation(_))
+      rejects(length)(_.withDirectoryImplementation(_))
 
   test("content that does not match the mode's file type is rejected"):
     val messages = inodes.map(i => codec.Inode.parseFrom(i.toArray))

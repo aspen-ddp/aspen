@@ -48,6 +48,14 @@ message FileContent {
 message DirectoryContent {
   optional bytes parent = 1; // InodePointer. Absent for the root directory
   bytes root = 2;            // TKVL Root
+
+  // Settings for what is created in and below the directory. An absent one is inherited.
+  // Allocators are ObjectAllocatorIds, 17 bytes. Implementations are the type_uuid of new inodes, 16 bytes
+  optional bytes inode_allocator = 3;
+  optional bytes directory_allocator = 4;
+  optional bytes data_allocator = 5;
+  optional bytes file_implementation = 6;
+  optional bytes directory_implementation = 7;
 }
 
 message SymlinkContent {

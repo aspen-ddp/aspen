@@ -37,7 +37,7 @@ object Inode:
       case Content.Directory(c) =>
         val oparent = c.parent.map(p => InodePointer(p.toByteArray).asInstanceOf[DirectoryPointer])
         (FileType.Directory, new DirectoryInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
-          atime, oxattrs, oparent, Root(client, c.root.toByteArray)))
+          atime, oxattrs, oparent, Root(client, c.root.toByteArray), decodeSettings(c)))
 
       case Content.Symlink(c) =>
         (FileType.Symlink, new SymlinkInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
@@ -74,6 +74,14 @@ object Inode:
     if bytes.size != 16 then
       throw new InvalidProtocolBufferException(s"Inode has a type UUID of ${bytes.size} bytes")
     byte2uuid(bytes.toByteArray)
+
+  private def decodeSettings(c: codec.DirectoryContent): DirectorySettings =
+    DirectorySettings(
+      inodeAllocator = c.inodeAllocator.map(b => ObjectAllocatorId(b.toByteArray)),
+      directoryAllocator = c.directoryAllocator.map(b => ObjectAllocatorId(b.toByteArray)),
+      dataAllocator = c.dataAllocator.map(b => ObjectAllocatorId(b.toByteArray)),
+      fileImplementation = c.fileImplementation.map(decodeTypeUUID),
+      directoryImplementation = c.directoryImplementation.map(decodeTypeUUID))
 
   private def decodeSegmentSize(size: Int): Int =
     if size <= 0 then
@@ -149,6 +157,9 @@ object DirectoryInode {
     case other => throw Inode.wrongType(FileType.Directory, other.fileType)
 }
 
+/** @param settings what the directory itself sets for what is created in and below it. They do not apply to
+  *                 the directory's own inode and tree
+  */
 class DirectoryInode(typeUUID: UUID,
                      inodeNumber: Long,
                      mode: Int,
@@ -160,8 +171,9 @@ class DirectoryInode(typeUUID: UUID,
                      atime: Timespec,
                      oxattrs: Option[KeyValueObjectPointer],
                      val oparent: Option[DirectoryPointer],
-                     val contents: Root) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
-  ctime, mtime, atime, oxattrs) {
+                     val contents: Root,
+                     val settings: DirectorySettings = DirectorySettings()) extends Inode(typeUUID, inodeNumber,
+  mode, uid, gid, links, ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
@@ -170,21 +182,32 @@ class DirectoryInode(typeUUID: UUID,
     new DirectoryInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
       uid.getOrElse(this.uid), gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
-      atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), this.oparent, this.contents)
+      atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), this.oparent, this.contents, settings)
   }
 
   def setParentDirectory(newParent: Option[DirectoryPointer]): DirectoryInode = {
-    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newParent, contents)
+    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newParent, contents,
+      settings)
   }
 
   def setContentTree(newContents: Root): DirectoryInode = {
-    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, newContents)
+    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, newContents,
+      settings)
   }
+
+  def setSettings(newSettings: DirectorySettings): DirectoryInode =
+    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, contents,
+      newSettings)
 
   override protected def encodedContent: codec.Inode.Content =
     codec.Inode.Content.Directory(codec.DirectoryContent(
       parent = oparent.map(p => ByteString.copyFrom(p.toArray)),
-      root = ByteString.copyFrom(contents.encode())))
+      root = ByteString.copyFrom(contents.encode()),
+      inodeAllocator = settings.inodeAllocator.map(a => ByteString.copyFrom(a.toArray)),
+      directoryAllocator = settings.directoryAllocator.map(a => ByteString.copyFrom(a.toArray)),
+      dataAllocator = settings.dataAllocator.map(a => ByteString.copyFrom(a.toArray)),
+      fileImplementation = settings.fileImplementation.map(u => ByteString.copyFrom(uuid2byte(u))),
+      directoryImplementation = settings.directoryImplementation.map(u => ByteString.copyFrom(uuid2byte(u)))))
 }
 
 object FileInode {

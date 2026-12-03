@@ -204,6 +204,11 @@ class QuicMessageCodecSuite extends AnyFunSuite with Matchers with BeforeAndAfte
     val m = StoreOffline(StoreId(PoolId(UUID.randomUUID()), 1), HLCTimestamp(12345))
     roundTrip(m) shouldBe m
 
+  test("ClientGossip round trips through the QUIC codec"):
+    for size <- List(0, 1, ClientGossip.MaxDataSize) do
+      val m = ClientGossip(UUID.randomUUID(), UUID.randomUUID(), Array.tabulate[Byte](size)(_.toByte))
+      roundTrip(m) shouldBe m
+
   test("empty payloads round-trip"):
     val msgs: List[Message] = List(
       prepare(List(ObjectUpdate(ObjectId(uuid(1)), DataBuffer.Empty))),

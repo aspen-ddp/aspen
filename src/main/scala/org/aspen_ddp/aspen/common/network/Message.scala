@@ -13,9 +13,10 @@ sealed abstract class Message
 
 case class HostHeartbeat(hostId: HostId) extends Message
 
-/** Membership gossip. Carried as the scalecube gossip payload between hosts. Hosts forward it to the clients
-  * subscribed to them (see `GossipSubscribe`) as a direct message. A client may receive the same message from each
-  * of its relay hosts, so applying one must be idempotent.
+/** Gossip: the hosts' own announcements, and the messages clients send each other (`ClientGossip`). Carried as the
+  * scalecube gossip payload between hosts. Hosts forward it to the clients subscribed to them (see `GossipSubscribe`)
+  * as a direct message. A client may receive the same message from each of its relay hosts, so applying one must be
+  * idempotent.
   */
 sealed abstract class Gossip extends Message
 
@@ -42,6 +43,23 @@ final case class HostEndpointChanged(hostId: HostId,
                                      httpPort: Int,
                                      storeTransferPort: Int,
                                      timestamp: HLCTimestamp) extends Gossip
+
+/** An application's message from one client to all others (`AspenClient.sendGossip`). Sent by a client to its relay
+  * hosts, it is a submission, which each of them spreads to the other hosts; sent by a host to a client, it is
+  * forwarded gossip. The sender's relays spread it independently, so receivers drop repeats by `messageId`.
+  */
+final case class ClientGossip(messageId: UUID, messageType: UUID, data: Array[Byte]) extends Gossip:
+  override def equals(other: Any): Boolean = other match
+    case o: ClientGossip =>
+      messageId == o.messageId && messageType == o.messageType && java.util.Arrays.equals(data, o.data)
+    case _ => false
+
+  override def hashCode(): Int =
+    java.util.Objects.hash(messageId, messageType, java.util.Arrays.hashCode(data))
+
+object ClientGossip:
+  /** The most `data` a message may carry, in bytes. Every message goes to every host and every client. */
+  val MaxDataSize: Int = 8 * 1024
 
 /** Asks a host for the endpoint it holds for `hostId`. Answered over the connection it arrived on. */
 final case class HostEndpointQuery(hostId: HostId) extends Message

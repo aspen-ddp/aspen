@@ -10,7 +10,7 @@ import org.aspen_ddp.aspen.common.eventlog.{Event, EventFactory, EventLogEntry, 
 import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
 import org.aspen_ddp.aspen.common.network.tls.{CertificateAuthority, Pem}
-import org.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientResponse, HostMessage, ServiceMessage}
+import org.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientResponse, HostMessage, ServiceMessage}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.store.StoreId
@@ -934,9 +934,32 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    *  or counting availability from, offline hosts. Empty until `hostLivenessReady` has completed. */
   def offlineHosts(): Set[HostId] = Set()
 
+  /** Runs `listener` for every gossip message of its types that reaches this client from now on, for the life of the
+   *  client. See [[GossipListener]] for what it may rely on.
+   */
+  def registerGossipListener(listener: GossipListener): Unit
+
+  /** Sends a small message to the listeners of every other client in the system, those inside hosts included.
+   *
+   *  Best-effort: it returns at once, the message can be lost, and the sender is never told (see [[GossipListener]]).
+   *  - This client's own listeners do not normally hear it, so apply the change it announces locally as well.
+   *  - To announce a change made by a transaction, send only after the transaction commits. Receivers could otherwise
+   *    re-read the old state.
+   *  - Every message goes to every host and every client, whether or not it listens for the type. Use gossip for rare
+   *    events and keep messages small.
+   *  - A short-lived process must call `NetworkPlugin.awaitPendingMessagesSent` before it exits, or the message may
+   *    never leave it.
+   *
+   *  @param messageType a fixed random UUID per message type, chosen by the application
+   *  @throws IllegalArgumentException if `data` is larger than 8 KiB
+   */
+  def sendGossip(messageType: UUID, data: Array[Byte]): Unit
+
   private[aspen] val radicle: KeyValueObjectPointer
 
   private[aspen] def receiveClientResponse(msg: ClientResponse): Unit
+
+  private[aspen] def receiveClientGossip(msg: ClientGossip): Unit
 
   /** The allocations `stores` hold unfinalized, once `needed` of them have answered (`CurrentAllocationsRequest`,
    *  rebuild-process 5.3). Resends until then; fails with `CurrentAllocationsQuery.Abandoned` once `stopWhen` holds */

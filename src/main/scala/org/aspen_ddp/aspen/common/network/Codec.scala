@@ -1045,6 +1045,17 @@ object Codec extends Logging:
     StoreOffline(decode(m.storeId.get), HLCTimestamp(m.timestamp))
 
 
+  def encode(o: ClientGossip): codec.ClientGossip =
+    codec.ClientGossip(
+      messageId = Some(encodeUUID(o.messageId)),
+      messageType = Some(encodeUUID(o.messageType)),
+      data = com.google.protobuf.ByteString.copyFrom(o.data)
+    )
+
+  def decode(m: codec.ClientGossip): ClientGossip =
+    ClientGossip(decodeUUID(m.messageId.get), decodeUUID(m.messageType.get), m.data.toByteArray)
+
+
   def encode(o: HostEndpointChanged): codec.HostEndpointChanged =
     codec.HostEndpointChanged(
       hostId = Some(encodeUUID(o.hostId.uuid)),
@@ -1141,6 +1152,7 @@ object Codec extends Logging:
       case m: StoreMoved => codec.Message.Msg.StoreMoved(encode(m))
       case m: HostEndpointChanged => codec.Message.Msg.HostEndpointChanged(encode(m))
       case m: StoreOffline => codec.Message.Msg.StoreOffline(encode(m))
+      case m: ClientGossip => codec.Message.Msg.ClientGossip(encode(m))
     codec.Message(msg = msg).toByteArray
 
   def decodeGossip(bytes: Array[Byte]): Either[String, Gossip] =
@@ -1149,6 +1161,7 @@ object Codec extends Logging:
         case codec.Message.Msg.StoreMoved(r) => Right(decode(r))
         case codec.Message.Msg.HostEndpointChanged(r) => Right(decode(r))
         case codec.Message.Msg.StoreOffline(r) => Right(decode(r))
+        case codec.Message.Msg.ClientGossip(r) => Right(decode(r))
         case other => Left(s"Not a gossip message: $other")
     catch
       case t: Throwable => Left(s"Failed to decode gossip: $t")

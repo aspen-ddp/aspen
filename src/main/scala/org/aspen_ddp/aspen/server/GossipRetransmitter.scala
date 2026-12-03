@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.server
 
-import org.aspen_ddp.aspen.common.network.{Codec, Gossip, HostEndpointChanged, StoreMoved, StoreOffline}
+import org.aspen_ddp.aspen.common.network.{ClientGossip, Codec, Gossip, HostEndpointChanged, StoreMoved, StoreOffline}
 import org.aspen_ddp.aspen.common.util.YamlFormat.*
 import scribe.Logging
 
@@ -100,6 +100,7 @@ object GossipRetransmitter extends Logging:
     case m: StoreMoved => m.storeId
     case m: StoreOffline => m.storeId
     case m: HostEndpointChanged => m.hostId
+    case m: ClientGossip => m.messageId // never retransmitted: only host announcements are broadcast here
 
   private object YGossip extends Format[Gossip]:
     override def format(o: Object): Gossip = o match

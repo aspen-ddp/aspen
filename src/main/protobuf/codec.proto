@@ -506,6 +506,12 @@ message GossipSubscribe {
   UUID fromClient = 1;
 }
 
+message ClientGossip {
+  UUID messageId = 1;
+  UUID messageType = 2;
+  bytes data = 3;
+}
+
 message HostOnlineStatus {
   repeated UUID online = 1;
   repeated UUID offline = 2;
@@ -575,6 +581,7 @@ message Message {
     CurrentAllocationsRequest current_allocations_request = 36;
     CurrentAllocationsReply current_allocations_reply = 37;
     TransactionVote tx_vote = 38;
+    ClientGossip client_gossip = 39;
   }
   UUID to_host = 100; // Intended destination HostId. Absent when the sender did not say
 }

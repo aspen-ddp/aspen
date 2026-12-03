@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.{Duration, SECONDS}
 
-/** Hands received client responses to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
+/** Hands received client responses and gossip to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
 class NetworkBridge extends MessageHandler with Logging {
   var oclient: Option[AspenClient] = None
 
@@ -26,6 +26,8 @@ class NetworkBridge extends MessageHandler with Logging {
   def onClientRequestReceived(msg: ClientRequest): Unit = ()
   def onTransactionMessageReceived(msg: TxMessage): Unit = ()
   def onHostMessageReceived(msg: HostMessage): Unit = ()
+  def onClientGossipReceived(msg: ClientGossip): Unit =
+    oclient.foreach(_.receiveClientGossip(msg))
 }
 
 /** What a client command starts from: its client config and the bootstrap config fetched

@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.client.internal.network
 
 import org.aspen_ddp.aspen.common.metadata.HostId
-import org.aspen_ddp.aspen.common.network.{ClientRequest, HostMessage, TxMessage}
+import org.aspen_ddp.aspen.common.network.{ClientGossip, ClientRequest, HostMessage, TxMessage}
 import org.aspen_ddp.aspen.common.store.StoreId
 
 import scala.concurrent.Future
@@ -15,7 +15,10 @@ trait Messenger:
   def sendTransactionMessages(msg: List[TxMessage]): Unit
 
   def sendHostMessage(msg: HostMessage): Unit
-  
+
+  /** Spreads `msg` to every other client, best-effort. Networks without gossip ignore it. */
+  def sendClientGossip(msg: ClientGossip): Unit = ()
+
   // Used in response to receiving an error message indicating that a host
   // received a message for a store it does not know about. Usually this
   // means that the store has been transferred to a hew host but the network

@@ -553,7 +553,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     g match
       case m: StoreMoved => metadataManager.storeMoved(m.storeId, m.hostId, m.timestamp)
       case m: HostEndpointChanged => endpointChanged(m)
-      case _: StoreOffline => ()
+      case _: StoreOffline | _: ClientGossip => ()
     storeAvailability.gossipReceived(g)
 
   /** Replaces `m.hostId`'s entry with one for the new endpoint, unless ours is at least as new, and closes our

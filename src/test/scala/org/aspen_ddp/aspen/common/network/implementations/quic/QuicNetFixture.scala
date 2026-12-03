@@ -216,6 +216,7 @@ object QuicNetFixture:
     val clientRequests = new LinkedBlockingQueue[Delivery[ClientRequest]]()
     val txMessages = new LinkedBlockingQueue[Delivery[TxMessage]]()
     val hostMessages = new LinkedBlockingQueue[Delivery[HostMessage]]()
+    val clientGossip = new LinkedBlockingQueue[Delivery[ClientGossip]]()
 
     private def name = Thread.currentThread().getName
 
@@ -223,8 +224,9 @@ object QuicNetFixture:
     def onClientRequestReceived(msg: ClientRequest): Unit = clientRequests.add(Delivery(msg, name))
     def onTransactionMessageReceived(msg: TxMessage): Unit = txMessages.add(Delivery(msg, name))
     def onHostMessageReceived(msg: HostMessage): Unit = hostMessages.add(Delivery(msg, name))
+    def onClientGossipReceived(msg: ClientGossip): Unit = clientGossip.add(Delivery(msg, name))
 
-    def total: Int = clientResponses.size + clientRequests.size + txMessages.size + hostMessages.size
+    def total: Int = clientResponses.size + clientRequests.size + txMessages.size + hostMessages.size + clientGossip.size
 
   /** Takes exactly `n` deliveries from `q`, failing if they do not all arrive within `timeoutMillis` */
   def await[M](q: LinkedBlockingQueue[Delivery[M]], n: Int, timeoutMillis: Long = AwaitMillis): List[Delivery[M]] =

@@ -754,6 +754,21 @@ abstract class BaseAspenClient(
     case m: TransactionFinalized => txManager.receive(m)
     case m: TransactionVote => txManager.receive(m)
 
+  private val gossipDispatcher = new GossipDispatcher(executionContext)
+
+  override def registerGossipListener(listener: GossipListener): Unit = gossipDispatcher.register(listener)
+
+  override def sendGossip(messageType: UUID, data: Array[Byte]): Unit =
+    if data.length > ClientGossip.MaxDataSize then
+      throw new IllegalArgumentException(
+        s"Gossip data is limited to ${ClientGossip.MaxDataSize} bytes, not ${data.length}")
+    val msg = ClientGossip(UUID.randomUUID(), messageType, data)
+    // Before the send: a relay's echo can arrive at once
+    gossipDispatcher.recordSent(msg.messageId)
+    messenger.sendClientGossip(msg)
+
+  private[aspen] def receiveClientGossip(msg: ClientGossip): Unit = gossipDispatcher.receive(msg)
+
   private[aspen] def sendHostMessage(msg: HostMessage): Unit =
     messenger.sendHostMessage(msg)
 

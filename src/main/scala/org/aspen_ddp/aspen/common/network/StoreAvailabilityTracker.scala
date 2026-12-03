@@ -52,7 +52,7 @@ class StoreAvailabilityTracker(cacheFile: Option[os.Path] = None) extends Loggin
   def gossipReceived(g: Gossip): Unit = g match
     case m: StoreOffline => update(m.storeId, StoreAvailability(offline = true, m.timestamp))
     case m: StoreMoved => update(m.storeId, StoreAvailability(offline = false, m.onlineTimestamp))
-    case _: HostEndpointChanged => ()
+    case _: HostEndpointChanged | _: ClientGossip => ()
 
   /** Applies each entry of a relay's snapshot */
   def merge(snapshot: Map[StoreId, StoreAvailability]): Unit =

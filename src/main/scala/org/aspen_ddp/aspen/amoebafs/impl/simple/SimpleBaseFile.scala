@@ -209,9 +209,11 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     * Not settled while this server is changing the inode, which would make every refresh of a busy file wait for its
     * writes. Another server's unapplied change then aborts this server's, whose retry refreshes again.
     */
-  def refresh(): Future[Unit] = {
+  def refresh(): Future[Unit] = refresh(alwaysSettled = false)
+
+  private def refresh(alwaysSettled: Boolean): Future[Unit] = {
     val (generation, settled, unsettledBefore) = synchronized:
-      val settled = !changing
+      val settled = alwaysSettled || !changing
       if !settled then
         unsettledRefreshes += 1
       (inodeGeneration, settled, unsettledRefreshes)
@@ -228,7 +230,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
             setCachedInode(newInode, newRevision)
           true
       }
-      if current then Future.unit else refresh()
+      if current then Future.unit else refresh(alwaysSettled)
     }
   }
 
@@ -316,8 +318,9 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       case _ =>
 
     // A transient read error is retried: giving up fails the write, and with it every later write through the
-    // handle. Deletion and permanent read errors fail identically on every attempt.
-    refresh().recover {
+    // handle. Deletion and permanent read errors fail identically on every attempt. Settled if the inode decides below
+    // that this one is permanent: the object can be in another pool, whose stores apply the change deleting it first.
+    refresh(alwaysSettled = isUnreadableObject(foo)).recover {
       case err: TransientReadError => throw err
       case err: InvalidInode => throw StopRetrying(err)
       case err =>

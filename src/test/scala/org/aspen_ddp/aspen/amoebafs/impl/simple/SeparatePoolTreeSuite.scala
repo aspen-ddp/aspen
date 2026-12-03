@@ -1,0 +1,304 @@
+package org.aspen_ddp.aspen.amoebafs.impl.simple
+
+import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryDoesNotExist
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FilePointer,
+  FileSystem}
+import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator,
+  TieredKeyValueList}
+import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId, Transaction}
+import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.metadata.{AllocationGroupState, IDAPolicy}
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, IntegerKeyOrdering, Key, KeyOrdering, ObjectRevision,
+  Value}
+import org.aspen_ddp.aspen.common.pool.PoolId
+import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import org.aspen_ddp.aspen.compute.{DurableTaskFactory, TaskExecutor}
+
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
+
+/** Directories and files whose content trees are in another pool than their inodes. The stores of the tree's pool can
+  * be behind those of the inode's
+  */
+class SeparatePoolTreeSuite extends FilesSystemTestSuite:
+
+  private val TreePool = PoolId.InitialMetadataPoolId
+
+  private val SegmentSize = 10
+
+  private def emptyTree(ordering: KeyOrdering, nodeSize: Int = 64 * 1024): Root =
+    Root(0, ordering, None, new SinglePoolNodeAllocator(client, TreePool, nodeSize))
+
+  private def newDirectory(parent: Directory, name: String): Future[DirectoryPointer] =
+    insertInode(parent, name, DirectoryInode.init(SimpleImplementations.Directory.typeUUID, 0, 1, 2,
+      Some(parent.pointer), None, emptyTree(DirectoryKey.ordering))).map(_.asInstanceOf[DirectoryPointer])
+
+  private def newFile(parent: Directory, nodeSize: Int = 64 * 1024,
+                      dataPool: PoolId = radicle.poolId): Future[FilePointer] =
+    insertInode(parent, "f", FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 1, 2,
+      emptyTree(IntegerKeyOrdering, nodeSize), PoolObjectAllocatorId(dataPool), SegmentSize))
+      .map(_.asInstanceOf[FilePointer])
+
+  private def createFile(d: Directory, name: String): Future[FilePointer] =
+    d.createFile(name, mode = 0, uid = 1, gid = 2)
+
+  private def loadFile(f: FileSystem, ptr: FilePointer): Future[SimpleFile] =
+    f.loadFile(ptr).map(_.asInstanceOf[SimpleFile])
+
+  private def data(size: Int, byte: Int): Array[Byte] = Array.fill(size)(byte.toByte)
+
+  /** One write for each segment */
+  private def writeSegments(file: SimpleFile, offset: Long, content: Array[Byte]): Future[Unit] =
+    if content.isEmpty then
+      Future.unit
+    else
+      val (segment, rest) = content.splitAt(SegmentSize)
+      file.write(offset, List(DataBuffer(segment))).flatMap(_ => writeSegments(file, offset + segment.length, rest))
+
+  /** A server for the filesystem "test-fs" that never deletes content cut off from a file. A lookup through a tree
+    * node from before would still find it
+    */
+  private def serverWithoutTasks(): Future[SimpleFileSystem] =
+    val neverRun = new TaskExecutor:
+      def prepareTask(taskType: DurableTaskFactory, initialState: List[(Key, Array[Byte])])
+                     (using tx: Transaction): Future[Future[Option[AnyRef]]] = Future.successful(Future.never)
+    for
+      fsId <- client.getRegisteredId(FileSystem.RegistryNamespace, "test-fs")
+      fsRoot <- client.getRegisteredKeyValueObject(fsId)
+      kvos <- client.read(fsRoot)
+      pool <- client.getStoragePool(fsRoot.poolId)
+    yield
+      new SimpleFileSystem(client, kvos, pool.ida, new PoolObjectAllocator(client, pool), neverRun)
+
+  /** Runs `act` on this server once `change`, another's, is acknowledged, but not applied in `pool`: its stores hear
+    * the outcome 100 ms later
+    */
+  private def whileUnapplied[T](change: => Future[?], pool: PoolId = TreePool)(act: => Future[T]): Future[T] =
+    for
+      _ <- waitForTransactionsToComplete()
+      release <- acknowledgedOnly(change.map(_ => ()), _.poolId == pool)
+      facted = act
+      _ = client.backgroundTaskManager.schedule(100.millis)(fs.executionContext.execute(() => release()))
+      acted <- facted
+    yield
+      acted
+
+  /** This server's root, the directory "d" in it, holding the file "old", and "d" as another server has it */
+  private def sharedDirectory(): Future[(Directory, Directory, Directory)] =
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      ptr <- newDirectory(root, "d")
+      local <- f.loadDirectory(ptr)
+      _ <- createFile(local, "old")
+      other <- SimpleFileSystem.load(client, "test-fs")
+      foreign <- other.loadDirectory(ptr)
+    yield
+      (root, local, foreign)
+
+  atest("a lookup finds an entry another server has just created"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      found <- whileUnapplied(createFile(foreign, "new")):
+        fs.loadDirectory(local.pointer).flatMap(_.lookup("new"))
+    yield
+      found should not be empty
+
+  atest("a listing shows an entry another server has just created"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      listed <- whileUnapplied(createFile(foreign, "new")):
+        fs.loadDirectory(local.pointer).flatMap(_.getContents())
+    yield
+      listed.map(_.name) should contain theSameElementsAs List("old", "new")
+
+  atest("a name another server has just deleted can be created again"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      deleted <- local.getEntry("old")
+      created <- whileUnapplied(foreign.delete("old")):
+        createFile(local, "old")
+      found <- local.getEntry("old")
+    yield
+      created.number should not be deleted.get.number
+      found.map(_.number) should be (Some(created.number))
+
+  atest("a file another server has just created can be deleted"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      _ <- whileUnapplied(createFile(foreign, "new")):
+        local.delete("new").flatten
+      listed <- local.getContents()
+    yield
+      listed.map(_.name) should be (List("old"))
+
+  atest("a file another server has just created can be renamed"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      _ <- whileUnapplied(createFile(foreign, "new")):
+        local.rename("new", "renamed")
+      listed <- local.getContents()
+    yield
+      listed.map(_.name) should contain theSameElementsAs List("old", "renamed")
+
+  atest("a directory another server has just emptied can be removed"):
+    for
+      (root, local, foreign) <- sharedDirectory()
+      _ <- whileUnapplied(foreign.delete("old")):
+        root.delete("d").flatten
+      found <- root.getEntry("d")
+    yield
+      found should be (None)
+
+  atest("a segment another server has just written is read, not zeros"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      ptr <- newFile(root)
+      other <- SimpleFileSystem.load(client, "test-fs")
+      foreign <- loadFile(other, ptr)
+      _ <- writeSegments(foreign, 0, data(SegmentSize, 1))
+      content <- whileUnapplied(writeSegments(foreign, SegmentSize, data(SegmentSize, 2))):
+        loadFile(f, ptr).flatMap(_.debugReadFully())
+    yield
+      content.toList should be ((data(SegmentSize, 1) ++ data(SegmentSize, 2)).toList)
+
+  /** A file of `size` bytes, all 1, whose index has upper tiers, through a server that deletes no content */
+  private def indexedFile(size: Int): Future[SimpleFile] =
+    for
+      f <- bootstrap()
+      _ = fs = f
+      server <- serverWithoutTasks()
+      root <- server.loadRoot()
+      ptr <- newFile(root, nodeSize = 1024)
+      file <- loadFile(server, ptr)
+      _ <- writeSegments(file, 0, data(size, 1))
+      // The splits' finalization actions grow the index
+      _ <- waitForTransactionsToComplete()
+      _ <- file.refresh()
+    yield
+      file.inode.contents.tier should be >= 1
+      file
+
+  atest("a truncated and extended file reads zeros where its old segments were"):
+    val size = 30 * SegmentSize
+    for
+      file <- indexedFile(size)
+      _ = file.sfc.invalidateSegmentCache()
+      before <- file.debugReadFully()
+      _ <- file.truncate(SegmentSize)
+      _ <- file.truncate(size)
+      after <- file.debugReadFully()
+    yield
+      before.toList should be (data(size, 1).toList)
+      after.toList should be ((data(SegmentSize, 1) ++ data(size - SegmentSize, 0)).toList)
+
+  // The first attempt of a write can read the index as it was before the truncate, whose inode change it has seen
+  atest("a segment written after another server's truncate is not added to the index nodes cut off"):
+    val size = 30 * SegmentSize
+    val segment = Key(size)
+    for
+      foreign <- indexedFile(size)
+      local <- loadFile(fs, foreign.pointer)
+      _ <- whileUnapplied(foreign.truncate(SegmentSize)):
+        val tx = client.newTransaction()
+        for
+          _ <- local.refresh()
+          _ <- local.sfc.trees.writes.set(segment, Value(Array[Byte](1)), PutRequirement.MustNotExist)(using tx)
+        yield
+          tx.abort(new Exception("The attempt failed"))
+      _ <- waitForTransactionsToComplete()
+      _ <- local.write(size, List(DataBuffer(data(SegmentSize, 2))))
+      _ <- foreign.refresh()
+      content <- foreign.debugReadFully()
+    yield
+      content.toList should be (
+        (data(SegmentSize, 1) ++ data(size - SegmentSize, 0) ++ data(SegmentSize, 2)).toList)
+
+  atest("a write to a segment another server cut off and deleted succeeds, though the inode's stores are behind"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      ptr <- newFile(root, dataPool = TreePool)
+      local <- loadFile(f, ptr)
+      _ <- writeSegments(local, 0, data(2 * SegmentSize, 1))
+      _ = local.sfc.invalidateSegmentCache()
+      _ <- local.debugReadFully()
+      List(_, segment) <- segments(f, ptr): @unchecked
+      other <- serverWithoutTasks()
+      foreign <- loadFile(other, ptr)
+      _ <- whileUnapplied(foreign.truncate(5), pool = radicle.poolId):
+        for
+          meta <- client.readMetadata(segment)
+          _ <- client.transact: tx =>
+            Future.successful(tx.setRefcount(segment, meta.refcount, meta.refcount.decrement()))
+          _ <- local.write(SegmentSize, List(DataBuffer(data(2, 2))))
+        yield
+          ()
+      content <- local.debugReadFully()
+    yield
+      content.toList should be ((data(5, 1) ++ data(5, 0) ++ data(2, 2)).toList)
+
+  /** `directory` as an object whose deletes do `first`, and then find no entry, the first time only */
+  private def missingFirst(directory: Directory)(first: => Future[?]): Future[SimpleDirectory] =
+    val misses = new AtomicInteger(1)
+    directory.getInode().map: (inode, revision) =>
+      new SimpleDirectory(directory.pointer, revision, inode, fs):
+        override def tree: TieredKeyValueList =
+          new TieredKeyValueList(client, super.tree.rootManager):
+            override def deleteIfPresent(key: Key, requiredRevision: Option[ObjectRevision],
+                                         requirements: List[KeyValueUpdate.KeyRequirement])
+                                        (using t: Transaction): Future[Boolean] =
+              if misses.getAndDecrement() > 0 then
+                first.map(_ => false)
+              else
+                super.deleteIfPresent(key, requiredRevision, requirements)
+
+  atest("a delete that reads the tree from before the entry's creation is made again"):
+    for
+      (_, local, _) <- sharedDirectory()
+      stale <- missingFirst(local)(Future.unit)
+      _ <- stale.delete("old").flatten
+      found <- local.getEntry("old")
+    yield
+      found should be (None)
+
+  atest("a delete of an entry gone since it was looked up fails"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      late <- missingFirst(local)(foreign.delete("old").flatten)
+      err <- late.delete("old").failed
+    yield
+      err should be (DirectoryEntryDoesNotExist(local.pointer, "old"))
+
+  atest("a tree in its inode's pool is read with ordinary reads"):
+    def inInodesPool(inode: DataObjectPointer, tiers: ObjectAllocatorId*): Boolean =
+      ContentTrees.inInodesPool(inode,
+        Root(0, DirectoryKey.ordering, None, new NodeAllocator(client, tiers.map(id => (id, 1024)))))
+    val rootPool = PoolObjectAllocatorId(radicle.poolId)
+    val treePool = PoolObjectAllocatorId(TreePool)
+    for
+      (root, local, _) <- sharedDirectory()
+      filePtr <- createFile(root, "f")
+      file <- loadFile(fs, filePtr)
+      separateFile <- newFile(local).flatMap(loadFile(fs, _))
+      group <- client.createAllocationGroup("group", level = 0, idaPolicy = IDAPolicy.AllowAll)
+      _ <- AllocationGroupState.addPool(client, radicle.poolId, group)
+    yield
+      val inode = root.pointer.pointer
+      inInodesPool(inode, rootPool) should be (true)
+      inInodesPool(inode, rootPool, rootPool) should be (true)
+      inInodesPool(inode, treePool) should be (false)
+      inInodesPool(inode, rootPool, treePool) should be (false)
+      inInodesPool(inode, GroupObjectAllocatorId(group)) should be (false)
+
+      def together(trees: ContentTrees): Boolean = trees.lookups eq trees.writes
+      together(root.asInstanceOf[SimpleDirectory].trees) should be (true)
+      together(file.sfc.trees) should be (true)
+      together(local.asInstanceOf[SimpleDirectory].trees) should be (false)
+      together(separateFile.sfc.trees) should be (false)

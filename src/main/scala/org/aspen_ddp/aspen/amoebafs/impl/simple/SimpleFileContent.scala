@@ -72,24 +72,23 @@ class SimpleFileContent(file: SimpleFile,
 
   /** Drops every cached segment and the content tree's cached nodes. Called when a refresh finds the inode changed by
    *  another client: its truncate may have split the tree, and a warm TierCache would then still lead to the segments
-   *  moved out of the file. A truncate through this object needs no clear: `splitTree` suspends this tree's cache
-   *  until its transaction resolves, then clears it.
+   *  moved out of the file. A truncate through this object needs no clear: it suspends the trees' caches until its
+   *  transaction resolves, which then clears them.
    */
   def invalidateForeignUpdate(): Unit =
     invalidateSegmentCache()
-    rootManager.cache.clear()
+    trees.clear()
 
   private val segmentSize = osegmentSize.getOrElse(file.inode.segmentSize)
 
   private val pageSize = if rangedIO then math.min(opageSize.getOrElse(PreferredPageSize), segmentSize) else segmentSize
 
-  // One root manager, and so one TierCache, for the file object's life (see invalidateForeignUpdate)
-  private val rootManager = new SimpleFileRootManager(fs.client, file.pointer.pointer)
-
-  private val contentTree: TieredKeyValueList = new TieredKeyValueList(fs.client, rootManager)
+  // One for the file object's life, with its caches (see invalidateForeignUpdate)
+  private[simple] val trees = new ContentTrees(fs.client, file.pointer.pointer, file.inode.contents,
+    (cache, readWith) => new SimpleFileRootManager(fs.client, file.pointer.pointer, cache, readWith), everSplit = true)
 
   /** Changes on every clear of the content tree's cache. For tests */
-  private[simple] def contentTreeCacheGeneration: Long = rootManager.cache.generation
+  private[simple] def contentTreeCacheGeneration: Long = trees.generation
 
   def getSegmentOffset(offset: Long): SegmentOffset = 
     val offsetWithinSegment = (offset % segmentSize).toInt
@@ -101,7 +100,7 @@ class SimpleFileContent(file: SimpleFile,
     segments.getIfPresent(segmentOffset) match
       case Some(segment) => Future.successful(Some(segment))
       case None if file.inode.contents.orootObject.isEmpty => Future.successful(None)
-      case None => contentTree.get(Key(segmentOffset)).map(_.map: vs =>
+      case None => trees.lookups.get(Key(segmentOffset)).map(_.map: vs =>
         val segment = Segment(DataObjectPointer(vs.value.bytes), None)
         synchronized:
           if generation == cacheGeneration then
@@ -216,7 +215,8 @@ class SimpleFileContent(file: SimpleFile,
       for
         osegment <- findSegment(segment.segmentBeginOffset)
         _ <- osegment.fold(Future.unit)(s => shorten(s.pointer))
-        newRoot <- contentTree.splitTree(Key(segment.segmentBeginOffset), true)
+        _ = trees.suspendLookupsUntil(tx.result)
+        newRoot <- trees.writes.splitTree(Key(segment.segmentBeginOffset), true)
         fcomplete <- DeleteFileContentTask.prepareTask(fs, newRoot)
       yield
         fcomplete
@@ -284,7 +284,7 @@ class SimpleFileContent(file: SimpleFile,
         alloc <- fs.allocator(file.inode.dataAllocator)
         ptr <- alloc.allocateDataObject(DataBuffer(bb))
         onewRoot <- root.orootObject match
-          case Some(_) => contentTree.set(key, Value(ptr.toArray), PutRequirement.MustNotExist).map(_ => None)
+          case Some(_) => trees.writes.set(key, Value(ptr.toArray), PutRequirement.MustNotExist).map(_ => None)
           case None =>
             for
               nodeAlloc <- root.nodeAllocator.getAllocatorForTier(0)

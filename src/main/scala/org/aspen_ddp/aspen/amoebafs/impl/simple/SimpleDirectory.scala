@@ -26,12 +26,19 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
   override def inode: DirectoryInode = super.inode.asInstanceOf[DirectoryInode]
 
-  /** One tree, and so one root manager and TierCache, for this object's life. Directory trees are never split by
-    * `splitTree`, so entries left stale by another client's changes cost only reads
+  /** One for this object's life, with its caches. Directory trees are never split by `splitTree`, so upper tiers left
+    * stale by another client's changes cost only reads
     */
-  private val contentTree = new TieredKeyValueList(fs.client, new SimpleDirectoryRootManager(fs.client, pointer.pointer))
+  private[simple] val trees = new ContentTrees(fs.client, pointer.pointer, initialInode.contents,
+    (cache, readWith) => new SimpleDirectoryRootManager(fs.client, pointer.pointer, cache, readWith))
 
-  def tree: TieredKeyValueList = contentTree
+  /** For staging changes */
+  def tree: TieredKeyValueList = trees.writes
+
+  private def separateLookups: Boolean = trees.lookups ne trees.writes
+
+  /** For everything shown to a caller or deciding an error (see ContentTrees) */
+  protected def lookupTree: TieredKeyValueList = if separateLookups then trees.lookups else tree
 
   override protected def changing: Boolean = super.changing || changingEntries
 
@@ -68,20 +75,34 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   /** Fails `f`'s proof that an object it read is deleted with InvalidInode when this directory is gone, as every
     * operation on a deleted inode fails (NFS STALE). The tree's reads see the removal as a deleted inode (the
     * object holding the root) or a deleted node, reached through a cached root. Checked on that failure only, by
-    * reading the inode: a deleted node of a directory still present keeps its own error.
+    * reading the inode: a deleted node of a directory still present keeps its own error. That read is settled, as the
+    * inode can be in another pool than the node.
     */
   private def goneAsInvalidInode[T](f: Future[T]): Future[T] =
     f.recoverWith:
       case e: InvalidObject if e.provesDeletion =>
-        fs.readInode(pointer).transform:
+        fs.readInode(pointer, settled = true).transform:
           case Failure(gone: InvalidInode) => Failure(gone)
           case _ => Failure(e)
 
   override def isEmpty(): Future[Boolean] = goneAsInvalidInode:
-    tree.foldLeft(true)( (s, t) => s && t.isEmpty)
+    lookupTree.foldLeft(true)( (s, t) => s && t.isEmpty)
 
+  /** Nodes as `tree` reads them can still hold entries another server has deleted, or link to nodes it has deleted with
+    * them. So only `isEmpty` decides that this directory is not empty, after which no caller tries again
+    */
   override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] = goneAsInvalidInode:
-    tree.prepareRequireEmpty()
+    tree.prepareRequireEmpty().transformWith:
+      case Success(false) if separateLookups => requireNotEmpty()
+      case Failure(err) if separateLookups && SimpleBaseFile.isUnreadableObject(err) => requireNotEmpty()
+      case staged => Future.fromTry(staged)
+
+  /** False, or StaleRead if the directory is empty */
+  private def requireNotEmpty(): Future[Boolean] =
+    isEmpty().map: empty =>
+      if empty then
+        throw new StaleRead
+      false
 
   override def getContents(): Future[List[DirectoryEntry]] =
     listAfter(0, Int.MaxValue).map(_.map((_, name, iptr) => DirectoryEntry(name, iptr)))
@@ -92,13 +113,13 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
       cookieOf(key).foreach(c => listed += ((c, entryName(key), InodePointer(vs.value.bytes))))
       Future.unit
-    tree.foreachFrom(DirectoryKey.groupKey(cookie), visit, () => listed.size >= max).map(_ => listed.toList)
+    lookupTree.foreachFrom(DirectoryKey.groupKey(cookie), visit, () => listed.size >= max).map(_ => listed.toList)
 
   override def getEntry(name: String): Future[Option[InodePointer]] = goneAsInvalidInode:
-    tree.get(entryKey(name)).map(_.map(vs => InodePointer(vs.value.bytes)))
+    lookupTree.get(entryKey(name)).map(_.map(vs => InodePointer(vs.value.bytes)))
 
   override def getEntryRevision(name: String): Future[Option[(InodePointer, ObjectRevision)]] = goneAsInvalidInode:
-    tree.get(entryKey(name)).map(_.map(vs => (InodePointer(vs.value.bytes), vs.revision)))
+    lookupTree.get(entryKey(name)).map(_.map(vs => (InodePointer(vs.value.bytes), vs.revision)))
 
   override def prepareRequireEntries(entries: List[(String, ObjectRevision)])(using tx: Transaction): Future[Unit] =
     goneAsInvalidInode(tree.prepareRequireRevisions(entries.map((name, rev) => entryKey(name) -> rev)))
@@ -122,7 +143,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
                              (prepareLink: => Future[InodePointer])
                              (using tx: Transaction): Future[InodePointer] = goneAsInvalidInode:
     val key = entryKey(name)
-    Directory.requireNameFits(name).flatMap(_ => tree.get(key)).flatMap:
+    Directory.requireNameFits(name).flatMap(_ => lookupTree.get(key)).flatMap:
       case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
       case None =>
         for
@@ -144,7 +165,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     goneAsInvalidInode:
       val key = entryKey(name)
 
-      val fcleanupOldEntry = Directory.requireNameFits(name).flatMap(_ => tree.get(key)).flatMap:
+      val fcleanupOldEntry = Directory.requireNameFits(name).flatMap(_ => lookupTree.get(key)).flatMap:
         case None => Future.successful(None)
         case Some(vs) =>
           checkReplaceable(name, pointer, InodePointer(vs.value.bytes))
@@ -220,7 +241,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
           // the commit deletes. Gone by the time the delete reads its node (a concurrent unlink), nothing is deleted
           // and the pin is missing: fail as if the entry had been absent from the start
           deleted <- tree.deleteIfPresent(key, None, List(KeyValueUpdate.KeyRevision(key, vs.revision)))
-          _ <- if deleted then Future.unit else Future.failed(DirectoryEntryDoesNotExist(pointer, name))
+          _ <- if deleted then Future.unit else requireAbsent(name)
           ftaskComplete <- if decref then prepareUnlink(fptr) else Future.successful(Future.unit)
           _ <- prepareTouch(fs, pointer)
 
@@ -228,11 +249,19 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
           (fptr, ftaskComplete)
 
     for
-      ovs <- tree.get(key)
+      ovs <- lookupTree.get(key)
       result <- onptr(ovs)
     yield
       result
   }
+
+  /** Fails with DirectoryEntryDoesNotExist for an entry looked up, but not found by its delete, or with StaleRead if
+    * the delete read nodes from before the entry's creation. It can come to other nodes than the lookup did
+    */
+  private def requireAbsent(name: String): Future[Unit] =
+    val fpresent = if separateLookups then lookupTree.get(entryKey(name)).map(_.isDefined) else Future.successful(false)
+    fpresent.map: present =>
+      throw (if present then new StaleRead else DirectoryEntryDoesNotExist(pointer, name))
 
   override def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[InodePointer] =
     goneAsInvalidInode:
@@ -241,9 +270,9 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       val tr = tree
       for
         _ <- Directory.requireNameFits(newName)
-        oold <- tr.get(oldKey)
+        oold <- lookupTree.get(oldKey)
         // Read once if the names are equal, so a concurrent change cannot make one entry look like two
-        onew <- if oldName == newName then Future.successful(oold) else tr.get(newKey)
+        onew <- if oldName == newName then Future.successful(oold) else lookupTree.get(newKey)
         old = oold.getOrElse(throw DirectoryEntryDoesNotExist(pointer, oldName))
         _ <- onew match
           // Both names link the same file, or are equal: POSIX rename does nothing. Committed only if both entries are
@@ -287,6 +316,11 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 }
 
 object SimpleDirectory:
+  /** An attempt to change a directory read nodes that lack another server's latest change. Not an FSError, so it is
+    * made again (Directory.retrying)
+    */
+  private class StaleRead extends Exception("Directory read before another server's change was applied")
+
   /** Stages the update of directory `dptr`'s mtime and ctime for a change of its entries, so its inode revision (the
     * NFS change attribute) and mtime move with its content. Staged last, after the tree operation: the tree may write
     * the inode itself (a change of its root), and that write already sets both times, so the inode is not written

@@ -32,8 +32,9 @@ trait FileSystem extends Logging {
     * miss one that the stores have not applied yet. A settled read waits for the transactions changing the inode, so it
     * is for reads that show other servers' changes. Reads for a transaction need not be: its requirements catch a stale one.
     *
-    * The trees an inode leads to need no settled reads to be as new as the inode: they are in its pool, and a store
-    * applies a transaction's objects together. A file's segments can be in another pool.
+    * What an inode leads to needs no settled reads to be as new as the inode if it is in the inode's pool, as a store
+    * applies a transaction's objects together. Content trees (see ContentTrees) and a file's segments can be in other
+    * pools.
     */
   def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] = {
     given ExecutionContext = executionContext

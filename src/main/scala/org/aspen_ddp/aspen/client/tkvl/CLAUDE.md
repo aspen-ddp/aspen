@@ -46,7 +46,9 @@
   `TierEngine.writeRoot` is `RootManager.forWrites`, which for a `KVObjectRootManager` with `readWith` is a manager
   reading with the client on `TierCache.invalidateOnly(cache)` (lookups miss, fills are ignored, so nodes it reads
   never reach a read walk; clears, evictions and suspensions still reach the shared cache). Settled reads are never
-  needed for writes: their requirements catch stale reads. The finalization actions decode their root managers,
+  needed for writes: their requirements catch stale reads. One exception: an insert led by upper tiers from before
+  another instance's `splitTree` can commit into a node that moved to the new tree, as the split did not write it
+  (amoebafs `ContentTrees` caches no upper tiers for such writes). The finalization actions decode their root managers,
   which read with the client
 - The entry walks (`foreach*`, through `TierEngine.walk`) survive joins: a right-neighbour read that fails because a
   join deleted the neighbour (often caused by `fn` itself deleting what it visits) descends again to the node holding

@@ -1,52 +1,75 @@
 package org.aspen_ddp.aspen.amoebafs
 
-import scala.language.implicitConversions
-import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ThreadLocalRandom
 
+import com.google.protobuf.{ByteString, CodedInputStream, InvalidProtocolBufferException}
 import org.aspen_ddp.aspen.client.AspenClient
-import org.aspen_ddp.aspen.client.tkvl.{Root, RootManager}
+import org.aspen_ddp.aspen.client.tkvl.Root
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
-import org.aspen_ddp.aspen.common.util.Varint
-import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleDirectoryRootManager
+import org.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 import scribe.Logging
 
-object Inode {
+object Inode:
 
-  def apply(client: AspenClient,
-            content: DataBuffer): Inode = {
-    val bb: ByteBuffer = content
-    bb.position(1 + 8)
-    val mode = bb.getInt()
-    val fileType = FileType.fromMode(mode)
-    fileType match {
-      case FileType.File            => FileInode(client, content)
-      case FileType.Directory       => DirectoryInode(client, content)
-      case FileType.Symlink         => SymlinkInode(content)
-      case FileType.UnixSocket      => UnixSocketInode(content)
-      case FileType.CharacterDevice => CharacterDeviceInode(content)
-      case FileType.BlockDevice     => BlockDeviceInode(content)
-      case FileType.FIFO            => FIFOInode(content)
-    }
-  }
+  /** Decodes an inode. Fails if a part of it is missing, which Protocol Buffers would replace with a default, or if its
+    * content is not that of its mode's file type.
+    */
+  def apply(client: AspenClient, content: DataBuffer): Inode =
+    import codec.Inode.Content
 
-  // First byte is the fileTypeVersionEncoding
-  def decode(bb: ByteBuffer): (Byte, Long, Int, Int, Int, Int, Timespec, Timespec, Timespec, Option[KeyValueObjectPointer]) = {
-    val encodingFormat = bb.get() & 0x0F
-    val inodeNumber = bb.getLong()
-    val mode = bb.getInt()
-    val uid = bb.getInt()
-    val gid = bb.getInt()
-    val links = bb.getInt()
-    val ctime = Timespec(bb)
-    val mtime = Timespec(bb)
-    val atime = Timespec(bb)
-    val oxattr = if (bb.get() == 0) None else Some(KeyValueObjectPointer(bb))
-    (encodingFormat.toByte, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattr)
-  }
-}
+    val m = codec.Inode.parseFrom(CodedInputStream.newInstance(content.asReadOnlyBuffer()))
+
+    val ctime = decodeTime("ctime", m.ctime)
+    val mtime = decodeTime("mtime", m.mtime)
+    val atime = decodeTime("atime", m.atime)
+    val oxattrs = m.xattrs.map(p => KeyValueObjectPointer(p.toByteArray))
+
+    val (contentType, inode) = m.content match
+      case Content.File(c) =>
+        (FileType.File, new FileInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime, oxattrs,
+          c.size, c.version, c.lastStep, Root(client, c.root.toByteArray)))
+
+      case Content.Directory(c) =>
+        val oparent = c.parent.map(p => InodePointer(p.toByteArray).asInstanceOf[DirectoryPointer])
+        (FileType.Directory, new DirectoryInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
+          oxattrs, oparent, Root(client, c.root.toByteArray)))
+
+      case Content.Symlink(c) =>
+        (FileType.Symlink, new SymlinkInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime, oxattrs,
+          c.target.toByteArray))
+
+      case Content.UnixSocket(_) =>
+        (FileType.UnixSocket, new UnixSocketInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
+          oxattrs))
+
+      case Content.CharacterDevice(c) =>
+        (FileType.CharacterDevice, new CharacterDeviceInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
+          atime, oxattrs, c.rdev))
+
+      case Content.BlockDevice(c) =>
+        (FileType.BlockDevice, new BlockDeviceInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
+          oxattrs, c.rdev))
+
+      case Content.Fifo(_) =>
+        (FileType.FIFO, new FIFOInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime, oxattrs))
+
+      case Content.Empty =>
+        throw new InvalidProtocolBufferException("Inode has no content")
+
+    if inode.fileType != contentType then
+      throw wrongType(inode.fileType, contentType)
+
+    inode
+
+  private[amoebafs] def wrongType(expected: FileType.Value, actual: FileType.Value): InvalidProtocolBufferException =
+    new InvalidProtocolBufferException(s"Expected the inode of a $expected, found that of a $actual")
+
+  private def decodeTime(name: String, otime: Option[codec.Timespec]): Timespec = otime match
+    case Some(t) => Timespec(t.seconds, t.nanoseconds)
+    case None => throw new InvalidProtocolBufferException(s"Inode has no $name")
+
+  private def encodeTime(t: Timespec): Option[codec.Timespec] = Some(codec.Timespec(t.seconds, t.nanoseconds))
 
 sealed abstract class Inode(val inodeNumber: Long,
                             val mode: Int,
@@ -65,41 +88,22 @@ sealed abstract class Inode(val inodeNumber: Long,
 
   def fileType: FileType.Value = FileType.fromMode(mode)
 
-  val baseEncodingVersion: Byte = 0
+  /** The part of the encoded inode that is specific to its file type */
+  protected def encodedContent: codec.Inode.Content
 
-  def fileTypeEncodingVersion: Byte = 0
-
-  def encodedSize: Int = 1 + 8 + 4*4 + 12*3 + 1 + oxattrs.map(_.encodedSize).getOrElse(0)
-
-  def encodeInto(bb: ByteBuffer): Unit = {
-    // Base inode encoding version is high nibble, file-type-specific encoding format is low nibble
-    val fullVersion = baseEncodingVersion << 4 | (fileTypeEncodingVersion & 0xF)
-
-    bb.put(fullVersion.toByte)
-    bb.putLong(inodeNumber)
-    bb.putInt(mode)
-    bb.putInt(uid)
-    bb.putInt(gid)
-    bb.putInt(links)
-    ctime.encodeInto(bb)
-    mtime.encodeInto(bb)
-    atime.encodeInto(bb)
-    oxattrs match {
-      case None =>
-        bb.put(0.toByte)
-
-      case Some(p) =>
-        bb.put(1.toByte)
-        p.encodeInto(bb)
-    }
-  }
-
-  def toArray: Array[Byte] = {
-    val arr = new Array[Byte](encodedSize)
-    val bb = ByteBuffer.wrap(arr)
-    encodeInto(bb)
-    arr
-  }
+  final def toArray: Array[Byte] =
+    codec.Inode(
+      inodeNumber = inodeNumber,
+      mode = mode,
+      uid = uid,
+      gid = gid,
+      links = links,
+      ctime = Inode.encodeTime(ctime),
+      mtime = Inode.encodeTime(mtime),
+      atime = Inode.encodeTime(atime),
+      xattrs = oxattrs.map(p => ByteString.copyFrom(p.toArray)),
+      content = encodedContent
+    ).toByteArray
 
   def toDataBuffer: DataBuffer = DataBuffer(toArray)
 }
@@ -122,15 +126,9 @@ object DirectoryInode {
       parentDirectory, contents)
   }
 
-  def apply(client: AspenClient, content: DataBuffer): DirectoryInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-    val mask = bb.get()
-    val oparent = if ((mask & 1 << 1) == 0) None else Some(InodePointer(bb).asInstanceOf[DirectoryPointer])
-    val dcontent = Root(client, bb)
-
-    new DirectoryInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, dcontent)
-  }
+  def apply(client: AspenClient, content: DataBuffer): DirectoryInode = Inode(client, content) match
+    case inode: DirectoryInode => inode
+    case other => throw Inode.wrongType(FileType.Directory, other.fileType)
 }
 
 class DirectoryInode(inodeNumber: Long,
@@ -164,17 +162,10 @@ class DirectoryInode(inodeNumber: Long,
     new DirectoryInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, newContents)
   }
 
-  override def encodedSize: Int = {
-    super.encodedSize + 1 + oparent.map(_.encodedSize).getOrElse(0) + contents.encodedSize
-  }
-
-  override def encodeInto(bb: ByteBuffer): Unit = {
-    super.encodeInto(bb)
-    val mask = oparent.map(_ => 1 << 1).getOrElse(0)
-    bb.put(mask.toByte)
-    oparent.foreach(_.encodeInto(bb))
-    contents.encodeInto(bb)
-  }
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.Directory(codec.DirectoryContent(
+      parent = oparent.map(p => ByteString.copyFrom(p.toArray)),
+      root = ByteString.copyFrom(contents.encode())))
 }
 
 object FileInode {
@@ -185,17 +176,9 @@ object FileInode {
     new FileInode(0, correctedMode, uid, gid, 1, now, now, now, None, 0, newStep(), 0, contents)
   }
 
-  def apply(client: AspenClient, content: DataBuffer): FileInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-    val size = bb.getLong()
-    val version = bb.getLong()
-    val lastStep = bb.getLong()
-    val root = Root(client, bb)
-
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, version,
-      lastStep, root)
-  }
+  def apply(client: AspenClient, content: DataBuffer): FileInode = Inode(client, content) match
+    case inode: FileInode => inode
+    case other => throw Inode.wrongType(FileType.File, other.fileType)
 
   private[amoebafs] def newStep(): Long = ThreadLocalRandom.current().nextLong()
 }
@@ -247,18 +230,9 @@ class FileInode(inodeNumber: Long,
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), size,
       version + FileInode.newStep(), lastStep, contents)
   }
-  
-  override def encodedSize: Int = {
-    super.encodedSize + 8*3 + contents.encodedSize
-  }
 
-  override def encodeInto(bb: ByteBuffer): Unit = {
-    super.encodeInto(bb)
-    bb.putLong(size)
-    bb.putLong(version)
-    bb.putLong(lastStep)
-    contents.encodeInto(bb)
-  }
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.File(codec.FileContent(size, version, lastStep, ByteString.copyFrom(contents.encode())))
 }
 
 object SymlinkInode {
@@ -268,16 +242,6 @@ object SymlinkInode {
     val correctedMode = FileType.ensureModeFileType(mode, FileType.Symlink)
     new SymlinkInode(0, correctedMode, uid, gid, 1, now, now, now, None,
       content.getBytes(StandardCharsets.UTF_8))
-  }
-
-  def apply(content: DataBuffer): SymlinkInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-    val contentSize = Varint.getUnsignedInt(bb)
-    val contents = new Array[Byte](contentSize)
-    bb.get(contents)
-
-    new SymlinkInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, contents)
   }
 }
 
@@ -311,15 +275,8 @@ class SymlinkInode(inodeNumber: Long,
 
   def asString: String = new String(content, StandardCharsets.UTF_8)
 
-  override def encodedSize: Int = {
-    super.encodedSize + Varint.getUnsignedIntEncodingLength(content.length) + content.length
-  }
-
-  override def encodeInto(bb: ByteBuffer): Unit = {
-    super.encodeInto(bb)
-    Varint.putUnsignedInt(bb, content.length)
-    bb.put(content)
-  }
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.Symlink(codec.SymlinkContent(ByteString.copyFrom(content)))
 }
 
 
@@ -329,13 +286,6 @@ object UnixSocketInode {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.UnixSocket)
     new UnixSocketInode(0, correctedMode, uid, gid, 1, now, now, now, None)
-  }
-
-  def apply(content: DataBuffer): UnixSocketInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-
-    new UnixSocketInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs)
   }
 }
 
@@ -359,6 +309,9 @@ class UnixSocketInode(inodeNumber: Long,
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs))
   }
+
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.UnixSocket(codec.UnixSocketContent())
 }
 
 
@@ -368,13 +321,6 @@ object FIFOInode {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.FIFO)
     new FIFOInode(0, correctedMode, uid, gid, 1, now, now, now, None)
-  }
-
-  def apply(content: DataBuffer): FIFOInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-
-    new FIFOInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs)
   }
 }
 
@@ -398,6 +344,9 @@ class FIFOInode(inodeNumber: Long,
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs))
   }
+
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.Fifo(codec.FIFOContent())
 }
 
 object CharacterDeviceInode {
@@ -406,14 +355,6 @@ object CharacterDeviceInode {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.CharacterDevice)
     new CharacterDeviceInode(0, correctedMode, uid, gid, 1, now, now, now, None, rdev)
-  }
-
-  def apply(content: DataBuffer): CharacterDeviceInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-    val rdev = bb.getInt()
-
-    new CharacterDeviceInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, rdev)
   }
 }
 
@@ -443,14 +384,8 @@ class CharacterDeviceInode(inodeNumber: Long,
     new CharacterDeviceInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newrdev)
   }
 
-  override def encodedSize: Int = {
-    super.encodedSize + 4
-  }
-
-  override def encodeInto(bb: ByteBuffer): Unit = {
-    super.encodeInto(bb)
-    bb.putInt(rdev)
-  }
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.CharacterDevice(codec.DeviceContent(rdev))
 }
 
 
@@ -460,14 +395,6 @@ object BlockDeviceInode {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.BlockDevice)
     new BlockDeviceInode(0, correctedMode, uid, gid, 1, now, now, now, None, rdev)
-  }
-
-  def apply(content: DataBuffer): BlockDeviceInode = {
-    val bb = content.asReadOnlyBuffer()
-    val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
-    val rdev = bb.getInt()
-
-    new BlockDeviceInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, rdev)
   }
 }
 
@@ -497,12 +424,6 @@ class BlockDeviceInode(inodeNumber: Long,
     new BlockDeviceInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newrdev)
   }
 
-  override def encodedSize: Int = {
-    super.encodedSize + 4
-  }
-
-  override def encodeInto(bb: ByteBuffer): Unit = {
-    super.encodeInto(bb)
-    bb.putInt(rdev)
-  }
+  override protected def encodedContent: codec.Inode.Content =
+    codec.Inode.Content.BlockDevice(codec.DeviceContent(rdev))
 }

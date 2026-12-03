@@ -1,10 +1,6 @@
 TODO
 ====
 
-Switch to using Protocol Buffers for encoding/decoding inode objects. Use a new .proto file inside the amoebafs package
-rather than the existing Aspen protocol buffers file as amoebafs will be split off into a separate repository in the
-future.
-
 To facilitate future extensions, switch to using RegisteredTypeFactories for creating all File instances. Embed the
 UUID for the file implementation type inside the inode object and use this to create instances when the files are
 loaded. The goal is to transparently allow different Directory & File implementations to be mixed in the same file

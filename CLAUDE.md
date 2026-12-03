@@ -107,7 +107,8 @@ Further design docs: `docs/superpowers/specs/` (dated designs), `docs/safety`, `
   (e.g. DSYNC channels, free-space queries); convert at the boundary with `os.Path.toNIO`
   (or `toIO` for `java.io.File`)
 - **Netty 4.2 QUIC** (`netty-codec-native-quic`, BoringSSL): the QUIC network plugin
-- **Protocol Buffers**: all encoding in `common.network.Codec` and one `codec.proto`
+- **Protocol Buffers**: all Aspen encoding in `common.network.Codec` and one `codec.proto`. AmoebaFS inodes have their
+  own `amoebafs.proto`, which must not import it
 
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability

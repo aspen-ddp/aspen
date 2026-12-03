@@ -1,7 +1,8 @@
 ### Messaging & Serialization
 - Google ProtocolBuffers is used for serializstion/deserialization of both network messages and arbitrary data 
   structures
-- Currently, all encoding and decoding is done within the Codec class and a single codec.proto file
+- Currently, all of Aspen's encoding and decoding is done within the Codec class and a single codec.proto file.
+  AmoebaFS inodes are encoded in `amoebafs/Inode.scala` with their own amoebafs.proto
 - A common pattern and naming scheme is used for all encode/decode functions
 - The common.network.Message module defines all network messages
 - `ReadError` (`ObjectReadError` in codec.proto) includes `AllocationPending`: a store's answer to a client read of

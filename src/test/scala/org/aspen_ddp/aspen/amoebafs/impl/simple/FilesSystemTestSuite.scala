@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.IntegrationTestSuite
+import org.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import org.aspen_ddp.aspen.client.RegisteredTypeFactory
 import org.aspen_ddp.aspen.amoebafs.impl.StaticTypeRegistry
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
@@ -8,14 +8,15 @@ import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
-import org.aspen_ddp.aspen.common.network.{TxFinalized, TxMessage, TxResolved}
+import org.aspen_ddp.aspen.common.network.{TxAcceptResponse, TxFinalized, TxMessage, TxResolved}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.store.StoreId
 import org.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
-import org.aspen_ddp.aspen.amoebafs.{ContentChange, Directory, FileInode, FilePointer, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, ContentChange, Directory, FileInode, FilePointer, FileSystem, Inode, InodePointer}
 
 import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.{Deadline, DurationInt}
 import scala.language.implicitConversions
 
 object FilesSystemTestSuite:
@@ -29,6 +30,9 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
   import FilesSystemTestSuite.GatedFile
 
   var fs: FileSystem = scala.compiletime.uninitialized
+
+  /** Servers see their own changes because their client knows what it committed */
+  override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
 
   override def userTypeFactories: List[RegisteredTypeFactory] = StaticTypeRegistry.factories
 
@@ -111,16 +115,43 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
     * hold its locks and, but for its leader, have not applied it. Yields a release that delivers the outcome
     */
   def acknowledgedOnly(change: => Future[Unit], to: StoreId => Boolean = _ => true): Future[() => Unit] =
-    var held = List[TxMessage]()
-    net.dropTxMessage =
-      case m @ (_: TxResolved | _: TxFinalized) if to(m.to) =>
-        held = held :+ m
-        true
+    holding(change):
+      case m @ (_: TxResolved | _: TxFinalized) => to(m.to)
       case _ => false
+
+  /** Runs `change`, another server's, to its acknowledgement, with no store able to decide it, not even its leader. All
+    * hold its locks until the release that this yields
+    */
+  def undecided(change: => Future[Unit]): Future[() => Unit] =
+    holding(change):
+      case _: TxAcceptResponse | _: TxResolved | _: TxFinalized => true
+      case _ => false
+
+  /** All servers of a test share the client. It forgets that it committed `change`, as this server's would not know */
+  private def holding(change: => Future[Unit])(holds: TxMessage => Boolean): Future[() => Unit] =
+    var held = List[TxMessage]()
+    net.dropTxMessage = m =>
+      val hold = holds(m)
+      if hold then
+        held = held :+ m
+      hold
     change.map: _ =>
+      client.txStatusCache.forgetForTest()
       () =>
         net.dropTxMessage = _ => false
         held.foreach(net.deliverTransactionMessage)
+
+  /** Refreshes `file` until `seen`: its inode's stores can be a moment behind the acknowledgement of a change */
+  def refreshUntil(file: BaseFile)(seen: => Boolean): Future[Unit] =
+    def attempt(deadline: Deadline): Future[Unit] =
+      file.refresh().flatMap: _ =>
+        if seen then
+          Future.unit
+        else if deadline.isOverdue() then
+          Future.failed(new AssertionError(s"Inode ${file.pointer.number} does not show the change"))
+        else
+          client.after(1.milli).flatMap(_ => attempt(deadline))
+    attempt(10.seconds.fromNow)
 
   def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
     fs <- bootstrap()

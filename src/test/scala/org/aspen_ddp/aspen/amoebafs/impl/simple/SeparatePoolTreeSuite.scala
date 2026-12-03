@@ -40,6 +40,8 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       emptyTree(IntegerKeyOrdering, nodeSize), PoolObjectAllocatorId(dataPool), SegmentSize))
       .map(_.asInstanceOf[FilePointer])
 
+  private def revision(d: Directory): ObjectRevision = d.asInstanceOf[SimpleDirectory].revision
+
   private def createFile(d: Directory, name: String): Future[FilePointer] =
     d.createFile(name, mode = 0, uid = 1, gid = 2)
 
@@ -70,6 +72,9 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
     yield
       new SimpleFileSystem(client, kvos, neverRun)
 
+  private def releaseSoon(release: () => Unit): Unit =
+    client.backgroundTaskManager.schedule(100.millis)(fs.executionContext.execute(() => release()))
+
   /** Runs `act` on this server once `change`, another's, is acknowledged, but not applied in `pool`: its stores hear
     * the outcome 100 ms later
     */
@@ -78,7 +83,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       _ <- waitForTransactionsToComplete()
       release <- acknowledgedOnly(change.map(_ => ()), _.poolId == pool)
       facted = act
-      _ = client.backgroundTaskManager.schedule(100.millis)(fs.executionContext.execute(() => release()))
+      _ = releaseSoon(release)
       acted <- facted
     yield
       acted
@@ -96,6 +101,22 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       foreign <- other.loadDirectory(ptr)
     yield
       (root, local, foreign)
+
+  atest("an ordinary read shows what an inode seen before it proves committed"):
+    val key = DirectoryKey.entryKey("new")
+    for
+      (_, local, foreign) <- sharedDirectory()
+      before = revision(local)
+      tree = new TieredKeyValueList(client, new SimpleDirectoryRootManager(client, local.pointer.pointer))
+      _ <- waitForTransactionsToComplete()
+      release <- acknowledgedOnly(createFile(foreign, "new").map(_ => ()), _.poolId == TreePool)
+      unproven <- tree.get(key)
+      _ = releaseSoon(release)
+      _ <- refreshUntil(local)(revision(local) != before)
+      proven <- tree.get(key)
+    yield
+      unproven should be (None)
+      proven should not be empty
 
   atest("a lookup finds an entry another server has just created"):
     for

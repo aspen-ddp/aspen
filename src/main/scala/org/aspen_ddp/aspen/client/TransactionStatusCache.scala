@@ -62,6 +62,9 @@ class TransactionStatusCache(cacheDuration: FiniteDuration = FiniteDuration(30, 
     case _ => (true, None)
   }
 
+  /** Drops every entry, as if all had expired */
+  private[aspen] def forgetForTest(): Unit = transactionCache.invalidateAll()
+
   def getTransactionFinalizedResult(txid: TransactionId): Option[Boolean] = transactionCache.getIfPresent(txid).flatMap {
     case _: Aborted => Some(false)
     case _: Committed => None

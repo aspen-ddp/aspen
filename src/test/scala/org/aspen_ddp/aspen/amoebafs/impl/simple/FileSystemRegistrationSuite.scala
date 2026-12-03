@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
+import org.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit, TestNetwork}
 import org.aspen_ddp.aspen.client.registries.NamespacedUUIDRegistry
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.{FileSystem, FileType}
@@ -18,6 +18,8 @@ import scala.concurrent.{ExecutionContext, Future}
  *  single attempt with no recovery, so a read issued against an unsettled transaction is flaky.
  */
 class FileSystemRegistrationSuite extends IntegrationTestSuite:
+
+  override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
 
   private def allocator(): Future[ObjectAllocator] =
     given ExecutionContext = executionContext

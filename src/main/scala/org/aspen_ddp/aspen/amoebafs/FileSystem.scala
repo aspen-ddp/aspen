@@ -8,6 +8,7 @@ import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, 
 import org.aspen_ddp.aspen.client.internal.allocation.{GroupObjectAllocator, PoolObjectAllocator}
 import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
+import org.aspen_ddp.aspen.common.transaction.TransactionId
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownAllocator, UnknownFileImplementation,
   UnsuitableDataAllocator, UnusableImplementation}
@@ -32,6 +33,11 @@ trait FileSystem extends Logging {
     * miss one that the stores have not applied yet. A settled read waits for the transactions changing the inode, so it
     * is for reads that show other servers' changes. Reads for a transaction need not be: its requirements catch a stale one.
     *
+    * The inode's revision proves that its transaction committed, as stores apply no other. The client is told so.
+    * Every change of a directory's entries or a file's content writes the inode too, so ordinary reads of those
+    * objects that follow, in any pool, wait for that transaction to be applied and show it. They can miss one before it
+    * that the stores of those objects have not applied either. That is rare, and accepted.
+    *
     * What an inode leads to needs no settled reads to be as new as the inode if it is in the inode's pool, as a store
     * applies a transaction's objects together. Content trees (see ContentTrees) and a file's segments can be in other
     * pools.
@@ -42,6 +48,7 @@ trait FileSystem extends Logging {
     val reader = if settled then client.settledReader else client
     reader.read(iptr.pointer).transform {
       case Success(dos) =>
+        client.txStatusCache.transactionCommitted(TransactionId(dos.revision.lastUpdateTxUUID))
         Try(Inode(client, dos.data)) match
           case Success(inode) => Success((inode, iptr, dos.revision))
           case Failure(cause) =>

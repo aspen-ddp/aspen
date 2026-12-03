@@ -1,7 +1,7 @@
 TODO
 ====
 
-AmoebaFS code review (2026-12-02)
+AmoebaFS code review (2026-12-03)
 ---------------------------------
 Paths are relative to src/main/scala/org/aspen_ddp/aspen/amoebafs/ unless noted. Items are in priority order:
 P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P4 = minor bugs, P5 = perf/cleanup.
@@ -15,11 +15,42 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
+97. With two servers, a file another server has just created can be reported missing (reproduced)
+    FileSystem.scala (lookup by number), impl/simple/SimpleInodeTable.scala (lookup), Directory.scala (lookup)
+    What item 90 left. Both need a change that is acknowledged but not yet applied by the stores:
+    - By number: the inode table is read with ordinary reads, so a file handle from another server can be answered STALE,
+      which a client reports to the application. Only a client that changes servers (a failover) sends such a handle
+    - By name: while this server is changing the directory its refresh is not settled, and the entry can be missing (NOENT)
+    Fix: look again before answering that there is nothing. By number: in the table, through settledReader. By name: only
+    if the directory is being changed here, after a settled read of its inode. Found entries cost nothing more.
+
 P4 - Minor bugs
 ===============
 
+98. The change attribute of a file moves again when its accepted writes are applied (reproduced; client's part not tested)
+    nfs/AmoebaNFS.scala (nfsStat, changeId), FileHandle.scala (PendingChanges)
+    It is the inode revision XOR the handle's sequence while writes are pending. So it differs after a COMMIT from what
+    the last WRITE reported, although nothing else changed the file. An NFS client takes that for another client's change
+    and can drop its cached pages, so a file just written would be read back from the server.
+    Fix: keep a content change number in the FileInode. A write or truncate stores the sequence of the last change it
+    includes, and every other change of the inode moves a second number. The attribute combines the second number with
+    the pending sequence, or with the stored one if nothing is pending.
+
 P5 - Performance / cleanup
 ==========================
+
+99. A READ that passes the end of the file reads the inode twice (reproduced)
+    nfs/AmoebaNFS.scala (read, readHandle), impl/simple/SimpleFile.scala (read)
+    The operation has just refreshed the file, but SimpleFile.read refreshes again if offset + count passes the size. A
+    client rounds its reads up to pages, so this is nearly every read of a small file, and the last one of any file.
+    The second refresh can also find a larger file than nfs4j's getattr did: the reply then says EOF before the end.
+    Fix: AmoebaNFS.read limits the count to the size that the operation's getattr reported (pending writes included).
+100. Deleted content can stay allocated until a server next loads the filesystem (reproduced)
+    ../compute/impl/SimpleTaskExecutor.scala (prepareTask)
+    If a delete or truncate commits but its outcome is unknown to the server, the executor finds the enrolled content
+    deletion in the task object, logs a warning and leaves it. From the code, the same goes for the tasks of a server
+    that crashed while others keep running. Nothing is lost for good: each load resumes every pending task.
+    Fix: after an unknown outcome, resume the task if the object holds the one this call enrolled.
 
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always

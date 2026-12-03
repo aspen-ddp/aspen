@@ -21,6 +21,21 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
+101. Two servers that take turns deleting or truncating files with content lose an attempt each time (reproduced)
+    ../compute/impl/SimpleTaskExecutor.scala (prepareTask)
+    Every server lists the free task objects when it loads the filesystem, so two servers share them. Each use by one
+    makes the other's cached revision stale: its next delete or truncate aborts, reads the new revision and
+    retries, which makes the first one's stale. 40 alternating operations took 79 attempts, and the median rose
+    from 3 ms to 18-25 ms.
+    Fix: after a failed prepare, keep a free object only if its revision is still the one this executor had. If not,
+    another executor uses it: drop it. Tried: 41 attempts for 40 operations.
+102. Content whose server died before freeing it waits until a server next loads the filesystem (reproduced)
+    ../compute/impl/SimpleTaskExecutor.scala (resumeTasks)
+    What item 100 left. An executor looks for pending tasks only once, when it starts, so a server that keeps
+    running never takes over the content deletions of one that died.
+    Fix: look again now and then (every 10 minutes, say), and resume a task that this executor does not run and that
+    was already there, with the same enrollment, the time before. Running one that another server is still at is safe.
+
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
   reports rawdev 0.

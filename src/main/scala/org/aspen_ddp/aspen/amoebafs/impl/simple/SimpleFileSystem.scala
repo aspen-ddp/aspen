@@ -9,7 +9,7 @@ import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObje
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, File, FileFactory, FileHandle, FileImplementation, FileMode, FileSystem, FileType}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, File, FileHandle, FileImplementation, FileMode, FileSystem, FileType}
 
 import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
@@ -156,8 +156,6 @@ class SimpleFileSystem(aclient: AspenClient,
     * object of the pool it is allocated from
     */
   def defaultSegmentSize: Int = NodeAllocator.fittingNodeSize(PreferredSegmentSize, defaultAllocator.maxObjectSize)
-
-  override protected val fileFactory: FileFactory = new SimpleFileFactory
 
   override private[amoebafs] def newInodeImplementation(directory: Directory,
                                                         fileType: FileType.Value): Future[FileImplementation[?, ?, ?]] =

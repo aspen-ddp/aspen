@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.common.objects.{ObjectRefcount, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, FileInode, FileSystem, Inode, InodePointer, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -32,29 +32,19 @@ object InodeRemoval:
       case _: InvalidInode => Future.unit
 
   /** Stages in `tx` the deletion of `iptr`'s inode, which must still be `inode`, at `revision`, when `tx` commits:
-    * removes it from the inode table, deletes the inode object and enrolls the deletion of the content it owns. The
-    * content root enrolled is thus the one the deleted inode held. The inner future completes when the content
-    * is freed in this process.
+    * removes it from the inode table, deletes the inode object and has its implementation stage the deletion of the
+    * content it owns, which is thus that of the deleted inode. The inner future completes when the content is freed in
+    * this process. Fails with UnknownFileImplementation, staging nothing, if that implementation is not registered:
+    * the content would be leaked.
     */
   def prepareDeleteInode(fs: FileSystem, iptr: InodePointer, inode: Inode, revision: ObjectRevision)
                         (using tx: Transaction): Future[Future[Unit]] =
     given ExecutionContext = fs.executionContext
     for
-      fcontentFreed <- prepareContentDeletion(fs, inode)
+      implementation <- Future.fromTry(fs.implementationOf(inode))
+      fcontentFreed <- implementation.prepareContentDeletion(fs, inode)
       _ <- fs.inodeTable.delete(iptr)
     yield
       tx.bumpVersion(iptr.pointer, revision)
       tx.setRefcount(iptr.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
       fcontentFreed
-
-  /** Stages in `tx` the enrollment of the task that deletes the content `inode` owns. The outer future completes once
-    * staged, the inner one when the deletion finishes in this process.
-    */
-  private def prepareContentDeletion(fs: FileSystem, inode: Inode)(using tx: Transaction): Future[Future[Unit]] =
-    given ExecutionContext = fs.executionContext
-    inode match
-      case f: FileInode if f.contents.orootObject.isDefined =>
-        SimpleFileContent.DeleteFileContentTask.prepareTask(fs, f.contents)
-      case d: DirectoryInode if d.contents.orootObject.isDefined =>
-        SimpleDirectory.DeleteDirectoryContentTask.prepareTask(fs, d.contents)
-      case _ => Future.successful(Future.unit)

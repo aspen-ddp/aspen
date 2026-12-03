@@ -3,10 +3,10 @@ package org.aspen_ddp.aspen.amoebafs
 import java.util.UUID
 
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, RetryStrategy}
+import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, RegisteredTypeFactory, RetryStrategy}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
-import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode}
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownFileImplementation}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -100,16 +100,25 @@ trait FileSystem extends Logging {
     case ptr: BlockDevicePointer => loadBlockDevice(ptr)
   }
 
+  /** The registered implementation `inode` names. Fails with UnknownFileImplementation if its UUID is not registered, or
+    * not for an implementation of its file type
+    */
+  private[amoebafs] def implementationOf(inode: Inode): Try[FileImplementation[InodePointer, Inode, BaseFile]] =
+    client.typeRegistry.getType[RegisteredTypeFactory](inode.typeUUID) match
+      case Some(i: FileImplementation[?, ?, ?]) if i.fileType == inode.fileType =>
+        // Its file type determines its type parameters
+        Success(i.asInstanceOf[FileImplementation[InodePointer, Inode, BaseFile]])
+      case _ =>
+        val err = UnknownFileImplementation(inode.inodeNumber, inode.typeUUID)
+        logger.error(err.getMessage)
+        Failure(err)
+
   /** The live object of `pointer`'s inode, shared by every caller that loads it while it is reachable, so that its
     * operations are serialised by one op queue (SimpleBaseFile). A cached object is refreshed before it is returned,
     * which costs the same single inode read as a fresh load, so callers always see the inode's current state.
     * Fails with InvalidInode, dropping the cached object, if the inode was deleted.
     */
-  private def doLoad[
-    PointerType <: InodePointer,
-    InodeType <: Inode,
-    FileType <: BaseFile](pointer: PointerType,
-                          createFn: (FileSystem, PointerType, InodeType, ObjectRevision) => Future[FileType])(using ec: ExecutionContext): Future[FileType] = {
+  private def doLoad[FileType <: BaseFile](pointer: InodePointer)(using ec: ExecutionContext): Future[FileType] = {
     sawPointer(pointer)
     val cachedOrLoading = synchronized {
       getCachedFile(pointer) match {
@@ -118,9 +127,8 @@ trait FileSystem extends Logging {
           loading.get(pointer.number) match {
             case Some(f) => Right(f)
             case None =>
-              val f = readInode(pointer, settled = true).flatMap { t =>
-                val (inode, _, revision) = t
-                createFn(this, pointer, inode.asInstanceOf[InodeType], revision)
+              val f = readInode(pointer, settled = true).flatMap { (inode, _, revision) =>
+                Future.fromTry(implementationOf(inode)).flatMap(_.load(this, pointer, inode, revision))
               }.map { file =>
                 // Cached before it leaves `loading`, so no concurrent load creates a second object
                 synchronized { cacheFile(file) }
@@ -155,31 +163,31 @@ trait FileSystem extends Logging {
   }
 
   def loadDirectory(pointer: DirectoryPointer)(using ec: ExecutionContext): Future[Directory] = {
-    doLoad[DirectoryPointer, DirectoryInode, Directory](pointer, fileFactory.createDirectory)
+    doLoad[Directory](pointer)
   }
 
   def loadFile(pointer: FilePointer)(using ec: ExecutionContext): Future[File] = {
-    doLoad[FilePointer, FileInode, File](pointer, fileFactory.createFile)
+    doLoad[File](pointer)
   }
 
   def loadSymlink(pointer: SymlinkPointer)(using ec: ExecutionContext): Future[Symlink] = {
-    doLoad[SymlinkPointer, SymlinkInode, Symlink](pointer, fileFactory.createSymlink)
+    doLoad[Symlink](pointer)
   }
 
   def loadUnixSocket(pointer: UnixSocketPointer)(using ec: ExecutionContext): Future[UnixSocket] = {
-    doLoad[UnixSocketPointer, UnixSocketInode, UnixSocket](pointer, fileFactory.createUnixSocket)
+    doLoad[UnixSocket](pointer)
   }
 
   def loadFIFO(pointer: FIFOPointer)(using ec: ExecutionContext): Future[FIFO] = {
-    doLoad[FIFOPointer, FIFOInode, FIFO](pointer, fileFactory.createFIFO)
+    doLoad[FIFO](pointer)
   }
 
   def loadCharacterDevice(pointer: CharacterDevicePointer)(using ec: ExecutionContext): Future[CharacterDevice] = {
-    doLoad[CharacterDevicePointer, CharacterDeviceInode, CharacterDevice](pointer, fileFactory.createCharacterDevice)
+    doLoad[CharacterDevice](pointer)
   }
 
   def loadBlockDevice(pointer: BlockDevicePointer)(using ec: ExecutionContext): Future[BlockDevice] = {
-    doLoad[BlockDevicePointer, BlockDeviceInode, BlockDevice](pointer, fileFactory.createBlockDevice)
+    doLoad[BlockDevice](pointer)
   }
 
   /** Live file objects by inode number. Weak values keep an object exactly as long as something (a file handle, an
@@ -205,8 +213,6 @@ trait FileSystem extends Logging {
   private[amoebafs] def liveFile(pointer: InodePointer): Option[BaseFile] = getCachedFile(pointer)
 
   private def cacheFile(file: BaseFile): Unit = files.put(file.pointer.number, file)
-
-  protected val fileFactory: FileFactory
 
   /** The implementation for a new inode of `fileType` in `directory`. Nothing else decides it. Must be of that type */
   private[amoebafs] def newInodeImplementation(directory: Directory,

@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
 import org.aspen_ddp.aspen.amoebafs.{FileSystem, InodePointer}
-import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, WriteFailed}
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownFileImplementation, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
 import org.aspen_ddp.aspen.client.{CorruptedObject, ReadTimeout}
 import org.dcache.nfs.status.{DelayException, NameTooLongException, StaleException}
@@ -11,6 +11,7 @@ import org.dcache.nfs.vfs.{DirectoryEntry, Inode, Stat, VirtualFileSystem}
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -70,6 +71,8 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       an [StaleException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(WriteFailed(InvalidInode(5))))
       an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(WriteFailed(new RuntimeException)))
       an [IOException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(CorruptedInode(5, new Exception)))
+      an [IOException] should be thrownBy
+        AmoebaNFS.blockingCall(Future.failed(UnknownFileImplementation(5, new UUID(1, 2))))
       an [DelayException] should be thrownBy AmoebaNFS.blockingCall(Future.failed(new ReadTimeout(root.pointer.pointer)))
 
   /** Runs a blocking VFS call off the filesystem's threads */

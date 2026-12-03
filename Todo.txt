@@ -15,3 +15,7 @@ Update the amoebafs create command to require an object allocator for the inode 
   - The default allocator can then be a group. The per-directory allocators design relies on it being a pool: for
     reading trees without settled reads, and for file data having one fixed IDA
     (docs/superpowers/specs/2026-12-03-amoebafs-directory-allocators-design.md)
+  - Default to using that allocator for the inode, directory, and data object allocators assigned to the root
+    directory.
+    - add optional --inode, --directory, and --data options to specify specific allocators as part of the filesystem
+      creation process instead of requiring a separate CLI invocation to set them

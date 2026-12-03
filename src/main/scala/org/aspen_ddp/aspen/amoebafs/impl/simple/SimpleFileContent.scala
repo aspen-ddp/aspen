@@ -30,9 +30,12 @@ class SimpleFileContent(file: SimpleFile,
     expireAfterAccess(10.seconds).
     build[Long, DataObjectState]()
 
-  // Bumped by invalidateSegmentCache. A segment read that started under an older generation
-  // may hold content from before a truncate and must not be cached. Guarded by this.
+  // Bumped by invalidateSegmentCache and by every committed write's cache update. A segment read that started under an
+  // older generation may hold content from before a truncate or write and must not be cached. Guarded by this.
   private var cacheGeneration: Long = 0
+
+  /** Runs after a segment read completes and before its result may be cached. For tests that race a write against it */
+  @volatile private[simple] var beforeSegmentCachePut: () => Future[Unit] = () => Future.unit
 
   /** Drops every cached segment. A committed truncate moves all segments past the truncation
    *  point to a deleted tree, so invalidating only the truncated segment is not enough: a later
@@ -99,11 +102,12 @@ class SimpleFileContent(file: SimpleFile,
       case Some(dos) => Future.successful(Some(dos))
       case None => contentTree.get(Key(segmentOffset)).flatMap:
         case None => Future.successful(None)
-        case Some(vs) => fs.client.read(DataObjectPointer(vs.value.bytes)).map: dos =>
-          synchronized:
-            if generation == cacheGeneration then
-              dosCache.put(segmentOffset, dos)
-          Some(dos)
+        case Some(vs) => fs.client.read(DataObjectPointer(vs.value.bytes)).flatMap: dos =>
+          beforeSegmentCachePut().map: _ =>
+            synchronized:
+              if generation == cacheGeneration then
+                dosCache.put(segmentOffset, dos)
+            Some(dos)
 
   def read(offset: Long, nbytes: Int)(using ec: ExecutionContext): Future[DataBuffer] =
     val fileSize = file.inode.size
@@ -256,8 +260,11 @@ class SimpleFileContent(file: SimpleFile,
         case None => allocateNewSegment()
         case Some(dos) => updateExistingSegment(dos)
     yield
+      // Bumping the generation stops a read that fetched the segment before this commit from caching it over this state
       def updateDos(): Future[Unit] =
-        dosCache.put(segment.segmentBeginOffset, dos)
+        synchronized:
+          cacheGeneration += 1
+          dosCache.put(segment.segmentBeginOffset, dos)
         Future.unit
 
       val newFileSize = if offset + nwrite > file.inode.size then

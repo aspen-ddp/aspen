@@ -10,15 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-48. A read racing a write can re-cache the pre-write segment
-    impl/simple/SimpleFileContent.scala (readSegment, Write's updateDos)
-    readSegment captures cacheGeneration, reads segment S at its old revision, then puts it in dosCache if the
-    generation is unchanged. Writes never bump the generation, so if a write to S commits and its updateDos puts the
-    new state before the read's map runs, the read overwrites it with the old state. Later reads of S return
-    pre-write data until the entry expires (expireAfterAccess 10 s, so indefinitely while hot); the next write to S
-    collides once and recovers. Fix: bump the generation in updateDos (under the same lock) or invalidate instead of
-    put.
-
 49. Moving a directory can lose a concurrent change to its inode
     Directory.scala:235 (prepareSetParentDirectory)
     Reads `inode` and `revision` in two separate synchronized calls. A commit landing between them pairs the older

@@ -295,6 +295,31 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       file.inode.size should be(15)
       a.get.getByteArray should be(Array[Byte](1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
+  atest("A read racing a write does not cache the segment from before the write"):
+    val w1 = Array[Byte](1, 2, 3, 4, 5)
+    val w2 = Array[Byte](6, 7, 8, 9, 10)
+    val reached = Promise[Unit]()
+    val release = Promise[Unit]()
+    for
+      file <- boot(Some(5))
+      _ <- file.write(0, w1)
+      _ <- waitForTransactionsToComplete()
+      _ = file.sfc.invalidateSegmentCache()
+      // Hold the next segment read after it has fetched w1 but before it caches it
+      _ = file.sfc.beforeSegmentCachePut = () =>
+        file.sfc.beforeSegmentCachePut = () => Future.unit
+        reached.success(())
+        release.future
+      fread = file.read(0, 5)
+      _ <- reached.future
+      _ <- file.write(0, w2)
+      _ = release.success(())
+      _ <- fread
+      _ <- waitForTransactionsToComplete()
+      a <- file.read(0, 5)
+    yield
+      a.get.getByteArray should be(w2)
+
   atest("a read whose segment read fails fails rather than hanging"):
     val w = Array[Byte](1, 2, 3, 4, 5)
     for

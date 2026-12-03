@@ -239,6 +239,18 @@ class QuicNetFlushSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
           case List(got: TxPrepare) => got.transactionId shouldBe m.transactionId
           case other => fail(s"unexpected deliveries $other")
 
+  // A command that sends gossip and exits: the send usually comes before the client has picked its relays
+  test("gossip sent by a new client, then flush and shutdown, is delivered"):
+    (0 until 20).foreach: i =>
+      val c = fx.client(cfg = QuicConfig(eventLoopThreads = 1))
+      val m = ClientGossip(UUID.randomUUID(), UUID.randomUUID(), Array[Byte](1, 2, 3))
+      c.net.clientMessenger.sendClientGossip(m)
+      withClue(s"iteration $i: "):
+        c.net.awaitPendingMessagesSent(LoadProbe.scale(Duration(5, SECONDS))) shouldBe true
+        c.net.shutdown(LoadProbe.scale(Duration(50, MILLISECONDS)))
+        // B may have spread a copy of an earlier iteration's message to A
+        while await(fx.a.handler.clientGossip, 1).head.message != m do ()
+
   test("sends after shutdown are dropped without throwing"):
     val c = fx.client()
     val first = read(fx.storesA.head, c.net.clientId)

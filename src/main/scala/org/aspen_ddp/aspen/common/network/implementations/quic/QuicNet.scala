@@ -57,6 +57,9 @@ object QuicNet:
 
   private val FlushPollMillis: Long = 25
 
+  /** How many hosts a client with no relays hands its gossip to */
+  private val GossipHostsWithoutRelays = 3
+
   /** A client's gossip subscription on a relay host: the connection it arrived on and when its lease runs out */
   private final case class Subscription(conn: QuicConnection, expiresNanos: Long)
 
@@ -79,6 +82,8 @@ object QuicNet:
     def sendTransactionMessages(msg: List[TxMessage]): Unit = msg.foreach(sendTransactionMessage)
 
     def sendHostMessage(msg: HostMessage): Unit = net.sendToHostId(msg.toHost, msg)
+
+    override def sendClientGossip(msg: ClientGossip): Unit = net.sendClientGossip(msg)
 
     def dropCacheForStore(storeId: StoreId): Unit = net.metadataManager.dropStoreMapping(storeId)
 
@@ -133,6 +138,10 @@ object QuicNet:
   * `relayLease` runs out or its connection closes (see `forwardToSubscribers`). Each renewal swaps one relay for
   * another, so clients do not stay on the bootstrap hosts they start with, and a relay reported offline is replaced
   * at once. A client therefore gets `relayCount` copies of each message, however many hosts it talks to.
+  *
+  * Clients send gossip (`ClientGossip`) through their relays too. The sender hands the message to every one of them,
+  * so a relay that has died unnoticed does not lose it, and each spreads it independently (see `sendClientGossip` and
+  * `spreadClientGossip`). Receivers drop the repeats by message id.
   *
   * Construction order matters: `MetadataManager`'s constructor calls `createHostEntry` for each bootstrap host, so
   * everything the send path uses (loops, channels, maps) is initialized above `metadataManager`. `membership` is
@@ -256,8 +265,10 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
   if ohost.isDefined then
     livenessReady.success(())
 
-  /** Client mode: our current gossip relay hosts. Only touched on `loops(0)`. See `renewRelays`. */
-  private var relays: Set[HostId] = Set()
+  /** Client mode: our current gossip relay hosts. Written only on `loops(0)` (see `renewRelays`), read by any thread
+    * sending gossip.
+    */
+  @volatile private var relays: Set[HostId] = Set()
 
   /** When (System.nanoTime) dials to each host's current entry started failing. Written on loops. */
   private val failingSince = new ConcurrentHashMap[HostId, java.lang.Long]()
@@ -553,7 +564,8 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     g match
       case m: StoreMoved => metadataManager.storeMoved(m.storeId, m.hostId, m.timestamp)
       case m: HostEndpointChanged => endpointChanged(m)
-      case _: StoreOffline | _: ClientGossip => ()
+      case _: StoreOffline => ()
+      case m: ClientGossip => messageHandler.onClientGossipReceived(m)
     storeAvailability.gossipReceived(g)
 
   /** Replaces `m.hostId`'s entry with one for the new endpoint, unless ours is at least as new, and closes our
@@ -1267,6 +1279,36 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     try conn.submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT))
     catch case NonFatal(e) => logger.warn(s"QUIC forward of ${msg.getClass.getSimpleName} to a client failed: $e")
 
+  /** Any thread. Sends our own client's gossip: in host mode straight into the cluster, in client mode to every relay,
+    * or to a few of the hosts we have resolved when there are no relays (a new client's first renewal may not have
+    * run). Runs on the caller's thread, so a later `awaitPendingMessagesSent` covers the sends.
+    */
+  private def sendClientGossip(m: ClientGossip): Unit =
+    if membership.isDefined then
+      spreadClientGossip(m)
+    else
+      val chosen = relays
+      val targets =
+        if chosen.nonEmpty then
+          chosen.toList
+        else
+          Random.shuffle(metadataManager.resolvedHostEntries.toList).sortBy(e => !e.isOnline)
+            .take(GossipHostsWithoutRelays).map(_.hostId)
+      targets.foreach(sendToHostId(_, m))
+
+  /** Host mode, any thread. To the other hosts, which forward it to their subscribers, and to ours. */
+  private def spreadClientGossip(m: ClientGossip): Unit =
+    membership.foreach(_.broadcast(m))
+    forwardToSubscribers(m)
+
+  /** Host mode. A client handed us its gossip to spread. */
+  private def clientGossipSubmitted(m: ClientGossip): Unit =
+    if m.data.length > ClientGossip.MaxDataSize then
+      logger.warn(s"Dropping client gossip of type ${m.messageType}: ${m.data.length} bytes is over the limit")
+    else
+      spreadClientGossip(m)
+      messageHandler.onClientGossipReceived(m)
+
   /** Host mode, on `conn`'s loop. Starts or renews `m.fromClient`'s lease. A subscription that is new, or renewed
     * over a different connection or after lapsing, starts with a snapshot of the hosts we see online, ourselves
     * included, of those membership reported offline, and of the store availability we hold. The offline list is
@@ -1361,6 +1403,9 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
 
       case m: GossipSubscribe =>
         subscribe(conn, m)
+
+      case m: ClientGossip if membership.isDefined =>
+        clientGossipSubmitted(m)
 
       case g: Gossip =>
         // Forwarded by a relay. A host takes gossip only from membership, which also carries it between hosts.

@@ -115,6 +115,19 @@ class QuicNetLivenessSuite extends AnyFunSuite with Matchers with BeforeAndAfter
     eventually("each host sees the other online", WaitMillis):
       entryFor(fx.a.net, fx.hostIdB).isOnline && entryFor(fx.b.net, fx.hostIdA).isOnline
 
+  private def clientGossip(size: Int): ClientGossip =
+    ClientGossip(UUID.randomUUID(), UUID.randomUUID(), Array.tabulate[Byte](size)(_.toByte))
+
+  /** A client subscribed to both A and B */
+  private def subscribedClient(): Node =
+    val c = fx.client()
+    eventually("A and B hold the client's subscription", WaitMillis):
+      fx.a.net.subscribersForTests.contains(c.net.clientId) && fx.b.net.subscribersForTests.contains(c.net.clientId)
+    c
+
+  private def shouldReceive(m: ClientGossip, nodes: Node*): Unit =
+    nodes.foreach(n => await(n.handler.clientGossip, 1).head.message shouldBe m)
+
   // ---------------------------------------------------------------------------------------------------------------
 
   test("hosts mark each other online without application traffic"):
@@ -404,6 +417,50 @@ class QuicNetLivenessSuite extends AnyFunSuite with Matchers with BeforeAndAfter
     eventually("A holds the client's subscription", WaitMillis)(fx.a.net.subscribersForTests.contains(c.net.clientId))
     c.net.crashForTests()
     eventually("A forgets the subscription", WaitMillis)(!fx.a.net.subscribersForTests.contains(c.net.clientId))
+
+  test("client gossip reaches every host's client and every subscribed client"):
+    awaitOnline()
+    val sender = subscribedClient()
+    val receiver = subscribedClient()
+    val m = clientGossip(ClientGossip.MaxDataSize)
+    sender.net.clientMessenger.sendClientGossip(m)
+    shouldReceive(m, fx.a, fx.b, receiver)
+
+  test("client gossip submitted to one host reaches the others through membership"):
+    awaitOnline()
+    val receiver = subscribedClient()
+    val m = clientGossip(ClientGossip.MaxDataSize)
+    fx.a.net.dispatchForTests(m)
+    shouldReceive(m, fx.a, fx.b, receiver)
+
+  test("client gossip sent by a host's client reaches other hosts and clients"):
+    awaitOnline()
+    val receiver = subscribedClient()
+    val m = clientGossip(0)
+    fx.a.net.clientMessenger.sendClientGossip(m)
+    shouldReceive(m, fx.b, receiver)
+
+  test("client gossip arrives when one of the sender's relays is dead"):
+    awaitOnline()
+    val sender = subscribedClient()
+    val receiver = subscribedClient()
+    sender.net.relaysForTests shouldBe Set(fx.hostIdA, fx.hostIdB)
+    fx.crashB()
+    val m = clientGossip(10)
+    sender.net.clientMessenger.sendClientGossip(m)
+    shouldReceive(m, receiver)
+
+  test("a host drops oversized client gossip"):
+    fx.a.net.dispatchForTests(clientGossip(ClientGossip.MaxDataSize + 1))
+    val ok = clientGossip(ClientGossip.MaxDataSize)
+    fx.a.net.dispatchForTests(ok)
+    shouldReceive(ok, fx.a)
+
+  test("a client without relays sends gossip to hosts it knows"):
+    val c = fx.client(QuicConfig(idleTimeout = Some(IdleTimeout), gossip = GossipConfig.ForTests.copy(relayCount = 0)))
+    val m = clientGossip(10)
+    c.net.clientMessenger.sendClientGossip(m)
+    shouldReceive(m, fx.a, fx.b)
 
   test("hosts ignore forwarded gossip and liveness reports"):
     awaitOnline()

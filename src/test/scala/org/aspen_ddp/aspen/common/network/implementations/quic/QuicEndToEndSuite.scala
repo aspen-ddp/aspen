@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.common.network.implementations.quic
 
 import io.netty.util.ResourceLeakDetector
-import org.aspen_ddp.aspen.client.{AspenClient, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, GossipListener, Transaction}
 import org.aspen_ddp.aspen.cmdline.{ClientSession, Main}
 import org.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import org.aspen_ddp.aspen.common.ida.Replication
@@ -19,7 +19,7 @@ import java.net.{DatagramSocket, ServerSocket}
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import scala.concurrent.duration.{Duration, SECONDS}
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.util.Random
 
 /** A bootstrapped single-host system, started the way the `host` command starts one, with a client built the way
@@ -76,7 +76,7 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     ports
 
   /** Bootstraps a system into a temp directory, starts its host, opens a client, runs `fn`, and tears it all down */
-  private def withSystem(fn: AspenClient => Unit): Unit =
+  private def withSystem(fn: (AspenClient, Main.RunningHost) => Unit): Unit =
     val tmp = os.temp.dir(prefix = "aspen-quic-e2e")
     try
       val (dataPort, httpPort, storeTransferPort) = freePorts()
@@ -100,7 +100,7 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
           network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe 1 // a client command's single loop
           network.startIoThread(client)
           awaitLoadFloors(host.host)
-          fn(client)
+          fn(client, host)
         finally
           stopClient(client, network)
       finally
@@ -134,7 +134,7 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     * reads both back and runs `check` on the object
     */
   private def roundTrip(size: Int)(check: (AspenClient, DataObjectPointer) => Unit = (_, _) => ()): Unit =
-    withSystem: client =>
+    withSystem: (client, _) =>
       given ExecutionContext = client.clientContext
 
       val data = new Array[Byte](size)
@@ -198,3 +198,25 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     roundTrip(0): (client, dp) =>
       Await.result(client.readRange(dp, 4096, Some(4096)), Timeout).data.size shouldBe 0
       Await.result(client.readRanges(dp, List((0, 512), (8192, 512))), Timeout).map(_.data.size) shouldBe List(0, 0)
+
+  test("gossip travels between a client and a client inside a host"):
+    withSystem: (client, running) =>
+      /** The first message of `messageType` `c` hears */
+      def firstHeard(c: AspenClient, messageType: UUID): Future[Seq[Byte]] =
+        val heard = Promise[Seq[Byte]]()
+        c.registerGossipListener(new GossipListener:
+          val messageTypes: Set[UUID] = Set(messageType)
+          def onGossipReceived(t: UUID, data: Array[Byte]): Unit = heard.trySuccess(data.toSeq))
+        heard.future
+
+      val toHost = UUID.randomUUID()
+      val toClient = UUID.randomUUID()
+      val hostHeard = firstHeard(running.client, toHost)
+      val clientHeard = firstHeard(client, toClient)
+      QuicNetFixture.eventually("the host holds the client's subscription", Timeout.toMillis):
+        running.network.asInstanceOf[QuicNet].subscribersForTests.contains(client.clientId)
+
+      client.sendGossip(toHost, Array[Byte](1, 2))
+      Await.result(hostHeard, Timeout) shouldBe Seq[Byte](1, 2)
+      running.client.sendGossip(toClient, Array[Byte](3))
+      Await.result(clientHeard, Timeout) shouldBe Seq[Byte](3)

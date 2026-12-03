@@ -50,7 +50,7 @@ class SimpleFile(override val pointer: FilePointer,
         sfc.read(offset, nbytes).recoverWith:
           // Settled: the inode's stores can be behind those of the objects deleted
           case err if SimpleBaseFile.isUnreadableObject(err) =>
-            refresh(alwaysSettled = true).flatMap(_ => sfc.read(offset, nbytes))
+            refresh(settled = true).flatMap(_ => sfc.read(offset, nbytes))
     fdata.map(Some(_))
 
   /** Another writer changes the inode in the same transaction as the segments and the content tree, so cached segments

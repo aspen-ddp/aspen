@@ -29,18 +29,16 @@ trait FileSystem extends Logging {
   }
   def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] = readInode(iptr, settled = false)
 
-  /** With `settled`, the result includes every change acknowledged before the read, by any server. An ordinary read can
-    * miss one that the stores have not applied yet. A settled read waits for the transactions changing the inode, so it
-    * is for reads that show other servers' changes. Reads for a transaction need not be: its requirements catch a stale one.
+  /** An ordinary read can miss a change by another server that the stores have not applied yet. It includes every change
+    * by this one. Nothing more is promised between servers, as an ordinary read does not wait for an undecided
+    * transaction. A settled read includes every change acknowledged before it, by any server, and waits for the
+    * transactions changing the inode, for as long as a store of one is down. It is for deciding what an object found
+    * missing or broken means: the inode that named it may be out of date.
     *
     * The inode's revision proves that its transaction committed, as stores apply no other. The client is told so.
     * Every change of a directory's entries or a file's content writes the inode too, so ordinary reads of those
     * objects that follow, in any pool, wait for that transaction to be applied and show it. They can miss one before it
     * that the stores of those objects have not applied either. That is rare, and accepted.
-    *
-    * What an inode leads to needs no settled reads to be as new as the inode if it is in the inode's pool, as a store
-    * applies a transaction's objects together. Content trees (see ContentTrees) and a file's segments can be in other
-    * pools.
     */
   def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] = {
     given ExecutionContext = executionContext
@@ -145,7 +143,7 @@ trait FileSystem extends Logging {
           loading.get(pointer.number) match {
             case Some(f) => Right(f)
             case None =>
-              val f = readInode(pointer, settled = true).flatMap { (inode, _, revision) =>
+              val f = readInode(pointer).flatMap { (inode, _, revision) =>
                 Future.fromTry(implementationOf(inode)).flatMap(_.load(this, pointer, inode, revision))
               }.map { file =>
                 // Cached before it leaves `loading`, so no concurrent load creates a second object
@@ -248,7 +246,7 @@ trait FileSystem extends Logging {
   def effectiveSettings(directory: DirectoryPointer): Future[EffectiveSettings] =
     given ExecutionContext = executionContext
     settingsCache.chain(directory): ancestor =>
-      readInode(ancestor, settled = true).map: (inode, _, _) =>
+      readInode(ancestor).map: (inode, _, _) =>
         val dir = inode.asInstanceOf[DirectoryInode]
         (dir.settings, dir.oparent)
     .map(EffectiveSettings(_))

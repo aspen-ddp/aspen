@@ -183,7 +183,7 @@ object SettingsCommands:
                 settingRow("Directory:", settings.directoryAllocator),
                 settingRow("Data:", settings.dataAllocator))
           case _ =>
-            fs.readInode(located.pointer, settled = true).map:
+            fs.readInode(located.pointer).map:
               case (inode: FileInode, _, _) =>
                 val (indexAllocator, _) = inode.contents.nodeAllocator.tiers.head
                 table(inodeRow, row("Index:", indexAllocator), row("Data:", inode.dataAllocator))
@@ -208,7 +208,7 @@ object SettingsCommands:
               settingRow("File:", settings.fileImplementation, FileType.File),
               settingRow("Directory:", settings.directoryImplementation, FileType.Directory))
         case pointer =>
-          fs.readInode(pointer, settled = true).map: (inode, _, _) =>
+          fs.readInode(pointer).map: (inode, _, _) =>
             table(row("Implementation:", inode.typeUUID, inode.fileType))
 
   /** One line per row, with each column but the last padded to its longest value */

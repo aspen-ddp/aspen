@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryDoesNotExist
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FilePointer,
-  FileSystem, SettingsChange}
+  FileSystem}
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator,
   TieredKeyValueList}
 import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId, Transaction}
@@ -88,6 +88,12 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
     yield
       acted
 
+  /** whileUnapplied, with `act` run once `local` shows that its inode changed */
+  private def onceSeen[T](local: Directory, change: => Future[?])(act: => Future[T]): Future[T] =
+    val before = revision(local)
+    whileUnapplied(change):
+      refreshUntil(local)(revision(local) != before).flatMap(_ => act)
+
   /** This server's root, the directory "d" in it, holding the file "old", and "d" as another server has it */
   private def sharedDirectory(): Future[(Directory, Directory, Directory)] =
     for
@@ -121,7 +127,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
   atest("a lookup finds an entry another server has just created"):
     for
       (_, local, foreign) <- sharedDirectory()
-      found <- whileUnapplied(createFile(foreign, "new")):
+      found <- onceSeen(local, createFile(foreign, "new")):
         fs.loadDirectory(local.pointer).flatMap(_.lookup("new"))
     yield
       found should not be empty
@@ -129,7 +135,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
   atest("a listing shows an entry another server has just created"):
     for
       (_, local, foreign) <- sharedDirectory()
-      listed <- whileUnapplied(createFile(foreign, "new")):
+      listed <- onceSeen(local, createFile(foreign, "new")):
         fs.loadDirectory(local.pointer).flatMap(_.getContents())
     yield
       listed.map(_.name) should contain theSameElementsAs List("old", "new")
@@ -138,7 +144,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
     for
       (_, local, foreign) <- sharedDirectory()
       deleted <- local.getEntry("old")
-      created <- whileUnapplied(foreign.delete("old")):
+      created <- onceSeen(local, foreign.delete("old")):
         createFile(local, "old")
       found <- local.getEntry("old")
     yield
@@ -148,7 +154,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
   atest("a file another server has just created can be deleted"):
     for
       (_, local, foreign) <- sharedDirectory()
-      _ <- whileUnapplied(createFile(foreign, "new")):
+      _ <- onceSeen(local, createFile(foreign, "new")):
         local.delete("new").flatten
       listed <- local.getContents()
     yield
@@ -157,7 +163,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
   atest("a file another server has just created can be renamed"):
     for
       (_, local, foreign) <- sharedDirectory()
-      _ <- whileUnapplied(createFile(foreign, "new")):
+      _ <- onceSeen(local, createFile(foreign, "new")):
         local.rename("new", "renamed")
       listed <- local.getContents()
     yield
@@ -166,7 +172,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
   atest("a directory another server has just emptied can be removed"):
     for
       (root, local, foreign) <- sharedDirectory()
-      _ <- whileUnapplied(foreign.delete("old")):
+      _ <- onceSeen(local, foreign.delete("old")):
         root.delete("d").flatten
       found <- root.getEntry("d")
     yield
@@ -182,7 +188,12 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       foreign <- loadFile(other, ptr)
       _ <- writeSegments(foreign, 0, data(SegmentSize, 1))
       content <- whileUnapplied(writeSegments(foreign, SegmentSize, data(SegmentSize, 2))):
-        loadFile(f, ptr).flatMap(_.debugReadFully())
+        for
+          local <- loadFile(f, ptr)
+          _ <- refreshUntil(local)(local.inode.size == 2 * SegmentSize)
+          content <- local.debugReadFully()
+        yield
+          content
     yield
       content.toList should be ((data(SegmentSize, 1) ++ data(SegmentSize, 2)).toList)
 
@@ -226,7 +237,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       _ <- whileUnapplied(foreign.truncate(SegmentSize)):
         val tx = client.newTransaction()
         for
-          _ <- local.refresh()
+          _ <- refreshUntil(local)(local.inode.size == SegmentSize)
           _ <- local.sfc.trees.writes.set(segment, Value(Array[Byte](1)), PutRequirement.MustNotExist)(using tx)
         yield
           tx.abort(new Exception("The attempt failed"))
@@ -288,38 +299,6 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       _ = changed.success(())
     yield
       content.map(_.getByteArray.toList) should be (Some(data(5, 1).toList))
-
-  atest("a directory can be moved into one whose former parent another server has just deleted"):
-    def createDirectory(parent: Directory, name: String): Future[Directory] =
-      parent.createDirectory(name, mode = 0, uid = 1, gid = 2).flatMap(fs.loadDirectory)
-    def createIn(pool: PoolId): SettingsChange =
-      val allocator = Some(Some(PoolObjectAllocatorId(pool)))
-      SettingsChange(inodeAllocator = allocator, directoryAllocator = allocator)
-    for
-      f <- bootstrap()
-      _ = fs = f
-      root <- f.loadRoot()
-      outer <- createDirectory(root, "outer")
-      elsewhere <- createDirectory(root, "elsewhere")
-      top <- createDirectory(root, "top")
-      // Only the former parent is in the other pool, whose stores apply its deletion
-      _ <- top.changeSettings(createIn(TreePool))
-      former <- createDirectory(top, "former")
-      _ <- former.changeSettings(createIn(radicle.poolId))
-      inner <- createDirectory(former, "inner")
-      other <- serverWithoutTasks()
-      otherTop <- other.loadDirectory(top.pointer)
-      otherFormer <- other.loadDirectory(former.pointer)
-      otherElsewhere <- other.loadDirectory(elsewhere.pointer)
-      _ <- whileUnapplied(
-        Directory.move(otherFormer, "inner", otherElsewhere, "inner").flatMap(_ => otherTop.delete("former")),
-        pool = radicle.poolId):
-        Directory.move(root, "outer", inner, "outer")
-      found <- inner.getEntry("outer")
-    yield
-      former.pointer.pointer.poolId should be (TreePool)
-      inner.pointer.pointer.poolId should be (radicle.poolId)
-      found.map(_.number) should be (Some(outer.pointer.number))
 
   /** `directory` as an object whose deletes do `first`, and then find no entry, the first time only */
   private def missingFirst(directory: Directory)(first: => Future[?]): Future[SimpleDirectory] =

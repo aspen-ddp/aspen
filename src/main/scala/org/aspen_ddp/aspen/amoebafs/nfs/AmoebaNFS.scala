@@ -354,7 +354,7 @@ class AmoebaNFS(val fs: FileSystem,
   private val operationLoads = new ThreadLocal[mutable.Map[Long, Loaded]]
 
   /** Runs `operation`, one NFS operation, on this thread with `sharedLoad` loading each inode only once. The load
-    * starts after the operation did, so it sees every change committed before the operation. After a change the
+    * starts after the operation did, so it sees every change this server made before the operation. After a change the
     * operation makes itself (`changing`), inodes are loaded again.
     */
   private[nfs] def sharingLoads[T](operation: => T): T =

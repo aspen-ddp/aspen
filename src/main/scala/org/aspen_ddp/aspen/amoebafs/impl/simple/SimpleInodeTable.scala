@@ -10,13 +10,9 @@ import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, FileSystem, Inode, InodeP
 
 import scala.concurrent.{ExecutionContext, Future}
 
-/** `settledRoot` is the root of the same tree as `root`, for lookups. It makes settled reads, so that they find every inode
-  * whose creation was acknowledged, by any server
-  */
 class SimpleInodeTable(
                       val fs: FileSystem,
-                      val root: RootManager,
-                      settledRoot: RootManager
+                      val root: RootManager
                       ) extends InodeTable {
 
   given ExecutionContext = fs.executionContext
@@ -24,9 +20,6 @@ class SimpleInodeTable(
   protected val rnd = new java.util.Random
 
   protected val table = new TieredKeyValueList(fs.client, root)
-
-  // Not used for writes as well: those would read every tier from the stores (RootManager.forWrites)
-  private val settledTable = new TieredKeyValueList(fs.client, settledRoot)
 
   protected var nextInodeNumber: Long = rnd.nextLong()
 
@@ -71,7 +64,7 @@ class SimpleInodeTable(
 
   override def lookup(inodeNumber: Long): Future[Option[InodePointer]] = {
     for {
-      ovs <- settledTable.get(Key(inodeNumber))
+      ovs <- table.get(Key(inodeNumber))
     } yield {
       ovs match {
         case None => None

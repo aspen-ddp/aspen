@@ -224,8 +224,7 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override private[amoebafs] val executionContext: scala.concurrent.ExecutionContext = client.clientContext
 
-  /** One table for the filesystem's life, so its allocation cursor and its trees' TierCaches persist across calls */
+  /** One table for the filesystem's life, so its allocation cursor and its tree's TierCache persist across calls */
   override private[amoebafs] lazy val inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this,
-    new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer),
-    new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer, readWith = Some(client.settledReader)))
+    new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer))
 }

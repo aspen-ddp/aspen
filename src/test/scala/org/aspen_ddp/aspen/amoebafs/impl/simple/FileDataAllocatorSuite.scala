@@ -167,13 +167,11 @@ class FileDataAllocatorSuite extends FilesSystemTestSuite:
         _ <- waitForTransactionsToComplete()
         release <- acknowledgedOnly(foreign.write(100, List(DataBuffer(bytes(400, 2)))).map(_ => ()),
           _.poolId == otherPool)
-        _ <- file.refresh()
-        sizeSeen = file.inode.size
+        _ <- refreshUntil(file)(file.inode.size == 500)
         ftruncated = file.truncate(200)
         _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
         _ <- ftruncated.flatten
         _ <- file.truncate(500).flatten
         content <- file.debugReadFully()
       yield
-        sizeSeen should be (500)
         content.toList should be ((bytes(100, 1) ++ bytes(100, 2) ++ new Array[Byte](300)).toList)

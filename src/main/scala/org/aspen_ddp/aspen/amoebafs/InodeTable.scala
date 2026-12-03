@@ -22,7 +22,7 @@ trait InodeTable {
   /** Removes the Inode from the table. This method does NOT decrement the reference count on the Inode object. */
   def delete(pointer: InodePointer)(using tx: Transaction): Future[Unit]
 
-  /** The pointer of every inode whose creation was acknowledged before this call, by any server */
+  /** The inode's pointer. Can be None for a moment for an inode another server has just created */
   def lookup(inodeNumber: Long): Future[Option[InodePointer]]
 
   def lookupRoot(): Future[DirectoryPointer] = {

@@ -179,14 +179,6 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
   // Bumped by every change of the cached inode. Guarded by this.
   private var inodeGeneration: Long = 0
 
-  // Refreshes begun that were not settled, and how many of those came before the latest completed settled one began.
-  // Guarded by this.
-  private var unsettledRefreshes: Long = 0
-  private var settledRefreshes: Long = 0
-
-  /** Whether a settled refresh has followed every refresh that was not */
-  protected def refreshSettled: Boolean = synchronized { unsettledRefreshes == settledRefreshes }
-
   protected def setCachedInode(newInode: Inode, newRevision:ObjectRevision): Unit = synchronized {
     cachedInode = newInode
     cachedInodeRevision = newRevision
@@ -203,27 +195,19 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
 
   /** Re-reads the inode. A read during which the cached inode changed (an operation committed, or another refresh
     * installed its read) is repeated rather than installed: it may predate that change, and an older inode installed
-    * over a newer one makes the next operation collide. So once this completes, the cached inode is at least as new
-    * as the stored one was when this was called.
+    * over a newer one makes the next operation collide. So once this completes, the cached inode includes
+    * every change this server had made when this was called.
     *
-    * Not settled while this server is changing the inode, which would make every refresh of a busy file wait for its
-    * writes. Another server's unapplied change then aborts this server's, whose retry refreshes again.
+    * Ordinary, so another server's change can be missed until the stores have applied it. Such a change aborts this
+    * server's next one, whose retry refreshes again.
     */
-  def refresh(): Future[Unit] = refresh(alwaysSettled = false)
+  def refresh(): Future[Unit] = refresh(settled = false)
 
-  /** With `alwaysSettled`, settled even then: for an object found unreadable, which the inode may name only because its
-    * stores are behind
-    */
-  protected def refresh(alwaysSettled: Boolean): Future[Unit] = {
-    val (generation, settled, unsettledBefore) = synchronized:
-      val settled = alwaysSettled || !changing
-      if !settled then
-        unsettledRefreshes += 1
-      (inodeGeneration, settled, unsettledRefreshes)
+  /** Settled for an object found unreadable, which the inode may name only because its stores are behind */
+  protected def refresh(settled: Boolean): Future[Unit] = {
+    val generation = synchronized(inodeGeneration)
     fs.readInode(pointer, settled).flatMap { (newInode, _, newRevision) =>
       val current = synchronized {
-        if settled then
-          settledRefreshes = math.max(settledRefreshes, unsettledBefore)
         if generation != inodeGeneration then
           false
         else
@@ -233,12 +217,9 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
             setCachedInode(newInode, newRevision)
           true
       }
-      if current then Future.unit else refresh(alwaysSettled)
+      if current then Future.unit else refresh(settled)
     }
   }
-
-  /** Whether this object has a change of the inode in progress */
-  protected def changing: Boolean = synchronized { activeOp.nonEmpty }
 
   /** Called when a refresh finds that the inode changed by a transaction this object did not commit (another client,
     * another server), before the new inode is visible. Caches derived from the old state must be dropped. Holds this
@@ -323,7 +304,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     // A transient read error is retried: giving up fails the write, and with it every later write through the
     // handle. Deletion and permanent read errors fail identically on every attempt. Settled if the inode decides below
     // that this one is permanent: the object can be in another pool, whose stores apply the change deleting it first.
-    refresh(alwaysSettled = isUnreadableObject(foo)).recover {
+    refresh(settled = isUnreadableObject(foo)).recover {
       case err: TransientReadError => throw err
       case err: InvalidInode => throw StopRetrying(err)
       case err =>

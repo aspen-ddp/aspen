@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryPointer, File, FileHandle, FileInode, FilePointer, FileSystem,
+import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, File, FileHandle, FileInode, FilePointer, FileSystem,
   InodePointer, InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
@@ -335,129 +335,25 @@ class SharedFileSuite extends FilesSystemTestSuite:
       reloaded should be theSameInstanceAs local
       local.size should be (3)
 
-  atest("Refreshes and loads see a change another server acknowledged before the stores applied it"):
+  atest("Refreshes, loads and lookups do not wait for another server's undecided change"):
     for
       (f, fptr) <- newFile()
-      foreign <- foreignFile(f, fptr)
+      root <- f.loadRoot()
       live <- f.loadFile(fptr)
-      _ <- waitForTransactionsToComplete()
-      release <- acknowledgedOnly(foreign.setUID(42))
-      // Both wait for the outcome, which is delivered only once their reads have been answered
-      frefreshed = live.refresh()
-      floaded = SimpleFileSystem.load(client, "test-fs").flatMap(_.loadFile(fptr))
-      _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
-      _ <- frefreshed
-      loaded <- floaded
-    yield
-      live.uid should be (42)
-      loaded.uid should be (42)
-
-  atest("A directory can be moved into one that another server moved out of it before the stores applied that"):
-    def createDirectory(parent: Directory, name: String): Future[Directory] =
-      parent.createDirectory(name, mode = 0, uid = 1, gid = 2).flatMap(parent.fs.loadDirectory)
-    for
-      (f, _) <- newFile()
-      root <- f.loadRoot()
-      outer <- createDirectory(root, "outer")
-      middle <- createDirectory(outer, "middle")
-      inner <- createDirectory(middle, "inner")
-      elsewhere <- createDirectory(root, "elsewhere")
-      other <- SimpleFileSystem.load(client, "test-fs")
-      otherMiddle <- other.loadDirectory(middle.pointer)
-      otherElsewhere <- other.loadDirectory(elsewhere.pointer)
-      _ <- waitForTransactionsToComplete()
-      release <- acknowledgedOnly(Directory.move(otherMiddle, "inner", otherElsewhere, "inner"))
-      fmoved = Directory.move(root, "outer", inner, "outer")
-      _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
-      _ <- fmoved
-      found <- inner.getEntry("outer")
-    yield
-      found.map(_.number) should be (Some(outer.pointer.number))
-
-  /** Runs `find` on this server once another one's create of "new" in the root is acknowledged, but not applied: the
-    * stores hear the outcome 100 ms later. Yields the new file and what was found
-    */
-  private def findUnapplied(find: (SimpleDirectory, FilePointer) => Future[Option[InodePointer]]): Future[(FilePointer, Option[InodePointer])] =
-    val created = Promise[FilePointer]()
-    for
-      (f, _) <- newFile()
-      root <- f.loadRoot()
       other <- SimpleFileSystem.load(client, "test-fs")
       otherRoot <- other.loadRoot()
+      foreign <- foreignFile(f, fptr)
       _ <- waitForTransactionsToComplete()
-      release <- acknowledgedOnly:
-        otherRoot.createFile("new", mode = 0, uid = 1, gid = 2).map(fptr => created.success(fptr)).map(_ => ())
-      fptr <- created.future
-      ffound = find(root.asInstanceOf[SimpleDirectory], fptr)
-      _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
-      found <- ffound
+      release <- undecided:
+        foreign.setUID(42).flatMap(_ => otherRoot.createFile("new", mode = 0, uid = 1, gid = 2)).map(_ => ())
+      second <- SimpleFileSystem.load(client, "test-fs")
+      reads = Future.sequence(List(live.refresh(), second.loadFile(fptr), root.refresh(), root.lookup("absent"),
+        second.lookup(fptr.number), f.effectiveSettings(root.pointer)))
+      answered <- Future.firstCompletedOf(List(reads.map(_ => true), client.after(10.seconds).map(_ => false)))
+      _ = release()
+      _ <- refreshUntil(live)(live.uid == 42)
     yield
-      (fptr, found)
-
-  atest("A lookup by number finds a file another server created before the stores applied it"):
-    for
-      (fptr, found) <- findUnapplied((root, fptr) => root.fs.lookup(fptr.number).map(_.map(_.pointer)))
-    yield
-      found.map(_.number) should be (Some(fptr.number))
-
-  /** Looks the file up by name, with the directory last refreshed while this server was changing it. `thenLookup` is
-    * given the end of that change
-    */
-  private def findInChangingDirectory(thenLookup: (Promise[Unit], SimpleDirectory) => Future[Option[InodePointer]]): Future[org.scalatest.Assertion] =
-    val changed = Promise[Unit]()
-    for
-      (fptr, found) <- findUnapplied: (root, _) =>
-        for
-          _ <- root.holdOperations(changed.future)
-          _ <- root.refresh()
-          found <- thenLookup(changed, root)
-        yield
-          found
-      _ = changed.trySuccess(())
-    yield
-      found.map(_.number) should be (Some(fptr.number))
-
-  atest("A lookup by name in a directory this server is changing finds a file another server created before the stores applied it"):
-    findInChangingDirectory((_, root) => root.lookup("new"))
-
-  atest("A lookup by name finds such a file also if this server's change has ended since the directory was refreshed"):
-    findInChangingDirectory: (changed, root) =>
-      changed.success(())
-      for
-        _ <- root.fs.readInode(root.pointer) // lets the change end
-        found <- root.lookup("new")
-      yield
-        found
-
-  atest("A lookup of a name that does not exist reads the directory's inode again only if its refresh was not settled"):
-    val inodeReads = new AtomicInteger(0)
-    val changed = Promise[Unit]()
-    for
-      f <- faultyInodeReads: _ =>
-        inodeReads.incrementAndGet()
-        None
-      loaded <- f.loadRoot()
-      root = loaded.asInstanceOf[SimpleDirectory]
-      _ <- root.createFile("f", mode = 0, uid = 1, gid = 2)
-      _ <- root.refresh()
-      before = inodeReads.get
-      absent <- root.lookup("absent")
-      settled = inodeReads.get - before
-      _ <- root.holdOperations(changed.future)
-      _ <- root.refresh()
-      beforeUnsettled = inodeReads.get
-      _ <- root.lookup("absent")
-      _ <- root.lookup("f")
-      unsettled = inodeReads.get - beforeUnsettled
-      _ = changed.success(())
-      _ <- root.fs.readInode(root.pointer) // lets the change end
-      _ <- root.refresh()
-      beforeSettled = inodeReads.get
-      _ <- root.lookup("absent")
-      settledAgain = inodeReads.get - beforeSettled
-    yield
-      absent should be (None)
-      (settled, unsettled, settledAgain) should be ((0, 1, 0))
+      answered should be (true)
 
   atest("A read past the cached end of file sees data another writer appended"):
     for

@@ -41,8 +41,6 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   /** For everything shown to a caller or deciding an error (see ContentTrees) */
   protected def lookupTree: TieredKeyValueList = if separateLookups then trees.lookups else tree
 
-  override protected def changing: Boolean = super.changing || changingEntries
-
   /** Takes its turn with the changes of the entries, which write the inode too. They leave the cached inode behind, so it
     * is read again first. If that fails, the operation finds out itself
     */

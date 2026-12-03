@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.client.tkvl.NodeSizeExceeded
 import org.aspen_ddp.aspen.client.{AllocationError, StopRetrying, Transaction, TransactionCreationError,
   TransactionOutcomeUnknown}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.error.{FSError, InvalidInode, MoveIntoOwnSubtree, NameTooLong}
+import org.aspen_ddp.aspen.amoebafs.error.{FSError, MoveIntoOwnSubtree, NameTooLong}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -27,29 +27,17 @@ trait Directory extends BaseFile {
     entryChanges = result.transform(_ => Success(()))
     result
 
-  protected def changingEntries: Boolean = synchronized(!entryChanges.isCompleted)
-
   def getInode(): Future[(DirectoryInode, ObjectRevision)] =
     fs.readInode(pointer).map(t => (t._1.asInstanceOf[DirectoryInode], t._3))
 
-  /** Whether the latest refresh of this directory shows every change acknowledged before it. If not, its entries can
-    * lack one that another server has created
-    */
-  protected def refreshSettled: Boolean
-
   /** The entry `name`, or this directory for "." and its parent for "..". The root is its own parent, as in POSIX.
-    * An entry created before this directory was last refreshed is found, whichever server created it
+    * An entry another server has just created can be missing for a moment
     */
   def lookup(name: String): Future[Option[InodePointer]] = name match
     case "." => Future.successful(Some(pointer))
     case ".." => getInode().map( _._1.oparent.orElse(Some(pointer)) )
     case _ =>
-      // Before the entry is read: a settled refresh that ends later does not make that read see more
-      val settled = refreshSettled
-      val fentry = getEntry(name).flatMap:
-        case None if !settled => fs.readInode(pointer, settled = true).flatMap(_ => getEntry(name))
-        case oentry => Future.successful(oentry)
-      fentry.map: oentry =>
+      getEntry(name).map: oentry =>
         oentry.foreach(fs.sawPointer)
         oentry
 
@@ -416,23 +404,21 @@ object Directory:
     * overwrites is already required at its revision. Called after everything else is staged, so a later write of a
     * chain inode cannot conflict with its lock, and an inode this transaction overwrites was read before the walk.
     *
-    * The failure is final, so only settled reads decide it: another server may just have moved `dst` out of `moved`.
-    * The same goes for InvalidInode: it may since have deleted the directory it moved `dst` out of.
+    * Another server's move of `dst` out of `moved` that the stores have not applied yet can make this fail wrongly. It
+    * cannot make it pass wrongly, as the revisions are required.
     */
   private def prepareRequireNotAncestor(moved: DirectoryPointer, dst: Directory)(using tx: Transaction): Future[Unit] =
     given ExecutionContext = dst.fs.executionContext
-    def ancestors(dptr: DirectoryPointer, settled: Boolean): Future[List[(DirectoryPointer, ObjectRevision)]] =
+    def ancestors(dptr: DirectoryPointer): Future[List[(DirectoryPointer, ObjectRevision)]] =
       if dptr.number == moved.number then
         Future.failed(MoveIntoOwnSubtree(moved))
       else
-        dst.fs.readInode(dptr, settled).flatMap: (inode, _, revision) =>
+        dst.fs.readInode(dptr).flatMap: (inode, _, revision) =>
           val fabove = inode.asInstanceOf[DirectoryInode].oparent match
             case None => Future.successful(Nil)
-            case Some(parent) => ancestors(parent, settled)
+            case Some(parent) => ancestors(parent)
           fabove.map((dptr, revision) :: _)
 
-    ancestors(dst.pointer, settled = false).recoverWith:
-      case _: MoveIntoOwnSubtree | _: InvalidInode => ancestors(dst.pointer, settled = true)
-    .map: chain =>
+    ancestors(dst.pointer).map: chain =>
       for (dptr, revision) <- chain if !tx.updates(dptr.pointer) do
         tx.sharedLockRevision(dptr.pointer, revision)

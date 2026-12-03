@@ -6,13 +6,9 @@ import org.dcache.nfs.ExportFile
 import org.dcache.nfs.status.AccessException
 import org.dcache.nfs.v4.xdr.nfs4_prot
 import org.dcache.nfs.vfs.{PseudoFs, Stat, VirtualFileSystem}
-import org.dcache.oncrpc4j.rpc.{ReplyQueue, RpcAuthTypeUnix, RpcCall, RpcTransport}
-import org.dcache.oncrpc4j.xdr.Xdr
 
 import java.io.StringReader
-import java.net.InetSocketAddress
 import java.nio.ByteBuffer
-import java.nio.channels.CompletionHandler
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
 
@@ -23,24 +19,10 @@ class AmoebaNFSPermissionSuite extends FilesSystemTestSuite:
 
   private val DefaultExports = "/ *(rw,no_root_squash)\n"
 
-  /** A transport that only knows its peer's address, which is all PseudoFs asks of it */
-  private object StubTransport extends RpcTransport:
-    private val remote = new InetSocketAddress("127.0.0.1", 700)
-    override def send[A](xdr: Xdr, attachment: A, handler: CompletionHandler[Integer, ? >: A]): Unit = ???
-    override def getReplyQueue: ReplyQueue = ???
-    override def isOpen: Boolean = true
-    override def getLocalSocketAddress: InetSocketAddress = remote
-    override def getRemoteSocketAddress: InetSocketAddress = remote
-    override def getPeerTransport: RpcTransport = ???
-    override def startTLS(): Unit = ???
-    override def isTLS: Boolean = false
-
   /** The VFS an NFSv4 call from `uid`/`gid` (and `gids`) sees */
   private def vfsAs(f: FileSystem, uid: Int, gid: Int, gids: Array[Int] = Array.empty,
                     exports: String = DefaultExports): VirtualFileSystem =
-    val cred = new RpcAuthTypeUnix(uid, gid, gids, 0, "test")
-    val call = new RpcCall(nfs4_prot.NFS4_PROGRAM, nfs4_prot.NFS_V4, cred, StubTransport)
-    new PseudoFs(new AmoebaNFS(f, f.executionContext), call, new ExportFile(new StringReader(exports)))
+    new PseudoFs(new AmoebaNFS(f, f.executionContext), TestRpcCall(uid, gid, gids), new ExportFile(new StringReader(exports)))
 
   /** Runs a blocking VFS call off the filesystem's threads */
   private def nfs[T](fn: => T): Future[T] = Future(blocking(fn))(using ExecutionContext.global)

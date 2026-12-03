@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.cmdline
 import org.aspen_ddp.aspen.AspenError
 import org.aspen_ddp.aspen.amoebafs.FileSystem
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleFileSystem
-import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
+import org.aspen_ddp.aspen.amoebafs.nfs.{AmoebaNFS, AmoebaNFSOperationExecutor}
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.internal.SimpleAspenClient
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
@@ -43,8 +43,7 @@ import org.aspen_ddp.aspen.server.transfer.StoreTransferManager
 import org.aspen_ddp.aspen.server.*
 import org.dcache.nfs.ExportFile
 import org.dcache.nfs.v4.xdr.nfs4_prot
-import org.dcache.nfs.v4.{MDSOperationExecutor, NFSServerV41}
-import org.dcache.nfs.vfs.VirtualFileSystem
+import org.dcache.nfs.v4.NFSServerV41
 import org.dcache.oncrpc4j.rpc.{OncRpcProgram, OncRpcSvcBuilder}
 import org.yaml.snakeyaml.error.YAMLException
 import scopt.OptionDef
@@ -1722,7 +1721,7 @@ object Main {
     val sched = Executors.newScheduledThreadPool(10)
     val ec = ExecutionContext.fromExecutorService(sched)
 
-    val vfs: VirtualFileSystem = new AmoebaNFS(fs, ec)
+    val vfs = new AmoebaNFS(fs, ec)
 
     // NFSv4 only: v4 clients connect to port 2049 directly, so nothing is published to rpcbind. NFSv3 is not
     // served; AmoebaNFS relies on the v4 server's handling of "." and ".." in READDIR and of entry names.
@@ -1738,7 +1737,7 @@ object Main {
       withExportTable(exportFile).
       withVfs(vfs).
       //withOperationFactory(new MDSOperationFactory).
-      withOperationExecutor(new MDSOperationExecutor).
+      withOperationExecutor(new AmoebaNFSOperationExecutor(vfs)).
       build
 
     nfsSvc.register(new OncRpcProgram(nfs4_prot.NFS4_PROGRAM, nfs4_prot.NFS_V4), nfs4)

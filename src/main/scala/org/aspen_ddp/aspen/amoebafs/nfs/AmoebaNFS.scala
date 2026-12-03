@@ -20,6 +20,7 @@ import org.dcache.nfs.v4.{NfsIdMapping, SimpleIdMap}
 import org.dcache.nfs.v4.xdr.nfsace4
 import org.dcache.nfs.vfs.{AclCheckable, DirectoryEntry, DirectoryStream, FsStat, Inode, Stat, VirtualFileSystem}
 
+import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
@@ -282,20 +283,21 @@ class AmoebaNFS(val fs: FileSystem,
   private val evictedFlushes = new EvictedFlushes
 
   // Saves READ, WRITE and COMMIT a load of their own, and keeps the file objects in use live, so that loading them by
-  // number skips the inode table (FileSystem.lookup). It does not save every inode read: nfs4j calls getattr several
-  // times around each READ and WRITE (its own attribute checks and PseudoFs's access checks), and each one refreshes
-  // the inode, which is what makes other servers' changes visible. A handle is the file's single handle (File.open), so an
-  // evicted handle that still has writes queued is the one the next get() of its inode returns: its queued writes
-  // keep the file reachable, and so in the filesystem's file cache. Only a failed handle is replaced, and it holds no
-  // queued writes. evictionListener runs synchronously with the eviction, so a later get() of the same inode (e.g.
-  // by COMMIT) cannot miss the evicted handle's flush, nor the failure of a handle that was replaced.
+  // number skips the inode table (FileSystem.lookup). Each READ and WRITE still refreshes the inode once, for the
+  // getattrs nfs4j makes around it (sharingLoads): that is what makes other servers' changes visible.
+  //
+  // A handle is the file's single handle (File.open), so an evicted handle that still has writes queued is the one the
+  // next get() of its inode returns: its queued writes keep the file reachable, and so in the filesystem's file cache.
+  // Only a failed handle is replaced, and it holds no queued writes. evictionListener runs synchronously with the
+  // eviction, so a later get() of the same inode (e.g. by COMMIT) cannot miss the evicted handle's flush, nor the
+  // failure of a handle that was replaced.
   private val fileHandles: LoadingCache[Long, FileHandle] = Scaffeine().
     maximumSize(fileHandleCacheMax).
     evictionListener[Long, FileHandle]( (inode, fh, _) =>
       evictedFlushes.add(inode, fh.flush())
     ).
     build[Long, FileHandle]((inode: Long) => {
-      load(inode) match {
+      sharedLoad(inode) match {
         case f: File => f.open()
         case _ => throw new NotSuppException("Cannot open non-regular file")
       }
@@ -327,6 +329,22 @@ class AmoebaNFS(val fs: FileSystem,
       case None => throw new StaleException(s"no such inode $inode")
     }
   }
+
+  /** The files loaded so far by the operation this thread runs, or null outside sharingLoads */
+  private val operationLoads = new ThreadLocal[mutable.Map[Long, BaseFile]]
+
+  /** Runs `operation`, one NFS operation, on this thread with `sharedLoad` loading each inode only once. The load
+    * starts after the operation did, so it sees every change committed before the operation.
+    */
+  private[nfs] def sharingLoads[T](operation: => T): T =
+    operationLoads.set(mutable.Map())
+    try operation
+    finally operationLoads.remove()
+
+  /** `load`, or the result of an earlier one within the same `sharingLoads` */
+  private def sharedLoad(inode: Long): BaseFile = operationLoads.get match
+    case null => load(inode)
+    case loads => loads.getOrElseUpdate(inode, load(inode))
 
   private def getDirectory(inode: Long): Directory = load(inode) match {
     case d: Directory => d
@@ -673,7 +691,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def getattr(inode: Inode): Stat = {
-    val stat = nfsStat(load(inode))
+    val stat = nfsStat(sharedLoad(inode))
     logger.debug(s"getattr ${inode2long(inode)}: $stat")
     stat
   }

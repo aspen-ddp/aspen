@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.client.TestTransactions
 
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, Inode}
+import org.aspen_ddp.aspen.amoebafs.{Directory, FileInode, FilePointer, FileSystem, Inode}
 import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
@@ -368,6 +368,29 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       before.get.getByteArray should be(w)
       file.inode.size should be(15)
       a.get.getByteArray should be(Array[Byte](1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+  atest("The content cached for all files together is bounded"):
+    def writeAndRead(root: Directory, name: String): Future[List[Byte]] =
+      for
+        fptr <- root.createFile(name, mode=0, uid=1, gid=2)
+        file <- root.fs.loadFile(fptr)
+        _ <- file.write(0, Array.fill[Byte](100)(name.length.toByte))
+        data <- file.read(0, 100)
+      yield
+        data.get.getByteArray.toList
+    for
+      rootPool <- client.getStoragePool(radicle.poolId)
+      alloc = new PoolObjectAllocator(client, rootPool)
+      (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
+      _ <- waitForTransactionsToComplete()
+      base <- SimpleFileSystem.load(client, fsRoot, 1)
+      kvos <- client.read(fsRoot)
+      small = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1, contentCacheBytes = 250)
+      root <- small.loadRoot()
+      contents <- Future.sequence((1 to 8).map(i => writeAndRead(root, "f" * i)))
+    yield
+      contents.toList should be ((1 to 8).map(i => List.fill(100)(i.toByte)).toList)
+      small.contentCache.heldBytes should (be > 0L and be <= 250L)
 
   atest("A read racing a write does not cache the segment from before the write"):
     val w1 = Array[Byte](1, 2, 3, 4, 5)

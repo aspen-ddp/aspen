@@ -13,13 +13,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-79. Idle files keep up to 21 MiB of cached content each; 250 cached handles can exhaust the heap
-    impl/simple/SimpleFileContent.scala (dosCache), SimpleFileHandle.scala (readCache), nfs/AmoebaNFS.scala
-    dosCache holds 5 segments of 4 MiB with expireAfterAccess(10 s), but Caffeine drops expired entries only during
-    later activity on that cache (checked: all 5 still held an hour after expiry). readCache (1 MiB) never expires.
-    fileHandles keeps the files reachable, so reading 250 files pins about 5 GiB.
-    Fix: one segment cache for the filesystem, bounded by bytes (a weigher), keyed by file and offset.
-
 P3 - NFS protocol correctness
 =============================
 

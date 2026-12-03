@@ -2,7 +2,6 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import java.nio.ByteBuffer
 import java.util.UUID
-import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRefcount, ObjectRevision, Value}
@@ -15,7 +14,6 @@ import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Roo
 import scala.annotation.tailrec
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.language.implicitConversions
-import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 
 class SimpleFileContent(file: SimpleFile,
@@ -25,10 +23,7 @@ class SimpleFileContent(file: SimpleFile,
 
   private val fs = file.fs.asInstanceOf[SimpleFileSystem]
 
-  private val dosCache: Cache[Long, DataObjectState] = Scaffeine().
-    maximumSize(5).
-    expireAfterAccess(10.seconds).
-    build[Long, DataObjectState]()
+  private val segmentCache = new fs.contentCache.FilePart
 
   // Bumped by invalidateSegmentCache and by every committed write's cache update. A segment read that started under an
   // older generation may hold content from before a truncate or write and must not be cached. Guarded by this.
@@ -43,7 +38,7 @@ class SimpleFileContent(file: SimpleFile,
    */
   def invalidateSegmentCache(): Unit = synchronized:
     cacheGeneration += 1
-    dosCache.invalidateAll()
+    segmentCache.invalidateAll()
 
   /** Drops every cached segment and the content tree's cached nodes. Called when a refresh finds the inode changed by
    *  another client: its truncate may have split the tree, and a warm TierCache would then still lead to the segments
@@ -103,7 +98,7 @@ class SimpleFileContent(file: SimpleFile,
   private def readSegment(segmentOffset: Long)
                          (using ec: ExecutionContext): Future[Option[DataObjectState]] =
     val generation = synchronized(cacheGeneration)
-    dosCache.getIfPresent(segmentOffset) match
+    segmentCache.get(segmentOffset) match
       case Some(dos) => Future.successful(Some(dos))
       case None => contentTree.get(Key(segmentOffset)).flatMap:
         case None => Future.successful(None)
@@ -111,7 +106,7 @@ class SimpleFileContent(file: SimpleFile,
           beforeSegmentCachePut().map: _ =>
             synchronized:
               if generation == cacheGeneration then
-                dosCache.put(segmentOffset, dos)
+                segmentCache.put(segmentOffset, dos)
             Some(dos)
 
   def read(offset: Long, nbytes: Int)(using ec: ExecutionContext): Future[DataBuffer] =
@@ -182,7 +177,7 @@ class SimpleFileContent(file: SimpleFile,
             else
               dos.data.zappend(segment.offsetWithinSegment)
             tx.overwrite(dos.pointer, dos.revision, newDb)
-            dosCache.invalidate(segment.segmentBeginOffset)
+            segmentCache.invalidate(segment.segmentBeginOffset)
         newRoot <- contentTree.splitTree(Key(segment.segmentBeginOffset), true)
         fcomplete <- DeleteFileContentTask.prepareTask(fs, newRoot)
       yield
@@ -256,7 +251,7 @@ class SimpleFileContent(file: SimpleFile,
         (dos, remaining)
 
     tx.result.failed.foreach: _ =>
-      dosCache.invalidate(segment.segmentBeginOffset)
+      segmentCache.invalidate(segment.segmentBeginOffset)
 
     for
       odos <- readSegment(segment.segmentBeginOffset)
@@ -267,7 +262,7 @@ class SimpleFileContent(file: SimpleFile,
       // Bumping the generation stops a read that fetched the segment before this commit from caching it over this state
       def updateSegmentCache(): Unit = synchronized:
         cacheGeneration += 1
-        dosCache.put(segment.segmentBeginOffset, dos)
+        segmentCache.put(segment.segmentBeginOffset, dos)
 
       val newFileSize = if offset + nwrite > file.inode.size then
         offset + nwrite

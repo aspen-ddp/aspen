@@ -11,12 +11,8 @@ trait File extends BaseFile {
 
   def size: Long = inode.size
 
-  def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = read(offset, nbytes, nbytes)
-
-  /** Reads `nbytes`, and up to `maxBytes` (at least `nbytes`) as read-ahead: returns whatever of the `maxBytes` the file
-    * holds. Only the `nbytes` decide how current the file's size must be.
-    */
-  def read(offset: Long, nbytes: Int, maxBytes: Int): Future[Option[DataBuffer]]
+  /** Whatever of the `nbytes` at `offset` the file holds */
+  def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]]
 
   def write(offset: Long,
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])]

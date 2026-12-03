@@ -138,13 +138,16 @@ class SimpleFileSystem(aclient: AspenClient,
                        defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
                        val numContextThreads: Int = 4,
-                       writeBufferSize: Int = 1024 * 1024) extends FileSystem {
+                       writeBufferSize: Int = 1024 * 1024,
+                       contentCacheBytes: Long = ContentCache.defaultMaxBytes) extends FileSystem {
 
   import SimpleFileSystem._
 
   override val uuid: UUID =  byte2uuid(fsRoot.contents(FileSystemUUIDKey).value.bytes)
 
   override def shutdown(): Unit = ()
+
+  private[simple] val contentCache: ContentCache = new ContentCache(contentCacheBytes)
 
   /** 4 MiB, or the segment allocator's maxObjectSize when that is smaller, so a full segment always fits in one
     * object of the pool it is allocated from

@@ -252,7 +252,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       new String(buf, "UTF-8") should be ("def")
       pastEnd should be (0)
 
-  atest("A handle read refreshes the inode only if the caller's range, not the read-ahead, passes the end of file"):
+  atest("A read refreshes the inode only if its range passes the end of file"):
     val inodeReads = new AtomicInteger(0)
     for
       f <- faultyInodeReads: _ =>
@@ -261,7 +261,6 @@ class SharedFileSuite extends FilesSystemTestSuite:
       root <- f.loadRoot()
       fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
       _ <- foreignWrite(f, fptr, 0, "abcdef")
-      // Each handle's read cache starts empty, so each read goes to the file
       file <- foreignFile(f, fptr)
       before = inodeReads.get
       head <- new SimpleFileHandle(file, 0).read(0, 3)

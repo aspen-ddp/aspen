@@ -2,7 +2,6 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, PendingChanges, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
 import scribe.Logging
@@ -66,9 +65,6 @@ class SimpleFileHandle(
   private var ocurrentWrite: Option[PendingOp] = None
   private var nbuffered: Int = 0
   private var writeCount: Int = 0
-  // (file revision, offset, data). Valid only while the file is at that revision: a refresh that finds a change by
-  // another writer moves it on
-  private var readCache: Option[(ObjectRevision, Long, DataBuffer)] = None
   // Written while synchronized. Volatile so that `failed` reads it without this handle's lock
   @volatile private var writeError: Option[WriteFailed] = None
 
@@ -101,42 +97,9 @@ class SimpleFileHandle(
     */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
     if ocurrentWrite.isEmpty && writeQueue.isEmpty then
-      readStored(offset, nbytes)
+      file.read(offset, nbytes)
     else
-      flush().transformWith(_ => readStored(offset, nbytes))
-  }
-
-  // Always try to read a megabyte at a time and serve reads from the cached content if possible
-  private def readStored(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
-    val odata = readCache match {
-      case None => None
-      case Some((revision, doffset, db)) =>
-        if (revision == file.revision && offset >= doffset && offset + nbytes <= doffset + db.size)
-          Some(db.slice((offset-doffset).toInt, nbytes))
-        else
-          None
-    }
-
-    odata match {
-      case Some(db) => Future.successful(Some(db))
-      case None =>
-        val rsize = if (nbytes > 1024*1024) nbytes else 1024*1024
-        val revision = file.revision
-        file.read(offset, nbytes, rsize).map {
-          case None => None
-
-          case Some(data) =>
-            synchronized {
-              // Tagged with the revision from before the read: if the read refreshed the file, the next read misses
-              // the cache once rather than serving content read under an older revision
-              readCache = Some((revision, offset, data))
-              if data.size >= nbytes then
-                Some(data.slice(0, nbytes))
-              else
-                Some(data)
-            }
-        }
-    }
+      flush().transformWith(_ => file.read(offset, nbytes))
   }
 
   /** Takes no lock: File.open calls it holding the file's lock, which this handle's operations take while holding the
@@ -149,7 +112,6 @@ class SimpleFileHandle(
     writeError match
       case Some(err) => Future.failed(err)
       case None =>
-        readCache = None
         val pt = new PendingTruncate(offset)
         changeAccepted()
         writeQueue = writeQueue.enqueue(pt)
@@ -185,8 +147,6 @@ class SimpleFileHandle(
   }
 
   private def enqueueWrite(offset: Long, buffers: List[DataBuffer]): Future[Unit] = synchronized {
-    readCache = None
-
     val copies = buffers.map(_.copy())
 
     val wsize = copies.foldLeft(0)((sz, db) => sz + db.size)
@@ -256,7 +216,6 @@ class SimpleFileHandle(
   private def beginTruncate(pt: PendingTruncate): Unit =
     file.truncate(pt.offset).onComplete { result =>
       synchronized {
-        readCache = None
         ocurrentWrite = None
         pt.truncatePromise.complete(result)
         beginNextWrite()
@@ -266,9 +225,6 @@ class SimpleFileHandle(
   private def beginWrite(pw: PendingWrite): Unit = {
 
     def writeSome(offset: Long, buffers: List[DataBuffer]): Unit = {
-      synchronized:
-        readCache = None
-
       logger.debug(s"  write ${pw.writeNumber}: writeSome(offset=$offset, bufferCount=${buffers.length}, nbytes=${buffers.foldLeft(0)((sz,b) => sz+b.remaining())})")
       logger.trace {
         val sb = new StringBuilder
@@ -308,7 +264,6 @@ class SimpleFileHandle(
     writeError = Some(err)
     ocurrentWrite = None
     nbuffered = 0
-    readCache = None
     pw.fail(err)
     writeQueue.foreach(_.fail(err))
     writeQueue = Queue()

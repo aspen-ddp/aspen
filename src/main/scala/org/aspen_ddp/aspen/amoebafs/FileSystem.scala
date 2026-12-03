@@ -55,12 +55,28 @@ trait FileSystem extends Logging {
   /** The file with inode number `inodeNumber`, or None when there is none: the inode table holds no such number or the
     * inode it points to was deleted (InvalidInode). Every other failure, transient ones included, fails the future so
     * callers can tell a missing inode from one that could not be read.
+    *
+    * A live object already has the inode's pointer, so it is refreshed without reading the inode table: an inode leaves
+    * the table in the transaction that deletes it, so one that can still be read is still the table's. If it was
+    * deleted, the table is read, since another inode may have reused the number.
     */
   def lookup(inodeNumber: Long): Future[Option[BaseFile]] = {
     given ExecutionContext = executionContext
-    inodeTable.lookup(inodeNumber).flatMap {
+
+    def load(iptr: InodePointer): Future[Option[BaseFile]] =
+      lookup(iptr).map(Some(_)).recover { case _: InvalidInode => None }
+
+    def loadFromTable(): Future[Option[BaseFile]] = inodeTable.lookup(inodeNumber).flatMap {
       case None => Future.successful(None)
-      case Some(iptr) => lookup(iptr).map(Some(_)).recover { case _: InvalidInode => None }
+      case Some(iptr) => load(iptr)
+    }
+
+    files.getIfPresent(inodeNumber) match {
+      case None => loadFromTable()
+      case Some(live) => load(live.pointer).flatMap {
+        case None => loadFromTable()
+        case found => Future.successful(found)
+      }
     }
   }
 

@@ -281,7 +281,10 @@ class AmoebaNFS(val fs: FileSystem,
 
   private val evictedFlushes = new EvictedFlushes
 
-  // Saves the inode read a load costs on every READ/WRITE. A handle is the file's single handle (File.open), so an
+  // Saves READ, WRITE and COMMIT a load of their own, and keeps the file objects in use live, so that loading them by
+  // number skips the inode table (FileSystem.lookup). It does not save every inode read: nfs4j calls getattr several
+  // times around each READ and WRITE (its own attribute checks and PseudoFs's access checks), and each one refreshes
+  // the inode, which is what makes other servers' changes visible. A handle is the file's single handle (File.open), so an
   // evicted handle that still has writes queued is the one the next get() of its inode returns: its queued writes
   // keep the file reachable, and so in the filesystem's file cache. Only a failed handle is replaced, and it holds no
   // queued writes. evictionListener runs synchronously with the eviction, so a later get() of the same inode (e.g.

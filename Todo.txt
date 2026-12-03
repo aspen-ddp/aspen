@@ -26,11 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-62. NFS handle cache does not save the inode read it claims to
-    nfs/AmoebaNFS.scala (fileHandles) and FileSystem.doLoad
-    nfs4j's PseudoFs calls getattr before READ/WRITE, and getattr loads (inode-table lookup + refresh), so each
-    READ/WRITE still pays two reads. Revisit the comment or the getattr path.
-
 63. Failed flushes can stay in EvictedFlushes forever
     nfs/EvictedFlushes.scala
     An entry drains only on a COMMIT of that inode; with no later COMMIT it lives for the process lifetime. Fix:

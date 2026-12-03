@@ -2,7 +2,8 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
-import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
+import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
 
 import org.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
@@ -117,6 +118,67 @@ class SharedFileSuite extends FilesSystemTestSuite:
       byPointer should be theSameInstanceAs f1
       f1.open().file should be theSameInstanceAs f1
       root2 should be theSameInstanceAs root1
+
+  /** A new filesystem whose inode table lookups go through `lookup`, given the number and the real table's lookup.
+    * Becomes `fs`.
+    */
+  private def interceptedTable(intercept: (Long, Long => Future[Option[InodePointer]]) => Future[Option[InodePointer]]): Future[FileSystem] =
+    for
+      rootPool <- client.getStoragePool(radicle.poolId)
+      alloc = new PoolObjectAllocator(client, rootPool)
+      (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
+      _ <- waitForTransactionsToComplete()
+      base <- SimpleFileSystem.load(client, fsRoot, 1)
+      kvos <- client.read(fsRoot)
+    yield
+      val f = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1):
+        override private[amoebafs] lazy val inodeTable: InodeTable =
+          val self = this
+          new InodeTable:
+            val fs: FileSystem = self
+            def prepareInodeAllocation(inode: Inode)(using tx: Transaction): Future[InodePointer] =
+              base.inodeTable.prepareInodeAllocation(inode)
+            def delete(pointer: InodePointer)(using tx: Transaction): Future[Unit] = base.inodeTable.delete(pointer)
+            def lookup(inodeNumber: Long): Future[Option[InodePointer]] = intercept(inodeNumber, base.inodeTable.lookup)
+      fs = f
+      f
+
+  atest("A lookup by number of a live file refreshes it without reading the inode table"):
+    val tableReads = new AtomicInteger(0)
+    for
+      f <- interceptedTable: (number, lookup) =>
+        tableReads.incrementAndGet()
+        lookup(number)
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      local <- f.loadFile(fptr)
+      _ <- foreignWrite(f, fptr, 0, "abc")
+      before = tableReads.get
+      found <- f.lookup(fptr.number)
+      after = tableReads.get
+    yield
+      found.get should be theSameInstanceAs local
+      local.size should be (3)
+      after should be (before)
+
+  atest("A lookup by number of a live file that was deleted finds the inode that reused its number"):
+    val reused = new java.util.concurrent.ConcurrentHashMap[Long, InodePointer]()
+    for
+      f <- interceptedTable: (number, lookup) =>
+        Option(reused.get(number)) match
+          case Some(iptr) => Future.successful(Some(iptr))
+          case None => lookup(number)
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      other <- root.createFile("g", mode = 0, uid = 1, gid = 2)
+      old <- f.loadFile(fptr)
+      fdel <- root.delete("f")
+      _ <- fdel
+      _ = reused.put(fptr.number, new FilePointer(fptr.number, other.pointer))
+      found <- f.lookup(fptr.number)
+    yield
+      old.pointer.number should be (fptr.number) // keeps the deleted file's object live through the lookup
+      found.get.pointer.pointer.id should be (other.pointer.id)
 
   atest("A load refreshes the shared object"):
     for

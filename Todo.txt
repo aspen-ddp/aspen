@@ -1,11 +1,2 @@
 TODO
 ====
-
-Re-evaluate the need for settled reads in AmoebaFS
-  - Tight cross-server coordination is not a design goal. Short, transient inconsistencies between servers may be
-    tolerable
-  - Real systems will not use a single pool, so the settled reads of trees outside their inode's pool would slow
-    down nearly everything
-  - Prefer detecting the rare stale read and recovering from it with slower reconciliation steps over slowing down
-    every read
-  - Covers all of them: inodes, inode table lookups, file segments, and directory and file index trees

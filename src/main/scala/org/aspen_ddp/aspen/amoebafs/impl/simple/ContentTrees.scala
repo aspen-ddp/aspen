@@ -1,63 +1,39 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.client.{AspenClient, ObjectReader, PoolObjectAllocatorId}
-import org.aspen_ddp.aspen.client.tkvl.{NoCache, Root, RootManager, TierCache, TieredKeyValueList}
-import org.aspen_ddp.aspen.common.objects.DataObjectPointer
+import org.aspen_ddp.aspen.client.{AspenClient, ObjectReader}
+import org.aspen_ddp.aspen.client.tkvl.{NoCache, RootManager, TierCache, TieredKeyValueList}
 
 import scala.concurrent.Future
 
-/** The content tree of one inode. `writes` reads with the client. `lookups` is for everything shown to a caller or
-  * deciding an error: the same tree if all its nodes are in the inode's pool, and otherwise one with settled reads and
-  * a cache of its own.
+/** The index tree of one file, in three views: `reads` finds the content shown to a caller, `lookups` finds the segment
+  * a write or truncate changes, and `writes` stages the changes of the tree.
   *
-  * A store applies a transaction's objects together, so nodes in the inode's pool are as new as the inode last read.
-  * Those in another pool can be older, and would hide what another server has just changed. Upper tiers cached for
-  * lookups may be out of date, as navigation within tier 0 is consistent. Only a `splitTree` breaks that: see `clear`
-  * and `suspendLookupsUntil`.
+  * A truncate by another server moves nodes out of the tree (`splitTree`). A view that still leads to them shows the
+  * caller old content, which is allowed. A write must not follow it: nothing it requires has changed, so it would
+  * commit to what was cut off, and be lost. So `lookups` makes settled reads, and its cache holds only what they found
+  * since the last `clear`. `writes` makes ordinary reads, which just after a `clear` can be from before the split that
+  * caused it, and so caches none. An insert must follow a lookup of its key in `lookups`, which waits for the split.
   *
-  * @param root the inode's root at any time: its node allocator never changes
-  * @param everSplit whether `splitTree` is used on the tree. If its nodes are in another pool, `writes` then caches
-  *                  none: what it reads just after a `clear` can be from before the split that caused the clear, and
-  *                  would lead later inserts to nodes that moved out of the tree. No requirement catches that, as the
-  *                  split does not write those nodes. An insert must follow a lookup of its key, which waits for the
-  *                  split
+  * Otherwise cached upper tiers may be out of date, as navigation within tier 0 is consistent.
   */
-class ContentTrees(client: AspenClient,
-                   inode: DataObjectPointer,
-                   root: Root,
-                   rootManager: (TierCache, Option[ObjectReader]) => RootManager,
-                   everSplit: Boolean = false):
+class ContentTrees(client: AspenClient, rootManager: (TierCache, Option[ObjectReader]) => RootManager):
 
-  private val together = ContentTrees.inInodesPool(inode, root)
-
-  val writes: TieredKeyValueList =
-    val cache = if everSplit && !together then NoCache else TierCache.default()
-    new TieredKeyValueList(client, rootManager(cache, None))
+  val reads: TieredKeyValueList = new TieredKeyValueList(client, rootManager(TierCache.default(), None))
 
   val lookups: TieredKeyValueList =
-    if together then
-      writes
-    else
-      new TieredKeyValueList(client, rootManager(TierCache.default(), Some(client.settledReader)))
+    new TieredKeyValueList(client, rootManager(TierCache.default(), Some(client.settledReader)))
 
-  /** Changes on every clear of the write tree's cache, if it has one */
-  def generation: Long = writes.rootManager.cache.generation
+  val writes: TieredKeyValueList = new TieredKeyValueList(client, rootManager(NoCache, None))
 
-  /** Clears both caches. For a change by another server that may have split the tree */
-  def clear(): Unit =
-    writes.rootManager.cache.clear()
-    lookups.rootManager.cache.clear()
+  private val caches = List(reads, lookups).map(_.rootManager.cache)
 
-  /** Hides the lookup tree's cache while `f`, the transaction of a `splitTree` of `writes`, is undecided, and clears it
-    * then. `splitTree` does so for the cache of `writes` only. To be called before it
+  /** Changes on every clear */
+  def generation: Long = reads.rootManager.cache.generation
+
+  /** For a change by another server that may have split the tree */
+  def clear(): Unit = caches.foreach(_.clear())
+
+  /** Hides what is cached while `f`, the transaction of a `splitTree` of `writes`, is undecided, and clears it then. To
+    * be called before the split
     */
-  def suspendLookupsUntil(f: Future[?]): Unit =
-    if lookups ne writes then
-      lookups.rootManager.cache.suspendUntil(f)
-
-object ContentTrees:
-  /** Whether every tier of `root` allocates from exactly the inode's pool. A group never counts, as pools can be added
-    * to it
-    */
-  def inInodesPool(inode: DataObjectPointer, root: Root): Boolean =
-    root.nodeAllocator.tiers.forall((allocatorId, _) => allocatorId == PoolObjectAllocatorId(inode.poolId))
+  def suspendLookupsUntil(f: Future[?]): Unit = caches.foreach(_.suspendUntil(f))

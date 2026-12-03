@@ -3,13 +3,10 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryDoesNotExist
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FilePointer,
   FileSystem}
-import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator,
-  TieredKeyValueList}
-import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId, Transaction}
+import org.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, SinglePoolNodeAllocator, TieredKeyValueList}
+import org.aspen_ddp.aspen.client.{PoolObjectAllocatorId, Transaction}
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.metadata.{AllocationGroupState, IDAPolicy}
-import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, IntegerKeyOrdering, Key, KeyOrdering, ObjectRevision,
-  Value}
+import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyOrdering, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.compute.{DurableTaskFactory, TaskExecutor}
@@ -61,7 +58,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
   /** A server for the filesystem "test-fs" that never deletes content cut off from a file. A lookup through a tree
     * node from before would still find it
     */
-  private def serverWithoutTasks(): Future[SimpleFileSystem] =
+  private def serverWithoutTasks(contentCacheBytes: Long = ContentCache.defaultMaxBytes): Future[SimpleFileSystem] =
     val neverRun = new TaskExecutor:
       def prepareTask(taskType: DurableTaskFactory, initialState: List[(Key, Array[Byte])])
                      (using tx: Transaction): Future[Future[Option[AnyRef]]] = Future.successful(Future.never)
@@ -70,7 +67,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       fsRoot <- client.getRegisteredKeyValueObject(fsId)
       kvos <- client.read(fsRoot)
     yield
-      new SimpleFileSystem(client, kvos, neverRun)
+      new SimpleFileSystem(client, kvos, neverRun, contentCacheBytes = contentCacheBytes)
 
   private def releaseSoon(release: () => Unit): Unit =
     client.backgroundTaskManager.schedule(100.millis)(fs.executionContext.execute(() => release()))
@@ -239,6 +236,74 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       before.toList should be (data(size, 1).toList)
       after.toList should be ((data(SegmentSize, 1) ++ data(size - SegmentSize, 0)).toList)
 
+  atest("a read of content does not wait for another server's undecided change"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      ptr <- newFile(root, dataPool = TreePool)
+      other <- serverWithoutTasks()
+      foreign <- loadFile(other, ptr)
+      _ <- writeSegments(foreign, 0, data(SegmentSize, 1))
+      _ <- waitForTransactionsToComplete()
+      local <- loadFile(f, ptr)
+      release <- undecided(foreign.write(0, List(DataBuffer(data(SegmentSize, 2)))).map(_ => ()))
+      read = local.debugReadFully()
+      answered <- Future.firstCompletedOf(List(read.map(Some(_)), client.after(10.seconds).map(_ => None)))
+      _ = release()
+      _ <- read
+    yield
+      answered.map(_.toList) should be (Some(data(SegmentSize, 1).toList))
+
+  /** Has another server truncate `foreign`, of `size` bytes, to its first segment and extend it again. Yields this
+    * server's object of the file, and what it read at `offset` while the index's stores had applied neither. The
+    * extension is all the inode shows, so the read misses the truncate before it. That is the accepted gap
+    */
+  private def readCutOff(server: FileSystem, foreign: SimpleFile, size: Int, offset: Int): Future[(SimpleFile, List[Byte])] =
+    for
+      local <- loadFile(server, foreign.pointer)
+      _ <- waitForTransactionsToComplete()
+      release <- acknowledgedOnly(
+        foreign.truncate(SegmentSize).flatMap(_ => foreign.truncate(size)).map(_ => ()), _.poolId == TreePool)
+      _ <- refreshUntil(local)(local.revision == foreign.revision)
+      stale <- local.read(offset, SegmentSize)
+      _ = release()
+      _ <- waitForTransactionsToComplete()
+    yield
+      (local, stale.get.getByteArray.toList)
+
+  atest("a write does not use a segment that a read found in a stale index"):
+    val size = 30 * SegmentSize
+    val offset = 20 * SegmentSize
+    for
+      foreign <- indexedFile(size)
+      (local, stale) <- readCutOff(fs, foreign, size, offset)
+      _ <- local.write(offset, List(DataBuffer(data(2, 2))))
+      _ <- refreshUntil(foreign)(foreign.revision == local.revision)
+      content <- foreign.debugReadFully()
+    yield
+      stale should be (data(SegmentSize, 1).toList)
+      content.toList should be ((data(SegmentSize, 1) ++ data(offset - SegmentSize, 0) ++ data(2, 2) ++
+        data(size - offset - 2, 0)).toList)
+
+  atest("a read that finds a segment from a stale index deleted looks it up again, though the inode is unchanged"):
+    val size = 30 * SegmentSize
+    val offset = 20 * SegmentSize
+    for
+      foreign <- indexedFile(size)
+      cutOff <- segments(fs, foreign.pointer).map(_(offset / SegmentSize))
+      // Keeps where the segments are, but not their content
+      server <- serverWithoutTasks(contentCacheBytes = 0)
+      (local, stale) <- readCutOff(server, foreign, size, offset)
+      meta <- client.readMetadata(cutOff)
+      _ <- client.transact: tx =>
+        Future.successful(tx.setRefcount(cutOff, meta.refcount, meta.refcount.decrement()))
+      _ <- waitForTransactionsToComplete()
+      content <- local.read(offset, SegmentSize)
+    yield
+      stale should be (data(SegmentSize, 1).toList)
+      content.map(_.getByteArray.toList) should be (Some(data(SegmentSize, 0).toList))
+
   // The first attempt of a write can read the index as it was before the truncate, whose inode change it has seen
   atest("a segment written after another server's truncate is not added to the index nodes cut off"):
     val size = 30 * SegmentSize
@@ -334,28 +399,3 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       err <- late.delete("old").failed
     yield
       err should be (DirectoryEntryDoesNotExist(local.pointer, "old"))
-
-  atest("a tree in its inode's pool is read with ordinary reads"):
-    def inInodesPool(inode: DataObjectPointer, tiers: ObjectAllocatorId*): Boolean =
-      ContentTrees.inInodesPool(inode,
-        Root(0, DirectoryKey.ordering, None, new NodeAllocator(client, tiers.map(id => (id, 1024)))))
-    val rootPool = PoolObjectAllocatorId(radicle.poolId)
-    val treePool = PoolObjectAllocatorId(TreePool)
-    for
-      (root, local, _) <- sharedDirectory()
-      filePtr <- createFile(root, "f")
-      file <- loadFile(fs, filePtr)
-      separateFile <- newFile(local).flatMap(loadFile(fs, _))
-      group <- client.createAllocationGroup("group", level = 0, idaPolicy = IDAPolicy.AllowAll)
-      _ <- AllocationGroupState.addPool(client, radicle.poolId, group)
-    yield
-      val inode = root.pointer.pointer
-      inInodesPool(inode, rootPool) should be (true)
-      inInodesPool(inode, rootPool, rootPool) should be (true)
-      inInodesPool(inode, treePool) should be (false)
-      inInodesPool(inode, rootPool, treePool) should be (false)
-      inInodesPool(inode, GroupObjectAllocatorId(group)) should be (false)
-
-      def together(trees: ContentTrees): Boolean = trees.lookups eq trees.writes
-      together(file.sfc.trees) should be (true)
-      together(separateFile.sfc.trees) should be (false)

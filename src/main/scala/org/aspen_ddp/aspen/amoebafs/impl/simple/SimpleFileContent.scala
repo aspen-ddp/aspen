@@ -25,9 +25,11 @@ import scala.util.{Failure, Success}
   * pages it needs and a write sends only its own bytes. Classic Reed-Solomon has whole-object I/O only, so there a page
   * is a segment.
   *
-  * What is cached is never older than the file's cached inode, as every change of the content writes the inode too:
-  * this object's changes drop what they replace before they complete, and a refresh that finds another writer's change
-  * drops everything. A transaction prepared from it requires both the inode's and the segment's revision.
+  * What is cached includes every change of the content by this server, and the latest change the cached inode shows, as
+  * each writes the inode too (FileSystem.readInode). It can lack one by another server before that, if the stores of
+  * the content had not applied it either, until the next change. This object's changes drop what they replace before they
+  * complete, and a refresh that finds another writer's change drops everything. A transaction prepared from what is
+  * cached requires both the inode's and the segment's revision.
   *
   * @param dataIDA the IDA of the file's data allocator, and so of every segment
   */
@@ -70,7 +72,7 @@ class SimpleFileContent(file: SimpleFile,
     segments.invalidateAll()
     pages.invalidateAll()
 
-  /** Drops every cached segment and the content tree's cached nodes. Called when a refresh finds the inode changed by
+  /** Drops every cached segment and the content trees' cached nodes. Called when a refresh finds the inode changed by
    *  another client: its truncate may have split the tree, and a warm TierCache would then still lead to the segments
    *  moved out of the file. A truncate through this object needs no clear: it suspends the trees' caches until its
    *  transaction resolves, which then clears them.
@@ -84,8 +86,8 @@ class SimpleFileContent(file: SimpleFile,
   private val pageSize = if rangedIO then math.min(opageSize.getOrElse(PreferredPageSize), segmentSize) else segmentSize
 
   // One for the file object's life, with its caches (see invalidateForeignUpdate)
-  private[simple] val trees = new ContentTrees(fs.client, file.pointer.pointer, file.inode.contents,
-    (cache, readWith) => new SimpleFileRootManager(fs.client, file.pointer.pointer, cache, readWith), everSplit = true)
+  private[simple] val trees = new ContentTrees(fs.client,
+    (cache, readWith) => new SimpleFileRootManager(fs.client, file.pointer.pointer, cache, readWith))
 
   /** Changes on every clear of the content tree's cache. For tests */
   private[simple] def contentTreeCacheGeneration: Long = trees.generation
@@ -94,18 +96,22 @@ class SimpleFileContent(file: SimpleFile,
     val offsetWithinSegment = (offset % segmentSize).toInt
     SegmentOffset(offset - offsetWithinSegment, offsetWithinSegment)
 
-  /** The segment at `segmentOffset`, or None if the file has none there (a hole) */
-  private def findSegment(segmentOffset: Long)(using ExecutionContext): Future[Option[Segment]] =
+  /** The segment at `segmentOffset`, or None if the file has none there (a hole). `forChange` if the caller writes the
+    * segment, or the index in place of a hole (see Segment.forChanges)
+    */
+  private def findSegment(segmentOffset: Long, forChange: Boolean)(using ExecutionContext): Future[Option[Segment]] =
     val generation = synchronized(cacheGeneration)
-    segments.getIfPresent(segmentOffset) match
+    segments.getIfPresent(segmentOffset).filter(_.forChanges || !forChange) match
       case Some(segment) => Future.successful(Some(segment))
       case None if file.inode.contents.orootObject.isEmpty => Future.successful(None)
-      case None => trees.lookups.get(Key(segmentOffset)).map(_.map: vs =>
-        val segment = Segment(DataObjectPointer(vs.value.bytes), None)
-        synchronized:
-          if generation == cacheGeneration then
-            segments.put(segmentOffset, segment)
-        segment)
+      case None =>
+        val tree = if forChange then trees.lookups else trees.reads
+        tree.get(Key(segmentOffset)).map(_.map: vs =>
+          val segment = Segment(DataObjectPointer(vs.value.bytes), None, forChanges = forChange)
+          synchronized:
+            if generation == cacheGeneration then
+              segments.put(segmentOffset, segment)
+          segment)
 
   /** The pages at `offsets`, all of the segment at `segmentOffset`, in order: cached, being fetched by another read, or
     * fetched here in one read. None for a hole.
@@ -132,7 +138,7 @@ class SimpleFileContent(file: SimpleFile,
 
   /** Reads the pages at `offsets`, all of the segment at `segmentOffset`. Empty for a hole */
   private def fetchPages(segmentOffset: Long, offsets: List[Long])(using ExecutionContext): Future[Map[Long, Page]] =
-    Future.delegate(findSegment(segmentOffset)).flatMap:
+    Future.delegate(findSegment(segmentOffset, forChange = false)).flatMap:
       case None => Future.successful(Map())
       case Some(segment) =>
         for
@@ -141,14 +147,12 @@ class SimpleFileContent(file: SimpleFile,
         yield
           offsets.zip(fetched).toMap
 
-  /** Reads the pages at `offsets` within the object. Settled: after another server's write is seen in the inode, a plain
-    * read of the segment could still return, and the cache then keep, its content from before
-    */
+  /** Reads the pages at `offsets` within the object */
   private def fetchPages(pointer: DataObjectPointer, offsets: List[Int])(using ExecutionContext): Future[List[Page]] =
     if rangedIO then
-      fs.client.settledReader.readRanges(pointer, offsets.map((_, pageSize))).map(_.map(range => Page(range.revision, range.data)))
+      fs.client.readRanges(pointer, offsets.map((_, pageSize))).map(_.map(range => Page(range.revision, range.data)))
     else
-      fs.client.settledReader.read(pointer).map(dos => List(Page(dos.revision, dos.data)))
+      fs.client.read(pointer).map(dos => List(Page(dos.revision, dos.data)))
 
   def read(offset: Long, nbytes: Int)(using ec: ExecutionContext): Future[DataBuffer] =
     val fileSize = file.inode.size
@@ -213,7 +217,7 @@ class SimpleFileContent(file: SimpleFile,
             tx.overwrite(pointer, revision, kept)
 
       for
-        osegment <- findSegment(segment.segmentBeginOffset)
+        osegment <- findSegment(segment.segmentBeginOffset, forChange = true)
         _ <- osegment.fold(Future.unit)(s => shorten(s.pointer))
         _ = trees.suspendLookupsUntil(tx.result)
         newRoot <- trees.writes.splitTree(Key(segment.segmentBeginOffset), true)
@@ -309,7 +313,7 @@ class SimpleFileContent(file: SimpleFile,
       (firstPage until writeEnd by pageSize).foreach(p => pages.invalidate(segment.segmentBeginOffset + p))
 
     for
-      osegment <- findSegment(segment.segmentBeginOffset)
+      osegment <- findSegment(segment.segmentBeginOffset, forChange = true)
       (pointer, length, onewRoot, remaining) <- osegment match
         case None => allocateNewSegment().map((ptr, onewRoot, remaining) => (ptr, writeEnd, onewRoot, remaining))
         case Some(s) => updateExistingSegment(s).map((length, remaining) => (s.pointer, length, None, remaining))
@@ -317,7 +321,7 @@ class SimpleFileContent(file: SimpleFile,
       val newFileSize = math.max(offset + nwrite, file.inode.size)
 
       WriteResult(newFileSize, onewRoot, offset + nwrite, remaining,
-        () => dropWritten(Some(Segment(pointer, Some((tx.revision, length))))))
+        () => dropWritten(Some(Segment(pointer, Some((tx.revision, length)), forChanges = true))))
 
 
 object SimpleFileContent:
@@ -325,8 +329,12 @@ object SimpleFileContent:
   /** Small enough for random reads of a few KiB, large enough that a sequential reader of small pieces reads ahead */
   val PreferredPageSize: Int = 128 * 1024
 
-  /** @param stored the object's revision and length, once a write through this object has set them */
-  private case class Segment(pointer: DataObjectPointer, stored: Option[(ObjectRevision, Int)])
+  /** @param stored the object's revision and length, once a write through this object has set them
+    * @param forChanges whether a write may use it: a settled lookup found it, or a write through this object stored it.
+    *                   One that a read found can have been cut off by another server's truncate, and not yet deleted. A
+    *                   write would commit to it, and be lost
+    */
+  private case class Segment(pointer: DataObjectPointer, stored: Option[(ObjectRevision, Int)], forChanges: Boolean)
 
   /** @param onewRoot the root the inode must name from now on, if the write created the content tree */
   case class WriteResult(newFileSize: Long,

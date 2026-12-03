@@ -8,6 +8,7 @@ import org.aspen_ddp.aspen.common.DataBuffer
 
 import org.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.common.transaction.TransactionId
 import org.aspen_ddp.aspen.amoebafs.Inode
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
 
@@ -353,6 +354,38 @@ class SharedFileSuite extends FilesSystemTestSuite:
     yield
       attempts.get should be (2)
       file.size should be (3)
+
+  // The content tree is created before the write's op is queued, in a transaction of its own
+  atest("The first write to a file deleted meanwhile fails with InvalidInode instead of retrying forever"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      file <- f.loadFile(fptr)
+      _ <- root.delete("f").flatMap(identity)
+      err <- file.write(0, List(DataBuffer(Array[Byte](1)))).failed
+    yield
+      err shouldBe an [InvalidInode]
+
+  atest("A committed operation does not replace a newer inode a refresh cached before it"):
+    val newer = ObjectRevision(TransactionId(java.util.UUID.randomUUID()))
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      (inode, _, revision) <- f.readInode(fptr)
+      // The refresh lands between the operation's commit and its update of the cached inode
+      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f):
+        override protected def installCommitted(required: ObjectRevision, updated: Inode, rev: ObjectRevision): Boolean =
+          setCachedInode(updated.update(uid = Some(77)), newer)
+          super.installCommitted(required, updated, rev)
+      _ <- file.setGID(9)
+    yield
+      file.revision should be (newer)
+      file.uid should be (77)
+      file.gid should be (9)
 
 object SharedFileSuite:
   /** A file whose scriptedOp runs `prepare` as an operation's preparation, then stamps the inode */

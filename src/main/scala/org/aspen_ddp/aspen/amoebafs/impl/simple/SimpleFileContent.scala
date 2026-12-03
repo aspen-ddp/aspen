@@ -73,13 +73,18 @@ class SimpleFileContent(file: SimpleFile,
     file.inode.contents.orootObject match
       case Some(_) => Future.successful(contentTree)
       case None =>
-        val fsuccess = fs.client.transactUntilSuccessful: tx =>
+        // The inode revision the latest attempt prepared against. Attempts run one at a time
+        @volatile var attemptRevision = file.revision
+
+        // Stops once the file is deleted or unreadable, as the file's operations do
+        val fsuccess = fs.client.transactUntilSuccessfulWithRecovery(file.refreshForRetry(_, attemptRevision)): tx =>
 
           tx.result.failed.foreach: cause =>
             logger.info(s"initializeContentTree transaction failed, retrying: $cause")
 
           for
             _ <- file.refresh()
+            _ = attemptRevision = file.revision
             _ <- file.inode.contents.orootObject match
               case Some(_) => Future.unit
               case None => rootManager.createInitialNode(Map())(using tx).map(_ => ())

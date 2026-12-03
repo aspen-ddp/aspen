@@ -86,8 +86,6 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       // Caches the file's handle
       _ <- nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](1, 2, 3)), 0, VirtualFileSystem.StabilityLevel.FILE_SYNC) }
       _ <- nfs { vfs.remove(vfs.getRootInode, "f") }
-      // REMOVE returns once the entry is gone; the unlink task frees the inode after it
-      _ <- awaitDeleted(f, fptr.number)
       // UNSTABLE returns before the write is attempted; its failure surfaces at COMMIT
       _ <- nfs { vfs.write(inode, ByteBuffer.wrap(Array[Byte](4)), 0, VirtualFileSystem.StabilityLevel.UNSTABLE) }
       commitErr <- nfs { vfs.commit(inode, 0, 1) }.failed
@@ -147,11 +145,6 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
     yield
       writeErr shouldBe an [IOException]
       commitErr shouldBe an [IOException]
-
-  private def awaitDeleted(f: FileSystem, inodeNumber: Long): Future[Unit] =
-    f.lookup(inodeNumber).flatMap:
-      case None => Future.unit
-      case Some(_) => Future(blocking(Thread.sleep(5)))(using ExecutionContext.global).flatMap(_ => awaitDeleted(f, inodeNumber))
 
   atest("a listing leaves out an entry whose inode was deleted after the directory was read"):
     for

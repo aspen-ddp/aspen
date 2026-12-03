@@ -1,7 +1,8 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
-import org.aspen_ddp.aspen.amoebafs.{FilePointer, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.{FileMode, FilePointer, FileSystem}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
+import org.aspen_ddp.aspen.client.CorruptedObject
 import org.dcache.nfs.{ExportFile, nfsstat}
 import org.dcache.nfs.v4.{CompoundContextBuilder, Stateids}
 import org.dcache.nfs.v4.xdr.*
@@ -9,7 +10,7 @@ import org.dcache.nfs.vfs.PseudoFs
 
 import java.io.StringReader
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 
@@ -68,11 +69,23 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
       a.opwrite.data = ByteBuffer.wrap(data.getBytes("UTF-8"))
       execute(a).opwrite.status should be (nfsstat.NFS_OK)
 
+    def setMode(mode: Int): Int =
+      val a = args(nfs_opnum4.OP_SETATTR)
+      a.opsetattr = new SETATTR4args
+      a.opsetattr.stateid = Stateids.ZeroStateId
+      a.opsetattr.obj_attributes = new fattr4
+      a.opsetattr.obj_attributes.attrmask = bitmap4.of(nfs4_prot.FATTR4_MODE)
+      a.opsetattr.obj_attributes.attr_vals = new attrlist4(ByteBuffer.allocate(4).putInt(mode).array())
+      execute(a).opsetattr.status
+
     def getattr(): Unit =
+      getattrStatus() should be (nfsstat.NFS_OK)
+
+    def getattrStatus(): Int =
       val a = args(nfs_opnum4.OP_GETATTR)
       a.opgetattr = new GETATTR4args
       a.opgetattr.attr_request = bitmap4.of(nfs4_prot.FATTR4_SIZE)
-      execute(a).opgetattr.status should be (nfsstat.NFS_OK)
+      execute(a).opgetattr.status
 
     /** The inode reads `op` made */
     def readsOf(op: => Unit): Int =
@@ -118,3 +131,25 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
     yield
       before should be ("abcdef")
       after should be ("xyzdef")
+
+  atest("a SETATTR of the mode changes it"):
+    for
+      (server, f, fptr) <- newServer()
+      status <- nfs(server.setMode(0x1c0))
+      (inode, _, _) <- f.readInode(fptr)
+    yield
+      status should be (nfsstat.NFS_OK)
+      inode.mode should be (FileMode.S_IFREG | 0x1c0)
+
+  // nfs4j fails the whole COMPOUND for an exception that is not a ChimeraNFSException
+  atest("an unreadable inode is the operation's NFS4ERR_IO"):
+    val armed = new AtomicBoolean(false)
+    for
+      f <- faultyInodeReads(iptr => if armed.get then Some(new CorruptedObject(iptr.pointer)) else None)
+      root <- f.loadRoot()
+      _ <- root.createFile("f", mode = 0x1a4, uid = 0, gid = 0)
+      server <- nfs(new Server(f, new AtomicInteger))
+      _ = armed.set(true)
+      status <- nfs(server.getattrStatus())
+    yield
+      status should be (nfsstat.NFSERR_IO)

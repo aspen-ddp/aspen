@@ -20,7 +20,10 @@ class AmoebaNFSLoggingSuite extends FilesSystemTestSuite:
   // Info is what a running server outputs, so a line per operation there costs every READ, WRITE and GETATTR
   atest("successful operations log nothing at info"):
     val lines = new ConcurrentLinkedQueue[String]()
-    val handler = scribe.handler.LogHandler(scribe.Level.Info)(r => lines.add(r.logOutput.plainText))
+    // Not errors: the capture also sees the AmoebaNFS of suites running in parallel, some of which make operations fail
+    val handler = scribe.handler.LogHandler(scribe.Level.Info): r =>
+      if r.level.value < scribe.Level.Error.value then
+        lines.add(r.logOutput.plainText)
     val loggerName = classOf[AmoebaNFS].getName
     LogCapture.add(loggerName, handler)
     val ops =

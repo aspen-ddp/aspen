@@ -5,17 +5,18 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletionException
 import com.github.blemale.scaffeine.{LoadingCache, Scaffeine}
-import org.aspen_ddp.aspen.client.{FatalReadError, TransientReadError}
-import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory, WriteFailed}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, CharacterDevice, Directory, DirectoryInode, File, FileHandle, FileSystem, FileType, InodePointer, SetAttributes, Symlink, Timespec}
+import org.aspen_ddp.aspen.client.TransientReadError
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory, WriteFailed}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDevice, BlockDeviceInode, CharacterDevice, CharacterDeviceInode, Directory, DirectoryInode, File, FileHandle, FileInode, FileSystem, FileType, InodePointer, SymlinkInode, SetAttributes, Symlink, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import javax.security.auth.Subject
 import scribe.Logging
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS.given_Conversion_Long_Inode
+import org.dcache.nfs.ChimeraNFSException
 import org.dcache.nfs.util.UnixSubjects
-import org.dcache.nfs.status.{DelayException, ExistException, FBigException, InvalException, IsDirException, NameTooLongException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
+import org.dcache.nfs.status.{DelayException, ExistException, FBigException, InvalException, IsDirException, NameTooLongException, NfsIoException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
 import org.dcache.nfs.v4.{NfsIdMapping, SimpleIdMap}
 import org.dcache.nfs.v4.xdr.nfsace4
 import org.dcache.nfs.vfs.{AclCheckable, DirectoryEntry, DirectoryStream, FsStat, Inode, Stat, VirtualFileSystem}
@@ -23,6 +24,7 @@ import org.dcache.nfs.vfs.{AclCheckable, DirectoryEntry, DirectoryStream, FsStat
 import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.Duration
+import scala.util.control.NonFatal
 
 
 // mount -v -t nfs4 -o "vers=4.1" 192.168.56.1:/ /mnt
@@ -82,33 +84,39 @@ object AmoebaNFS {
   def changeId(revision: ObjectRevision): Long =
     revision.lastUpdateTxUUID.getMostSignificantBits ^ revision.lastUpdateTxUUID.getLeastSignificantBits
 
-  def nfsStat(file: BaseFile): Stat = {
-    val stats: Stat = new Stat
+  /** The attributes of `file`, all of one state of its inode and so consistent with its change attribute, including
+    * the writes (UNSTABLE) and truncates its handle has accepted and not yet applied: clients must see an acknowledged
+    * write's size and mtime, and a change attribute that differs from the one before it.
+    */
+  def nfsStat(file: BaseFile): Stat =
+    // Before the inode, see FileHandle.pendingChanges
+    val pending = file match
+      case f: File => f.pendingChanges
+      case _ => None
+    val (inode, revision) = file.inodeState
 
-    stats.setMode(file.mode)
-    stats.setNlink(file.links) // Always 1 for a directory (see DirectoryInode.init)
-    stats.setGeneration(changeId(file.revision))
+    val stats = new Stat
+    stats.setMode(inode.mode)
+    stats.setNlink(inode.links) // Always 1 for a directory (see DirectoryInode.init)
+    stats.setGeneration(changeId(revision) ^ pending.fold(0L)(_.sequence))
     stats.setIno(file.pointer.number)
-    stats.setATime(file.atime.millis)
-    stats.setMTime(file.mtime.millis)
-    stats.setCTime(file.ctime.millis)
-    stats.setUid(file.uid)
-    stats.setGid(file.gid)
+    stats.setATime(inode.atime.millis)
+    stats.setMTime(pending.fold(inode.mtime)(_.lastChange).millis)
+    stats.setCTime(pending.fold(inode.ctime)(_.lastChange).millis)
+    stats.setUid(inode.uid)
+    stats.setGid(inode.gid)
 
-    file match {
-      case f: File => stats.setSize(f.size)
-      case l: Symlink => stats.setSize(l.symLink.length)
+    inode match
+      case f: FileInode => stats.setSize(pending.fold(f.size)(_.sizeAfter(f.size)))
+      case l: SymlinkInode => stats.setSize(l.size)
       case _ => stats.setSize(0)
-    }
 
-    file match {
-      case d: CharacterDevice => stats.setRdev(d.rdev)
-      case d: BlockDevice => stats.setRdev(d.rdev)
+    inode match
+      case d: CharacterDeviceInode => stats.setRdev(d.rdev)
+      case d: BlockDeviceInode => stats.setRdev(d.rdev)
       case _ =>
-    }
 
     stats
-  }
 
   /** Writes `data` and, for DATA_SYNC and FILE_SYNC, waits until it is durable. UNSTABLE writes may
     * stay buffered in the handle until a COMMIT. The handle's writes commit the data and the inode
@@ -236,7 +244,9 @@ object AmoebaNFS {
 
   /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
     * NFS4ERR_STALE: the client holds a handle for it, and so is a handle's write that failed on one. A transient read failure is NFS4ERR_DELAY,
-    * so the client retries rather than seeing a missing file.
+    * so the client retries rather than seeing a missing file. Every other failure is NFS4ERR_IO: nfs4j reports only
+    * ChimeraNFSExceptions as the operation's status, and fails the whole COMPOUND with SERVERFAULT, dropping the
+    * results of the operations before it, for anything else.
     */
   def blockingCall[T](fn: => Future[T])(using ExecutionContext): T = try {
     Await.result(fn, Duration.Inf)
@@ -250,13 +260,13 @@ object AmoebaNFS {
     case e: MoveIntoOwnSubtree => throw new InvalException(e.toString)
     case e: HardLinkToDirectory => throw new IsDirException(e.toString)
     case e: InvalidInode => throw new StaleException(e.toString)
-    case e: CorruptedInode => throw new IOException(e.toString, e)
     case e: TransientReadError => throw new DelayException(e.toString)
-    case _: FatalReadError => throw new IOException("Fatal Aspen Read Error")
     // A buffered write to an inode deleted since the handle was opened (the file was removed)
     case e @ WriteFailed(_: InvalidInode) => throw new StaleException(e.toString)
-    case e: WriteFailed => throw new IOException(e.toString)
-    case t: Throwable => throw t
+    case e: ChimeraNFSException => throw e
+    case NonFatal(e) =>
+      scribe.error("NFS operation failed with an I/O error", e)
+      throw new NfsIoException(e.toString, e)
   }
 
 
@@ -740,6 +750,13 @@ class AmoebaNFS(val fs: FileSystem,
       mtime = opt(Stat.StatAttribute.MTIME, Timespec(stat.getMTime)),
       ctime = opt(Stat.StatAttribute.CTIME, Timespec(stat.getCTime)))
 
+    // Writes accepted before this SETATTR stamp the mtime and ctime when they are applied: not over the given ones. A
+    // failed write is COMMIT's to report
+    i match
+      case f: File if attrs.mtime.isDefined || attrs.ctime.isDefined =>
+        blockingCall { f.flushHandle().recover { case _ => () } }
+      case _ =>
+
     blockingCall { i.setattr(attrs) }
   }
 
@@ -754,7 +771,8 @@ class AmoebaNFS(val fs: FileSystem,
   def getAcl(inode: Inode): Array[nfsace4] = NoAcl
 
   /**
-    * Set file system object's Access Control List.
+    * Set file system object's Access Control List. Only the empty one, which every object has, is accepted: nfs4j sets
+    * the current list, adjusted to the new mode, with every SETATTR of the mode (chmod).
     *
     * @param inode inode of the file system object.
     * @param acl   access control list to set.
@@ -762,7 +780,8 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def setAcl(inode: Inode, acl: Array[nfsace4]): Unit =
-    throw new NotSuppException("ACLs are not supported")
+    if acl.nonEmpty then
+      throw new NotSuppException("ACLs are not supported")
 
   /**
     * Returns true if file system object eligible for pNFS operations.

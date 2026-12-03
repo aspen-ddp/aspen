@@ -18,7 +18,11 @@ trait BaseFile {
 
   def refresh(): Future[Unit]
 
-  protected def setCachedInode(newInode: Inode, newRevision:ObjectRevision): Unit
+  /** Caches `newInode`, written at `newRevision` by a transaction that has committed and required the inode at
+    * `requiredRevision`, unless the cached inode is no longer at that revision: a refresh has then already read this
+    * change, or a later one that it must not replace. True if cached.
+    */
+  protected def installCommitted(requiredRevision: ObjectRevision, newInode: Inode, newRevision: ObjectRevision): Boolean
 
   def mode: Int
   def uid: Int

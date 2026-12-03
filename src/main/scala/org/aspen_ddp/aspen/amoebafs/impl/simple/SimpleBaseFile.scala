@@ -15,7 +15,7 @@ object SimpleBaseFile {
   /** True if `err` reports a missing, corrupt or broken object (a content segment, a tree node). Reading it again fails
     * the same way unless the file changed and a refresh drops the stale state that led to it.
     */
-  private[simple] def isUnreadableObject(err: Throwable): Boolean = err match
+  private[amoebafs] def isUnreadableObject(err: Throwable): Boolean = err match
     case _: FatalReadError | _: BrokenTree | _: CorruptedLinkedList | _: InvalidRoot => true
     case _ => false
 
@@ -140,6 +140,14 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     inodeGeneration += 1
   }
 
+  protected def installCommitted(requiredRevision: ObjectRevision, newInode: Inode,
+                                 newRevision: ObjectRevision): Boolean = synchronized {
+    val current = cachedInodeRevision == requiredRevision
+    if current then
+      setCachedInode(newInode, newRevision)
+    current
+  }
+
   /** Re-reads the inode. A read during which the cached inode changed (an operation committed, or another refresh
     * installed its read) is repeated rather than installed: it may predate that change, and an older inode installed
     * over a newer one makes the next operation collide. So once this completes, the cached inode is at least as new
@@ -218,41 +226,42 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     }
   }
 
+  /** To be called after an attempt to change the file, prepared against the inode at `failedRevision`, failed with
+    * `foo`: refreshes the inode for the next attempt, or fails with StopRetrying if every attempt would fail
+    */
+  private[simple] def refreshForRetry(foo: Throwable, failedRevision: ObjectRevision): Future[Unit] = {
+    // Fails identically on every attempt: an oversized write, a ranged write past the end, ...
+    foo match
+      case err: TransactionCreationError => throw StopRetrying(err)
+      case _ =>
+
+    // A transient read error is retried: giving up fails the write, and with it every later write through the
+    // handle. Deletion and permanent read errors fail identically on every attempt.
+    refresh().recover {
+      case err: TransientReadError => throw err
+      case err: InvalidInode => throw StopRetrying(err)
+      case err =>
+        logger.error(s"Inode refresh of ${pointer.number} failed: $err")
+        throw StopRetrying(err)
+    }.map { _ =>
+      // A preparation that read a missing, corrupt or broken object (a content segment, a tree node) clears only if
+      // the file changed: another client's truncate deletes segments a stale cache still names, and the refresh that
+      // finds its change drops those caches. Unchanged, the next attempt reads the same objects and fails the same
+      // way, forever, holding up every later operation on the file.
+      if isUnreadableObject(foo) && revision == failedRevision then
+        logger.error(s"Operation on inode ${pointer.number} failed permanently: $foo")
+        throw StopRetrying(foo)
+    }
+  }
+
   private def executeOp(op: FileOperation): Unit = {
 
     // The inode revision the latest attempt prepared against. Attempts run one at a time.
     @volatile var attemptRevision: ObjectRevision = revision
 
-    def onCommitFailure(foo: Throwable): Future[Unit] = {
-      // Fails identically on every attempt: an oversized write, a ranged write past the end, ...
-      foo match
-        case err: TransactionCreationError => throw StopRetrying(err)
-        case _ =>
+    def onCommitFailure(foo: Throwable): Future[Unit] = refreshForRetry(foo, attemptRevision)
 
-      val failedRevision = attemptRevision
-
-      // A transient read error is retried: giving up fails the write, and with it every later write through the
-      // handle. Deletion and permanent read errors fail identically on every attempt.
-      refresh().recover {
-        case err: TransientReadError => throw err
-        case err: InvalidInode => throw StopRetrying(err)
-        case err =>
-          logger.error(s"Inode refresh of ${pointer.number} failed: $err")
-          throw StopRetrying(err)
-      }.map { _ =>
-        // A preparation that read a missing, corrupt or broken object (a content segment, a tree node) clears only if
-        // the file changed: another client's truncate deletes segments a stale cache still names, and the refresh that
-        // finds its change drops those caches. Unchanged, the next attempt reads the same objects and fails the same
-        // way, forever, holding up every later operation on the file.
-        foo match
-          case _ if isUnreadableObject(foo) && revision == failedRevision =>
-            logger.error(s"Operation on inode ${pointer.number} failed permanently: $foo")
-            throw StopRetrying(foo)
-          case _ =>
-      }
-    }
-
-    def attempt(): Future[(ObjectRevision, Inode, () => Future[Unit])] = {
+    def attempt(): Future[(ObjectRevision, ObjectRevision, Inode, () => Future[Unit])] = {
       given tx: Transaction = fs.client.newTransaction()
 
       tx.note(s"FileOperation: ${op.getClass.getSimpleName}: ${op.toString}")
@@ -279,7 +288,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
 
         updatedRevision <- commit()
       yield
-        (updatedRevision, updatedInode, postCommitOp)
+        (arevision, updatedRevision, updatedInode, postCommitOp)
     }
 
     var retryCount = 0
@@ -297,9 +306,12 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       //  println(s"OP FAILED ${this.getClass.getSimpleName}: $cause")
 
       fattempt.map: t =>
-        val (newRevision, updatedInode, postCommitOp) = t
-        setCachedInode(updatedInode, newRevision)
-        postCommitOp
+        val (requiredRevision, newRevision, updatedInode, postCommitOp) = t
+        if installCommitted(requiredRevision, updatedInode, newRevision) then
+          postCommitOp
+        else
+          // The post-commit cache updates may be older than the inode a refresh installed meanwhile
+          () => postCommitOp().map(_ => onForeignUpdate())
 
     }.flatMap(postCommitOp => postCommitOp()).onComplete { result =>
       // Success or failure, the op is finished: a failure (the inode was deleted, the operation can never

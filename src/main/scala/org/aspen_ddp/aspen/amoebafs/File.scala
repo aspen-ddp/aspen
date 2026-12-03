@@ -35,6 +35,16 @@ trait File extends BaseFile {
 
   private var handle: Option[FileHandle] = None
 
+  private def openedHandle: Option[FileHandle] = synchronized { handle }
+
+  /** The changes the file's handle has accepted but not yet applied (see FileHandle.pendingChanges) */
+  def pendingChanges: Option[PendingChanges] = openedHandle.flatMap(_.pendingChanges)
+
+  /** Completes when every change the file's handle has accepted so far is applied. Fails if a write failed. */
+  def flushHandle(): Future[Unit] = openedHandle match
+    case Some(fh) => fh.flush()
+    case None => Future.unit
+
   /** The file's handle. Every caller shares one, so all buffered writes to the file go through one queue and are
     * applied in the order they were issued. A failed handle is replaced: it holds no queued writes (a failure drops
     * them all), so the new one cannot reorder anything, and its error has already been reported to its callers.

@@ -1,15 +1,14 @@
 package org.aspen_ddp.aspen.amoebafs
 
-import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
-import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError}
+import org.aspen_ddp.aspen.client.tkvl.{NodeSizeExceeded, Root, SinglePoolNodeAllocator}
+import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, InvalidInode, HardLinkToDirectory, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.impl.simple.CreateFileTask
-import scribe.Logging
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryExists, FSError, MoveIntoOwnSubtree, NameTooLong}
+import org.aspen_ddp.aspen.amoebafs.impl.simple.{CreateFileTask, SimpleBaseFile}
 
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Future}
 
-trait Directory extends BaseFile with Logging {
+trait Directory extends BaseFile {
   val pointer: DirectoryPointer
   val fs: FileSystem
 
@@ -84,118 +83,24 @@ trait Directory extends BaseFile with Logging {
     */
   def prepareHardLink(name: String, file: BaseFile)(using tx: Transaction): Future[Unit]
 
-  private def retryUntilSuccessfulOr[T](prepare: Transaction => Future[T])
-                                       (checkForErrors: => Future[Unit]): Future[T] = {
-    def onFail(err: Throwable): Future[Unit] =
-
-      err match
-        case e: InvalidInode => throw StopRetrying(e)
-        case e: FatalReadError => throw StopRetrying(e)
-        case e: NameTooLong => throw StopRetrying(e)
-        case e: TransactionCreationError => throw StopRetrying(e)
-        case e: DirectoryNotEmpty => throw StopRetrying(e)
-        case e: HardLinkToDirectory => throw StopRetrying(e)
-        case _ =>
-          logger.info(s"retryUntilSuccessOr error $err")
-          refresh().recover {
-            case e: InvalidInode => throw StopRetrying(e)
-            case other => throw other
-          }.flatMap(_ => checkForErrors)
-    fs.client.transactUntilSuccessfulWithRecovery(onFail) { tx =>
-      prepare(tx)
-    }
-  }
-
   private def retryCreation[T](prepare: Transaction => Future[Future[T]]): Future[T] =
-    val p = Promise[T]()
-
-    def onFail(err: Throwable): Future[Unit] =
-      err match
-        case e: InvalidInode => throw StopRetrying(e)
-        case e: FatalReadError => throw StopRetrying(e)
-        case e: NameTooLong => throw StopRetrying(e)
-        case e: TransactionCreationError => throw StopRetrying(e)
-        case e: DirectoryEntryExists => throw StopRetrying(e)
-        case _ => refresh().recover:
-          case e: InvalidInode => throw StopRetrying(e)
-          case other => throw other
-
-    val fcreate = fs.client.transactUntilSuccessfulWithRecovery(onFail): tx =>
-      prepare(tx)
-
-    fcreate.foreach: ft =>
-      ft.foreach(p.success)
-      ft.failed.foreach(p.failure)
-
-    fcreate.failed.foreach(p.failure)
-
-    p.future
+    Directory.retrying(this)(prepare).flatten
 
   def insert(name: String, fpointer: InodePointer, incref: Boolean=true): Future[Unit] =
-    def onFail(err: Throwable): Future[Unit] =
-      err match
-        case e: InvalidInode => throw StopRetrying(e)
-        case e: FatalReadError => throw StopRetrying(e)
-        case e: NameTooLong => throw StopRetrying(e)
-        case e: TransactionCreationError => throw StopRetrying(e)
-        case e: DirectoryNotEmpty => throw StopRetrying(e)
-        case e: DirectoryEntryExists => throw StopRetrying(e)
-        case _ =>
-          logger.info(s"insert error $err")
-          refresh().recover:
-            case e: InvalidInode => throw StopRetrying(e)
-            case other => throw other
+    Directory.retrying(this)(tx => prepareInsert(name, fpointer, incref)(using tx))
 
-    fs.client.transactUntilSuccessfulWithRecovery(onFail): tx =>
-      prepareInsert(name, fpointer, incref)(using tx)
+  /** Deletes entry `name` and, with `decref`, removes its link to its inode. Fails with DirectoryEntryDoesNotExist if
+    * there is no such entry. The outer future completes once both are done, the inner one when the resources of an
+    * inode that lost its last link are freed.
+    */
+  def delete(name: String, decref: Boolean=true): Future[Future[Unit]] =
+    Directory.retrying(this)(tx => prepareDelete(name, decref)(using tx))
 
-  def delete(name: String, decref: Boolean=true): Future[Future[Unit]] = {
-    retryUntilSuccessfulOr { tx =>
-      given Transaction = tx
-      prepareDelete(name, decref)
-    }{
-      getEntry(name).map {
-        case None =>  throw StopRetrying(DirectoryEntryDoesNotExist(pointer, name))
-        case Some(_) =>
-      }
-    }
-  }
+  def rename(oldName: String, newName: String): Future[Unit] =
+    Directory.retrying(this)(tx => prepareRename(oldName, newName)(using tx))
 
-  def rename(oldName: String, newName: String): Future[Unit] = {
-    def onFail(err: Throwable): Future[Unit] =
-      err match
-        case e: InvalidInode => throw StopRetrying(e)
-        case e: FatalReadError => throw StopRetrying(e)
-        case e: NameTooLong => throw StopRetrying(e)
-        case e: TransactionCreationError => throw StopRetrying(e)
-        case e: DirectoryNotEmpty => throw StopRetrying(e)
-        case e: DirectoryEntryExists => throw StopRetrying(e)
-        case e: DirectoryEntryDoesNotExist => throw StopRetrying(e)
-        case e: IsADirectory => throw StopRetrying(e)
-        case e: NotADirectory => throw StopRetrying(e)
-        case _ =>
-          logger.info(s"rename error $err")
-          refresh().recover:
-            case e: InvalidInode => throw StopRetrying(e)
-            case other => throw other
-
-    fs.client.transactUntilSuccessfulWithRecovery(onFail) { tx =>
-      given Transaction = tx
-      prepareRename(oldName, newName)
-    }
-  }
-
-  def hardLink(name: String, f: BaseFile): Future[Unit] = {
-    retryUntilSuccessfulOr { tx =>
-      given Transaction = tx
-      prepareHardLink(name, f)
-    }{
-      getEntry(name).map {
-        case None =>
-        case Some(_) => throw StopRetrying(DirectoryEntryExists(pointer, name))
-      }
-    }
-  }
+  def hardLink(name: String, f: BaseFile): Future[Unit] =
+    Directory.retrying(this)(tx => prepareHardLink(name, f)(using tx))
 
   def createDirectory(name: String, mode: Int, uid: Int, gid: Int): Future[DirectoryPointer] =
     retryCreation: tx =>
@@ -241,7 +146,7 @@ trait Directory extends BaseFile with Logging {
     tx.overwrite(pointer.pointer, revision, updatedInode.toDataBuffer)
 
     tx.result.foreach: _ =>
-      setCachedInode(updatedInode, tx.revision)
+      installCommitted(revision, updatedInode, tx.revision)
 
   /** Stages the creation of `newInode` as entry `name`. Fails with DirectoryEntryExists if the name exists now; the
     * inner future, with the new pointer, fails with it too if the name exists by the time the task inserts it. Fails
@@ -271,7 +176,8 @@ trait Directory extends BaseFile with Logging {
       fptr.map(_.asInstanceOf[FilePointer])
 
   def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)(using tx: Transaction): Future[Future[SymlinkPointer]] =
-    prepareCreateInode(name, SymlinkInode.init(mode, uid, gid, link)).map(_.map(_.asInstanceOf[SymlinkPointer]))
+    Directory.requireLinkTargetFits(link).flatMap: _ =>
+      prepareCreateInode(name, SymlinkInode.init(mode, uid, gid, link)).map(_.map(_.asInstanceOf[SymlinkPointer]))
 
   def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[UnixSocketPointer]] =
     prepareCreateInode(name, UnixSocketInode.init(mode, uid, gid)).map(_.map(_.asInstanceOf[UnixSocketPointer]))
@@ -294,6 +200,38 @@ object Directory:
     */
   val MaxNameLength: Int = 255
 
+  /** The longest symbolic link target, in UTF-8 bytes: PATH_MAX without its terminating NUL */
+  val MaxLinkTargetLength: Int = 4095
+
+  /** Fails with NameTooLong (ENAMETOOLONG) if `target` is longer than `MaxLinkTargetLength` UTF-8 bytes */
+  def requireLinkTargetFits(target: String): Future[Unit] =
+    if target.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MaxLinkTargetLength then
+      Future.failed(NameTooLong(target))
+    else
+      Future.unit
+
+  /** True if `err`, from an attempt to change a directory, would fail every attempt: the state of the entries or inodes
+    * forbids the change (FSError), an object it needs is missing or broken, or its transaction can never be created
+    */
+  private def isPermanent(err: Throwable): Boolean = err match
+    case _: FSError | _: TransactionCreationError | _: NodeSizeExceeded => true
+    case _ => SimpleBaseFile.isUnreadableObject(err)
+
+  /** Runs `prepare`, which changes entries of `dirs`, in new transactions until one commits or an attempt fails
+    * permanently. Every attempt reads afresh, so a race lost to another change (the entry is gone, the name is taken)
+    * shows as the next attempt's own error.
+    */
+  private def retrying[T](dirs: Directory*)(prepare: Transaction => Future[T]): Future[T] =
+    given ExecutionContext = dirs.head.fs.executionContext
+
+    def onFail(err: Throwable): Future[Unit] =
+      if isPermanent(err) then
+        throw StopRetrying(err)
+      Future.traverse(dirs)(_.refresh()).map(_ => ()).recover:
+        case e if isPermanent(e) => throw StopRetrying(e)
+
+    dirs.head.fs.client.transactUntilSuccessfulWithRecovery(onFail)(prepare)
+
   /** Fails with NameTooLong if `name` is longer than `MaxNameLength` UTF-8 bytes. Every insert of an entry checks it
     * before reading or staging anything.
     */
@@ -310,32 +248,7 @@ object Directory:
     * `newName` (see `prepareMoveIn`).
     */
   def move(src: Directory, oldName: String, dst: Directory, newName: String): Future[Unit] =
-    given ExecutionContext = src.fs.executionContext
-
-    def onFail(err: Throwable): Future[Unit] = err match
-      case e: InvalidInode => throw StopRetrying(e)
-      case e: DirectoryEntryExists => throw StopRetrying(e)
-      case e: DirectoryEntryDoesNotExist => throw StopRetrying(e)
-      case e: DirectoryNotEmpty => throw StopRetrying(e)
-      case e: IsADirectory => throw StopRetrying(e)
-      case e: NotADirectory => throw StopRetrying(e)
-      case e: MoveIntoOwnSubtree => throw StopRetrying(e)
-      case e: FatalReadError => throw StopRetrying(e)
-      case e: NameTooLong => throw StopRetrying(e)
-      case e: TransactionCreationError => throw StopRetrying(e)
-      case _ =>
-        val checked = for
-          _ <- Future.sequence(List(src.refresh(), dst.refresh()))
-          oldf <- src.getEntry(oldName)
-        yield
-          if oldf.isEmpty then
-            throw StopRetrying(DirectoryEntryDoesNotExist(src.pointer, oldName))
-        // A removed directory stops the retry, as in the other onFail handlers: no later attempt can commit
-        checked.recover:
-          case e: InvalidInode => throw StopRetrying(e)
-
-    src.fs.client.transactUntilSuccessfulWithRecovery(onFail): tx =>
-      prepareMove(src, oldName, dst, newName)(using tx)
+    retrying(src, dst)(tx => prepareMove(src, oldName, dst, newName)(using tx))
 
   /** Stages the move of the entry `oldName` of `src` to `newName` in `dst`, a different directory. The returned
     * future completes once everything is staged, so the caller commits only then.

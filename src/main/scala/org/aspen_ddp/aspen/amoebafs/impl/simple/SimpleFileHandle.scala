@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.{File, FileHandle}
+import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, PendingChanges, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
 import scribe.Logging
 
@@ -71,8 +71,42 @@ class SimpleFileHandle(
   private var readCache: Option[(ObjectRevision, Long, DataBuffer)] = None
   private var writeError: Option[WriteFailed] = None
 
-  // Always try to read a megabyte at a time and serve reads from the cached content if possible
+  // The sequence and time of the newest accepted write or truncate. The sequence starts at random, so that a handle
+  // replacing a failed one does not repeat its sequences
+  private var changeSequence: Long = java.util.concurrent.ThreadLocalRandom.current().nextLong()
+  private var lastChange: Timespec = Timespec.now
+
+  private def changeAccepted(): Unit = synchronized {
+    changeSequence += 1
+    lastChange = Timespec.now
+  }
+
+  def pendingChanges: Option[PendingChanges] = synchronized {
+    val pending = ocurrentWrite.toList ++ writeQueue
+    if pending.isEmpty then
+      None
+    else
+      // Queued writes are still merged into, so their extents are read now
+      val resize: List[Long => Long] = pending.map:
+        case pt: PendingTruncate => _ => pt.offset
+        case pw: PendingWrite =>
+          val end = pw.endOffset
+          size => math.max(size, end)
+      Some(PendingChanges(changeSequence, lastChange, size => resize.foldLeft(size)((s, r) => r(s))))
+  }
+
+  /** Waits for the changes queued before the read, so that it sees them. If one of them fails, the read is served what
+    * the file holds: the failure is reported to whoever waits for the write's durability (flush)
+    */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
+    if ocurrentWrite.isEmpty && writeQueue.isEmpty then
+      readStored(offset, nbytes)
+    else
+      flush().transformWith(_ => readStored(offset, nbytes))
+  }
+
+  // Always try to read a megabyte at a time and serve reads from the cached content if possible
+  private def readStored(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
     val odata = readCache match {
       case None => None
       case Some((revision, doffset, db)) =>
@@ -113,6 +147,7 @@ class SimpleFileHandle(
       case None =>
         readCache = None
         val pt = new PendingTruncate(offset)
+        changeAccepted()
         writeQueue = writeQueue.enqueue(pt)
         beginNextWrite()
         pt.truncatePromise.future
@@ -140,6 +175,8 @@ class SimpleFileHandle(
   def write(offset: Long, buffers: List[DataBuffer]): Future[Unit] = synchronized {
     writeError match
       case Some(err) => Future.failed(err)
+      // A zero-byte write changes nothing
+      case None if buffers.forall(_.size == 0) => Future.unit
       case None => enqueueWrite(offset, buffers)
   }
 
@@ -152,6 +189,7 @@ class SimpleFileHandle(
     val rbuffers = copies.reverse
 
     nbuffered += wsize
+    changeAccepted()
 
     // Merge only into the newest queued write. Merging into an older one would apply this write before the
     // queued writes behind it, letting their older data win wherever they overlap it.

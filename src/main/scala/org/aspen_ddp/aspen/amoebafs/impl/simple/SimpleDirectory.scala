@@ -4,7 +4,7 @@ import scala.language.implicitConversions
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NoCache, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
-import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRefcount, ObjectRevision, Value}
+import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
@@ -128,10 +128,10 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   /** Stages the removal of the link to `ptr` that the caller's entry change takes away. The outer future completes
     * once staged, the inner one when the inode's resources are freed in this process.
     *
-    * A non-directory goes through UnlinkFileTask, since other links may remain. A directory has exactly one link
-    * (see DirectoryInode.init), so `tx` itself deletes it: removes it from the inode table, deletes the inode object
-    * and enrolls the deletion of its content tree. Deleted with the entry, the directory is unusable from the commit
-    * on: every insert into it stages `prepareTouch`, whose read of the inode then fails with InvalidInode, and one
+    * `tx` itself decrements the link count or, with the last link, deletes the inode (`prepareRemoveLink`), so a
+    * GETATTR of another link sees the new count once the entry is gone. A directory has exactly one link (see
+    * DirectoryInode.init), so it is always deleted, and must be empty. Deleted with the entry, the directory
+    * is unusable from the commit on: every insert into it stages `prepareTouch`, whose read of the inode then fails with InvalidInode, and one
     * staged earlier fails on the inode's revision. A directory left in place until a task deleted it would accept
     * inserts (a create, a move into it) whose entries the content deletion then unlinks.
     */
@@ -142,22 +142,21 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         // (the first entry of an empty tree writes the inode), and the tier-0 nodes' empty content locks cover an
         // entry inserted into an existing node. An insert writes tree nodes, not the inode, so the inode's revision
         // alone would let a create commit after the emptiness read and be unlinked with the directory's content.
-        for
-          d <- fs.loadDirectory(dptr)
-          (inode, revision) <- d.getInode()
-          isEmpty <- d.prepareRequireEmpty()
-          _ = if !isEmpty then throw DirectoryNotEmpty(dptr)
-          // The content root enrolled is the one the deleted inode holds: the revision required below binds it
-          fcontentFreed <-
-            if inode.contents.orootObject.isDefined then DeleteDirectoryContentTask.prepareTask(fs, inode.contents)
-            else Future.successful(Future.unit)
-          _ <- fs.inodeTable.delete(dptr)
-        yield
-          tx.bumpVersion(dptr.pointer, revision)
-          tx.setRefcount(dptr.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
-          fcontentFreed
+        val fread =
+          for
+            d <- fs.loadDirectory(dptr)
+            (inode, revision) <- d.getInode()
+            isEmpty <- d.prepareRequireEmpty()
+          yield
+            if !isEmpty then throw DirectoryNotEmpty(dptr)
+            Some((inode, revision))
 
-      case _ => UnlinkFileTask.prepareTask(fs, ptr).map(_.map(_ => ()))
+        // Already gone: as in prepareRemoveLink, the caller's requirement on the entry decides
+        fread.recover { case _: InvalidInode => None }.flatMap:
+          case None => Future.successful(Future.unit)
+          case Some((inode, revision)) => UnlinkFileTask.prepareDeleteInode(fs, dptr, inode, revision)
+
+      case _ => UnlinkFileTask.prepareRemoveLink(fs, ptr)
 
   override def prepareDelete(name: String, decref: Boolean)(using tx: Transaction): Future[Future[Unit]] =
     goneAsInvalidInode(prepareDeleteEntry(name, decref).map(_._2))

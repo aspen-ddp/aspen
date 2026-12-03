@@ -4,9 +4,20 @@ import org.aspen_ddp.aspen.common.DataBuffer
 
 import scala.concurrent.Future
 
+/** What the writes and truncates a handle has accepted, but not yet applied to its file, will leave the file with.
+  * They are part of the file to every reader (POSIX): only a crash may lose them.
+  *
+  * @param sequence differs for every different set of pending changes
+  * @param lastChange when the latest of them was accepted: the file's mtime and ctime until they are applied
+  * @param sizeAfter the file's size once they are applied, from its size without them. Applying a change that is
+  *                  already part of that size again makes no difference
+  */
+case class PendingChanges(sequence: Long, lastChange: Timespec, sizeAfter: Long => Long)
+
 trait FileHandle {
   val file: File
 
+  /** Reads the file including every write and truncate accepted before the read */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]]
 
   def write(offset: Long, buffers: List[DataBuffer]): Future[Unit]
@@ -19,6 +30,11 @@ trait FileHandle {
   def truncate(offset: Long): Future[Future[Unit]]
 
   def flush(): Future[Unit]
+
+  /** The accepted changes not yet applied to the file, if any. Read this before the file's inode: a change is dropped
+    * here only once the cached inode includes it.
+    */
+  def pendingChanges: Option[PendingChanges]
 
   /** True once a write failed. A failed handle fails every later operation and holds no queued writes. */
   def failed: Boolean

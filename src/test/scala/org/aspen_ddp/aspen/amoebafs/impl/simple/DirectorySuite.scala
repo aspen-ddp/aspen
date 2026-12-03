@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets
 import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.{TestTransactions, Transaction}
-import org.aspen_ddp.aspen.client.tkvl.{Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
+import org.aspen_ddp.aspen.client.tkvl.{BrokenTree, Root, RootAlreadyModified, SinglePoolNodeAllocator, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, IntegerKeyOrdering, Key, KeyAlreadyExists, LexicalKeyOrdering, ObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory}
@@ -1761,3 +1761,79 @@ class DirectorySuite extends FilesSystemTestSuite:
       oiptr should be (None)
       inodeErr shouldBe an [InvalidInode]
       contents.map(_.name) should be (List("a"))
+
+  // POSIX: st_nlink and the ctime are updated when unlink() or rename() returns, not some time after
+  atest("a link count is decremented by the transaction that removes or replaces the entry"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "f")
+      file <- fs.loadFile(filePtr)
+      _ <- rootDir.hardLink("g", file)
+      _ <- rootDir.hardLink("h", file)
+      _ <- createFile(rootDir, "other")
+      (linked, _, _) <- fs.readInode(filePtr)
+      _ <- rootDir.delete("g")
+      (deleted, _, _) <- fs.readInode(filePtr)
+      _ <- rootDir.rename("other", "h")
+      (replaced, _, _) <- fs.readInode(filePtr)
+      _ <- rootDir.delete("f")
+      gone <- fs.readInode(filePtr).failed
+    yield
+      linked.links should be (3)
+      deleted.links should be (2)
+      replaced.links should be (1)
+      gone shouldBe an [InvalidInode]
+
+  atest("concurrent unlinks of one file's links remove each link once, and the losers of one name see it absent"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "keep")
+      file <- fs.loadFile(filePtr)
+      names = (0 until 4).map(i => s"l$i").toList
+      _ <- names.foldLeft(Future.unit)((f, n) => f.flatMap(_ => rootDir.hardLink(n, file)))
+      results <- Future.traverse(names ++ names): n =>
+        rootDir.delete(n).map(_ => "deleted").recover { case _: DirectoryEntryDoesNotExist => "absent" }
+      (inode, _, _) <- fs.readInode(filePtr)
+      // The last link: the loser may find the inode gone before it finds the entry gone
+      last <- Future.traverse(List(1, 2)): _ =>
+        rootDir.delete("keep").map(_ => "deleted").recover { case _: DirectoryEntryDoesNotExist => "absent" }
+      gone <- fs.readInode(filePtr).failed
+    yield
+      results.count(_ == "deleted") should be (4)
+      results.count(_ == "absent") should be (4)
+      inode.links should be (1)
+      last.sorted should be (List("absent", "deleted"))
+      gone shouldBe an [InvalidInode]
+
+  atest("a symbolic link's target may be 4095 bytes long, and fails with NameTooLong beyond"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      ptr <- rootDir.createSymlink("fits", mode = 0, uid = 1, gid = 2, link = "x" * 4095)
+      link <- fs.loadSymlink(ptr)
+      _ <- recoverToSucceededIf[NameTooLong](rootDir.createSymlink("long", mode = 0, uid = 1, gid = 2, link = "x" * 4096))
+      absent <- rootDir.getEntry("long")
+    yield
+      link.size should be (4095)
+      absent should be (None)
+
+  atest("operations on a directory whose content tree is broken fail instead of retrying forever"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      filePtr <- createFile(rootDir, "f")
+      file <- fs.loadFile(filePtr)
+      (inode, revision) <- rootDir.getInode()
+      broken = new SimpleDirectory(rootDir.pointer, revision, inode, fs):
+        override def tree: TieredKeyValueList =
+          val real = super.tree
+          new TieredKeyValueList(real.client, real.rootManager):
+            override def get(key: Key): Future[Option[ValueState]] = Future.failed(new BrokenTree)
+      _ <- recoverToSucceededIf[BrokenTree](broken.delete("f"))
+      _ <- recoverToSucceededIf[BrokenTree](broken.rename("f", "g"))
+      _ <- recoverToSucceededIf[BrokenTree](broken.hardLink("g", file))
+      _ <- recoverToSucceededIf[BrokenTree](broken.createFile("g", mode = 0, uid = 1, gid = 2))
+    yield
+      succeed

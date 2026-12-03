@@ -1,13 +1,14 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
-import org.aspen_ddp.aspen.amoebafs.{File, FileHandle}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, File, FileHandle, FileInode, PendingChanges, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
+import org.dcache.nfs.vfs.Stat
 import org.dcache.nfs.vfs.VirtualFileSystem.StabilityLevel
 
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.concurrent.duration.*
 
 object AmoebaNFSStabilitySuite:
@@ -18,6 +19,7 @@ object AmoebaNFSStabilitySuite:
     def write(offset: Long, buffers: List[DataBuffer]): Future[Unit] = Future.failed(cause)
     def truncate(offset: Long): Future[Future[Unit]] = Future.failed(cause)
     def flush(): Future[Unit] = Future.failed(cause)
+    def pendingChanges: Option[PendingChanges] = None
     def failed: Boolean = true
 
 class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
@@ -188,3 +190,87 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
     yield
       handles.isEmpty should be (true)
       ef.isEmpty should be (true)
+
+  atest("a READ sees an UNSTABLE write still buffered when it arrives"):
+    val gate = Promise[Unit]()
+    for
+      handle <- bootGatedHandle(writeBufferSize = 1024, gate)
+      _ <- AmoebaNFS.stableWrite(handle, 0, data, StabilityLevel.UNSTABLE)
+      buffer = new Array[Byte](3)
+      fread = AmoebaNFS.readHandle(handle, buffer, 0, 3)
+      _ = gate.success(())
+      n <- fread
+    yield
+      n should be (3)
+      buffer should be (data)
+
+  atest("a read behind a failed buffered write is served what the file holds"):
+    val gate = Promise[Unit]()
+    for
+      handle <- bootGatedHandle(writeBufferSize = 1024, gate)
+      _ <- AmoebaNFS.stableWrite(handle, 0, data, StabilityLevel.UNSTABLE)
+      fread = handle.read(0, 3)
+      _ = gate.failure(new Exception("write failed"))
+      read <- fread
+      _ <- handle.flush().failed
+    yield
+      read.map(_.size) should be (Some(0))
+
+  /** A vfs, the inode of a file holding "abcdef" at mtime 5 s, and the file, whose handle applies writes once `gate`
+    * completes */
+  private def gatedVfs(gate: Promise[Unit]): Future[(AmoebaNFS, org.dcache.nfs.vfs.Inode, File)] =
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0x1a4, uid = 1, gid = 2)
+      _ <- foreignWrite(f, fptr, 0, "abcdef")
+      (inode, _, revision) <- f.readInode(fptr)
+      gated = new FilesSystemTestSuite.GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, gate)
+      _ <- gated.setMtime(Timespec(5000L))
+    yield
+      val vfs = new AmoebaNFS(f, f.executionContext):
+        override def load(inode: Long): BaseFile = gated
+      (vfs, AmoebaNFS.long2inode(fptr.number), gated)
+
+  private def nfs[T](fn: => T): Future[T] = Future(blocking(fn))(using ExecutionContext.global)
+
+  atest("GETATTR includes the buffered writes: size, mtime, ctime and a new change attribute each time"):
+    val gate = Promise[Unit]()
+    for
+      (vfs, inode, file) <- gatedVfs(gate)
+      before <- nfs(vfs.getattr(inode))
+      _ <- file.open().write(4, DataBuffer(data))
+      extended <- nfs(vfs.getattr(inode))
+      _ <- file.open().write(0, DataBuffer(data))
+      overwritten <- nfs(vfs.getattr(inode))
+      ftruncate = file.open().truncate(2)
+      truncated <- nfs(vfs.getattr(inode))
+      _ = gate.success(())
+      _ <- ftruncate
+      after <- nfs(vfs.getattr(inode))
+    yield
+      before.getSize should be (6)
+      before.getMTime should be (5000L)
+      extended.getSize should be (7)
+      extended.getMTime should be > 5000L
+      extended.getCTime should be >= before.getCTime
+      overwritten.getSize should be (7)
+      truncated.getSize should be (2)
+      after.getSize should be (2)
+      List(before, extended, overwritten, truncated, after).map(_.getGeneration).distinct.size should be (5)
+
+  atest("an mtime set after an UNSTABLE write was acknowledged stays when the write is applied"):
+    val gate = Promise[Unit]()
+    for
+      (vfs, inode, file) <- gatedVfs(gate)
+      _ <- file.open().write(0, DataBuffer(data))
+      stat = new Stat
+      _ = stat.setMTime(9000L)
+      fset = nfs(vfs.setattr(inode, stat))
+      _ = gate.success(())
+      _ <- fset
+      _ <- file.open().flush()
+      after <- nfs(vfs.getattr(inode))
+    yield
+      after.getMTime should be (9000L)

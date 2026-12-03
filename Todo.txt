@@ -16,22 +16,15 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-
-
 P4 - Minor bugs
 ===============
-
-
 
 P5 - Performance / cleanup
 ==========================
 
-
-
 Outside AmoebaFS (nfs4j limitations, noted only)
-- nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0.
+- nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
+  reports rawdev 0.
+- nfs4j's v4 SETATTR ignores the atime, so utimensat, touch -a and cp -p cannot set it.
 
-
-Backlog
-=======
 

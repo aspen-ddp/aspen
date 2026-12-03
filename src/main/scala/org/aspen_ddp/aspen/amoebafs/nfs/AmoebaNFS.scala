@@ -344,24 +344,30 @@ class AmoebaNFS(val fs: FileSystem,
   private val operationLoads = new ThreadLocal[mutable.Map[Long, BaseFile]]
 
   /** Runs `operation`, one NFS operation, on this thread with `sharedLoad` loading each inode only once. The load
-    * starts after the operation did, so it sees every change committed before the operation.
+    * starts after the operation did, so it sees every change committed before the operation. After a change the
+    * operation makes itself (`changing`), inodes are loaded again.
     */
   private[nfs] def sharingLoads[T](operation: => T): T =
     operationLoads.set(mutable.Map())
     try operation
     finally operationLoads.remove()
 
+  /** Runs `change`, a change of the filesystem, after which the loads shared so far are out of date */
+  private def changing[T](change: => T): T =
+    try change
+    finally Option(operationLoads.get).foreach(_.clear())
+
   /** `load`, or the result of an earlier one within the same `sharingLoads` */
   private def sharedLoad(inode: Long): BaseFile = operationLoads.get match
     case null => load(inode)
     case loads => loads.getOrElseUpdate(inode, load(inode))
 
-  private def getDirectory(inode: Long): Directory = load(inode) match {
+  private def getDirectory(inode: Long): Directory = sharedLoad(inode) match {
     case d: Directory => d
     case _ => throw new NotDirException(s"Inode $inode is not a directory")
   }
 
-  private def getSymLink(inode: Long): Symlink = load(inode) match {
+  private def getSymLink(inode: Long): Symlink = sharedLoad(inode) match {
     case f: Symlink => f
     case _ => throw new NotSuppException(s"Operation supported only on regular file")
   }
@@ -379,7 +385,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def create(parent: Inode, `type`: Stat.Type, name: String, subject: Subject, mode: Int): Inode = {
+  def create(parent: Inode, `type`: Stat.Type, name: String, subject: Subject, mode: Int): Inode = changing {
     logger.debug(s"Create ${`type`} $name in directory ${inode2long(parent)}")
     requireEntryName(name, new ExistException(_))
 
@@ -457,12 +463,12 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def link(parent: Inode, link: Inode, name: String, subject: Subject): Inode = {
+  def link(parent: Inode, link: Inode, name: String, subject: Subject): Inode = changing {
     logger.debug(s"link $name")
     requireEntryName(name, new ExistException(_))
 
     val pdir = getDirectory(parent)
-    val target = load(link)
+    val target = sharedLoad(link)
 
     blockingCall { pdir.hardLink(name, target) }
 
@@ -516,7 +522,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def mkdir(parent: Inode, name: String, subject: Subject, mode: Int): Inode = {
+  def mkdir(parent: Inode, name: String, subject: Subject, mode: Int): Inode = changing {
     logger.debug(s"mkdir in dir ${inode2long(parent)} name $name mode ${mode.toOctalString}")
     requireEntryName(name, new ExistException(_))
 
@@ -543,7 +549,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def move(src: Inode, oldName: String, dest: Inode, newName: String): Boolean = {
+  def move(src: Inode, oldName: String, dest: Inode, newName: String): Boolean = changing {
     requireEntryName(oldName, new InvalException(_))
     requireEntryName(newName, new InvalException(_))
 
@@ -616,7 +622,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def remove(parent: Inode, name: String): Unit = {
+  def remove(parent: Inode, name: String): Unit = changing {
     requireEntryName(name, new InvalException(_))
 
     val dir = getDirectory(parent)
@@ -636,7 +642,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def symlink(parent: Inode, name: String, link: String, subject: Subject, mode: Int): Inode = {
+  def symlink(parent: Inode, name: String, link: String, subject: Subject, mode: Int): Inode = changing {
     requireEntryName(name, new ExistException(_))
 
     val pdir = getDirectory(parent)
@@ -663,7 +669,7 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def write(inode: Inode, data: Array[Byte], offset: Long, count: Int, stabilityLevel: VirtualFileSystem.StabilityLevel): VirtualFileSystem.WriteResult = {
+  def write(inode: Inode, data: Array[Byte], offset: Long, count: Int, stabilityLevel: VirtualFileSystem.StabilityLevel): VirtualFileSystem.WriteResult = changing {
     logger.debug(s"write ${inode2long(inode)} offset $offset count $count")
 
     blockingCall { stableWrite(getFileHandle(inode), offset, data, count, stabilityLevel) }
@@ -714,8 +720,8 @@ class AmoebaNFS(val fs: FileSystem,
     * @throws IOException meh
     */
   @throws[IOException]
-  def setattr(inode: Inode, stat: Stat): Unit = {
-    val i = load(inode)
+  def setattr(inode: Inode, stat: Stat): Unit = changing {
+    val i = sharedLoad(inode)
     def opt[T](attr: Stat.StatAttribute, value: => T): Option[T] =
       if stat.isDefined(attr) then Some(value) else None
 

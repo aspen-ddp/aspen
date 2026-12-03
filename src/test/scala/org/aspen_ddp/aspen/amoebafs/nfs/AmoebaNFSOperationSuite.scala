@@ -6,7 +6,7 @@ import org.aspen_ddp.aspen.client.CorruptedObject
 import org.dcache.nfs.{ExportFile, nfsstat}
 import org.dcache.nfs.v4.{CompoundContextBuilder, Stateids}
 import org.dcache.nfs.v4.xdr.*
-import org.dcache.nfs.vfs.PseudoFs
+import org.dcache.nfs.vfs.{Inode, PseudoFs}
 
 import java.io.StringReader
 import java.nio.ByteBuffer
@@ -29,18 +29,18 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
     private val call = TestRpcCall(0, 0)
 
     // The client's handle, which names the export as well
-    private val file =
+    private val (root, file) =
       val pseudoFs = new PseudoFs(vfs, call, exports)
-      pseudoFs.lookup(pseudoFs.getRootInode, "f")
+      (pseudoFs.getRootInode, pseudoFs.lookup(pseudoFs.getRootInode, "f"))
 
-    private def execute(args: nfs_argop4): nfs_resop4 =
+    private def execute(args: nfs_argop4, current: Inode = file): nfs_resop4 =
       val context = new CompoundContextBuilder().
         withMinorversion(1).
         withFs(new PseudoFs(vfs, call, exports)).
         withCall(call).
         withExportTable(exports).
         build()
-      context.currentInode(file)
+      context.currentInode(current)
       executor.execute(context, args)
 
     private def args(op: Int): nfs_argop4 =
@@ -77,6 +77,23 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
       a.opsetattr.obj_attributes.attrmask = bitmap4.of(nfs4_prot.FATTR4_MODE)
       a.opsetattr.obj_attributes.attr_vals = new attrlist4(ByteBuffer.allocate(4).putInt(mode).array())
       execute(a).opsetattr.status
+
+    private def component(name: String): component4 = new component4(name)
+
+    def lookup(name: String): Unit =
+      val a = args(nfs_opnum4.OP_LOOKUP)
+      a.oplookup = new LOOKUP4args
+      a.oplookup.objname = component(name)
+      execute(a, root).oplookup.status should be (nfsstat.NFS_OK)
+
+    /** The root directory's change attribute before and after, as reported */
+    def remove(name: String): (Long, Long) =
+      val a = args(nfs_opnum4.OP_REMOVE)
+      a.opremove = new REMOVE4args
+      a.opremove.target = component(name)
+      val res = execute(a, root).opremove
+      res.status should be (nfsstat.NFS_OK)
+      (res.resok4.cinfo.before.value, res.resok4.cinfo.after.value)
 
     def getattr(): Unit =
       getattrStatus() should be (nfsstat.NFS_OK)
@@ -120,6 +137,25 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
     yield
       counts.filter(_._2 != 1) should be (Nil)
       content should be ("xyzdef")
+
+  atest("LOOKUP and REMOVE read each inode once, and again what they changed"):
+    for
+      (server, f, _) <- newServer()
+      root <- f.loadRoot()
+      before = AmoebaNFS.changeId(root.revision)
+      lookups <- nfs(server.readsOf(server.lookup("f")))
+      (removes, reported) <- nfs:
+        var reported = (0L, 0L)
+        val n = server.readsOf { reported = server.remove("f") }
+        (n, reported)
+      _ <- root.refresh()
+      after = AmoebaNFS.changeId(root.revision)
+    yield
+      lookups should be (1)
+      // The directory for the operation, the file and the directory for the transaction, the directory's new state
+      removes should be (4)
+      reported should be ((before, after))
+      before should not be after
 
   atest("An operation sees what another writer changed since the last one on its thread"):
     for

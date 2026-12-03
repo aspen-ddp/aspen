@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
-import org.aspen_ddp.aspen.amoebafs.{FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
+import org.aspen_ddp.aspen.amoebafs.{FileHandle, FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
 
@@ -81,6 +81,22 @@ class SharedFileSuite extends FilesSystemTestSuite:
       h1.failed should be (true)
       h2 should not be theSameInstanceAs (h1)
       h2.failed should be (false)
+
+  // open holds the file's lock, which the handle's operations take while holding the handle's
+  atest("Opening a file does not wait for the lock of its handle"):
+    for
+      (f, fptr) <- newFile()
+      file <- f.loadFile(fptr)
+      h = file.open()
+      reopened = h.synchronized:
+        val p = Promise[FileHandle]()
+        val t = new Thread(() => { p.success(file.open()); () }, "reopen")
+        t.setDaemon(true)
+        t.start()
+        t.join(10_000)
+        p.future.value
+    yield
+      reopened.map(_.get) should be (Some(h))
 
   atest("A transient read error refreshing the inode after a collision is retried, not a failed write"):
     val armed = new AtomicBoolean(false)

@@ -69,7 +69,8 @@ class SimpleFileHandle(
   // (file revision, offset, data). Valid only while the file is at that revision: a refresh that finds a change by
   // another writer moves it on
   private var readCache: Option[(ObjectRevision, Long, DataBuffer)] = None
-  private var writeError: Option[WriteFailed] = None
+  // Written while synchronized. Volatile so that `failed` reads it without this handle's lock
+  @volatile private var writeError: Option[WriteFailed] = None
 
   // The sequence and time of the newest accepted write or truncate. The sequence starts at random, so that a handle
   // replacing a failed one does not repeat its sequences
@@ -138,7 +139,10 @@ class SimpleFileHandle(
     }
   }
 
-  def failed: Boolean = synchronized { writeError.nonEmpty }
+  /** Takes no lock: File.open calls it holding the file's lock, which this handle's operations take while holding the
+    * handle's
+    */
+  def failed: Boolean = writeError.nonEmpty
 
   /** Queued behind this handle's buffered writes, and ahead of any written after it. */
   def truncate(offset: Long): Future[Future[Unit]] = synchronized {

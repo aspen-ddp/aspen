@@ -32,14 +32,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-77. File.open and SimpleFileHandle take their locks in opposite orders: deadlock (reproduced, within 12 ms of a loop)
-    File.scala (open), impl/simple/SimpleFileHandle.scala
-    open holds the file's monitor and calls fh.failed, which takes the handle's. Every handle operation (read, write,
-    beginNextWrite) holds the handle's monitor and takes the file's (file.revision, file.inode, enqueueOp). It needs an
-    open of a file whose handle is in use: AmoebaNFS's handle cache evicts a busy handle (over 250 files) and the
-    next READ or WRITE reopens it. Both threads, the file and the cache entry's loader then hang until a restart.
-    Fix: make writeError @volatile and let failed read it without the lock.
-
 78. Removing, replacing or linking a file that is being written starves until the writes stop (reproduced)
     impl/simple/UnlinkFileTask.scala (prepareRemoveLink), SimpleDirectory.scala (prepareIncref)
     These read the inode, then stage several more reads, and require its revision at commit. Back-to-back writes move

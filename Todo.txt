@@ -22,11 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-86. Deleting a file reads all its data
-    impl/simple/SimpleFileContent.scala (DeleteFileContentTask.deleteDataSegment)
-    It reads each whole segment for its refcount, then deletes the segments one at a time with two transactions each.
-    Fix: client.readMetadata instead of readOptional; delete segments in parallel, bounded.
-
 87. A READ waits for every queued write, also those outside its range
     impl/simple/SimpleFileHandle.scala (read)
     Fix: wait only if a queued truncate exists, a queued write overlaps the range, or the range passes the file's size.

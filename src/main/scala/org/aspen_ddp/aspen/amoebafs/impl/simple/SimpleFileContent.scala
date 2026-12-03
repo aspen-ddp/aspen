@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import java.nio.ByteBuffer
 import java.util.UUID
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, RangedWrite, RangedWriteState, StopRetrying, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, RangedWrite, RangedWriteState, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.ida.AppendableIDA
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
@@ -418,11 +418,11 @@ object SimpleFileContent:
         val segmentPointer = DataObjectPointer(vs.value.bytes)
 
         client.retryStrategy.retryUntilSuccessful:
-          client.readOptional(segmentPointer).flatMap:
+          client.readMetadata(segmentPointer).map(Some(_)).recover { case _: InvalidObject => None }.flatMap:
             case None => Future.unit
-            case Some(dos) =>
-              given tx: Transaction = client.newTransaction()
-              tx.setRefcount(dos.pointer, dos.refcount, dos.refcount.decrement())
+            case Some(segment) =>
+              val tx = client.newTransaction()
+              tx.setRefcount(segmentPointer, segment.refcount, segment.refcount.decrement())
               tx.commit().map(_ => ())
 
       // Superseded: another server ran the task too and finished it

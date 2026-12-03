@@ -1,5 +1,6 @@
 package org.aspen_ddp.aspen.client.tkvl
 
+import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.client.TestTransactions
 
 import org.aspen_ddp.aspen.IntegrationTestSuite
@@ -330,6 +331,42 @@ class KeyValueListSuite extends IntegrationTestSuite {
       deletedKeys should be(Set(key, key2))
       oroot.isEmpty should be (true)
       otail.isEmpty should be (true)
+    }
+  }
+
+  atest("Delete list deletes the entries of a node in groups, each in parallel and with one transaction") {
+    val n = 40
+    val active = new java.util.concurrent.atomic.AtomicInteger(0)
+    val mostActive = new java.util.concurrent.atomic.AtomicInteger(0)
+    val deleted = new java.util.concurrent.ConcurrentLinkedQueue[Key]()
+
+    def deleteKV(key: Key, vs: ValueState): Future[Unit] =
+      mostActive.accumulateAndGet(active.incrementAndGet(), math.max)
+      // Completes only once everything else started with it has started
+      client.read(radicle).map: _ =>
+        active.decrementAndGet()
+        deleted.add(key)
+        ()
+
+    for {
+      pool <- client.getStoragePool(Radicle.poolId)
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      entries = (1 to n).map(i => Key(Array[Byte](i.toByte)) -> Value(Array[Byte](1))).toMap
+      lptr <- pool.allocator.allocateKeyValueObject(entries)(using tx)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      audit = new PinAudit(client)
+      _ <- KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, lptr), ByteArrayKeyOrdering,
+        Some(deleteKV))
+      _ = audit.stop()
+      oroot <- client.readOptional(lptr)
+    } yield {
+      oroot.isEmpty should be (true)
+      deleted.size should be (n)
+      deleted.toArray.toSet should be (entries.keySet)
+      mostActive.get should be (KeyValueListNode.DeleteGroupSize)
+      // Three groups, and the node itself
+      audit.touching(lptr).size should be (4)
     }
   }
 

@@ -97,7 +97,7 @@
   the neighbor alone; otherwise it is left empty for `TailRemovalFinalizationAction`.
 - Every write is checked by default (`PutRequirement.Checked`). On KV trees the planners derive per-key requirements
   from the node as read (`KeyValueListNode.putRequirements`/`deleteRequirements`): a put of a held key requires its
-  `KeyRevision`, of an absent key `DoesNotExist`; a delete (single, batch, rename's old key, `deleteOneAtATime`)
+  `KeyRevision`, of an absent key `DoesNotExist`; a delete (single, batch, rename's old key, `deleteInGroups`)
   requires the key's `KeyRevision`, and a key the node does not hold is not deleted; rename's new key gets
   `KeyRevision` or `DoesNotExist`. These are per key: no node-level serialization. A competing write fails them as an
   ordinary abort that the caller retries, never `KeyAlreadyExists`. `AtRevision(rev)` requires a given revision.

@@ -1024,6 +1024,13 @@ object KeyValueListNode extends Logging {
         applyChange(node, split, allocator, prepareForSplit)
     }
 
+  /** How many entries of a node `deleteList` hands to its callback at a time */
+  private[tkvl] val DeleteGroupSize: Int = 16
+
+  /** Deletes the list from `nodePointer` on. With a callback, an entry is removed only once its callback has completed.
+    * The callbacks of up to `DeleteGroupSize` entries run in parallel. Any may run again if the deletion is
+    * interrupted or an attempt fails.
+    */
   def deleteList(client: AspenClient,
                  nodePointer: KeyValueListPointer,
                  ordering: KeyOrdering,
@@ -1128,33 +1135,29 @@ object KeyValueListNode extends Logging {
 
         dtx.commit().map(_ => ())
 
-    def deleteOneAtATime(node: KeyValueListNode,
-                         deleteKVPair: (Key, ValueState) => Future[Unit]): Future[Unit] =
-      val pdone = Promise[Unit]()
+    def deleteInGroups(node: KeyValueListNode,
+                       deleteKVPair: (Key, ValueState) => Future[Unit]): Future[Unit] =
 
-      def recurse(contents: List[(Key, ValueState)]): Unit =
-        if contents.isEmpty then
-          pdone.success(())
-        else
-          val (key, vs) = contents.head
-          val fdeleted = Future.delegate(deleteKVPair(key, vs)).flatMap: _ =>
-            val dtx = client.newTransaction()
-            dtx.update(node.pointer, None, None, List(KeyRevision(key, vs.revision)), List(Delete(key)))
-            dtx.commit()
+      def deleteGroup(group: List[(Key, ValueState)]): Future[Unit] =
+        for
+          // Waits for every callback, also after a failure: the next attempt runs them again
+          results <- Future.traverse(group)((key, vs) => Future.delegate(deleteKVPair(key, vs)).transform(Success(_)))
+          _ = results.foreach(_.get)
+          dtx = client.newTransaction()
+          _ = dtx.update(node.pointer, None, None, group.map((key, vs) => KeyRevision(key, vs.revision)),
+            group.map((key, _) => Delete(key)))
+          _ <- dtx.commit()
+        yield
+          ()
 
-          fdeleted.onComplete:
-            case Failure(err) => pdone.failure(err)
-            case Success(_) => recurse(contents.tail)
-
-      recurse(node.contents.toList)
-
-      pdone.future
+      node.contents.toList.grouped(DeleteGroupSize).foldLeft(Future.unit): (fprevious, group) =>
+        fprevious.flatMap(_ => deleteGroup(group))
 
     client.read(nodePointer.pointer).flatMap { kvos =>
       val node = KeyValueListNode(client, nodePointer, ordering, kvos)
       odeleteKVPair match
         case None => deleteOneShot(node).map(_ => node.tail)
-        case Some(deleteKVPair) => deleteOneAtATime(node, deleteKVPair).map(_ => node.tail)
+        case Some(deleteKVPair) => deleteInGroups(node, deleteKVPair).map(_ => node.tail)
     } recover {
       case _: InvalidObject => None // already deleted
     } andThen:

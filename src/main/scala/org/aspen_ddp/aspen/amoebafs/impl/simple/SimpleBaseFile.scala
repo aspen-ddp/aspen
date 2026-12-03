@@ -156,26 +156,23 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
   def refresh(): Future[Unit] = {
     val generation = synchronized { inodeGeneration }
     fs.readInode(pointer).flatMap { (newInode, _, newRevision) =>
-      val result = synchronized {
+      val current = synchronized {
         if generation != inodeGeneration then
-          None
-        else if newRevision == cachedInodeRevision then
-          Some(false)
+          false
         else
-          setCachedInode(newInode, newRevision)
-          Some(true)
-      }
-      result match
-        case None => refresh()
-        case Some(foreign) =>
-          if foreign then
+          if newRevision != cachedInodeRevision then
+            // First, so that no reader pairs the new revision with content cached under an older one
             onForeignUpdate()
-          Future.unit
+            setCachedInode(newInode, newRevision)
+          true
+      }
+      if current then Future.unit else refresh()
     }
   }
 
   /** Called when a refresh finds that the inode changed by a transaction this object did not commit (another client,
-    * another server). Caches derived from the old state must be dropped.
+    * another server), before the new inode is visible. Caches derived from the old state must be dropped. Holds this
+    * file's lock, so it must not block or take a lock held while taking this one.
     */
   protected def onForeignUpdate(): Unit = ()
 
@@ -310,8 +307,9 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
         if installCommitted(requiredRevision, updatedInode, newRevision) then
           postCommitOp
         else
-          // The post-commit cache updates may be older than the inode a refresh installed meanwhile
-          () => postCommitOp().map(_ => onForeignUpdate())
+          // A refresh installed this change's inode, or a later one, and dropped the caches. The post-commit cache
+          // updates may be older than that inode
+          () => Future.successful(onForeignUpdate())
 
     }.flatMap(postCommitOp => postCommitOp()).onComplete { result =>
       // Success or failure, the op is finished: a failure (the inode was deleted, the operation can never

@@ -21,14 +21,6 @@ P1 - Data loss / corruption
     Fix: deallocate only while TaskTypeKey is at the revision the instance was created from (only an enrollment writes
     it), else leave the object alone. Make doNextStep end the task if its object was emptied or reused.
 
-76. A READ racing another thread's refresh can cache pre-change data under the new revision (reproduced)
-    impl/simple/SimpleBaseFile.scala (refresh), SimpleFileHandle.readStored
-    refresh installs the foreign inode, then drops the segment and tree caches outside the lock. A READ between the
-    two reads the old cached segment and stores it in the handle's readCache tagged with the new revision. Nothing
-    clears that: every later READ of the range returns the old data until the file changes again, also after
-    close-to-open revalidation. The window is small.
-    Fix: call onForeignUpdate within the synchronized block that installs the inode, before installing it.
-
 P2 - Hangs / liveness
 =====================
 

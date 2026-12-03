@@ -12,7 +12,7 @@ import org.aspen_ddp.aspen.common.transaction.TransactionId
 import org.aspen_ddp.aspen.amoebafs.Inode
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
 /** Loads of one inode share a single live object, which is refreshed by every load and by reads that reach its cached
@@ -97,6 +97,30 @@ class SharedFileSuite extends FilesSystemTestSuite:
         p.future.value
     yield
       reopened.map(_.get) should be (Some(h))
+
+  // A READ between the two would cache the old content as the new revision's, and keep serving it
+  atest("A refresh drops the content caches before another writer's inode is visible"):
+    for
+      (f, fptr) <- newFile()
+      (inode, _, revision) <- f.readInode(fptr)
+      seen = new AtomicReference(List.empty[ObjectRevision])
+      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f):
+        override protected def onForeignUpdate(): Unit =
+          seen.updateAndGet(this.revision :: _)
+          super.onForeignUpdate()
+      h = file.open()
+      _ <- h.write(0, bytes("old"))
+      _ <- h.flush()
+      _ <- h.read(0, 3)
+      before = file.revision
+      _ = seen.set(Nil)
+      _ <- foreignWrite(f, fptr, 0, "new")
+      _ <- file.refresh()
+      content <- h.read(0, 3)
+    yield
+      seen.get should be (List(before))
+      file.revision should not be before
+      str(content) should be ("new")
 
   atest("A transient read error refreshing the inode after a collision is retried, not a failed write"):
     val armed = new AtomicBoolean(false)

@@ -31,13 +31,26 @@ trait Directory extends BaseFile {
   def getInode(): Future[(DirectoryInode, ObjectRevision)] =
     fs.readInode(pointer).map(t => (t._1.asInstanceOf[DirectoryInode], t._3))
 
-  /** The entry `name`, or this directory for "." and its parent for "..". The root is its own parent, as in POSIX */
+  /** Whether the latest refresh of this directory shows every change acknowledged before it. If not, its entries can
+    * lack one that another server has created
+    */
+  protected def refreshSettled: Boolean
+
+  /** The entry `name`, or this directory for "." and its parent for "..". The root is its own parent, as in POSIX.
+    * An entry created before this directory was last refreshed is found, whichever server created it
+    */
   def lookup(name: String): Future[Option[InodePointer]] = name match
     case "." => Future.successful(Some(pointer))
     case ".." => getInode().map( _._1.oparent.orElse(Some(pointer)) )
-    case _ => getEntry(name).map: oentry =>
-      oentry.foreach(fs.sawPointer)
-      oentry
+    case _ =>
+      // Before the entry is read: a settled refresh that ends later does not make that read see more
+      val settled = refreshSettled
+      val fentry = getEntry(name).flatMap:
+        case None if !settled => fs.readInode(pointer, settled = true).flatMap(_ => getEntry(name))
+        case oentry => Future.successful(oentry)
+      fentry.map: oentry =>
+        oentry.foreach(fs.sawPointer)
+        oentry
 
   def isEmpty(): Future[Boolean]
 

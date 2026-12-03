@@ -15,15 +15,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-97. With two servers, a file another server has just created can be reported missing (reproduced)
-    FileSystem.scala (lookup by number), impl/simple/SimpleInodeTable.scala (lookup), Directory.scala (lookup)
-    What item 90 left. Both need a change that is acknowledged but not yet applied by the stores:
-    - By number: the inode table is read with ordinary reads, so a file handle from another server can be answered STALE,
-      which a client reports to the application. Only a client that changes servers (a failover) sends such a handle
-    - By name: while this server is changing the directory its refresh is not settled, and the entry can be missing (NOENT)
-    Fix: look again before answering that there is nothing. By number: in the table, through settledReader. By name: only
-    if the directory is being changed here, after a settled read of its inode. Found entries cost nothing more.
-
 P4 - Minor bugs
 ===============
 

@@ -170,6 +170,14 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
   // Bumped by every change of the cached inode. Guarded by this.
   private var inodeGeneration: Long = 0
 
+  // Refreshes begun that were not settled, and how many of those came before the latest completed settled one began.
+  // Guarded by this.
+  private var unsettledRefreshes: Long = 0
+  private var settledRefreshes: Long = 0
+
+  /** Whether a settled refresh has followed every refresh that was not */
+  protected def refreshSettled: Boolean = synchronized { unsettledRefreshes == settledRefreshes }
+
   protected def setCachedInode(newInode: Inode, newRevision:ObjectRevision): Unit = synchronized {
     cachedInode = newInode
     cachedInodeRevision = newRevision
@@ -193,9 +201,15 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     * writes. Another server's unapplied change then aborts this server's, whose retry refreshes again.
     */
   def refresh(): Future[Unit] = {
-    val (generation, settled) = synchronized { (inodeGeneration, !changing) }
+    val (generation, settled, unsettledBefore) = synchronized:
+      val settled = !changing
+      if !settled then
+        unsettledRefreshes += 1
+      (inodeGeneration, settled, unsettledRefreshes)
     fs.readInode(pointer, settled).flatMap { (newInode, _, newRevision) =>
       val current = synchronized {
+        if settled then
+          settledRefreshes = math.max(settledRefreshes, unsettledBefore)
         if generation != inodeGeneration then
           false
         else

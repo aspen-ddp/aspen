@@ -365,6 +365,91 @@ class SharedFileSuite extends FilesSystemTestSuite:
       live.uid should be (42)
       loaded.uid should be (42)
 
+  /** Runs `find` on this server once another one's create of "new" in the root is acknowledged, but not applied: the
+    * stores hear the outcome 100 ms later. Yields the new file and what was found
+    */
+  private def findUnapplied(find: (SimpleDirectory, FilePointer) => Future[Option[InodePointer]]): Future[(FilePointer, Option[InodePointer])] =
+    val created = Promise[FilePointer]()
+    for
+      (f, _) <- newFile()
+      root <- f.loadRoot()
+      other <- SimpleFileSystem.load(client, "test-fs")
+      otherRoot <- other.loadRoot()
+      _ <- waitForTransactionsToComplete()
+      release <- acknowledgedOnly:
+        otherRoot.createFile("new", mode = 0, uid = 1, gid = 2).map(fptr => created.success(fptr)).map(_ => ())
+      fptr <- created.future
+      ffound = find(root.asInstanceOf[SimpleDirectory], fptr)
+      _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
+      found <- ffound
+    yield
+      (fptr, found)
+
+  atest("A lookup by number finds a file another server created before the stores applied it"):
+    for
+      (fptr, found) <- findUnapplied((root, fptr) => root.fs.lookup(fptr.number).map(_.map(_.pointer)))
+    yield
+      found.map(_.number) should be (Some(fptr.number))
+
+  /** Looks the file up by name, with the directory last refreshed while this server was changing it. `thenLookup` is
+    * given the end of that change
+    */
+  private def findInChangingDirectory(thenLookup: (Promise[Unit], SimpleDirectory) => Future[Option[InodePointer]]): Future[org.scalatest.Assertion] =
+    val changed = Promise[Unit]()
+    for
+      (fptr, found) <- findUnapplied: (root, _) =>
+        for
+          _ <- root.holdOperations(changed.future)
+          _ <- root.refresh()
+          found <- thenLookup(changed, root)
+        yield
+          found
+      _ = changed.trySuccess(())
+    yield
+      found.map(_.number) should be (Some(fptr.number))
+
+  atest("A lookup by name in a directory this server is changing finds a file another server created before the stores applied it"):
+    findInChangingDirectory((_, root) => root.lookup("new"))
+
+  atest("A lookup by name finds such a file also if this server's change has ended since the directory was refreshed"):
+    findInChangingDirectory: (changed, root) =>
+      changed.success(())
+      for
+        _ <- root.fs.readInode(root.pointer) // lets the change end
+        found <- root.lookup("new")
+      yield
+        found
+
+  atest("A lookup of a name that does not exist reads the directory's inode again only if its refresh was not settled"):
+    val inodeReads = new AtomicInteger(0)
+    val changed = Promise[Unit]()
+    for
+      f <- faultyInodeReads: _ =>
+        inodeReads.incrementAndGet()
+        None
+      loaded <- f.loadRoot()
+      root = loaded.asInstanceOf[SimpleDirectory]
+      _ <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      _ <- root.refresh()
+      before = inodeReads.get
+      absent <- root.lookup("absent")
+      settled = inodeReads.get - before
+      _ <- root.holdOperations(changed.future)
+      _ <- root.refresh()
+      beforeUnsettled = inodeReads.get
+      _ <- root.lookup("absent")
+      _ <- root.lookup("f")
+      unsettled = inodeReads.get - beforeUnsettled
+      _ = changed.success(())
+      _ <- root.fs.readInode(root.pointer) // lets the change end
+      _ <- root.refresh()
+      beforeSettled = inodeReads.get
+      _ <- root.lookup("absent")
+      settledAgain = inodeReads.get - beforeSettled
+    yield
+      absent should be (None)
+      (settled, unsettled, settledAgain) should be ((0, 1, 0))
+
   atest("A read past the cached end of file sees data another writer appended"):
     for
       (f, fptr) <- newFile()

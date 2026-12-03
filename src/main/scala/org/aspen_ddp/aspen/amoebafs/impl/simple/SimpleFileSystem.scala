@@ -159,9 +159,11 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override private[amoebafs] val executionContext: scala.concurrent.ExecutionContext = client.clientContext
 
-  /** One table for the filesystem's life, so its allocation cursor and its tree's TierCache persist across calls */
+  /** One table for the filesystem's life, so its allocation cursor and its trees' TierCaches persist across calls */
   override private[amoebafs] lazy val inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this,
-    defaultAllocator, new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer))
+    defaultAllocator,
+    new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer),
+    new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer, readWith = Some(client.settledReader)))
   
   /** Writes queued on the handle beyond `writeBufferSize` bytes make its writer wait for them (SimpleFileHandle) */
   override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, writeBufferSize)

@@ -216,4 +216,10 @@ object FileSystem {
    *  object -- the same two-hop path storage pools, hosts, and device sets use.
    */
   val RegistryNamespace: String = "filesystem"
+
+  /** The node size of directory trees and the inode table. Every lookup, create and delete reads whole nodes, and only
+    * the upper tiers are cached, so larger nodes make each of them slower as the tree fills. A node this size
+    * holds over 100 entries.
+    */
+  val NamespaceNodeSize: Int = 16 * 1024
 }

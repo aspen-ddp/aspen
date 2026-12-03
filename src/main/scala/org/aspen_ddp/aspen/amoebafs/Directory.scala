@@ -170,7 +170,8 @@ trait Directory extends BaseFile {
     for
       // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
       pool <- fs.client.getStoragePool(pointer.pointer.poolId)
-      root = Root(0, DirectoryKey.ordering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
+      root = Root(0, DirectoryKey.ordering, None,
+        SinglePoolNodeAllocator.forPool(fs.client, pool, FileSystem.NamespaceNodeSize))
       fptr <- prepareCreateInode(name, DirectoryInode.init(mode, uid, gid, Some(pointer), None, root))
     yield
       fptr.asInstanceOf[DirectoryPointer]

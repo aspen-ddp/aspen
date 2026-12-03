@@ -42,6 +42,26 @@ class DirectorySuite extends FilesSystemTestSuite:
       newContent.length should be (1)
       newContent.head.name should be ("foo")
 
+  // Every lookup and create reads whole nodes
+  atest("A directory's entries are spread over small nodes"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      dirPointer <- cdir(rootDir, "dir", mode=0, uid=1, gid=2)
+      dir <- fs.loadDirectory(dirPointer)
+      _ <- Future.traverse((1 to 250).toList)(i => dir.insert(f"entry$i%03d", dirPointer, incref = false))
+      _ <- waitForTransactionsToComplete()
+      (inode, _) <- dir.getInode()
+      (rootInode, _) <- rootDir.getInode()
+      tableRoot <- fs.inodeTable.asInstanceOf[SimpleInodeTable].root.getRoot()
+      tableNodeSize = tableRoot.nodeAllocator.getMaxNodeSize(0)
+      contents <- dir.getContents()
+    yield
+      inode.contents.tier should be (1)
+      contents.size should be (250)
+      rootInode.contents.nodeAllocator.getMaxNodeSize(0) should be (FileSystem.NamespaceNodeSize)
+      tableNodeSize should be (FileSystem.NamespaceNodeSize)
+
   atest("Directory link counts are always 1"):
     def links(fs: FileSystem, ptrs: DirectoryPointer*): Future[List[Int]] =
       Future.sequence(ptrs.toList.map(p => fs.readInode(p).map(_._1.links)))

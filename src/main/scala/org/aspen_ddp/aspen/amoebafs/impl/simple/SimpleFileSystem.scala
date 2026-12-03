@@ -62,12 +62,13 @@ object SimpleFileSystem {
         _ <- client.prepareRegisterId(FileSystem.RegistryNamespace, fsName, fileSystemUUID)
         taskRoot <- allocator.allocateKeyValueObject(Map())
         taskPool <- client.getStoragePool(taskRoot.poolId)
-        rootRoot = new Root(0, DirectoryKey.ordering, None, SinglePoolNodeAllocator.forPool(client, taskPool))
+        nodeAllocator = SinglePoolNodeAllocator.forPool(client, taskPool, FileSystem.NamespaceNodeSize)
+        rootRoot = new Root(0, DirectoryKey.ordering, None, nodeAllocator)
         rootDirInode = DirectoryInode.init(rootDirMode, 0, 0, None, Some(1), rootRoot)
         rootDirectory <- allocator.allocateDataObject(rootDirInode.toArray)
         rootDirectoryPointer = new DirectoryPointer(1, rootDirectory)
         inodeTableContentRoot <- allocator.allocateKeyValueObject(Map(Key(1) -> Value(rootDirectoryPointer.toArray)))
-        inodeTableRoot = new Root(0, IntegerKeyOrdering, Some(inodeTableContentRoot), SinglePoolNodeAllocator.forPool(client, taskPool))
+        inodeTableRoot = new Root(0, IntegerKeyOrdering, Some(inodeTableContentRoot), nodeAllocator)
         content = Map( FileSystemUUIDKey -> Value(uuid2byte(fileSystemUUID)),
           TaskExecutorRootKey -> Value(taskRoot.toArray),
           InodeTableRootKey -> Value(inodeTableRoot.encode()))

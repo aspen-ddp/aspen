@@ -13,7 +13,7 @@ class SinglePoolNodeAllocator(client: AspenClient,
 object SinglePoolNodeAllocator:
   val DefaultMaxNodeSize: Int = 1 * 1024 * 1024
 
-  /** A single tier in `pool` using `DefaultMaxNodeSize`, or the pool's node size limit when that is smaller */
-  def forPool(client: AspenClient, pool: StoragePool): SinglePoolNodeAllocator =
+  /** A single tier in `pool` with nodes of `maxNodeSize`, or the pool's node size limit when that is smaller */
+  def forPool(client: AspenClient, pool: StoragePool, maxNodeSize: Int = DefaultMaxNodeSize): SinglePoolNodeAllocator =
     new SinglePoolNodeAllocator(client, pool.poolId,
-      NodeAllocator.fittingNodeSize(DefaultMaxNodeSize, NodeAllocator.nodeSizeLimit(pool.ida, pool.maxSliceSize)))
+      NodeAllocator.fittingNodeSize(maxNodeSize, NodeAllocator.nodeSizeLimit(pool.ida, pool.maxSliceSize)))

@@ -6,7 +6,6 @@ AmoebaFS code review (2026-12-02)
 Paths are relative to src/main/scala/org/aspen_ddp/aspen/amoebafs/ unless noted. Items are in priority order:
 P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P4 = minor bugs, P5 = perf/cleanup.
 
-
 P1 - Data loss / corruption
 ===========================
 
@@ -55,18 +54,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-93. Creates and lookups get slower in proportion to the directory's size (measured). Fix this one first
-    Directory.scala (prepareCreateDirectory), impl/simple/SimpleFileSystem.scala (create)
-    Directory trees and the inode table use nodes of up to 1 MiB (SinglePoolNodeAllocator.DefaultMaxNodeSize), and every
-    operation reads whole nodes from every store. While the tree is a single node, which is not cached, a create
-    reads it 5 times (16 object reads in all). Sequential creates on the in-memory test network:
-        entries      1 MiB nodes    64 KiB nodes    16 KiB nodes
-        250-500           8.1 ms          8.3 ms          3.5 ms
-        2000-2250        39.4 ms          5.4 ms          1.8 ms
-        3750-4000        73.4 ms          4.8 ms          1.7 ms
-    Once the tree has a second tier, which is cached, a create makes 4 object reads.
-    Fix: a node size of about 16 KiB for directory trees and the inode table. Check the size against READDIR of large
-    directories, and against MaxNameLength.
 94. The first write to a file is two transactions
     impl/simple/SimpleFileContent.scala (initializeContentTree)
     One creates the content tree's root node, outside the file's operation queue, and one writes the data. So a new
@@ -91,5 +78,3 @@ Outside AmoebaFS (nfs4j limitations, noted only)
   reports rawdev 0.
 - nfs4j's v4 SETATTR ignores the atime, so utimensat, touch -a and cp -p cannot set it.
 - nfs4j's v4 CREATE (mkdir, symlink, mknod) returns times, not change attributes, as the directory's change_info.
-
-

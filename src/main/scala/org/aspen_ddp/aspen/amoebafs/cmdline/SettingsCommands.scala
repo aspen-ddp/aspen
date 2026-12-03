@@ -80,6 +80,18 @@ object SettingsCommands:
       pools.map((name, id) => (name, PoolObjectAllocatorId(id))) ++
         groups.map((name, id) => (name, GroupObjectAllocatorId(id)))
 
+  /** The storage pool or allocation group with this name or UUID */
+  def allocatorId(client: AspenClient, nameOrUUID: String): Future[ObjectAllocatorId] =
+    given ExecutionContext = client.clientContext
+    allocators(client).map: all =>
+      val byUUID = all.filter((_, id) => id.uuid.toString.equalsIgnoreCase(nameOrUUID))
+      val found = if byUUID.nonEmpty then byUUID else all.filter((name, _) => name == nameOrUUID)
+      found match
+        case List((_, id)) => id
+        case Nil => throw ConfigError(s"No storage pool or allocation group has the name or UUID '$nameOrUUID'")
+        case _ => throw ConfigError(
+          s"Both a storage pool and an allocation group are named '$nameOrUUID'. Give the UUID of one")
+
   /** The change of an allocator setting that `ref` asks for: the name or UUID of a storage pool or allocation group, or
     * "none" to remove the setting, which is Some(None)
     */
@@ -88,15 +100,10 @@ object SettingsCommands:
     ref match
       case None => Future.successful(None)
       case Some(Remove) => Future.successful(Some(None))
-      case Some(nameOrUUID) =>
-        allocators(client).map: all =>
-          val byUUID = all.filter((_, id) => id.uuid.toString.equalsIgnoreCase(nameOrUUID))
-          val found = if byUUID.nonEmpty then byUUID else all.filter((name, _) => name == nameOrUUID)
-          found match
-            case List((_, id)) => Some(Some(id))
-            case Nil => throw ConfigError(s"No storage pool or allocation group has the name or UUID '$nameOrUUID'")
-            case _ => throw ConfigError(
-              s"Both a storage pool and an allocation group are named '$nameOrUUID'. Give the UUID of one")
+      case Some(nameOrUUID) => allocatorId(client, nameOrUUID).map(id => Some(Some(id)))
+
+  private[cmdline] def unsuitableForData(group: String): String =
+    s"Allocation group '$group' cannot hold file data, as it has no fixed IDA"
 
   /** The change of an implementation setting that `ref` asks for: "simple" or a type UUID, or "none" to remove the
     * setting, which is Some(None). Does not check that the UUID is registered
@@ -130,7 +137,7 @@ object SettingsCommands:
       case UnknownAllocator(id) =>
         throw ConfigError(s"No storage pool or allocation group has the UUID '${id.uuid}'")
       case _: UnsuitableDataAllocator =>
-        throw ConfigError(s"Allocation group '${data.mkString}' cannot hold file data, as it has no fixed IDA")
+        throw ConfigError(unsuitableForData(data.mkString))
 
   /** Makes all the changes given, or none */
   def setImplementations(fs: FileSystem, path: String, file: Option[String],

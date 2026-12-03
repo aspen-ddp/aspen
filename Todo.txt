@@ -9,13 +9,3 @@ Re-evaluate the need for settled reads in AmoebaFS
   - Prefer detecting the rare stale read and recovering from it with slower reconciliation steps over slowing down
     every read
   - Covers all of them: inodes, inode table lookups, file segments, and directory and file index trees
-
-Update the amoebafs create command to require an object allocator for the inode table's TKVL and the inode objects
-  - It takes only a pool name today, and everything in the filesystem defaults to that pool
-  - The default allocator can then be a group. The per-directory allocators design relies on it being a pool: for
-    reading trees without settled reads, and for file data having one fixed IDA
-    (docs/superpowers/specs/2026-12-03-amoebafs-directory-allocators-design.md)
-  - Default to using that allocator for the inode, directory, and data object allocators assigned to the root
-    directory.
-    - add optional --inode, --directory, and --data options to specify specific allocators as part of the filesystem
-      creation process instead of requiring a separate CLI invocation to set them

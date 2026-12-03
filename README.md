@@ -275,10 +275,9 @@ the directory itself.
 ./aspen host /tmp/aspen-test/bootstrap-host
 ```
 
-In a second terminal, create a filesystem. A freshly bootstrapped system has exactly one
-storage pool, `aspen-bootstrap`, so that is what to allocate it in. Any number of
-filesystems may coexist, each under its own name; `./amoebafs list <config>` shows
-them.
+In a second terminal, create a filesystem. It is stored in the storage pool or allocation group
+given. In a freshly bootstrapped system, use the storage pool `aspen-bootstrap`. Any number of
+filesystems may coexist, each under its own name; `./amoebafs list <config>` shows them.
 ```
 ./amoebafs create /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
 ```

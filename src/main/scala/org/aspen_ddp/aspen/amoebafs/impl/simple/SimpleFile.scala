@@ -10,8 +10,7 @@ import org.aspen_ddp.aspen.amoebafs.{ContentChange, File, FileHandle, FileInode,
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
 /** @param osegmentSize replaces the inode's segment size. For tests
-  * @param odataIDA the IDA of the inode's data allocator (FileSystem.dataIDA). None is the filesystem's own, for a file
-  *                 whose data is in the filesystem's pool
+  * @param dataIDA the IDA of the inode's data allocator (FileSystem.dataIDA)
   */
 class SimpleFile(override val pointer: FilePointer,
                  cachedInodeRevision: ObjectRevision,

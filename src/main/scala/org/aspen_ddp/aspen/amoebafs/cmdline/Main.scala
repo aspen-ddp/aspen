@@ -4,11 +4,9 @@ import org.aspen_ddp.aspen.amoebafs.FileSystem
 import org.aspen_ddp.aspen.amoebafs.impl.StaticTypeRegistry
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleFileSystem
 import org.aspen_ddp.aspen.amoebafs.nfs.{AmoebaNFS, AmoebaNFSOperationExecutor}
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
 import org.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
 import org.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging, list_entries}
-import org.aspen_ddp.aspen.common.objects.KeyAlreadyExists
 import org.dcache.nfs.ExportFile
 import org.dcache.nfs.v4.NFSServerV41
 import org.dcache.nfs.v4.xdr.nfs4_prot
@@ -50,7 +48,19 @@ object Main extends CommandLineProgram[AmoebafsArgs]("amoebafs"):
 
   private def createArgs(p: ArgParser): List[OptionDef[?, AmoebafsArgs]] =
     import p.*
+
+    def allocatorOption(name: String, use: String)
+                       (set: (AmoebafsArgs, Option[String]) => AmoebafsArgs): OptionDef[?, AmoebafsArgs] =
+      opt[String](name).valueName("<allocator>").
+        text(s"$use. Default: <allocator>. Can be changed later with set-allocator").
+        action((x, c) => set(c, Some(x)))
+
     List(
+      allocatorOption("inode", "Inodes")((c, x) => c.copy(inodeAllocator = x)),
+      allocatorOption("directory", "Trees of directories, and index trees of files"):
+        (c, x) => c.copy(directoryAllocator = x),
+      allocatorOption("data", "Content of files")((c, x) => c.copy(dataAllocator = x)),
+
       clientConfigArg(p),
       bootstrapHostOption(p),
 
@@ -58,8 +68,10 @@ object Main extends CommandLineProgram[AmoebafsArgs]("amoebafs"):
         action((x, c) => c.copy(fsName = x)).
         validate(x => if (x.nonEmpty) success else failure("Filesystem name must not be empty")),
 
-      arg[String]("<pool-name>").text("Name of the storage pool to allocate the filesystem in").
-        action((x, c) => c.copy(poolName = x)),
+      arg[String]("<allocator>").
+        text("Name or UUID of the storage pool or allocation group for the inode table, and for everything that no " +
+          "option places elsewhere").
+        action((x, c) => c.copy(allocator = x)),
     )
 
   /** The arguments of every command for the settings of a directory, after its own options */
@@ -122,7 +134,8 @@ object Main extends CommandLineProgram[AmoebafsArgs]("amoebafs"):
     Command("serve", "Launches an AmoebaFS NFS server", serveArgs,
       c => run_amoebafs(c.session, c.fsName, c.client.networkCacheDir, c.exportsFile)),
     Command("create", "Creates a new AmoebaFS filesystem", createArgs,
-      c => create_filesystem(c.session, c.fsName, c.poolName)),
+      c => create_filesystem(c.session, c.fsName, c.allocator, c.inodeAllocator, c.directoryAllocator,
+        c.dataAllocator)),
     Command("list", "Lists all AmoebaFS filesystems", configOnlyArgs,
       c => list_entries(c.session, "Filesystems", _.listRegisteredIds(FileSystem.RegistryNamespace), identity)),
     Command("set-allocator", "Sets where what is created in and below a directory is stored", setAllocatorArgs,
@@ -165,7 +178,10 @@ object Main extends CommandLineProgram[AmoebafsArgs]("amoebafs"):
 
   def create_filesystem(session: ClientSession,
                         fsName: String,
-                        poolName: String): Int = {
+                        allocator: String,
+                        inode: Option[String],
+                        directory: Option[String],
+                        data: Option[String]): Int = {
 
     configureLogging()
 
@@ -173,33 +189,12 @@ object Main extends CommandLineProgram[AmoebafsArgs]("amoebafs"):
 
     network.startIoThread(client)
 
-    given ExecutionContext = client.clientContext
-
-    val f = for
-      poolId <- client.getStoragePoolId(poolName)
-      pool <- client.getStoragePool(poolId)
-      allocator = new PoolObjectAllocator(client, pool)
-      (fsId, _) <- SimpleFileSystem.create(client, allocator, fsName)
-    yield fsId
-
-    // Translate the known failure modes into human-readable messages. Unlike create-pool,
-    // SimpleFileSystem.create makes a single transaction attempt with no retry strategy, so
-    // KeyAlreadyExists arrives unwrapped straight from the registry's prepareRegister.
-    def reportError(cause: Throwable): Unit = cause match
-      case _: KeyAlreadyExists =>
-        println(s"Error: a filesystem named '$fsName' already exists")
-      // getStoragePoolId throws this when the name is not registered.
-      case _: NoSuchElementException =>
-        println(s"Error: storage pool '$poolName' not found")
-      case e =>
-        println(s"Error creating filesystem: ${e.getMessage}")
-
-    awaitAndReport(f):
+    awaitAndReport(CreateCommand.create(client, fsName, allocator, inode, directory, data)):
       case Success(fsId) =>
         println("******************************************")
         println(s"* New Filesystem Created: $fsId")
         println("******************************************")
-      case Failure(err) => reportError(err)
+      case Failure(err) => println(s"Error: ${err.getMessage}")
   }
 
   /** The amoebafs export table without --exports. The filesystem's root directory is created 0755 root:root, so root

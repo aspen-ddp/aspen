@@ -6,7 +6,7 @@ import org.aspen_ddp.aspen.cmdline.{ClientArgs, ProgramArgs}
 case class AmoebafsArgs(mode: String = "",
                         client: ClientArgs = ClientArgs(),
                         fsName: String = "",
-                        poolName: String = "",
+                        allocator: String = "",
                         exportsFile: Option[os.Path] = None,
                         path: String = "",
                         inodeAllocator: Option[String] = None,

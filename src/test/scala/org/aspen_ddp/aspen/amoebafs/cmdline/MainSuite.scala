@@ -17,10 +17,18 @@ class MainSuite extends CommandLineProgramTests:
     parsed.exportsFile shouldBe Some(os.Path("/tmp/e"))
     parsed.client.networkCacheDir shouldBe Some(os.Path("/tmp/nc"))
 
-  test("create takes a filesystem name and a pool name"):
-    val parsed = parseClientCommand(Main, "create", "myfs", "mypool").getOrElse(fail("create did not parse"))
-    parsed.fsName shouldBe "myfs"
-    parsed.poolName shouldBe "mypool"
+  test("create takes a filesystem name, an allocator, and optional ones for inodes, directories and data"):
+    val plain = parseClientCommand(Main, "create", "myfs", "fast").getOrElse(fail("create did not parse"))
+    plain.fsName shouldBe "myfs"
+    plain.allocator shouldBe "fast"
+    List(plain.inodeAllocator, plain.directoryAllocator, plain.dataAllocator) shouldBe List(None, None, None)
+
+    val all = parseClientCommand(Main, "create", "--inode", "i", "--directory", "d", "--data", "c", "myfs", "fast")
+      .getOrElse(fail("create did not parse"))
+    all.allocator shouldBe "fast"
+    List(all.inodeAllocator, all.directoryAllocator, all.dataAllocator) shouldBe List(Some("i"), Some("d"), Some("c"))
+
+    parseClientCommand(Main, "create", "myfs") shouldBe None
 
   test("set-allocator takes an allocator for inodes, directories and data"):
     val parsed = parseClientCommand(Main, "set-allocator", "--inode", "i", "--directory", "d", "--data", "none", "myfs",

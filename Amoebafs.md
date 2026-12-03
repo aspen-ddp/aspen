@@ -35,10 +35,21 @@ Aspen. Please refer to the [Readme](README.md) and
 
 ## Directory settings
 
-By default, everything in a filesystem is stored in the pool it was created in. Settings
-on a directory choose other storage pools or allocation groups for what is created in and
-below it, for example to keep one subtree on NVMe and another on spinning disks. They
-also choose the implementations of new files and directories.
+A filesystem is created on a storage pool or an allocation group, its allocator. By default,
+everything in it is stored there. Settings on a directory choose other storage pools or
+allocation groups for what is created in and below it, for example to keep one subtree on NVMe
+and another on spinning disks. They also choose the implementations of new files and
+directories.
+
+`create` gives the root directory its allocators: the filesystem's, or those named by the
+options `--inode`, `--directory` and `--data`. They also hold the root directory's own inode
+and tree. This creates a filesystem on the allocation group `nvme`, with the content of files
+on spinning disks:
+```
+$ ./amoebafs create --data archive-hdd aspen-client-config.yaml myfs nvme
+```
+The inode table and the filesystem's internal objects, such as its tasks, always stay in the
+filesystem's allocator.
 
 | Setting | Option | Applies to | Taken when |
 |---|---|---|---|
@@ -50,8 +61,8 @@ also choose the implementations of new files and directories.
 
 * Symlinks, sockets, FIFOs and devices always use the `simple` implementation
 * Each setting is independent. The nearest directory that has it applies, starting with the
-  one the new entry is created in. Without any, the filesystem's pool and the `simple`
-  implementations are used
+  one the new entry is created in. The root directory always has all three allocators, which
+  can be replaced but not removed. Without an implementation setting, `simple` is used
 * Settings affect only what is created afterwards. The directory's own inode and tree stay
   where they are, and an existing file keeps its data allocator, also when it grows
 * A moved directory inherits from its new ancestors for what is created in it from then on
@@ -63,8 +74,9 @@ also choose the implementations of new files and directories.
 * A creation fails if its setting cannot be used, for example when a group has no pools. It
   never falls back to another allocator or implementation
 * Lookups in the tree of a directory or file use slower reads if the tree is not in the same
-  pool as the inode, and always if it is allocated from a group. Setting the inode and
-  directory allocators to the same pool is fastest
+  pool as the inode, and always if it is allocated from a group. This applies to the whole of
+  a filesystem created on a group. Setting the inode and directory allocators to the same pool
+  is fastest
 
 Running servers usually follow a change of settings at once, but it can take them up to a
 minute. After a move, other servers may take up to a minute to use the settings of the new

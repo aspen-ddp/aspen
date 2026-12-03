@@ -57,7 +57,7 @@ trait Directory extends BaseFile {
     * Creations by this server follow once this completes, those by others usually soon after, and within a minute.
     *
     * Fails, changing nothing, if a setting given cannot be used: with UnknownAllocator, UnsuitableDataAllocator or
-    * UnusableImplementation
+    * UnusableImplementation. Also fails, with RootNeedsAllocator, if it would remove an allocator from the root
     */
   def changeSettings(change: SettingsChange): Future[Unit]
 

@@ -16,12 +16,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-53. Negative or huge offsets and sizes reach the file system unchecked
-    nfs/AmoebaNFS.scala (read, write, setattr SIZE)
-    nfs4j's v4 READ does not validate offsets, nor SETATTR sizes; a uint64 >= 2^63 arrives as a negative Long.
-    SimpleFile.truncate then takes the shrink path and stores a negative size; a negative write offset is likewise
-    unguarded. Fix: InvalException for negative values (FBigException over a maximum) before touching the handle.
-
 54. COMMIT can drop a write failure that lands just after its flush
     nfs/AmoebaNFS.scala:607 (commit)
     The finally removes the handle whenever fh.failed, even when this COMMIT's flush succeeded. A queued write that

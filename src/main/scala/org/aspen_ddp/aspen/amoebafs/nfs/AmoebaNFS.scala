@@ -15,7 +15,7 @@ import javax.security.auth.Subject
 import scribe.Logging
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS.given_Conversion_Long_Inode
 import org.dcache.nfs.util.UnixSubjects
-import org.dcache.nfs.status.{DelayException, ExistException, InvalException, IsDirException, NameTooLongException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
+import org.dcache.nfs.status.{DelayException, ExistException, FBigException, InvalException, IsDirException, NameTooLongException, NoEntException, NotDirException, NotEmptyException, NotSuppException, StaleException}
 import org.dcache.nfs.v4.{NfsIdMapping, SimpleIdMap}
 import org.dcache.nfs.v4.xdr.nfsace4
 import org.dcache.nfs.vfs.{AclCheckable, DirectoryEntry, DirectoryStream, FsStat, Inode, Stat, VirtualFileSystem}
@@ -36,6 +36,23 @@ object AmoebaNFS {
     */
   val UnknownTotalBytes: Long = 1L << 60
   val UnknownTotalFiles: Long = 1L << 48
+
+  /** The largest file size, and the end of the furthest byte a WRITE may touch. NFS offsets and sizes are uint64, so
+    * one of 2^63 or more arrives as a negative Long; and well below Long.MaxValue, so offset arithmetic further in
+    * (offset + count, the handle's read-ahead, segment ends) cannot overflow. nfs4j advertises Long.MaxValue as
+    * maxfilesize, so a client finds this limit as FBIG.
+    */
+  final val MaxFileSize: Long = 1L << 62
+
+  /** FBIG unless bytes [offset, offset + count) lie within MaxFileSize (count is a non-negative Int). */
+  def requireWritable(offset: Long, count: Int): Unit =
+    if offset < 0 || offset > MaxFileSize - count then
+      throw new FBigException(s"offset $offset + count $count exceeds the maximum file size $MaxFileSize")
+
+  /** FBIG unless `size` is a valid file size. */
+  def requireFileSize(size: Long): Unit =
+    if size < 0 || size > MaxFileSize then
+      throw new FBigException(s"size $size exceeds the maximum file size $MaxFileSize")
 
   def inode2long(inode: Inode): Long = ByteBuffer.wrap(inode.getFileId).getLong
   
@@ -100,6 +117,7 @@ object AmoebaNFS {
                   stabilityLevel: VirtualFileSystem.StabilityLevel)(using ExecutionContext): Future[Unit] =
     if count < 0 || count > data.length then
       throw new InvalException(s"WRITE count $count does not fit its ${data.length} data bytes")
+    requireWritable(offset, count)
     val written = fh.write(offset, DataBuffer(ByteBuffer.wrap(data, 0, count)))
     if stabilityLevel == VirtualFileSystem.StabilityLevel.UNSTABLE then
       written
@@ -112,6 +130,12 @@ object AmoebaNFS {
     * the file is seen.
     */
   def readHandle(fh: FileHandle, data: Array[Byte], offset: Long, count: Int)(using ExecutionContext): Future[Int] =
+    // A negative offset is a uint64 of 2^63 or more. One at or past MaxFileSize lies past every file's end: reading
+    // there is simply 0 bytes, and keeps offset + count (and the read-ahead) from overflowing in the handle.
+    if offset < 0 then
+      throw new InvalException(s"READ offset $offset exceeds the maximum file size $MaxFileSize")
+    if offset >= MaxFileSize then
+      return Future.successful(0)
     fh.read(offset, count).map {
       case None => 0
       case Some(db) =>
@@ -653,6 +677,8 @@ class AmoebaNFS(val fs: FileSystem,
       throw new InvalException("Can't set rdevice attribute on non-device file")
     if stat.isDefined(Stat.StatAttribute.SIZE) && !i.isInstanceOf[File] then
       throw new InvalException("Can't change size of non-regular file")
+    if stat.isDefined(Stat.StatAttribute.SIZE) then
+      requireFileSize(stat.getSize)
 
     // The size changes on the handle's queue, which orders it with the handle's buffered writes. It goes first so
     // that explicitly given times win over the mtime and ctime the truncate stamps.

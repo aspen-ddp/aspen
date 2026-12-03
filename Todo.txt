@@ -9,18 +9,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-89. A directory change whose outcome is unknown does not recognise its own commit when retried (reproduced)
-    Directory.scala (retrying)
-    TransactionOutcomeUnknown (about 20 s without an answer from the stores) is retried, but the attempt may have
-    committed. Reproduced with TestNetwork.reportCommitAsUnknown:
-    - create and hard link fail with DirectoryEntryExists, rename and delete with DirectoryEntryDoesNotExist, although
-      they succeeded (NFS EEXIST, ENOENT)
-    - a delete's retry removes a file created under the name since the delete committed: that file's data is lost
-    client/CLAUDE.md requires retry closures to recognise their own commit (paxos-transactions 10.11).
-    Fix: keep what the latest unknown attempt staged (the new inode's pointer, the entry's revision as read). The next
-    attempt succeeds if the directory shows that post-state, and a delete or rename never acts on another entry than
-    the one its unknown attempt read.
-
 P2 - Hangs / liveness
 =====================
 

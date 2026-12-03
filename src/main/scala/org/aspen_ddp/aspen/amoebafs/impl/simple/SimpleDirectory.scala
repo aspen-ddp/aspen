@@ -172,17 +172,8 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
       case _ => InodeRemoval.prepareRemoveLink(fs, ptr)
 
-  override def prepareDelete(name: String, decref: Boolean)(using tx: Transaction): Future[Future[Unit]] =
-    goneAsInvalidInode(prepareDeleteEntry(name, decref).map(_._2))
-
-  override def prepareMoveOut(name: String)(using tx: Transaction): Future[InodePointer] =
-    goneAsInvalidInode(prepareDeleteEntry(name, decref = false).map(_._1))
-
-  /** Stages the delete of entry `name`, returning the pointer it held as read and, with `decref`, the completion of
-    * its unlink (`prepareUnlink`)
-    */
-  private def prepareDeleteEntry(name: String,
-                                 decref: Boolean)(using tx: Transaction): Future[(InodePointer, Future[Unit])] = {
+  override def prepareDelete(name: String,
+                             decref: Boolean)(using tx: Transaction): Future[(InodePointer, Future[Unit])] = goneAsInvalidInode {
     val key = entryKey(name)
 
     def onptr(ovs: Option[ValueState]): Future[(InodePointer, Future[Unit])] = ovs match
@@ -210,7 +201,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
       result
   }
 
-  override def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[Unit] =
+  override def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[InodePointer] =
     goneAsInvalidInode:
       val oldKey = entryKey(oldName)
       val newKey = entryKey(newName)
@@ -229,7 +220,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
               tx.replaySafe("rename between two links of one file only checks both entries")
           case _ => prepareRenameEntry(tr, oldKey, old, newKey, onew)
       yield
-        ()
+        InodePointer(old.value.bytes)
 
   private def prepareRenameEntry(tr: TieredKeyValueList,
                                  oldKey: Key,

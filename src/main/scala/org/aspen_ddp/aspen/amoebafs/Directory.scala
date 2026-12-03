@@ -1,13 +1,13 @@
 package org.aspen_ddp.aspen.amoebafs
 
 import org.aspen_ddp.aspen.client.tkvl.{NodeSizeExceeded, Root, SinglePoolNodeAllocator}
-import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError}
+import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError, TransactionOutcomeUnknown}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.error.{FSError, MoveIntoOwnSubtree, NameTooLong}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile
 
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Success
+import scala.util.{Failure, Success}
 
 trait Directory extends BaseFile {
   val pointer: DirectoryPointer
@@ -69,13 +69,12 @@ trait Directory extends BaseFile {
     */
   def prepareInsert(name: String, pointer: InodePointer, incref: Boolean=true)(using tx: Transaction): Future[Unit]
 
-  def prepareDelete(name: String, decref: Boolean=true)(using tx: Transaction): Future[Future[Unit]]
-
-  /** Stages the removal of entry `name` by a move: the inode keeps its links. The entry is deleted under its
-    * KeyRevision as read, the pin, and the result is the pointer it held, so the move re-inserts exactly the inode the
-    * commit removes. Fails with DirectoryEntryDoesNotExist if there is no such entry.
+  /** Stages the removal of entry `name` and, with `decref`, of its link to its inode. A move keeps the link. The entry is
+    * deleted under its KeyRevision as read, the pin, and the result is the pointer it held, so a move re-inserts exactly
+    * the inode the commit removes, and the completion of `delete`'s inner future. Fails with DirectoryEntryDoesNotExist
+    * if there is no such entry.
     */
-  def prepareMoveOut(name: String)(using tx: Transaction): Future[InodePointer]
+  def prepareDelete(name: String, decref: Boolean=true)(using tx: Transaction): Future[(InodePointer, Future[Unit])]
 
   /** Stages the insert of `pointer` as entry `name` by a move: the inode keeps its links. An existing entry is
     * replaced and unlinked, but only as POSIX rename allows: a directory replaces only an empty
@@ -86,66 +85,73 @@ trait Directory extends BaseFile {
   /** Renames entry `oldName` to `newName`, replacing an existing `newName` as POSIX rename does (see `prepareMoveIn`).
     * Renaming an entry to its own name changes nothing, but still fails with DirectoryEntryDoesNotExist if it is missing.
     * The renamed inode is not written, so its ctime does not change. POSIX leaves that to the implementation, and
-    * stamping it would cost every rename an inode write that can collide with writes to the file.
+    * stamping it would cost every rename an inode write that can collide with writes to the file. The result is the
+    * pointer of the renamed inode.
     */
-  def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[Unit]
+  def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[InodePointer]
 
   /** Stages a new entry `name` linking `file`. Fails with DirectoryEntryExists if `name` exists, and with
     * HardLinkToDirectory if `file` is a directory.
     */
   def prepareHardLink(name: String, file: BaseFile)(using tx: Transaction): Future[Unit]
 
-  private def retryCreation[T](prepare: Transaction => Future[T]): Future[T] =
-    Directory.retrying(this)(prepare)
+  /** Whether entry `name` exists and links `inode` */
+  private def links(name: String, inode: InodePointer): Future[Boolean] =
+    getEntry(name).map(_.exists(_.number == inode.number))
+
+  private def retryCreation[T <: InodePointer](name: String)(prepare: Transaction => Future[T]): Future[T] =
+    Directory.retrying(this)(prepare)(links(name, _))
 
   def insert(name: String, fpointer: InodePointer, incref: Boolean=true): Future[Unit] =
-    Directory.retrying(this)(tx => prepareInsert(name, fpointer, incref)(using tx))
+    Directory.retrying(this)(tx => prepareInsert(name, fpointer, incref)(using tx))(_ => links(name, fpointer))
 
   /** Deletes entry `name` and, with `decref`, removes its link to its inode. Fails with DirectoryEntryDoesNotExist if
     * there is no such entry. The outer future completes once both are done, the inner one when the resources of an
-    * inode that lost its last link are freed.
+    * inode that lost its last link are freed, or fails if this process does not know whether the delete committed.
     */
   def delete(name: String, decref: Boolean=true): Future[Future[Unit]] =
-    Directory.retrying(this)(tx => prepareDelete(name, decref)(using tx))
+    Directory.retrying(this)(tx => prepareDelete(name, decref)(using tx)):
+      (removed, _) => links(name, removed).map(!_)
+    .map(_._2)
 
   def rename(oldName: String, newName: String): Future[Unit] =
-    Directory.retrying(this)(tx => prepareRename(oldName, newName)(using tx))
+    Directory.retrying(this)(tx => prepareRename(oldName, newName)(using tx))(links(oldName, _).map(!_)).map(_ => ())
 
   def hardLink(name: String, f: BaseFile): Future[Unit] =
-    Directory.retrying(this)(tx => prepareHardLink(name, f)(using tx))
+    Directory.retrying(this)(tx => prepareHardLink(name, f)(using tx))(_ => links(name, f.pointer))
 
   def createDirectory(name: String, mode: Int, uid: Int, gid: Int): Future[DirectoryPointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateDirectory(name, mode, uid, gid)
 
   def createFile(name: String, mode: Int, uid: Int, gid: Int): Future[FilePointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateFile(name, mode, uid, gid)
 
   def createSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String): Future[SymlinkPointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateSymlink(name, mode, uid, gid, link)
 
   def createUnixSocket(name: String, mode: Int, uid: Int, gid: Int): Future[UnixSocketPointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateUnixSocket(name, mode, uid, gid)
 
   def createFIFO(name: String, mode: Int, uid: Int, gid: Int): Future[FIFOPointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateFIFO(name, mode, uid, gid)
 
   def createCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int): Future[CharacterDevicePointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateCharacterDevice(name, mode, uid, gid, rdev)
 
   def createBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int): Future[BlockDevicePointer] =
-    retryCreation: tx =>
+    retryCreation(name): tx =>
       given Transaction = tx
       prepareCreateBlockDevice(name, mode, uid, gid, rdev)
 
@@ -231,9 +237,31 @@ object Directory:
     * permanently. Every attempt reads afresh, so a race lost to another change (the entry is gone, the name is taken)
     * shows as the next attempt's own error. Attempts on one directory take turns in this process. A turn ends with its
     * attempt, so a change that keeps failing does not hold up the others while it backs off.
+    *
+    * An attempt whose outcome stayed unknown may have committed. `made`, given what such an attempt staged, tells from the
+    * entries whether it did: the change is then done, and must be neither made again (its name may hold another entry
+    * by now) nor fail on its own result.
     */
-  private def retrying[T](dirs: Directory*)(prepare: Transaction => Future[T]): Future[T] =
+  private def retrying[T](dirs: Directory*)(prepare: Transaction => Future[T])(made: T => Future[Boolean]): Future[T] =
     given ExecutionContext = dirs.head.fs.executionContext
+
+    // What the attempts of unknown outcome staged. Attempts run one at a time
+    @volatile var unknown: List[T] = Nil
+
+    def findMade(staged: List[T]): Future[Option[T]] = staged match
+      case Nil => Future.successful(None)
+      case s :: rest => made(s).flatMap(m => if m then Future.successful(Some(s)) else findMade(rest))
+
+    def change(): Future[T] = findMade(unknown).flatMap:
+      case Some(staged) => Future.successful(staged)
+      case None =>
+        @volatile var ostaged: Option[T] = None
+        dirs.head.fs.client.transact: tx =>
+          prepare(tx).map: staged =>
+            ostaged = Some(staged)
+            staged
+        .andThen:
+          case Failure(_: TransactionOutcomeUnknown) => unknown = unknown ++ ostaged
 
     def onFail(err: Throwable): Future[Unit] =
       if isPermanent(err) then
@@ -243,9 +271,8 @@ object Directory:
 
     // In one order, so that two moves between the same directories cannot each wait for the other's turn
     val ordered = dirs.distinctBy(_.pointer.number).sortBy(_.pointer.number)
-    val client = dirs.head.fs.client
-    client.retryStrategy.retryUntilSuccessful(onFail):
-      ordered.foldRight(() => client.transact(prepare))((dir, attempt) => () => dir.inTurn(attempt))()
+    dirs.head.fs.client.retryStrategy.retryUntilSuccessful(onFail):
+      ordered.foldRight(() => change())((dir, attempt) => () => dir.inTurn(attempt))()
 
   /** Fails with NameTooLong if `name` is longer than `MaxNameLength` UTF-8 bytes. Every insert of an entry checks it
     * before reading or staging anything.
@@ -263,28 +290,29 @@ object Directory:
     * `newName` (see `prepareMoveIn`).
     */
   def move(src: Directory, oldName: String, dst: Directory, newName: String): Future[Unit] =
-    retrying(src, dst)(tx => prepareMove(src, oldName, dst, newName)(using tx))
+    given ExecutionContext = src.fs.executionContext
+    retrying(src, dst)(tx => prepareMove(src, oldName, dst, newName)(using tx))(src.links(oldName, _).map(!_)).map(_ => ())
 
   /** Stages the move of the entry `oldName` of `src` to `newName` in `dst`, a different directory. The returned
     * future completes once everything is staged, so the caller commits only then.
     *
-    * The source entry is read and deleted under its KeyRevision (`prepareMoveOut`), which pins the transaction, and
+    * The source entry is read and deleted under its KeyRevision (`prepareDelete`), which pins the transaction, and
     * the pointer it held is the one moved: a concurrent replacement of the entry aborts the attempt rather than
     * moving an inode no longer under the name. A moved directory has its parent pointer rewritten at its inode's
     * revision as read here; any other moved inode is not written, nor its ctime changed (see `prepareRename`). The
     * destination entry is inserted under `DoesNotExist`, or under the KeyRevision of an
     * entry it replaces, which is unlinked. When both names link the same file, nothing changes (POSIX), and the
-    * transaction only requires that both entries are still as read.
+    * transaction only requires that both entries are still as read. The result is the moved pointer.
     */
   def prepareMove(src: Directory,
                   oldName: String,
                   dst: Directory,
-                  newName: String)(using tx: Transaction): Future[Unit] =
+                  newName: String)(using tx: Transaction): Future[InodePointer] =
     given ExecutionContext = src.fs.executionContext
     for
       osrc <- src.getEntryRevision(oldName)
       odst <- dst.getEntryRevision(newName)
-      _ <- (osrc, odst) match
+      moved <- (osrc, odst) match
         // Both names link the same file: POSIX rename does nothing. Committed only if both entries are still as
         // read, so the no-op is decided on one state of the two directories
         case (Some((sp, srev)), Some((dp, drev))) if sp.number == dp.number =>
@@ -293,17 +321,18 @@ object Directory:
             _ <- dst.prepareRequireEntries(List(newName -> drev))
           yield
             tx.replaySafe("move between two links of one file only checks both entries")
+            sp
         case _ => prepareMoveEntry(src, oldName, dst, newName)
     yield
-      ()
+      moved
 
   private def prepareMoveEntry(src: Directory,
                                oldName: String,
                                dst: Directory,
-                               newName: String)(using tx: Transaction): Future[Unit] =
+                               newName: String)(using tx: Transaction): Future[InodePointer] =
     given ExecutionContext = src.fs.executionContext
     for
-      iptr <- src.prepareMoveOut(oldName)
+      (iptr, _) <- src.prepareDelete(oldName, decref = false)
       _ <- iptr match
         // Fails before staging any write of the moved inode: moving into itself would also overwrite it in
         // prepareMoveIn (an empty tree's first node), and that collision would retry forever
@@ -321,7 +350,7 @@ object Directory:
         case dptr: DirectoryPointer => prepareRequireNotAncestor(dptr, dst)
         case _ => Future.unit
     yield
-      ()
+      iptr
 
   /** Fails with MoveIntoOwnSubtree if `moved` is `dst` or one of its ancestors. Each directory on the chain from `dst`
     * to the root is required at its revision as read here, so a concurrent move that changes the chain (e.g. moving

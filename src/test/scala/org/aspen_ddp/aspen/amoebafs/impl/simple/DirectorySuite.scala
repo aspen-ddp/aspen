@@ -792,6 +792,51 @@ class DirectorySuite extends FilesSystemTestSuite:
       entry.map(_.number) should be (Some(targetPtr.number))
       srcInode.links should be (1)
 
+  /** `change`, a change of `dir`, commits on its first attempt, but the client is told the outcome is unknown */
+  private def reportedUnknown[T](dir: Directory)(change: => Future[T]): Future[T] =
+    net.reportCommitAsUnknown(_.allReferencedObjectsSet.exists(_.id == dir.pointer.pointer.id))
+    change.map: result =>
+      net.pendingUnknownCommits should be (0)
+      result
+
+  atest("A change of a directory that committed with its outcome unknown succeeds, and is made once"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      subPtr <- cdir(rootDir, "sub", mode=0, uid=1, gid=2)
+      sub <- fs.loadDirectory(subPtr)
+      fptr <- reportedUnknown(rootDir)(createFile(rootDir, "a"))
+      created <- rootDir.getEntry("a")
+      file <- fs.loadFile(fptr)
+      _ <- reportedUnknown(rootDir)(rootDir.hardLink("b", file))
+      _ <- file.refresh()
+      linked = file.links
+      _ <- reportedUnknown(rootDir)(rootDir.rename("b", "c"))
+      _ <- reportedUnknown(rootDir)(Directory.move(rootDir, "c", sub, "d"))
+      _ <- reportedUnknown(rootDir)(rootDir.delete("a"))
+      rootContents <- rootDir.getContents()
+      subContents <- sub.getContents()
+      _ <- file.refresh()
+    yield
+      created.map(_.number) should be (Some(fptr.number))
+      linked should be (2)
+      rootContents.map(_.name) should be (List("sub"))
+      subContents.map(e => (e.name, e.pointer.number)) should be (List(("d", fptr.number)))
+      file.links should be (1)
+
+  atest("A delete that committed with its outcome unknown leaves an entry created since under the name"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      _ <- createFile(rootDir, "f")
+      fdeleted = reportedUnknown(rootDir)(rootDir.delete("f"))
+      // Takes its turn after the delete's first attempt
+      newPtr <- createFile(rootDir, "f")
+      _ <- fdeleted
+      entry <- rootDir.getEntry("f")
+    yield
+      entry.map(_.number) should be (Some(newPtr.number))
+
   // The planned delete finds nothing: without the entry's KeyRevision the move's half is unpinned, so it fails as an
   // absent entry rather than with UnpinnedTransaction
   atest("a delete whose entry a concurrent unlink removed after it was read fails as an absent entry"):

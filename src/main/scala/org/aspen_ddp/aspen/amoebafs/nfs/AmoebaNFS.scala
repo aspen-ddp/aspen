@@ -280,7 +280,7 @@ class AmoebaNFS(val fs: FileSystem,
   private val NoAcl = new Array[nfsace4](0)
   private val IdMapper = new SimpleIdMap
 
-  private val evictedFlushes = new EvictedFlushes
+  private val evictedFlushes = new EvictedFlushes()
 
   // Saves READ, WRITE and COMMIT a load of their own, and keeps the file objects in use live, so that loading them by
   // number skips the inode table (FileSystem.lookup). Each READ and WRITE still refreshes the inode once, for the

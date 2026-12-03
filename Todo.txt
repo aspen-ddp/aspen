@@ -26,11 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-63. Failed flushes can stay in EvictedFlushes forever
-    nfs/EvictedFlushes.scala
-    An entry drains only on a COMMIT of that inode; with no later COMMIT it lives for the process lifetime. Fix:
-    expire or cap entries.
-
 64. Dead code
     - impl/simple/SimpleFileContent.scala: unused imports; WriteResult's trivial updateDos wrapper.
     - impl/simple/SimpleFile.scala: Write.prepareTransaction's unused finode and totalSize.

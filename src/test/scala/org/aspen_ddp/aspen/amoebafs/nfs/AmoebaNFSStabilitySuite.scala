@@ -8,6 +8,7 @@ import org.dcache.nfs.vfs.VirtualFileSystem.StabilityLevel
 
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.*
 
 object AmoebaNFSStabilitySuite:
   /** A handle that failed with `cause` */
@@ -88,7 +89,7 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
     val ok = Promise[Unit]()
     val bad = Promise[Unit]()
     val cause = new RuntimeException("evicted flush failed")
-    val ef = new EvictedFlushes
+    val ef = new EvictedFlushes()
     ef.add(1, ok.future)
     ef.add(2, bad.future)
     val fdrain1 = ef.drain(1)
@@ -105,7 +106,7 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
       ef.isEmpty should be (true)
 
   atest("EvictedFlushes drops a completed success without a drain"):
-    val ef = new EvictedFlushes
+    val ef = new EvictedFlushes()
     ef.add(1, Future.unit)
     for
       _ <- Future.unit
@@ -113,18 +114,50 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
       ef.isEmpty should be (true)
 
   atest("EvictedFlushes forgets a flush that failed because the inode was deleted"):
-    val ef = new EvictedFlushes
+    val ef = new EvictedFlushes()
     ef.add(1, Future.failed(WriteFailed(InvalidInode(1))))
     for
       _ <- Future.unit
     yield
       ef.isEmpty should be (true)
 
+  atest("EvictedFlushes keeps an undrained failure until its retention has passed"):
+    val cause = new RuntimeException("evicted flush failed")
+    var now = 0L
+    val ef = new EvictedFlushes(failureRetention = 1.hour, ticker = () => now)
+    ef.add(1, Future.failed(cause))
+    ef.add(2, Future.failed(cause))
+    for
+      _ <- Future.unit
+      _ = now += 59.minutes.toNanos
+      err <- recoverToExceptionIf[RuntimeException](ef.drain(1))
+      keptBefore = !ef.isEmpty
+      _ = now += 2.minutes.toNanos
+      emptyAfter = ef.isEmpty
+      _ <- ef.drain(2)
+    yield
+      err should be (cause)
+      keptBefore should be (true)
+      emptyAfter should be (true)
+
+  atest("EvictedFlushes never expires a flush that is still in progress"):
+    val cause = new RuntimeException("evicted flush failed")
+    val flush = Promise[Unit]()
+    var now = 0L
+    val ef = new EvictedFlushes(failureRetention = 1.hour, ticker = () => now)
+    ef.add(1, flush.future)
+    now += 2.hours.toNanos
+    flush.failure(cause)
+    for
+      err <- recoverToExceptionIf[RuntimeException](ef.drain(1))
+    yield
+      err should be (cause)
+
   atest("COMMIT records a handle failure that came after its own flush succeeded"):
     val cause = WriteFailed(new RuntimeException("write failed after the COMMIT's flush"))
     val fh = new FailedHandle(cause)
     val handles = TrieMap[Long, FileHandle](1L -> fh)
-    val ef = new EvictedFlushes
+    val ef = new EvictedFlushes()
     AmoebaNFS.releaseCommittedHandle(1, fh, Future.unit, handles, ef)
     for
       err <- recoverToExceptionIf[WriteFailed](ef.drain(1))
@@ -136,7 +169,7 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
     val cause = WriteFailed(new RuntimeException("injected"))
     val fh = new FailedHandle(cause)
     val handles = TrieMap[Long, FileHandle](1L -> fh)
-    val ef = new EvictedFlushes
+    val ef = new EvictedFlushes()
     AmoebaNFS.releaseCommittedHandle(1, fh, Promise[Unit]().future, handles, ef)
     for
       err <- recoverToExceptionIf[WriteFailed](ef.drain(1))
@@ -148,7 +181,7 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
     val cause = WriteFailed(new RuntimeException("injected"))
     val fh = new FailedHandle(cause)
     val handles = TrieMap[Long, FileHandle](1L -> fh)
-    val ef = new EvictedFlushes
+    val ef = new EvictedFlushes()
     AmoebaNFS.releaseCommittedHandle(1, fh, fh.flush(), handles, ef)
     for
       _ <- Future.unit

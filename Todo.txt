@@ -28,3 +28,18 @@ Add optional inode, directory, and data object allocator UUIDs to the inode obje
       allocators are set on /foo/bar, the output should clearly indicate that
   - Let a directory also name the FileImplementation for new files and the one for new directories below it, with the
     same chaining, cache, invalidation and CLI treatment. FileSystem.newInodeImplementation is where it is decided
+
+Re-evaluate the need for settled reads in AmoebaFS
+  - Tight cross-server coordination is not a design goal. Short, transient inconsistencies between servers may be
+    tolerable
+  - Real systems will not use a single pool, so the settled reads of trees outside their inode's pool would slow
+    down nearly everything
+  - Prefer detecting the rare stale read and recovering from it with slower reconciliation steps over slowing down
+    every read
+  - Covers all of them: inodes, inode table lookups, file segments, and directory and file index trees
+
+Update the amoebafs create command to require an object allocator for the inode table's TKVL and the inode objects
+  - It takes only a pool name today, and everything in the filesystem defaults to that pool
+  - The default allocator can then be a group. The per-directory allocators design relies on it being a pool: for
+    reading trees without settled reads, and for file data having one fixed IDA
+    (docs/superpowers/specs/2026-12-03-amoebafs-directory-allocators-design.md)

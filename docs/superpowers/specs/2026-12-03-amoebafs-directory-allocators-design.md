@@ -1,6 +1,6 @@
 # AmoebaFS per-directory allocators and implementations
 
-Status: draft
+Status: approved 2026-12-03
 
 ## Intent
 

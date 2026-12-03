@@ -20,6 +20,7 @@ Add optional inode, directory, and data object allocator UUIDs to the inode obje
   - Use Gossip messages and listeners for cache invalidation
     - When changing an allocator, send a gossip message containing the changed path
     - AmoebaFS clients should listen for this message and drop the cached allocator UUIDs for anything affected
+    - The cache must be timed as invalidation messages are only best-effort. Start with a 1 minute duration
   - Add a set-allocator command to the amoebafs CLI
     - arguments: [options] <filesystem-name> <path>
     - options:

@@ -459,6 +459,52 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
     yield
       a.get.getByteArray should be(w2)
 
+  /** Holds every fetch of pages once it has read them. Yields how many there were */
+  private def holdFetches(file: SimpleFile, release: Future[Unit]): java.util.concurrent.atomic.AtomicInteger =
+    val fetches = new java.util.concurrent.atomic.AtomicInteger(0)
+    file.sfc.beforeSegmentCachePut = () =>
+      fetches.incrementAndGet()
+      release
+    fetches
+
+  atest("Concurrent reads of an uncached page fetch it once"):
+    val data = Array.tabulate[Byte](12)(_.toByte)
+    val release = Promise[Unit]()
+    for
+      written <- boot()
+      _ <- written.write(0, data)
+      file = new SimpleFile(written.pointer, written.revision, written.inode, written.fs, opageSize = Some(4))
+      fetches = holdFetches(file, release.future)
+      first = file.read(0, 8)
+      same = file.read(0, 8)
+      overlapping = file.read(5, 7) // shares the page at 4, fetches the one at 8
+      _ <- waitForTransactionsToComplete()
+      _ = release.success(())
+      a <- first
+      b <- same
+      c <- overlapping
+    yield
+      a.get.getByteArray should be (data.take(8))
+      b.get.getByteArray should be (data.take(8))
+      c.get.getByteArray should be (data.drop(5))
+      fetches.get should be (2)
+
+  atest("A read after a write does not share a fetch from before it"):
+    val release = Promise[Unit]()
+    for
+      file <- boot(Some(5))
+      _ <- file.write(0, Array[Byte](1, 2, 3))
+      fetches = holdFetches(file, release.future)
+      before = file.read(0, 3)
+      _ <- file.write(0, Array[Byte](4, 5, 6))
+      after = file.read(0, 3)
+      _ = release.success(())
+      _ <- before
+      a <- after
+    yield
+      a.get.getByteArray should be (Array[Byte](4, 5, 6))
+      fetches.get should be (2)
+
   atest("a read whose segment read fails fails rather than hanging"):
     val w = Array[Byte](1, 2, 3, 4, 5)
     for

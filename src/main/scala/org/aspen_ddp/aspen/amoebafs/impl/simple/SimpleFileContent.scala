@@ -48,6 +48,13 @@ class SimpleFileContent(file: SimpleFile,
   // older generation may hold content from before a truncate or write and must not be cached. Guarded by this.
   private var cacheGeneration: Long = 0
 
+  // The pages being read under the current generation. Reads of one share its fetch. Guarded by this.
+  private var fetching: Map[Long, Future[Option[Page]]] = Map()
+
+  private def newGeneration(): Unit = synchronized:
+    cacheGeneration += 1
+    fetching = Map()
+
   /** Runs after a read of pages completes and before its result may be cached. For tests that race a write against it */
   @volatile private[simple] var beforeSegmentCachePut: () => Future[Unit] = () => Future.unit
 
@@ -56,7 +63,7 @@ class SimpleFileContent(file: SimpleFile,
    *  extension would otherwise read the old segments back instead of zeros.
    */
   def invalidateSegmentCache(): Unit = synchronized:
-    cacheGeneration += 1
+    newGeneration()
     segments.invalidateAll()
     pages.invalidateAll()
 
@@ -129,26 +136,39 @@ class SimpleFileContent(file: SimpleFile,
             segments.put(segmentOffset, segment)
         segment)
 
-  /** The pages at `offsets`, all of the segment at `segmentOffset`, in order. Empty if it is a hole */
-  private def readPages(segmentOffset: Long, offsets: List[Long])(using ExecutionContext): Future[List[Page]] =
-    val generation = synchronized(cacheGeneration)
-    val cached = offsets.map(pages.get)
-    if cached.forall(_.isDefined) then
-      Future.successful(cached.flatten)
-    else
-      val missing = offsets.zip(cached).collect { case (offset, None) => offset }
-      findSegment(segmentOffset).flatMap:
-        case None => Future.successful(Nil)
-        case Some(segment) =>
-          for
-            fetched <- fetchPages(segment.pointer, missing.map(offset => (offset - segmentOffset).toInt))
-            _ <- beforeSegmentCachePut()
-          yield
-            val found = missing.zip(fetched).toMap
-            synchronized:
-              if generation == cacheGeneration then
-                found.foreach(pages.put)
-            offsets.zip(cached).map((offset, opage) => opage.getOrElse(found(offset)))
+  /** The pages at `offsets`, all of the segment at `segmentOffset`, in order: cached, being fetched by another read, or
+    * fetched here in one read. None for a hole.
+    */
+  private def readPages(segmentOffset: Long, offsets: List[Long])(using ExecutionContext): Future[List[Option[Page]]] =
+    val fetched = Promise[Map[Long, Page]]()
+    val (generation, missing, fpages) = synchronized:
+      val found = offsets.map(offset => pages.get(offset).map(p => Future.successful(Some(p))).orElse(fetching.get(offset)))
+      val missing = offsets.zip(found).collect { case (offset, None) => offset }
+      val started = missing.map(offset => offset -> fetched.future.map(_.get(offset))).toMap
+      fetching ++= started
+      (cacheGeneration, missing, offsets.zip(found).map((offset, ofpage) => ofpage.getOrElse(started(offset))))
+
+    if missing.nonEmpty then
+      fetchPages(segmentOffset, missing).onComplete: result =>
+        synchronized:
+          // Under a newer generation, `fetching` and the cache are no longer this fetch's to change
+          if generation == cacheGeneration then
+            fetching --= missing
+            result.foreach(_.foreach(pages.put))
+        fetched.complete(result)
+
+    Future.sequence(fpages)
+
+  /** Reads the pages at `offsets`, all of the segment at `segmentOffset`. Empty for a hole */
+  private def fetchPages(segmentOffset: Long, offsets: List[Long])(using ExecutionContext): Future[Map[Long, Page]] =
+    Future.delegate(findSegment(segmentOffset)).flatMap:
+      case None => Future.successful(Map())
+      case Some(segment) =>
+        for
+          fetched <- fetchPages(segment.pointer, offsets.map(offset => (offset - segmentOffset).toInt))
+          _ <- beforeSegmentCachePut()
+        yield
+          offsets.zip(fetched).toMap
 
   /** Reads the pages at `offsets` within the object. Settled: after another server's write is seen in the inode, a plain
     * read of the segment could still return, and the cache then keep, its content from before
@@ -181,7 +201,8 @@ class SimpleFileContent(file: SimpleFile,
         val from = math.max(offset - segmentOffset, 0L)
         val until = math.min(end - segmentOffset, segmentSize.toLong)
         val offsets = (from - from % pageSize until until by pageSize).map(segmentOffset + _).toList
-        readPages(segmentOffset, offsets).map(_.zip(offsets).foreach((page, pageOffset) => copyOverlap(pageOffset, page)))
+        readPages(segmentOffset, offsets).map: opages =>
+          for (opage, pageOffset) <- opages.zip(offsets); page <- opage do copyOverlap(pageOffset, page)
 
       fpages.map(_ => DataBuffer(result))
 
@@ -266,7 +287,8 @@ class SimpleFileContent(file: SimpleFile,
       else
         // A page is the whole segment
         readPages(segment.segmentBeginOffset, List(segment.segmentBeginOffset)).map: content =>
-          val page = content.head
+          // A segment found a moment ago but not now was truncated by another writer: the next attempt sees that
+          val page = content.head.getOrElse(throw new IllegalStateException(s"No segment at ${segment.segmentBeginOffset}"))
           val bb = ByteBuffer.allocate(math.max(page.data.size, writeEnd))
           bb.put(page.data)
           bb.position(segment.offsetWithinSegment)
@@ -297,7 +319,7 @@ class SimpleFileContent(file: SimpleFile,
       * them before this commit from caching them over it
       */
     def dropWritten(written: Option[Segment]): Unit = synchronized:
-      cacheGeneration += 1
+      newGeneration()
       written match
         case Some(s) => segments.put(segment.segmentBeginOffset, s)
         case None => segments.invalidate(segment.segmentBeginOffset)

@@ -42,8 +42,6 @@ import org.aspen_ddp.aspen.server.transaction.SimpleTransactionDriver
 import org.aspen_ddp.aspen.server.transfer.StoreTransferManager
 import org.aspen_ddp.aspen.server.*
 import org.dcache.nfs.ExportFile
-import org.dcache.nfs.v3.xdr.{mount_prot, nfs3_prot}
-import org.dcache.nfs.v3.{MountServer, NfsServerV3}
 import org.dcache.nfs.v4.xdr.nfs4_prot
 import org.dcache.nfs.v4.{MDSOperationExecutor, NFSServerV41}
 import org.dcache.nfs.vfs.VirtualFileSystem
@@ -1726,10 +1724,11 @@ object Main {
 
     val vfs: VirtualFileSystem = new AmoebaNFS(fs, ec)
 
+    // NFSv4 only: v4 clients connect to port 2049 directly, so nothing is published to rpcbind. NFSv3 is not
+    // served; AmoebaNFS relies on the v4 server's handling of "." and ".." in READDIR and of entry names.
     val nfsSvc = new OncRpcSvcBuilder().
       withPort(2049).
       withTCP.
-      withAutoPublish.
       withWorkerThreadIoStrategy.
       build
 
@@ -1742,13 +1741,6 @@ object Main {
       withOperationExecutor(new MDSOperationExecutor).
       build
 
-    val nfs3 = new NfsServerV3(exportFile, vfs)
-    val mountd = new MountServer(exportFile, vfs)
-
-    //val portmapSvc = new OncRpcEmbeddedPortmap()
-
-    nfsSvc.register(new OncRpcProgram(mount_prot.MOUNT_PROGRAM, mount_prot.MOUNT_V3), mountd)
-    nfsSvc.register(new OncRpcProgram(nfs3_prot.NFS_PROGRAM, nfs3_prot.NFS_V3), nfs3)
     nfsSvc.register(new OncRpcProgram(nfs4_prot.NFS4_PROGRAM, nfs4_prot.NFS_V4), nfs4)
     nfsSvc.start()
 

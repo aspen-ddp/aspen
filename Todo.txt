@@ -16,15 +16,9 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-52. NFSv3 READDIR returns no "." and ".." entries (verify against a v3 mount)
-    nfs/AmoebaNFS.scala (list)
-    nfs4j's v4 READDIR skips/synthesizes them, but its v3 READDIR and READDIRPLUS pass the VFS list through as is,
-    so `ls -a` on a vers=3 mount lacks them. Fix: emit "." and ".." with cookies 1 and 2 when listing from cookie 0,
-    as nfs4j's LocalFileSystem does (v4 drops them), or declare v3 unsupported.
-
 53. Negative or huge offsets and sizes reach the file system unchecked
     nfs/AmoebaNFS.scala (read, write, setattr SIZE)
-    nfs4j does not validate v3 READ/WRITE offsets or SETATTR sizes; a uint64 >= 2^63 arrives as a negative Long.
+    nfs4j's v4 READ does not validate offsets, nor SETATTR sizes; a uint64 >= 2^63 arrives as a negative Long.
     SimpleFile.truncate then takes the shrink path and stores a negative size; a negative write offset is likewise
     unguarded. Fix: InvalException for negative values (FBigException over a maximum) before touching the handle.
 
@@ -98,7 +92,6 @@ P5 - Performance / cleanup
 
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0.
-- v3 CREATE in EXCLUSIVE mode ignores the client's verifier, so a retransmitted create returns EXIST.
 
 
 Backlog

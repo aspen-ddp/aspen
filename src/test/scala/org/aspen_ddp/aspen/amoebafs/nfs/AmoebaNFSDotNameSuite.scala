@@ -8,7 +8,7 @@ import org.dcache.nfs.vfs.Stat
 import scala.concurrent.{ExecutionContext, Future, blocking}
 
 /** "." and ".." name a directory and its parent, never entries: LOOKUP resolves them, and every call that would name
-  * an entry with one fails. nfs4j's v3 server passes them through to the VFS (v4 rejects them itself).
+  * an entry with one fails. nfs4j's v4 server rejects them itself; the VFS does too.
   */
 class AmoebaNFSDotNameSuite extends FilesSystemTestSuite:
 

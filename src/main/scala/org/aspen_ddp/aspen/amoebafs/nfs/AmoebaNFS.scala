@@ -181,14 +181,14 @@ object AmoebaNFS {
       new LazyEntrySet(math.max(cookie, after), batchSize, fetch, read)
 
   /** Fails with `error` if `name` is "." or "..", which name the directory and its parent and are never entries.
-    * nfs4j's v4 NameFilter rejects them, but its v3 checkFilename does not.
+    * nfs4j's v4 NameFilter already rejects them; this keeps the VFS itself from accepting them.
     */
   def requireEntryName(name: String, error: String => Exception): Unit =
     if name == "." || name == ".." then
       throw error(s"\"$name\" is not a directory entry")
 
   /** Waits for `fn` and maps filesystem and read errors to NFS status exceptions. A deleted inode (InvalidInode) is
-    * NFS4ERR_STALE: the client holds a handle for it, and so is a handle's write that failed on one. A transient read failure is NFS4ERR_DELAY (NFS3ERR_JUKEBOX),
+    * NFS4ERR_STALE: the client holds a handle for it, and so is a handle's write that failed on one. A transient read failure is NFS4ERR_DELAY,
     * so the client retries rather than seeing a missing file.
     */
   def blockingCall[T](fn: => Future[T])(using ExecutionContext): T = try {
@@ -215,8 +215,8 @@ object AmoebaNFS {
 
 }
 
-/** AmoebaFS as an nfs4j VirtualFileSystem. Permission checks are not done here: the NFSv3 and NFSv4 servers wrap
-  * this VFS in nfs4j's PseudoFs per call, which enforces Unix mode/uid/gid (from getattr) and the export options
+/** AmoebaFS as an nfs4j VirtualFileSystem, served over NFSv4 only (NFSv3 is not supported: its READDIR would need
+  * synthesized "." and ".." entries). Permission checks are not done here: the NFSv4 server wraps this VFS in nfs4j's PseudoFs per call, which enforces Unix mode/uid/gid (from getattr) and the export options
   * (ro, root squash, anonuid) before delegating. So getattr must report the true mode and owner.
   */
 class AmoebaNFS(val fs: FileSystem,
@@ -530,7 +530,7 @@ class AmoebaNFS(val fs: FileSystem,
     * object itself.
     *
     * Removing the last link frees the file at once: POSIX's open-but-unlinked files are not supported. NFS has no
-    * close to tell when the last user is gone (v3 has no open state at all), and clients keep files they hold open
+    * close to tell when the last user is gone, and clients keep files they hold open
     * by renaming them instead of removing them (silly rename). Later I/O through a handle still cached here reports
     * STALE, as for any deleted inode, and buffered UNSTABLE writes fail with STALE at COMMIT.
     *

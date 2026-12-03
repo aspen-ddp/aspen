@@ -16,7 +16,7 @@ import java.nio.channels.CompletionHandler
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
 
-/** Permissions are enforced by nfs4j's PseudoFs over AmoebaNFS, as the NFSv3 and NFSv4 servers layer them, from the
+/** Permissions are enforced by nfs4j's PseudoFs over AmoebaNFS, as the NFSv4 server layers them, from the
   * modes and owners AmoebaNFS reports. The root directory is 0755 root:root and, by default, root is not squashed.
   */
 class AmoebaNFSPermissionSuite extends FilesSystemTestSuite:

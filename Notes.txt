@@ -22,7 +22,6 @@ sbt 'testOnly *KeyValueObjectReaderSuite -- -z min/max'
 
 ./aspen host /tmp/aspen-test/bootstrap-host
 
-sudo launchctl start com.apple.rpcbind
 ./aspen create-filesystem /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
 ./aspen amoebafs /tmp/aspen-test/aspen-client-config.yaml myfs
 

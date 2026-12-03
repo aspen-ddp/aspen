@@ -132,7 +132,7 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     .map(_ => ())
 
   override def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[InodePointer] =
-    prepareNewEntry(name)(fs.inodeTable.prepareInodeAllocation(newInode))
+    prepareNewEntry(name)(fs.inodeTable.prepareInodeAllocation(newInode, pointer))
 
   /** Stages the insert of an entry `name` for the inode whose link `prepareLink` stages, once `name` is seen absent.
     * Never replaces: the name must still be absent at commit (MustNotExist), so an entry created concurrently (a

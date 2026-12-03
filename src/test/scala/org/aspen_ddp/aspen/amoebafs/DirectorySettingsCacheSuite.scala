@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs
 
 import com.github.benmanes.caffeine.cache.Ticker
-import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
+import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, InvalidInode}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleImplementations
 import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import org.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
@@ -267,5 +267,5 @@ class DirectorySettingsCacheSuite extends AnyFunSuite with Matchers:
 
     val circular = new Fixture
     circular.move(dirA, dirB)
-    an [IllegalStateException] should be thrownBy circular.chain(dirC)
+    a [CircularAncestors] should be thrownBy circular.chain(dirC)
     circular.takeReads() should be (List(dirC, dirB, dirA, dirC, dirB, dirA))

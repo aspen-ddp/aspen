@@ -3,8 +3,8 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
-import org.aspen_ddp.aspen.amoebafs.{Directory, File, FileHandle, FileInode, FilePointer, FileSystem, InodePointer,
-  InodeTable}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryPointer, File, FileHandle, FileInode, FilePointer, FileSystem,
+  InodePointer, InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
 
@@ -254,8 +254,9 @@ class SharedFileSuite extends FilesSystemTestSuite:
           val self = this
           new InodeTable:
             val fs: FileSystem = self
-            def prepareInodeAllocation(inode: Inode)(using tx: Transaction): Future[InodePointer] =
-              base.inodeTable.prepareInodeAllocation(inode)
+            def prepareInodeAllocation(inode: Inode, directory: DirectoryPointer)
+                                      (using tx: Transaction): Future[InodePointer] =
+              base.inodeTable.prepareInodeAllocation(inode, directory)
             def delete(pointer: InodePointer)(using tx: Transaction): Future[Unit] = base.inodeTable.delete(pointer)
             def lookup(inodeNumber: Long): Future[Option[InodePointer]] = intercept(inodeNumber, base.inodeTable.lookup)
       fs = f

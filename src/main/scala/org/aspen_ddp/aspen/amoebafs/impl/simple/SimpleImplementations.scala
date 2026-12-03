@@ -1,9 +1,9 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.*
-import org.aspen_ddp.aspen.client.Transaction
-import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
-import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
+import org.aspen_ddp.aspen.client.{ObjectAllocatorId, Transaction}
+import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root, SinglePoolNodeAllocator, TreeKind}
+import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, KeyOrdering, ObjectRevision}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -21,13 +21,13 @@ object SimpleImplementations:
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FileInode] =
       given ExecutionContext = fs.executionContext
-      val dataAllocator = fs.defaultAllocatorId
       for
-        // The new tree's nodes live in the parent directory's pool, so its node size must fit that pool's limit
-        pool <- fs.client.getStoragePool(parent.pointer.poolId)
+        settings <- fs.effectiveSettings(parent)
+        dataAllocator = settings.dataAllocator.value
+        root <- newTree(fs, settings.directoryAllocator.value, IntegerKeyOrdering,
+          SinglePoolNodeAllocator.DefaultMaxNodeSize)
         segmentSize <- fs.segmentSizeFor(dataAllocator)
       yield
-        val root = Root(0, IntegerKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
         FileInode.init(typeUUID, mode, uid, gid, root, dataAllocator, segmentSize)
 
     /** Enrolls the task that deletes the content tree */
@@ -48,10 +48,10 @@ object SimpleImplementations:
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[DirectoryInode] =
       given ExecutionContext = fs.executionContext
-      // The new tree's nodes live in the parent directory's pool, so its node size must fit that pool's limit
-      fs.client.getStoragePool(parent.pointer.poolId).map: pool =>
-        val root = Root(0, DirectoryKey.ordering, None,
-          SinglePoolNodeAllocator.forPool(fs.client, pool, FileSystem.NamespaceNodeSize))
+      for
+        settings <- fs.effectiveSettings(parent)
+        root <- newTree(fs, settings.directoryAllocator.value, DirectoryKey.ordering, FileSystem.NamespaceNodeSize)
+      yield
         DirectoryInode.init(typeUUID, mode, uid, gid, Some(parent), None, root)
 
     /** Enrolls the task that deletes the content tree */
@@ -118,3 +118,14 @@ object SimpleImplementations:
     List(RegularFile, Directory, Symlink, UnixSocket, FIFO, CharacterDevice, BlockDevice)
 
   def of(fileType: FileType.Value): FileImplementation[?, ?, ?] = all.find(_.fileType == fileType).get
+
+  /** An empty tree with all its nodes from `allocatorId`, of `preferredNodeSize`, or the allocator's limit when that is
+    * smaller. Allocates nothing: the first entry does
+    */
+  def newTree(fs: FileSystem, allocatorId: ObjectAllocatorId, ordering: KeyOrdering,
+              preferredNodeSize: Int): Future[Root] =
+    given ExecutionContext = fs.executionContext
+    fs.allocator(allocatorId).map: allocator =>
+      val nodeSize = NodeAllocator.fittingNodeSize(preferredNodeSize,
+        NodeAllocator.nodeSizeLimit(allocator, TreeKind.KeyValueObjects))
+      Root(0, ordering, None, new NodeAllocator(fs.client, List(allocatorId -> nodeSize)))

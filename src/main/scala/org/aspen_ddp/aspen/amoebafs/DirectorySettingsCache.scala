@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs
 
 import com.github.benmanes.caffeine.cache.Ticker
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
+import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, InvalidInode}
 import org.aspen_ddp.aspen.common.objects.ObjectId
 
 import scala.collection.immutable.VectorMap
@@ -46,7 +46,7 @@ class DirectorySettingsCache(ticker: Ticker = Ticker.systemTicker())(using Execu
     *
     * Cached parents can be out of date after moves by other servers, and then lead to a deleted directory or in a
     * circle. Such a walk starts again without the entries it used, once. Fails with InvalidInode or
-    * IllegalStateException if that one ends the same way.
+    * CircularAncestors if that one ends the same way.
     */
   def chain(directory: DirectoryPointer)(read: Read): Future[List[(DirectoryPointer, DirectorySettings)]] =
     walk(directory, VectorMap(), read).flatMap:
@@ -71,8 +71,7 @@ class DirectorySettingsCache(ticker: Ticker = Ticker.systemTicker())(using Execu
                    read: Read): Future[Either[Misled, List[(DirectoryPointer, DirectorySettings)]]] =
     val id = directory.pointer.id
     if passed.contains(id) then
-      val cause = new IllegalStateException(s"Directory ${directory.uuid} is its own ancestor")
-      Future.successful(Left(Misled(passed.keys, cause)))
+      Future.successful(Left(Misled(passed.keys, CircularAncestors(directory))))
     else
       entry(directory, read).transformWith:
         case Success((settings, oparent)) =>

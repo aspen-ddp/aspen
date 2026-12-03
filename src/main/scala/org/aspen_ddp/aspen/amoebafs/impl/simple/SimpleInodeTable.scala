@@ -1,12 +1,12 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import scala.language.implicitConversions
-import org.aspen_ddp.aspen.client.{ObjectAllocator, Transaction}
+import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.client.tkvl.{PutRequirement, RootManager, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate.DoesNotExist
-import org.aspen_ddp.aspen.amoebafs.{FileSystem, Inode, InodePointer, InodeTable}
+import org.aspen_ddp.aspen.amoebafs.{DirectoryPointer, FileSystem, Inode, InodePointer, InodeTable}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -15,7 +15,6 @@ import scala.concurrent.{ExecutionContext, Future}
   */
 class SimpleInodeTable(
                       val fs: FileSystem,
-                      val inodeAllocator: ObjectAllocator,
                       val root: RootManager,
                       settledRoot: RootManager
                       ) extends InodeTable {
@@ -44,8 +43,8 @@ class SimpleInodeTable(
       nextInodeNumber = rnd.nextLong()
   }
 
-  /** Future completes when the transaction is ready for commit */
-  override def prepareInodeAllocation(inode: Inode)(using tx: Transaction): Future[InodePointer] = {
+  override def prepareInodeAllocation(inode: Inode, directory: DirectoryPointer)
+                                     (using tx: Transaction): Future[InodePointer] = {
 
     // Jump to new location if the transaction fails for any reason
     tx.result.failed.foreach( _ => selectNewInodeAllocationPosition() )
@@ -55,7 +54,9 @@ class SimpleInodeTable(
     val key = Key(inodeNumber)
 
     for {
-      ptr <- fs.defaultInodeAllocator.allocateDataObject(updatedInode.toArray)
+      settings <- fs.effectiveSettings(directory)
+      allocator <- fs.allocator(settings.inodeAllocator.value)
+      ptr <- allocator.allocateDataObject(updatedInode.toArray)
       iptr = InodePointer(inode.fileType, inodeNumber, ptr)
       _ <- table.set(key, Value(iptr.toArray), requirement = PutRequirement.MustNotExist)
     } yield {

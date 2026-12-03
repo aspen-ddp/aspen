@@ -13,7 +13,8 @@ import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer,
-  DirectorySettingsCache, FileImplementation, FileMode, FileSystem, FileType, SettingsGossip}
+  DirectorySettingsCache, EffectiveSettings, FileImplementation, FileMode, FileSystem, FileType, Setting,
+  SettingsGossip}
 
 import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
@@ -176,13 +177,22 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override private[amoebafs] def newInodeImplementation(directory: Directory,
                                                         fileType: FileType.Value): Future[FileImplementation[?, ?, ?]] =
-    Future.successful(SimpleImplementations.of(fileType))
+    given ExecutionContext = executionContext
+
+    // The default needs no registration
+    def chosenBy(setting: EffectiveSettings => Setting[UUID]): Future[FileImplementation[?, ?, ?]] =
+      effectiveSettings(directory.pointer).map(setting).flatMap:
+        case Setting(_, None) => Future.successful(SimpleImplementations.of(fileType))
+        case Setting(typeUUID, Some(_)) => Future.fromTry(implementation(typeUUID, fileType))
+
+    fileType match
+      case FileType.File => chosenBy(_.fileImplementation)
+      case FileType.Directory => chosenBy(_.directoryImplementation)
+      case _ => Future.successful(SimpleImplementations.of(fileType))
 
   override private[amoebafs] val retryStrategy: org.aspen_ddp.aspen.client.RetryStrategy = new ExponentialBackoffRetryStrategy(client)
 
   override private[amoebafs] def taskExecutor = executor
-
-  override private[amoebafs] def defaultInodeAllocator = defaultAllocator
 
   override private[amoebafs] def defaultAllocatorId: ObjectAllocatorId = defaultAllocator.allocatorId
 
@@ -192,7 +202,6 @@ class SimpleFileSystem(aclient: AspenClient,
 
   /** One table for the filesystem's life, so its allocation cursor and its trees' TierCaches persist across calls */
   override private[amoebafs] lazy val inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this,
-    defaultAllocator,
     new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer),
     new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer, readWith = Some(client.settledReader)))
 }

@@ -9,7 +9,8 @@ import scala.concurrent.Future
   * Every server of a filesystem must have an implementation registered before any creates inodes with it.
   *
   * Extended through the trait of its file type, which also has a `createInode`: it yields the initial inode of a new
-  * file in the directory `parent`. The inode holds this `typeUUID` and is numbered when it is allocated.
+  * file in the directory `parent`. The inode holds this `typeUUID` and is numbered when it is allocated. Its content
+  * goes to the allocators that `FileSystem.effectiveSettings` yields for `parent`.
   */
 sealed trait FileImplementation[P <: InodePointer, I <: Inode, F <: BaseFile] extends RegisteredTypeFactory:
   val fileType: FileType.Value

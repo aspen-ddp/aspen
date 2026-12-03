@@ -225,13 +225,17 @@ trait FileSystem extends Logging {
 
   private def cacheFile(file: BaseFile): Unit = files.put(file.pointer.number, file)
 
-  /** The implementation for a new inode of `fileType` in `directory`. Nothing else decides it. Must be of that type */
+  /** The implementation for a new inode of `fileType` in `directory`. Nothing else decides it. Must be of that type.
+    * Fails with UnusableImplementation if the directory's settings name one this process lacks
+    */
   private[amoebafs] def newInodeImplementation(directory: Directory,
                                                fileType: FileType.Value): Future[FileImplementation[?, ?, ?]]
 
   /** The settings for what is created in `directory`: its own, or else those of its nearest ancestor with one.
-    * Includes every change this server has made, and those of other servers once their gossip arrives, or within a
-    * minute (DirectorySettingsCache). Fails with InvalidInode if the directory was deleted
+    * Includes every change this server has reported as made. Any other is included once its gossip arrives, or within a
+    * minute (DirectorySettingsCache): those of other servers, and one reported as failed that did commit.
+    *
+    * Fails with InvalidInode if it finds the directory deleted. While its entry is cached, it does not look
     */
   def effectiveSettings(directory: DirectoryPointer): Future[EffectiveSettings] =
     given ExecutionContext = executionContext
@@ -276,7 +280,6 @@ trait FileSystem extends Logging {
 
   private[amoebafs] def retryStrategy: RetryStrategy
   private[amoebafs] def taskExecutor: TaskExecutor
-  private[amoebafs] def defaultInodeAllocator: ObjectAllocator
   private[amoebafs] def client: AspenClient
   private[amoebafs] def executionContext: ExecutionContext
   private[amoebafs] def inodeTable: InodeTable

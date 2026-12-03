@@ -14,8 +14,10 @@ trait InodeTable {
 
   val fs: FileSystem
 
-  /** Future completes when the transaction is ready for commit */
-  def prepareInodeAllocation(inode: Inode)(using tx: Transaction): Future[InodePointer]
+  /** Allocates `inode` from the inode allocator for what is created in `directory`. Future completes when the
+    * transaction is ready for commit
+    */
+  def prepareInodeAllocation(inode: Inode, directory: DirectoryPointer)(using tx: Transaction): Future[InodePointer]
 
   /** Removes the Inode from the table. This method does NOT decrement the reference count on the Inode object. */
   def delete(pointer: InodePointer)(using tx: Transaction): Future[Unit]

@@ -1,7 +1,8 @@
 package org.aspen_ddp.aspen.amoebafs
 
 import org.aspen_ddp.aspen.client.tkvl.NodeSizeExceeded
-import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError, TransactionOutcomeUnknown}
+import org.aspen_ddp.aspen.client.{AllocationError, StopRetrying, Transaction, TransactionCreationError,
+  TransactionOutcomeUnknown}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.amoebafs.error.{FSError, MoveIntoOwnSubtree, NameTooLong}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile
@@ -265,10 +266,11 @@ object Directory:
       Future.unit
 
   /** True if `err`, from an attempt to change a directory, would fail every attempt: the state of the entries or inodes
-    * forbids the change (FSError), an object it needs is missing or broken, or its transaction can never be created
+    * forbids the change (FSError), an object it needs is missing or broken, or its transaction can never be created. An
+    * allocation group without pools needs an administrator, and waiting for one would never end
     */
   private def isPermanent(err: Throwable): Boolean = err match
-    case _: FSError | _: TransactionCreationError | _: NodeSizeExceeded => true
+    case _: FSError | _: TransactionCreationError | _: NodeSizeExceeded | _: AllocationError => true
     case _ => SimpleBaseFile.isUnreadableObject(err)
 
   /** Runs `prepare`, which changes entries of `dirs`, in new transactions until one commits or an attempt fails

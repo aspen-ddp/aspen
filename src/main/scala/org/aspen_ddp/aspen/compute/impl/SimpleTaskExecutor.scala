@@ -60,8 +60,10 @@ class SimpleTaskExecutor(val client: AspenClient,
   private var executorRevision: ObjectRevision = kvos.revision
 
   protected var active: Map[DurableTaskPointer, DurableTask] = Map.empty
-  /** Task objects free for reuse, each with its revision as last read or written by this executor, its only writer.
-    * prepareTask's write requires that revision, which pins the enrolling transaction
+  /** Task objects free for reuse, each with its revision as last read or written by this executor. prepareTask's write
+    * requires that revision, which pins the enrolling transaction. Executors of other processes that started on the same
+    * executor object may hold the same ones: the first to use one keeps it, and the others drop it when their own use
+    * fails
     */
   protected var inactive: List[(DurableTaskPointer, ObjectRevision)] = Nil
 
@@ -219,9 +221,11 @@ class SimpleTaskExecutor(val client: AspenClient,
           client.settledReader.read(taskPointer.kvPointer).transformWith:
             case Success(kvos) => kvos.contents.get(TaskTypeKey) match
               case None =>
-                // Free again, at the revision just read: a stale one would fail every later use
-                synchronized:
-                  inactive = (taskPointer, kvos.revision) :: inactive
+                // Free, but if its revision has moved, another process's executor has used the object and will again:
+                // each use by either would fail the other's next one
+                if kvos.revision == taskRevision then
+                  synchronized:
+                    inactive = (taskPointer, kvos.revision) :: inactive
                 Future.failed(err)
               case Some(vs) if vs.revision == tx.revision => run(taskPointer, kvos, taskType)
               case Some(_) =>

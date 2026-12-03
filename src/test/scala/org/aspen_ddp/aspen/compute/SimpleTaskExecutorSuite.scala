@@ -12,6 +12,7 @@ import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Failure, Success}
 
 object SimpleTaskExecutorSuite:
   /** A task that never completes, so its state stays pending in the executor object */
@@ -361,6 +362,30 @@ class SimpleTaskExecutorSuite extends IntegrationTestSuite:
       err.getMessage should be ("not wanted")
       CountingTaskFactory.created.get should be (before)
       executor.activeCount should be (0)
+
+  // Each would otherwise make the other's next use of the object fail, and the transaction enrolling the task with it
+  atest("two executors that start with one free task object share it only until both have used it"):
+    given ExecutionContext = executionContext
+    /** Enrolls a task, and waits for its object to be free again. Yields the attempts it took */
+    def enroll(executor: SimpleTaskExecutor, attempts: Int = 1): Future[Int] =
+      val tx = client.newTransaction()
+      executor.prepareTask(CompletingTaskFactory, Nil)(using tx).flatMap: fcompleted =>
+        tx.commit().flatMap(_ => fcompleted).transformWith:
+          case Success(_) => eventually(executor.activeCount == 0).map(_ => attempts)
+          case Failure(_) => fcompleted.failed.flatMap(_ => enroll(executor, attempts + 1))
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      first <- SimpleTaskExecutor(client, allocator, executorRoot)
+      _ <- enroll(first)
+      a <- SimpleTaskExecutor(client, allocator, executorRoot)
+      b <- SimpleTaskExecutor(client, allocator, executorRoot)
+      _ <- eventually(a.inactiveCount == 1 && b.inactiveCount == 1)
+      attempts <- List(a, b, a, b, a, b).foldLeft(Future.successful(List[Int]())): (f, executor) =>
+        f.flatMap(l => enroll(executor).map(n => l :+ n))
+      root <- client.read(executorRoot)
+    yield
+      attempts should be (List(1, 2, 1, 1, 1, 1))
+      root.contents.size should be (2)
 
   // The second executor is another server's: it starts while the first still runs the task, so both run it
   atest("a task that another executor finished and replaced leaves the new task alone"):

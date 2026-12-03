@@ -21,11 +21,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-56. A malformed file handle gives SERVERFAULT instead of BADHANDLE/STALE
-    nfs/AmoebaNFS.scala:40 (inode2long)
-    A file id under 8 bytes throws BufferUnderflowException; one over 8 bytes is silently truncated, aliasing
-    another inode. Fix: require exactly 8 bytes, else StaleException.
-
 57. Truncate.deleteComplete never completes if the content delete fails
     impl/simple/SimpleFile.scala (Truncate.prepareTransaction)
     Only `fdeleteComplete.foreach(p.success)`; a failed delete leaves the future pending forever. Fix:

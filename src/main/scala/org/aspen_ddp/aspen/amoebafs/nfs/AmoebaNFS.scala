@@ -54,7 +54,14 @@ object AmoebaNFS {
     if size < 0 || size > MaxFileSize then
       throw new FBigException(s"size $size exceeds the maximum file size $MaxFileSize")
 
-  def inode2long(inode: Inode): Long = ByteBuffer.wrap(inode.getFileId).getLong
+  /** The inode number in a client-supplied file handle. STALE unless its file id is exactly the 8 bytes `long2inode`
+    * writes: a longer one must not alias the inode its first 8 bytes name.
+    */
+  def inode2long(inode: Inode): Long =
+    val id = inode.getFileId
+    if id.length != 8 then
+      throw new StaleException(s"malformed file handle: file id of ${id.length} bytes")
+    ByteBuffer.wrap(id).getLong
   
   def long2inode(fd: Long): Inode = {
     val arr = new Array[Byte](8)

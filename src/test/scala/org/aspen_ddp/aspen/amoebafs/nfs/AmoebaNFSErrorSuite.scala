@@ -13,6 +13,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 /** FileSystem.lookup(Long) reports a missing inode as None and fails on anything else, and the NFS layer maps a
   * deleted inode to NFS4ERR_STALE and a transient read failure to NFS4ERR_DELAY rather than ENOENT.
@@ -30,6 +31,20 @@ class AmoebaNFSErrorSuite extends FilesSystemTestSuite:
       missing <- f.lookup(999_999L)
     yield
       missing should be (None)
+
+  atest("a file handle whose file id is not exactly 8 bytes is STALE"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      vfs = new AmoebaNFS(f, f.executionContext)
+      rootId = AmoebaNFS.long2inode(1L).getFileId
+      // The longer ids start with the root's, so truncating them would alias the root
+      malformed = List(Array.emptyByteArray, rootId.take(7), rootId :+ 0.toByte, rootId ++ rootId)
+      errs <- nfs { malformed.map(id => Try(vfs.getattr(Inode.forFile(id)))) }
+      rootStat <- nfs { vfs.getattr(Inode.forFile(rootId)) }
+    yield
+      errs.foreach(_.failed.get shouldBe a [StaleException])
+      rootStat.getIno should be (1L)
 
   atest("a deleted inode looks up as None"):
     for

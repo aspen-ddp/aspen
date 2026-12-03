@@ -3,7 +3,8 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
-import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
+import org.aspen_ddp.aspen.amoebafs.{Directory, File, FileHandle, FileInode, FilePointer, FileSystem, InodePointer,
+  InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
 
@@ -348,6 +349,28 @@ class SharedFileSuite extends FilesSystemTestSuite:
     yield
       live.uid should be (42)
       loaded.uid should be (42)
+
+  atest("A directory can be moved into one that another server moved out of it before the stores applied that"):
+    def createDirectory(parent: Directory, name: String): Future[Directory] =
+      parent.createDirectory(name, mode = 0, uid = 1, gid = 2).flatMap(parent.fs.loadDirectory)
+    for
+      (f, _) <- newFile()
+      root <- f.loadRoot()
+      outer <- createDirectory(root, "outer")
+      middle <- createDirectory(outer, "middle")
+      inner <- createDirectory(middle, "inner")
+      elsewhere <- createDirectory(root, "elsewhere")
+      other <- SimpleFileSystem.load(client, "test-fs")
+      otherMiddle <- other.loadDirectory(middle.pointer)
+      otherElsewhere <- other.loadDirectory(elsewhere.pointer)
+      _ <- waitForTransactionsToComplete()
+      release <- acknowledgedOnly(Directory.move(otherMiddle, "inner", otherElsewhere, "inner"))
+      fmoved = Directory.move(root, "outer", inner, "outer")
+      _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
+      _ <- fmoved
+      found <- inner.getEntry("outer")
+    yield
+      found.map(_.number) should be (Some(outer.pointer.number))
 
   /** Runs `find` on this server once another one's create of "new" in the root is acknowledged, but not applied: the
     * stores hear the outcome 100 ms later. Yields the new file and what was found

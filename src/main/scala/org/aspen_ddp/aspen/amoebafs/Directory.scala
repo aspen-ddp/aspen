@@ -412,17 +412,23 @@ object Directory:
     * `dst` under `moved` while `moved` moves under `dst`) aborts one of the two. A chain inode this transaction already
     * overwrites is already required at its revision. Called after everything else is staged, so a later write of a
     * chain inode cannot conflict with its lock, and an inode this transaction overwrites was read before the walk.
+    *
+    * The failure is final, so only settled reads decide it: another server may just have moved `dst` out of `moved`.
     */
   private def prepareRequireNotAncestor(moved: DirectoryPointer, dst: Directory)(using tx: Transaction): Future[Unit] =
     given ExecutionContext = dst.fs.executionContext
-    def walk(dptr: DirectoryPointer): Future[Unit] =
+    def ancestors(dptr: DirectoryPointer, settled: Boolean): Future[List[(DirectoryPointer, ObjectRevision)]] =
       if dptr.number == moved.number then
         Future.failed(MoveIntoOwnSubtree(moved))
       else
-        dst.fs.readInode(dptr).flatMap: (inode, _, revision) =>
-          if !tx.updates(dptr.pointer) then
-            tx.sharedLockRevision(dptr.pointer, revision)
-          inode.asInstanceOf[DirectoryInode].oparent match
-            case None => Future.unit
-            case Some(parent) => walk(parent)
-    walk(dst.pointer)
+        dst.fs.readInode(dptr, settled).flatMap: (inode, _, revision) =>
+          val fabove = inode.asInstanceOf[DirectoryInode].oparent match
+            case None => Future.successful(Nil)
+            case Some(parent) => ancestors(parent, settled)
+          fabove.map((dptr, revision) :: _)
+
+    ancestors(dst.pointer, settled = false).recoverWith:
+      case _: MoveIntoOwnSubtree => ancestors(dst.pointer, settled = true)
+    .map: chain =>
+      for (dptr, revision) <- chain if !tx.updates(dptr.pointer) do
+        tx.sharedLockRevision(dptr.pointer, revision)

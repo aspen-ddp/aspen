@@ -1,6 +1,6 @@
 # AmoebaFS: ordinary reads instead of settled reads
 
-Status: awaiting approval
+Status: approved 2026-12-03
 
 Replaces what `2026-12-03-amoebafs-directory-allocators-design.md` says about reading trees and data outside the inode's
 pool.

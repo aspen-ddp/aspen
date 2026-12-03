@@ -1,6 +1,6 @@
 # AmoebaFS file implementations by registered type
 
-Status: awaiting approval
+Status: approved 2026-12-03
 
 ## Intent
 
@@ -10,7 +10,7 @@ implementation is found in the client's `TypeRegistry`.
 
 ## Goals
 
-- Every inode carries the UUID of its implementation, fixed for the inode's life
+- Every inode carries the UUID of its implementation. Ordinary updates keep it; a future conversion may change it
 - Everything that depends on the implementation goes through it: creating the initial inode, loading the object,
   opening a file's handle, and deleting the content
 - One function decides the implementation of a new inode. It is the only code the per-directory setting will change
@@ -18,18 +18,19 @@ implementation is found in the client's `TypeRegistry`.
 ## Non-goals
 
 - A second implementation
+- Converting an inode to another implementation (see Future conversion)
 - The per-directory setting, with its walk up the parents, cache, gossip invalidation and CLI command. It is built with
   the object allocator item of `Todo.txt`, which needs the same machinery. Decided for it: a directory can name the
-  implementation for new inodes below it, the nearest ancestor's setting applies, Simple is the default, and existing
-  inodes never change implementation
+  implementation for new inodes below it, the nearest ancestor's setting applies, Simple is the default, and changing a
+  setting does not affect existing inodes
 - Implementation-specific inode state. A file keeps its size, version and TKVL root. An implementation that needs more
   adds fields to `amoebafs.proto`
 - Reading existing filesystems. They must be recreated
 
 ## Design
 
-- **Inode**: `bytes type_uuid = 10` in the `Inode` message, and a `typeUUID` on the Scala `Inode`, which every update
-  keeps. One that is missing or not 16 bytes fails to decode, as `CorruptedInode`
+- **Inode**: `bytes type_uuid = 10` in the `Inode` message, and a `typeUUID` on the Scala `Inode`, which every
+  ordinary update keeps. One that is missing or not 16 bytes fails to decode, as `CorruptedInode`
 - **Factories**: one `RegisteredTypeFactory` per file type, seven for Simple, so that a directory can later choose its
   file and subdirectory implementations separately. They replace `FileFactory`. Each one
   - states its file type
@@ -54,6 +55,22 @@ implementation is found in the client's `TypeRegistry`.
 Over NFS it is an I/O error, as for any unreadable inode. READDIR reads each entry's attributes, so listing a directory
 that holds such an inode fails too, as it does today for a corrupted one. Every AmoebaFS server of a filesystem must
 therefore have an implementation registered before any server creates inodes with it.
+
+### Future conversion
+
+A conversion would rewrite the inode in place with another UUID of the same file type, keeping its number, links and NFS
+handles. Nothing changes a UUID until then, so these safeguards are built with the first conversion, and every server
+must have them before it runs:
+
+- A live object keeps its class when `refresh()` replaces its inode. A refresh that finds another UUID must retire the
+  object: its queued operations must not run against the new content, and the next load must create a new object
+- `SimpleDirectory.prepareTouch` reads the inode after the tree operation and requires only that revision. It must also
+  check the UUID, or an insert could commit into a tree that a conversion has just replaced. File writes require the
+  revision they started from, and have no such gap
+- Split and join finalization actions find the tree through the inode after their transaction commits. One left from
+  the old tree must not change a new one: the conversion keeps the tree, or the actions recognise its replacement
+- Copying content takes many transactions, and the final switch requires the inode unchanged. A constantly written file
+  needs its writes held off for the conversion to finish
 
 ## Approaches
 

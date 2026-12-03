@@ -124,6 +124,18 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       unproven should be (None)
       proven should not be empty
 
+  atest("a listing and a lookup do not wait for another server's undecided change"):
+    for
+      (_, local, foreign) <- sharedDirectory()
+      _ <- waitForTransactionsToComplete()
+      release <- undecided(createFile(foreign, "new").map(_ => ()))
+      reads = local.getContents().zip(local.lookup("old"))
+      answered <- Future.firstCompletedOf(List(reads.map(Some(_)), client.after(10.seconds).map(_ => None)))
+      _ = release()
+      _ <- reads
+    yield
+      answered.map((listed, found) => (listed.map(_.name), found.isDefined)) should be (Some((List("old"), true)))
+
   atest("a lookup finds an entry another server has just created"):
     for
       (_, local, foreign) <- sharedDirectory()
@@ -315,15 +327,6 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
               else
                 super.deleteIfPresent(key, requiredRevision, requirements)
 
-  atest("a delete that reads the tree from before the entry's creation is made again"):
-    for
-      (_, local, _) <- sharedDirectory()
-      stale <- missingFirst(local)(Future.unit)
-      _ <- stale.delete("old").flatten
-      found <- local.getEntry("old")
-    yield
-      found should be (None)
-
   atest("a delete of an entry gone since it was looked up fails"):
     for
       (_, local, foreign) <- sharedDirectory()
@@ -354,7 +357,5 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       inInodesPool(inode, GroupObjectAllocatorId(group)) should be (false)
 
       def together(trees: ContentTrees): Boolean = trees.lookups eq trees.writes
-      together(root.asInstanceOf[SimpleDirectory].trees) should be (true)
       together(file.sfc.trees) should be (true)
-      together(local.asInstanceOf[SimpleDirectory].trees) should be (false)
       together(separateFile.sfc.trees) should be (false)

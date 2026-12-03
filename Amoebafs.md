@@ -48,6 +48,7 @@ also choose the implementations of new files and directories.
 | File implementation | `set-implementation --file` | Regular files | The file is created |
 | Directory implementation | `set-implementation --directory` | Directories | The directory is created |
 
+* Symlinks, sockets, FIFOs and devices always use the `simple` implementation
 * Each setting is independent. The nearest directory that has it applies, starting with the
   one the new entry is created in. Without any, the filesystem's pool and the `simple`
   implementations are used
@@ -61,8 +62,13 @@ also choose the implementations of new files and directories.
   is named `none` can be given by its UUID
 * A creation fails if its setting cannot be used, for example when a group has no pools. It
   never falls back to another allocator or implementation
+* Lookups in the tree of a directory or file use slower reads if the tree is not in the same
+  pool as the inode, and always if it is allocated from a group. Setting the inode and
+  directory allocators to the same pool is fastest
 
-Running servers usually follow a change at once, but it can take them up to a minute.
+Running servers usually follow a change of settings at once, but it can take them up to a
+minute. After a move, other servers may take up to a minute to use the settings of the new
+ancestors.
 
 Paths are absolute within the filesystem, and symlinks in them are not followed. To store
 everything new below `/foo/bar` on NVMe, except for the content of files, which goes to

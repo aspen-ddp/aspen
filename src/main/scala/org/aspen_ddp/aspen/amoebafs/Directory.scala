@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.client.tkvl.NodeSizeExceeded
 import org.aspen_ddp.aspen.client.{AllocationError, StopRetrying, Transaction, TransactionCreationError,
   TransactionOutcomeUnknown}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.error.{FSError, MoveIntoOwnSubtree, NameTooLong}
+import org.aspen_ddp.aspen.amoebafs.error.{FSError, InvalidInode, MoveIntoOwnSubtree, NameTooLong}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -200,6 +200,7 @@ trait Directory extends BaseFile {
     */
   def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[InodePointer]
 
+  // Looks the settings up more than once, so one racing with a change can mix old and new ones. They are independent
   private def createInode[T <: FileImplementation[?, ?, ?]](name: String, fileType: FileType.Value)
                                                            (initialInode: T => Future[Inode])
                                                            (using tx: Transaction): Future[InodePointer] =
@@ -416,6 +417,7 @@ object Directory:
     * chain inode cannot conflict with its lock, and an inode this transaction overwrites was read before the walk.
     *
     * The failure is final, so only settled reads decide it: another server may just have moved `dst` out of `moved`.
+    * The same goes for InvalidInode: it may since have deleted the directory it moved `dst` out of.
     */
   private def prepareRequireNotAncestor(moved: DirectoryPointer, dst: Directory)(using tx: Transaction): Future[Unit] =
     given ExecutionContext = dst.fs.executionContext
@@ -430,7 +432,7 @@ object Directory:
           fabove.map((dptr, revision) :: _)
 
     ancestors(dst.pointer, settled = false).recoverWith:
-      case _: MoveIntoOwnSubtree => ancestors(dst.pointer, settled = true)
+      case _: MoveIntoOwnSubtree | _: InvalidInode => ancestors(dst.pointer, settled = true)
     .map: chain =>
       for (dptr, revision) <- chain if !tx.updates(dptr.pointer) do
         tx.sharedLockRevision(dptr.pointer, revision)

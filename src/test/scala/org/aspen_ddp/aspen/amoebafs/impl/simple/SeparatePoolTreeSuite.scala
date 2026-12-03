@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryDoesNotExist
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FilePointer,
-  FileSystem}
+  FileSystem, SettingsChange}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator,
   TieredKeyValueList}
@@ -16,7 +16,7 @@ import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.compute.{DurableTaskFactory, TaskExecutor}
 
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
 
 /** Directories and files whose content trees are in another pool than their inodes. The stores of the tree's pool can
@@ -243,6 +243,64 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       content <- local.debugReadFully()
     yield
       content.toList should be ((data(5, 1) ++ data(5, 0) ++ data(2, 2)).toList)
+
+  atest("a read of a segment another server cut off and deleted ends at the new size while this one changes the file"):
+    val changed = Promise[Unit]()
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      ptr <- newFile(root, dataPool = TreePool)
+      local <- loadFile(f, ptr)
+      // Caches where the segments are, but not their content
+      _ <- writeSegments(local, 0, data(2 * SegmentSize, 1))
+      List(_, segment) <- segments(f, ptr): @unchecked
+      other <- serverWithoutTasks()
+      foreign <- loadFile(other, ptr)
+      content <- whileUnapplied(foreign.truncate(5), pool = radicle.poolId):
+        for
+          meta <- client.readMetadata(segment)
+          _ <- client.transact: tx =>
+            Future.successful(tx.setRefcount(segment, meta.refcount, meta.refcount.decrement()))
+          _ <- local.holdOperations(changed.future)
+          content <- local.read(0, 2 * SegmentSize)
+        yield
+          content
+      _ = changed.success(())
+    yield
+      content.map(_.getByteArray.toList) should be (Some(data(5, 1).toList))
+
+  atest("a directory can be moved into one whose former parent another server has just deleted"):
+    def createDirectory(parent: Directory, name: String): Future[Directory] =
+      parent.createDirectory(name, mode = 0, uid = 1, gid = 2).flatMap(fs.loadDirectory)
+    def createIn(pool: PoolId): SettingsChange =
+      val allocator = Some(Some(PoolObjectAllocatorId(pool)))
+      SettingsChange(inodeAllocator = allocator, directoryAllocator = allocator)
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      outer <- createDirectory(root, "outer")
+      elsewhere <- createDirectory(root, "elsewhere")
+      top <- createDirectory(root, "top")
+      // Only the former parent is in the other pool, whose stores apply its deletion
+      _ <- top.changeSettings(createIn(TreePool))
+      former <- createDirectory(top, "former")
+      _ <- former.changeSettings(createIn(radicle.poolId))
+      inner <- createDirectory(former, "inner")
+      other <- serverWithoutTasks()
+      otherTop <- other.loadDirectory(top.pointer)
+      otherFormer <- other.loadDirectory(former.pointer)
+      otherElsewhere <- other.loadDirectory(elsewhere.pointer)
+      _ <- whileUnapplied(
+        Directory.move(otherFormer, "inner", otherElsewhere, "inner").flatMap(_ => otherTop.delete("former")),
+        pool = radicle.poolId):
+        Directory.move(root, "outer", inner, "outer")
+      found <- inner.getEntry("outer")
+    yield
+      former.pointer.pointer.poolId should be (TreePool)
+      inner.pointer.pointer.poolId should be (radicle.poolId)
+      found.map(_.number) should be (Some(outer.pointer.number))
 
   /** `directory` as an object whose deletes do `first`, and then find no entry, the first time only */
   private def missingFirst(directory: Directory)(first: => Future[?]): Future[SimpleDirectory] =

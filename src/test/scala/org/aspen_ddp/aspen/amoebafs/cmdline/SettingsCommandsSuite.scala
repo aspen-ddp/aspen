@@ -7,7 +7,6 @@ import org.aspen_ddp.aspen.cmdline.ConfigError
 import org.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import org.aspen_ddp.aspen.common.metadata.IDAPolicy
 import org.aspen_ddp.aspen.common.pool.PoolId
-import org.scalatest.compatible.Assertion
 
 import java.util.UUID
 import scala.concurrent.Future
@@ -172,7 +171,7 @@ class SettingsCommandsSuite extends FilesSystemTestSuite:
   atest("a refused option leaves the others unset"):
     for
       _ <- populated()
-      any <- group("any")
+      _ <- group("any")
       unknown <- refusal(setAllocators(fs, "/foo", Some(metadataPoolName), Some("no-such"), None))
       unsuitable <- refusal(setAllocators(fs, "/foo", Some(metadataPoolName), None, Some("any")))
       unregistered <- refusal(setImplementations(fs, "/foo", Some("simple"), Some(fileUUID.toString)))

@@ -48,13 +48,14 @@ class SimpleFile(override val pointer: FilePointer,
     * deleted file fails with InvalidInode and a truncated one is read at its new size.
     */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] =
-    def refreshAndRead(): Future[DataBuffer] = refresh().flatMap(_ => sfc.read(offset, nbytes))
     val fdata =
       if offset + nbytes > size then
-        refreshAndRead()
+        refresh().flatMap(_ => sfc.read(offset, nbytes))
       else
         sfc.read(offset, nbytes).recoverWith:
-          case err if SimpleBaseFile.isUnreadableObject(err) => refreshAndRead()
+          // Settled: the inode's stores can be behind those of the objects deleted
+          case err if SimpleBaseFile.isUnreadableObject(err) =>
+            refresh(alwaysSettled = true).flatMap(_ => sfc.read(offset, nbytes))
     fdata.map(Some(_))
 
   /** Another writer changes the inode in the same transaction as the segments and the content tree, so cached segments

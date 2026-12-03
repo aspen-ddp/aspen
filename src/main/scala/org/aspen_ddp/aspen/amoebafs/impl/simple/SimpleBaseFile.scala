@@ -211,7 +211,10 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     */
   def refresh(): Future[Unit] = refresh(alwaysSettled = false)
 
-  private def refresh(alwaysSettled: Boolean): Future[Unit] = {
+  /** With `alwaysSettled`, settled even then: for an object found unreadable, which the inode may name only because its
+    * stores are behind
+    */
+  protected def refresh(alwaysSettled: Boolean): Future[Unit] = {
     val (generation, settled, unsettledBefore) = synchronized:
       val settled = alwaysSettled || !changing
       if !settled then

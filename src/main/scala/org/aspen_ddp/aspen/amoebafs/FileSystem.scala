@@ -235,7 +235,8 @@ trait FileSystem extends Logging {
     * Includes every change this server has reported as made. Any other is included once its gossip arrives, or within a
     * minute (DirectorySettingsCache): those of other servers, and one reported as failed that did commit.
     *
-    * Fails with InvalidInode if it finds the directory deleted. While its entry is cached, it does not look
+    * Fails with InvalidInode if it finds the directory deleted, and with CircularAncestors if its ancestors form a
+    * circle. While their entries are cached, it does not look
     */
   def effectiveSettings(directory: DirectoryPointer): Future[EffectiveSettings] =
     given ExecutionContext = executionContext

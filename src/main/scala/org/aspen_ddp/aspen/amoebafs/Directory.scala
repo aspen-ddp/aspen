@@ -74,6 +74,8 @@ trait Directory extends BaseFile with Logging {
 
   /** Renames entry `oldName` to `newName`, replacing an existing `newName` as POSIX rename does (see `prepareMoveIn`).
     * Renaming an entry to its own name changes nothing, but still fails with DirectoryEntryDoesNotExist if it is missing.
+    * The renamed inode is not written, so its ctime does not change. POSIX leaves that to the implementation, and
+    * stamping it would cost every rename an inode write that can collide with writes to the file.
     */
   def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[Unit]
 
@@ -341,7 +343,8 @@ object Directory:
     * The source entry is read and deleted under its KeyRevision (`prepareMoveOut`), which pins the transaction, and
     * the pointer it held is the one moved: a concurrent replacement of the entry aborts the attempt rather than
     * moving an inode no longer under the name. A moved directory has its parent pointer rewritten at its inode's
-    * revision as read here. The destination entry is inserted under `DoesNotExist`, or under the KeyRevision of an
+    * revision as read here; any other moved inode is not written, nor its ctime changed (see `prepareRename`). The
+    * destination entry is inserted under `DoesNotExist`, or under the KeyRevision of an
     * entry it replaces, which is unlinked. When both names link the same file, nothing changes (POSIX), and the
     * transaction only requires that both entries are still as read.
     */

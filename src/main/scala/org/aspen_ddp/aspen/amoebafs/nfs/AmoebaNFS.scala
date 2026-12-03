@@ -698,10 +698,11 @@ class AmoebaNFS(val fs: FileSystem,
       throw new InvalException("Can't set device attribute on non-device file")
     if stat.isDefined(Stat.StatAttribute.RDEV) && !isDevice then
       throw new InvalException("Can't set rdevice attribute on non-device file")
-    if stat.isDefined(Stat.StatAttribute.SIZE) && !i.isInstanceOf[File] then
-      throw new InvalException("Can't change size of non-regular file")
     if stat.isDefined(Stat.StatAttribute.SIZE) then
-      requireFileSize(stat.getSize)
+      i match
+        case _: File => requireFileSize(stat.getSize)
+        case _: Directory => throw new IsDirException("Can't change size of a directory")
+        case _ => throw new InvalException("Can't change size of non-regular file")
 
     // The size changes on the handle's queue, which orders it with the handle's buffered writes. It goes first so
     // that explicitly given times win over the mtime and ctime the truncate stamps.

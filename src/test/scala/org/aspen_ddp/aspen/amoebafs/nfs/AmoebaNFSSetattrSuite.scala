@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
-import org.dcache.nfs.status.InvalException
+import org.dcache.nfs.status.{InvalException, IsDirException}
 import org.dcache.nfs.util.UnixSubjects
 import org.dcache.nfs.vfs.Stat
 
@@ -56,6 +56,21 @@ class AmoebaNFSSetattrSuite extends FilesSystemTestSuite:
       after.getUid should be (before.getUid)
       after.getMode should be (before.getMode)
       after.getCTime should be (before.getCTime)
+
+  atest("a SETATTR of the size fails with ISDIR on a directory and INVAL on any other non-regular file"):
+    for
+      f <- bootstrap()
+      _ = fs = f
+      vfs = new AmoebaNFS(f, f.executionContext)
+      dir <- nfs { vfs.mkdir(vfs.getRootInode, "d", subject, 0x1ed) }
+      dev <- nfs { vfs.create(vfs.getRootInode, Stat.Type.CHAR, "c", subject, 0x21a4) }
+      stat = new Stat
+      _ = stat.setSize(0)
+      dirErr <- nfs { vfs.setattr(dir, stat) }.failed
+      devErr <- nfs { vfs.setattr(dev, stat) }.failed
+    yield
+      dirErr shouldBe an [IsDirException]
+      devErr shouldBe an [InvalException]
 
   atest("a size changed with an mtime leaves the given mtime"):
     for

@@ -21,11 +21,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-58. Small POSIX/NFS mismatches
-    - Rename/move does not update the moved inode's ctime (parents are updated). Optional: costs an extra inode
-      overwrite per rename.
-    - SETATTR size on a directory returns INVAL; ISDIR is expected (nfs/AmoebaNFS.scala setattr).
-
 
 
 P5 - Performance / cleanup

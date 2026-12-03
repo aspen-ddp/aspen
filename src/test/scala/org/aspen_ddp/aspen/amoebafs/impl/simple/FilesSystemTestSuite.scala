@@ -21,7 +21,7 @@ import scala.language.implicitConversions
 object FilesSystemTestSuite:
   /** Every content write waits for `gate`; a failed gate fails the write. */
   class GatedFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem,
-                  val gate: Promise[Unit]) extends SimpleFile(pointer, revision, inode, fs):
+                  dataIDA: IDA, val gate: Promise[Unit]) extends SimpleFile(pointer, revision, inode, fs, dataIDA):
     override def write(offset: Long, buffers: List[DataBuffer], change: ContentChange): Future[(Long, List[DataBuffer])] =
       gate.future.flatMap(_ => super.write(offset, buffers, change))(using fs.executionContext)
 
@@ -52,7 +52,7 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
       base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
     yield
-      val faulty = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
+      val faulty = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor):
         override def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] =
           fault(iptr) match
             case Some(err) => Future.failed(err)
@@ -62,7 +62,8 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
 
   /** An object for the file that bypasses the filesystem's cache, as another server's would be */
   def foreignFile(f: FileSystem, fptr: FilePointer): Future[SimpleFile] =
-    f.readInode(fptr).map((inode, _, revision) => new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f))
+    f.readInode(fptr).map: (inode, _, revision) =>
+      new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida)
 
   /** Writes `data` at `offset` through a foreign object (foreignFile), leaving the cached object's inode stale */
   def foreignWrite(f: FileSystem, fptr: FilePointer, offset: Long, data: String): Future[Unit] =
@@ -127,7 +128,7 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
     newFilePointer <- rootDir.createFile("testfile", mode=0, uid=1, gid=2)
     (newInode, _, revision) <- fs.readInode(newFilePointer)
   yield
-    new SimpleFileHandle(new GatedFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, gate),
+    new SimpleFileHandle(new GatedFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, net.ida, gate),
       writeBufferSize)
 
   override def subFixtureTeardown(): Unit = {

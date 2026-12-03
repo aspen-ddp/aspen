@@ -5,6 +5,7 @@ import org.aspen_ddp.aspen.amoebafs.error.UnknownFileImplementation
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{RegisteredTypeFactory, Transaction}
+import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, IntegerKeyOrdering, KeyValueObjectPointer, ObjectRevision}
 
 import java.util.UUID
@@ -12,8 +13,8 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.Future
 
 object FileImplementationSuite:
-  class OtherFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem)
-    extends SimpleFile(pointer, revision, inode, fs):
+  class OtherFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem, dataIDA: IDA)
+    extends SimpleFile(pointer, revision, inode, fs, dataIDA):
     override protected def newHandle(): FileHandle = new OtherHandle(this)
 
   class OtherHandle(file: File) extends SimpleFileHandle(file, 0)
@@ -35,7 +36,7 @@ object FileImplementationSuite:
     val typeUUID: UUID = UUID.fromString("121384c5-b183-4564-9d59-ea8d8a61e362")
 
     def load(fs: FileSystem, pointer: FilePointer, inode: FileInode, revision: ObjectRevision): Future[File] =
-      Future.successful(new OtherFile(pointer, revision, inode, fs))
+      fs.dataIDA(inode.dataAllocator).map(new OtherFile(pointer, revision, inode, fs, _))(using fs.executionContext)
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FileInode] =
       Future.successful(
@@ -87,7 +88,7 @@ class FileImplementationSuite extends FilesSystemTestSuite:
       kvos <- client.read(fsRoot)
     yield
       other = false
-      fs = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
+      fs = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor):
         override private[amoebafs] def newInodeImplementation(directory: Directory, fileType: FileType.Value) =
           fileType match
             case FileType.File if other => Future.successful(OtherFileImplementation)

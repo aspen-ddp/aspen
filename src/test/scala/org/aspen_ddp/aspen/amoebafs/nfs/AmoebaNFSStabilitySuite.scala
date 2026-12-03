@@ -228,7 +228,7 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
       fptr <- root.createFile("f", mode = 0x1a4, uid = 1, gid = 2)
       _ <- foreignWrite(f, fptr, 0, "abcdef")
       (inode, _, revision) <- f.readInode(fptr)
-      gated = new FilesSystemTestSuite.GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, gate)
+      gated = new FilesSystemTestSuite.GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida, gate)
       _ <- gated.setMtime(Timespec(5000L))
     yield
       val vfs = new AmoebaNFS(f, f.executionContext):
@@ -293,12 +293,13 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
       root <- f.loadRoot()
       fptr <- root.createFile("f", mode = 0x1a4, uid = 1, gid = 2)
       (inode, _, revision) <- f.readInode(fptr)
-      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, osegmentSize = Some(8)):
+      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida, osegmentSize = Some(8)):
         override private[amoebafs] def installCommitted(requiredRevision: ObjectRevision, newInode: Inode,
                                                         newRevision: ObjectRevision): Boolean =
           val installed = super.installCommitted(requiredRevision, newInode, newRevision)
           here.add(AmoebaNFS.nfsStat(this).getGeneration)
-          elsewhere.add(AmoebaNFS.nfsStat(new SimpleFile(fptr, newRevision, newInode.asInstanceOf[FileInode], f)).getGeneration)
+          val other = new SimpleFile(fptr, newRevision, newInode.asInstanceOf[FileInode], f, net.ida)
+          elsewhere.add(AmoebaNFS.nfsStat(other).getGeneration)
           installed
       before = AmoebaNFS.nfsStat(file).getGeneration
       _ <- file.open().write(0, DataBuffer(new Array[Byte](20)))

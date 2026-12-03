@@ -7,7 +7,6 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator,
   ObjectAllocatorId, Transaction}
-import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, Value}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
@@ -138,7 +137,7 @@ object SimpleFileSystem {
       executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot)
     yield
       executor.takeOverTasksEvery(takeOverPeriod)
-      new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor)
+      new SimpleFileSystem(client, kvos, defaultAllocator, executor)
   }
 }
 
@@ -148,7 +147,6 @@ object SimpleFileSystem {
   */
 class SimpleFileSystem(aclient: AspenClient,
                        fsRoot: KeyValueObjectState,
-                       val ida: IDA,
                        defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
                        private[simple] val writeBufferSize: Int = 1024 * 1024,

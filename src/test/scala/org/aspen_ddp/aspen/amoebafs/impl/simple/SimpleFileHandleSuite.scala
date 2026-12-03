@@ -20,7 +20,7 @@ class SimpleFileHandleSuite extends FilesSystemTestSuite:
 
     (newInode, _, revision) <- fs.readInode(newFilePointer)
 
-    file = new SimpleFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, osegmentSize)
+    file = new SimpleFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, net.ida, osegmentSize)
   yield
     new SimpleFileHandle(file, writeBufferSize)
 

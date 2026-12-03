@@ -17,7 +17,7 @@ object SimpleImplementations:
     def load(fs: FileSystem, pointer: FilePointer, inode: FileInode, revision: ObjectRevision): Future[File] =
       given ExecutionContext = fs.executionContext
       fs.dataIDA(inode.dataAllocator).map: ida =>
-        new SimpleFile(pointer, revision, inode, fs, odataIDA = Some(ida))
+        new SimpleFile(pointer, revision, inode, fs, ida)
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FileInode] =
       given ExecutionContext = fs.executionContext

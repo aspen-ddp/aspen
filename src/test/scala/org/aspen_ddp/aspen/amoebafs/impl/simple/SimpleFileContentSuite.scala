@@ -7,6 +7,7 @@ import org.aspen_ddp.aspen.amoebafs.{Directory, FileInode, FilePointer, FileSyst
 import org.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, TransactionId}
 import org.aspen_ddp.aspen.PinAudit
@@ -22,8 +23,9 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
                        cachedInodeRevision: ObjectRevision,
                        initialInode: FileInode,
                        fs: FileSystem,
+                       dataIDA: IDA,
                        osegmentSize: Option[Int]=None)
-      extends SimpleFile(pointer, cachedInodeRevision, initialInode, fs, osegmentSize):
+      extends SimpleFile(pointer, cachedInodeRevision, initialInode, fs, dataIDA, osegmentSize):
     def testEnqueueOp(op: SimpleBaseFile.FileOperation): Future[Unit] = enqueueOp(op)
 
     /** Preparation attempts of every op enqueued through this file, the first included */
@@ -48,7 +50,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
 
     (newInode, _, revision) <- fs.readInode(newFilePointer)
   yield
-    new TestSimpleFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, osegmentSize)
+    new TestSimpleFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, net.ida, osegmentSize)
 
   def readFully(file: SimpleFile): Future[Array[Byte]] =
     for
@@ -353,7 +355,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
         base <- SimpleFileSystem.load(client, fsRoot)
         kvos <- client.read(fsRoot)
       yield
-        new SimpleFileSystem(client, kvos, base.ida, alloc, new FailingTaskExecutor(base.taskExecutor))
+        new SimpleFileSystem(client, kvos, alloc, new FailingTaskExecutor(base.taskExecutor))
 
     for
       file <- boot(Some(5), failingDeletes())
@@ -447,7 +449,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       _ <- waitForTransactionsToComplete()
       base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
-      small = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, contentCacheBytes = 2000)
+      small = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor, contentCacheBytes = 2000)
       root <- small.loadRoot()
       contents <- Future.sequence((1 to 8).map(i => writeAndRead(root, "f" * i)))
     yield
@@ -493,7 +495,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
     for
       written <- boot()
       _ <- written.write(0, data)
-      file = new SimpleFile(written.pointer, written.revision, written.inode, written.fs, opageSize = Some(4))
+      file = new SimpleFile(written.pointer, written.revision, written.inode, written.fs, net.ida, opageSize = Some(4))
       fetches = holdFetches(file, release.future)
       first = file.read(0, 8)
       same = file.read(0, 8)
@@ -544,7 +546,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       _ <- waitForTransactionsToComplete()
       // A fresh File, so the segment is not served from the first one's segment cache
       (inode, _, revision) <- file.fs.readInode(file.pointer)
-      fresh = new TestSimpleFile(file.pointer, revision, inode.asInstanceOf[FileInode], file.fs, Some(4))
+      fresh = new TestSimpleFile(file.pointer, revision, inode.asInstanceOf[FileInode], file.fs, net.ida, Some(4))
       err <- fresh.read(0, w.length).failed
     yield
       err shouldBe an [InvalidObject]

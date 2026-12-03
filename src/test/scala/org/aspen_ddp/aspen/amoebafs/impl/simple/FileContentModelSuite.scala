@@ -16,7 +16,8 @@ abstract class FileContentModelTests extends FilesSystemTestSuite:
 
   private def load(f: FileSystem, fptr: FilePointer): Future[SimpleFile] =
     f.readInode(fptr).map: (inode, _, revision) =>
-      new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, osegmentSize = Some(40), opageSize = Some(16))
+      new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida, osegmentSize = Some(40),
+        opageSize = Some(16))
 
   private def writeAll(file: SimpleFile, offset: Long, data: List[DataBuffer]): Future[Unit] =
     file.write(offset, data).flatMap: (remainingOffset, remaining) =>

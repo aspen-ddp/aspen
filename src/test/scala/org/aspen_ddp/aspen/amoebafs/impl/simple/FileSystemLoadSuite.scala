@@ -28,7 +28,7 @@ class FileSystemLoadSuite extends FilesSystemTestSuite:
       kvos <- client.read(fsRoot)
       reads = new AtomicInteger(0)
       // The same filesystem, whose first inode read times out
-      flaky = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
+      flaky = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor):
         override def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] =
           if reads.getAndIncrement() == 0 then
             Future.failed(new ReadTimeout(iptr.pointer))

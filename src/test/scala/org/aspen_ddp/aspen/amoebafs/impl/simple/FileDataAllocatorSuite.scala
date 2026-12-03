@@ -109,7 +109,7 @@ class FileDataAllocatorSuite extends FilesSystemTestSuite:
       loadErr <- f.loadFile(ptr).failed
       // Loaded while the allocator could still be found
       (inode, _, revision) <- f.readInode(ptr)
-      file = new SimpleFile(ptr, revision, inode.asInstanceOf[FileInode], f, odataIDA = Some(net.ida))
+      file = new SimpleFile(ptr, revision, inode.asInstanceOf[FileInode], f, net.ida)
       writeErr <- file.write(0, List(DataBuffer(bytes(10, 1)))).failed
       _ <- file.setUID(42)
     yield
@@ -149,17 +149,6 @@ class FileDataAllocatorSuite extends FilesSystemTestSuite:
       err <- f.dataIDA(GroupObjectAllocatorId(groupId)).failed
     yield
       err should be (UnsuitableDataAllocator(GroupObjectAllocatorId(groupId)))
-
-  atest("a file object for another data allocator needs its IDA"):
-    for
-      f <- bootstrap()
-      _ = fs = f
-      root <- f.loadRoot()
-      ptr <- newFile(root, PoolObjectAllocatorId(PoolId.InitialMetadataPoolId))
-      (inode, _, revision) <- f.readInode(ptr)
-    yield
-      an [IllegalArgumentException] should be thrownBy
-        new SimpleFile(ptr, revision, inode.asInstanceOf[FileInode], f)
 
   // The segment's stores can be behind the inode's, which are another pool's. A truncate that took the segment to be
   // shorter than it is would leave the truncated bytes in it

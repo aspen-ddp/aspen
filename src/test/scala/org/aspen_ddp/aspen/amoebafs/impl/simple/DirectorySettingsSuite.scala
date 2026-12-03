@@ -176,7 +176,7 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       fsRoot <- client.getRegisteredKeyValueObject(f.uuid)
       kvos <- client.read(fsRoot)
       rootPool <- client.getStoragePool(radicle.poolId)
-      second = new SimpleFileSystem(client, kvos, base.ida, new PoolObjectAllocator(client, rootPool),
+      second = new SimpleFileSystem(client, kvos, new PoolObjectAllocator(client, rootPool),
         base.taskExecutor, settingsTicker = ticker)
       _ <- inodeAllocator(second, b)
       _ <- a.changeSettings(inodesToMetadataPool)

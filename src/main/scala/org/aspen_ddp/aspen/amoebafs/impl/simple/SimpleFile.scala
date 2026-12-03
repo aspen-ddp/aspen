@@ -17,16 +17,12 @@ class SimpleFile(override val pointer: FilePointer,
                  cachedInodeRevision: ObjectRevision,
                  initialInode: FileInode,
                  fs: FileSystem,
+                 dataIDA: IDA,
                  osegmentSize: Option[Int]=None,
-                 opageSize: Option[Int]=None,
-                 odataIDA: Option[IDA]=None)
+                 opageSize: Option[Int]=None)
   extends SimpleBaseFile(pointer, cachedInodeRevision, initialInode, fs) with File:
 
   import SimpleFile._
-
-  private val dataIDA: IDA = odataIDA.getOrElse:
-    require(initialInode.dataAllocator == fs.defaultAllocatorId, "A file with its own data allocator needs its IDA")
-    fs.asInstanceOf[SimpleFileSystem].ida
 
   private[simple] val sfc: SimpleFileContent = new SimpleFileContent(this, dataIDA, osegmentSize, opageSize)
 

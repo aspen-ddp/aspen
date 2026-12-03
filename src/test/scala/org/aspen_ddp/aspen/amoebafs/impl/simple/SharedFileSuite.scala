@@ -9,6 +9,7 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
 
 import org.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
+import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.TransactionId
 import org.aspen_ddp.aspen.amoebafs.Inode
@@ -34,7 +35,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       (f, fptr) <- newFile()
       (inode, _, revision) <- f.readInode(fptr)
     yield
-      (f, fptr, new ScriptedOpFile(fptr, revision, inode.asInstanceOf[FileInode], f))
+      (f, fptr, new ScriptedOpFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida))
 
   private def newFile(): Future[(FileSystem, FilePointer)] =
     for
@@ -51,7 +52,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       (f, fptr) <- newFile()
       (inode, _, revision) <- f.readInode(fptr)
     yield
-      new GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, gate)
+      new GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida, gate)
 
   atest("Every open of a file shares one handle, so writes through different opens keep their order"):
     val gate = Promise[Unit]()
@@ -121,7 +122,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       (f, fptr) <- newFile()
       _ <- foreignWrite(f, fptr, 0, "abcdef")
       (inode, _, revision) <- f.readInode(fptr)
-      h = new GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, gate).open()
+      h = new GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida, gate).open()
       _ <- h.write(1, List(bytes("xy")))
       before <- h.read(0, 1)
       after <- h.read(3, 3)
@@ -181,7 +182,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       (f, fptr) <- newFile()
       (inode, _, revision) <- f.readInode(fptr)
       seen = new AtomicReference(List.empty[ObjectRevision])
-      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f):
+      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida):
         override protected def onForeignUpdate(): Unit =
           seen.updateAndGet(this.revision :: _)
           super.onForeignUpdate()
@@ -249,7 +250,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
     yield
-      val f = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
+      val f = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor):
         override private[amoebafs] lazy val inodeTable: InodeTable =
           val self = this
           new InodeTable:
@@ -678,7 +679,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
       (inode, _, revision) <- f.readInode(fptr)
       // The refresh lands between the operation's commit and its update of the cached inode
-      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f):
+      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, net.ida):
         override private[amoebafs] def installCommitted(required: ObjectRevision, updated: Inode, rev: ObjectRevision): Boolean =
           setCachedInode(updated.update(uid = Some(77)), newer)
           super.installCommitted(required, updated, rev)
@@ -690,8 +691,8 @@ class SharedFileSuite extends FilesSystemTestSuite:
 
 object SharedFileSuite:
   /** A file whose scriptedOp runs `prepare` as an operation's preparation, then stamps the inode */
-  class ScriptedOpFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem)
-    extends SimpleFile(pointer, revision, inode, fs):
+  class ScriptedOpFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem, dataIDA: IDA)
+    extends SimpleFile(pointer, revision, inode, fs, dataIDA):
 
     def scriptedOp(prepare: Transaction => Future[Unit]): Future[Unit] =
       enqueueOp(new FileOperation:

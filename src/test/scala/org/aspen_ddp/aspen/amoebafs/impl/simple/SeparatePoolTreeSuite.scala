@@ -70,7 +70,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       kvos <- client.read(fsRoot)
       pool <- client.getStoragePool(fsRoot.poolId)
     yield
-      new SimpleFileSystem(client, kvos, pool.ida, new PoolObjectAllocator(client, pool), neverRun)
+      new SimpleFileSystem(client, kvos, new PoolObjectAllocator(client, pool), neverRun)
 
   /** Runs `act` on this server once `change`, another's, is acknowledged, but not applied in `pool`: its stores hear
     * the outcome 100 ms later

@@ -44,7 +44,7 @@ class LimitedPoolFileSystemSuite extends FilesSystemTestSuite:
       (inode, _, revision) <- fs.readInode(filePtr)
       // Small segments keep each data object within the pool limit, so the write inserts several entries
       // into the new file's segment tree
-      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs, Some(1024))
+      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs, net.ida, Some(1024))
       _ <- writeAll(file, 0, List(DataBuffer(data)))
       _ <- waitForTransactionsToComplete()
       readBack <- file.debugReadFully()
@@ -60,7 +60,7 @@ class LimitedPoolFileSystemSuite extends FilesSystemTestSuite:
       filePtr <- mkfile(rootDir, "default-segments")
       (inode, _, revision) <- fs.readInode(filePtr)
       // No explicit segment size: the file system's default must be fitted to the pool
-      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs)
+      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs, net.ida)
       _ <- writeAll(file, 0, List(DataBuffer(data)))
       _ <- waitForTransactionsToComplete()
       readBack <- file.debugReadFully()
@@ -74,7 +74,7 @@ class LimitedPoolFileSystemSuite extends FilesSystemTestSuite:
       filePtr <- mkfile(rootDir, "oversized-segments")
       (inode, _, revision) <- fs.readInode(filePtr)
       // Segments twice the pool's slice limit: the write's transaction can never be built
-      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs, osegmentSize = Some(8192))
+      file = new SimpleFile(filePtr, revision, inode.asInstanceOf[FileInode], fs, net.ida, osegmentSize = Some(8192))
       err <- file.write(0, List(DataBuffer(Array.fill[Byte](8192)(1)))).failed
       _ <- file.setUID(42)
     yield

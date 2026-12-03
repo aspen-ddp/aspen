@@ -27,13 +27,21 @@ class SimpleFile(override val pointer: FilePointer,
 
   def debugReadFully(): Future[Array[Byte]] = sfc.debugReadFully()
 
-  /** A read that reaches the cached end of file first re-reads the inode: another client or server may have extended
-    * the file. Reads within the cached size use the cached inode; other foreign changes are picked up by the next
-    * refresh, which every lookup does (NFS getattr, so close-to-open consistency holds).
+  /** A read of `nbytes` that passes the cached end of file first re-reads the inode: another client or server may have
+    * extended the file. Reads within the cached size use the cached inode, whatever their read-ahead; other foreign
+    * changes are picked up by the next refresh, which every lookup does (NFS getattr, so close-to-open consistency
+    * holds), or by the content they deleted: a read that finds its objects gone refreshes and reads once more, so a
+    * deleted file fails with InvalidInode and a truncated one is read at its new size.
     */
-  def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] =
-    val frefreshed = if offset + nbytes > size then refresh() else Future.unit
-    frefreshed.flatMap(_ => sfc.read(offset, nbytes)).map(Some(_))
+  def read(offset: Long, nbytes: Int, maxBytes: Int): Future[Option[DataBuffer]] =
+    def refreshAndRead(): Future[DataBuffer] = refresh().flatMap(_ => sfc.read(offset, maxBytes))
+    val fdata =
+      if offset + nbytes > size then
+        refreshAndRead()
+      else
+        sfc.read(offset, maxBytes).recoverWith:
+          case err if SimpleBaseFile.isUnreadableObject(err) => refreshAndRead()
+    fdata.map(Some(_))
 
   /** Another writer changes the inode in the same transaction as the segments and the content tree, so cached segments
     * and tree nodes may be stale

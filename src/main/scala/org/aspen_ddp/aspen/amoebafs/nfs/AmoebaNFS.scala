@@ -133,7 +133,7 @@ object AmoebaNFS {
 
   /** READ: copies up to `count` bytes at `offset` into `data` and yields how many: 0 at or past the end of file, as
     * POSIX requires (nfs4j turns a negative count into an I/O error and decides EOF from the file size itself). The
-    * file read refreshes the inode when it reaches the cached end of file, so another client or server's extension of
+    * file read refreshes the inode when `count` passes the cached end of file, so another client or server's extension of
     * the file is seen.
     */
   def readHandle(fh: FileHandle, data: Array[Byte], offset: Long, count: Int)(using ExecutionContext): Future[Int] =

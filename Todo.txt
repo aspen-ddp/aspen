@@ -26,12 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-60. Every handle read near EOF refreshes the inode
-    impl/simple/SimpleFileHandle.scala (read) -> SimpleFile.read
-    The handle reads at least 1 MiB, and SimpleFile.read refreshes when offset + nbytes > size, so every read of a
-    file under 1 MiB, and every tail read, costs an extra inode read. Fix: decide the refresh on the caller's
-    nbytes; use the read-ahead size only for the content read.
-
 61. Truncate-extend rewrites an existing segment with its own data
     impl/simple/SimpleFileContent.scala (truncate -> write(endOffset - 1, Empty))
     When the target segment exists this overwrites it unchanged (a segment-sized write and a collision risk);

@@ -87,7 +87,7 @@ class SimpleFileHandle(
       case None =>
         val rsize = if (nbytes > 1024*1024) nbytes else 1024*1024
         val revision = file.revision
-        file.read(offset, rsize).map {
+        file.read(offset, nbytes, rsize).map {
           case None => None
 
           case Some(data) =>

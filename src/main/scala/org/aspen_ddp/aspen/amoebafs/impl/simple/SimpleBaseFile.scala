@@ -12,6 +12,13 @@ import scala.util.{Failure, Success}
 
 object SimpleBaseFile {
 
+  /** True if `err` reports a missing, corrupt or broken object (a content segment, a tree node). Reading it again fails
+    * the same way unless the file changed and a refresh drops the stale state that led to it.
+    */
+  private[simple] def isUnreadableObject(err: Throwable): Boolean = err match
+    case _: FatalReadError | _: BrokenTree | _: CorruptedLinkedList | _: InvalidRoot => true
+    case _ => false
+
   trait FileOperation {
     /** This promise completes after the file has been successfully updated and all internal data
       * structures (such as the FileIndex) have been updated to reflect the new file state.
@@ -238,8 +245,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
         // finds its change drops those caches. Unchanged, the next attempt reads the same objects and fails the same
         // way, forever, holding up every later operation on the file.
         foo match
-          case _: FatalReadError | _: BrokenTree | _: CorruptedLinkedList | _: InvalidRoot
-            if revision == failedRevision =>
+          case _ if isUnreadableObject(foo) && revision == failedRevision =>
             logger.error(s"Operation on inode ${pointer.number} failed permanently: $foo")
             throw StopRetrying(foo)
           case _ =>

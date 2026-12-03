@@ -148,6 +148,43 @@ class SharedFileSuite extends FilesSystemTestSuite:
       new String(buf, "UTF-8") should be ("def")
       pastEnd should be (0)
 
+  atest("A handle read refreshes the inode only if the caller's range, not the read-ahead, passes the end of file"):
+    val inodeReads = new AtomicInteger(0)
+    for
+      f <- faultyInodeReads: _ =>
+        inodeReads.incrementAndGet()
+        None
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0, uid = 1, gid = 2)
+      _ <- foreignWrite(f, fptr, 0, "abcdef")
+      // Each handle's read cache starts empty, so each read goes to the file
+      file <- foreignFile(f, fptr)
+      before = inodeReads.get
+      head <- new SimpleFileHandle(file, 0).read(0, 3)
+      tail <- new SimpleFileHandle(file, 0).read(3, 3)
+      within = inodeReads.get - before
+      past <- new SimpleFileHandle(file, 0).read(3, 4)
+      beyond = inodeReads.get - before - within
+    yield
+      str(head) should be ("abc")
+      str(tail) should be ("def")
+      str(past) should be ("def")
+      within should be (0)
+      beyond should be (1)
+
+  atest("A read within the cached size of a file deleted elsewhere fails with InvalidInode"):
+    for
+      (f, fptr) <- newFile()
+      _ <- foreignWrite(f, fptr, 0, "abc")
+      // Holds the inode but none of the content
+      file <- foreignFile(f, fptr)
+      root <- f.loadRoot()
+      fdel <- root.delete("f")
+      _ <- fdel
+      err <- new SimpleFileHandle(file, 0).read(0, 3).failed
+    yield
+      err shouldBe an [InvalidInode]
+
   atest("After a refresh, cached content another writer overwrote is not served"):
     for
       (f, fptr) <- newFile()

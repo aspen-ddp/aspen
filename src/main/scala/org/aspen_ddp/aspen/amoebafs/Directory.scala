@@ -18,10 +18,10 @@ trait Directory extends BaseFile {
   // Completes when the latest attempt to change this directory's entries has finished, successfully or not
   private var entryChanges: Future[Unit] = Future.unit
 
-  /** Runs `attempt` once the attempts to change this directory's entries that came before it have finished. Each writes
-    * the inode (its mtime), so attempts made together would abort each other.
+  /** Runs `attempt` once the attempts to change this directory that came before it have finished. Each writes
+    * the inode (a change of the entries, its mtime), so attempts made together would abort each other.
     */
-  private def inTurn[T](attempt: () => Future[T]): Future[T] = synchronized:
+  protected def inTurn[T](attempt: () => Future[T]): Future[T] = synchronized:
     val result = entryChanges.flatMap(_ => attempt())
     entryChanges = result.transform(_ => Success(()))
     result
@@ -243,8 +243,12 @@ object Directory:
     * An attempt whose outcome stayed unknown may have committed. `made`, given what such an attempt staged, tells from the
     * entries whether it did: the change is then done, and must be neither made again (its name may hold another entry
     * by now) nor fail on its own result.
+    *
+    * @param alsoWritten directories whose inode the change writes, but not their entries: it takes its turn there too
     */
-  private def retrying[T](dirs: Directory*)(prepare: Transaction => Future[T])(made: T => Future[Boolean]): Future[T] =
+  private def retrying[T](dirs: Directory*)
+                         (prepare: Transaction => Future[T])
+                         (made: T => Future[Boolean], alsoWritten: List[Directory] = Nil): Future[T] =
     given ExecutionContext = dirs.head.fs.executionContext
 
     // What the attempts of unknown outcome staged. Attempts run one at a time
@@ -272,7 +276,7 @@ object Directory:
         case e if isPermanent(e) => throw StopRetrying(e)
 
     // In one order, so that two moves between the same directories cannot each wait for the other's turn
-    val ordered = dirs.distinctBy(_.pointer.number).sortBy(_.pointer.number)
+    val ordered = (dirs ++ alsoWritten).distinctBy(_.pointer.number).sortBy(_.pointer.number)
     dirs.head.fs.client.retryStrategy.retryUntilSuccessful(onFail):
       ordered.foldRight(() => change())((dir, attempt) => () => dir.inTurn(attempt))()
 
@@ -293,7 +297,16 @@ object Directory:
     */
   def move(src: Directory, oldName: String, dst: Directory, newName: String): Future[Unit] =
     given ExecutionContext = src.fs.executionContext
-    retrying(src, dst)(tx => prepareMove(src, oldName, dst, newName)(using tx))(src.links(oldName, _).map(!_)).map(_ => ())
+    // A directory moved now, whose parent pointer the move writes. Read before any turn is taken, as turns are taken in
+    // order. Each attempt reads the entry again, and reports what is wrong with it
+    val fmoved = src.getEntry(oldName).flatMap:
+      case Some(dptr: DirectoryPointer) => src.fs.loadDirectory(dptr).map(List(_))
+      case _ => Future.successful(Nil)
+    .recover { case _ => Nil }
+
+    fmoved.flatMap: moved =>
+      retrying(src, dst)(tx => prepareMove(src, oldName, dst, newName)(using tx))(src.links(oldName, _).map(!_), moved)
+    .map(_ => ())
 
   /** Stages the move of the entry `oldName` of `src` to `newName` in `dst`, a different directory. The returned
     * future completes once everything is staged, so the caller commits only then.

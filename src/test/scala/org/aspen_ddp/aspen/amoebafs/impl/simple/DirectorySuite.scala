@@ -11,6 +11,7 @@ import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, Directory
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
 
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.Future
 import scala.util.Success
 
@@ -61,6 +62,42 @@ class DirectorySuite extends FilesSystemTestSuite:
       contents.size should be (250)
       rootInode.contents.nodeAllocator.getMaxNodeSize(0) should be (FileSystem.NamespaceNodeSize)
       tableNodeSize should be (FileSystem.NamespaceNodeSize)
+
+  /** Creates files in `dir`, one after the other, until `done` */
+  private def createUntil(dir: Directory, done: AtomicBoolean, n: Int = 0): Future[Int] =
+    if done.get then Future.successful(n)
+    else createFile(dir, s"created$n").flatMap(_ => createUntil(dir, done, n + 1))
+
+  // Every create moves the directory's inode revision, which the others' transactions require
+  atest("A directory's attributes change, and it is moved, on the first attempt while files are created in it"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      busyPtr <- cdir(rootDir, "busy", mode=0, uid=1, gid=2)
+      busy <- fs.loadDirectory(busyPtr)
+      otherPtr <- cdir(rootDir, "other", mode=0, uid=1, gid=2)
+      other <- fs.loadDirectory(otherPtr)
+      _ <- createFile(busy, "first")
+      _ <- waitForTransactionsToComplete()
+      done = new AtomicBoolean(false)
+      fcreated = createUntil(busy, done)
+      audit = new PinAudit(client)
+      _ <- (1 to 20).foldLeft(Future.unit)((f, i) => f.flatMap(_ => busy.setMode(i)))
+      changes = audit.touching(busyPtr.pointer).count(_.description.notes.exists(_.contains("SetMode")))
+      _ <- Directory.move(rootDir, "busy", other, "busy")
+      _ <- Directory.move(other, "busy", rootDir, "busy")
+      _ = done.set(true)
+      created <- fcreated
+      _ = audit.stop()
+      (inode, _) <- busy.getInode()
+      contents <- busy.getContents()
+      // A move writes the moved directory and both others
+      moves = audit.touching(busyPtr.pointer).count(b => PinAudit.touches(b, otherPtr.pointer))
+    yield
+      changes should be (20)
+      moves should be (2)
+      inode.mode & 0xfff should be (20)
+      contents.size should be (created + 1)
 
   atest("Directory link counts are always 1"):
     def links(fs: FileSystem, ptrs: DirectoryPointer*): Future[List[Int]] =

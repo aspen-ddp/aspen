@@ -18,15 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-92. Changing the attributes of, or moving, a directory competes with the changes of its entries (reproduced)
-    Directory.scala (inTurn, prepareSetParentDirectory), impl/simple/SimpleBaseFile.scala (executeOp)
-    Every create in a directory moves its inode's revision. A setMode does not take turns with them, and its retry
-    refreshes the inode before the backoff, not after, so the revision is stale again when it runs. With one client
-    creating files, a setMode without other refreshes took 89 s, and ended only after the creates had. NFS operations
-    refresh the directory all the time, which hides most of it: at worst 0.7 s for a chmod and 1.7 s for a move with 4
-    creators.
-    Fix: setattr of a directory, and the move of one, take their turn with its entry changes.
-
 P5 - Performance / cleanup
 ==========================
 

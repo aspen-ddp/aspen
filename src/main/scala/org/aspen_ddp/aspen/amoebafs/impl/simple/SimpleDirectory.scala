@@ -34,6 +34,12 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
   override protected def changing: Boolean = super.changing || changingEntries
 
+  /** Takes its turn with the changes of the entries, which write the inode too. They leave the cached inode behind, so it
+    * is read again first. If that fails, the operation finds out itself
+    */
+  override protected def enqueueOp(op: SimpleBaseFile.FileOperation): Future[Unit] =
+    inTurn(() => refresh().transformWith(_ => super.enqueueOp(op)))
+
   /** Fails `f`'s proof that an object it read is deleted with InvalidInode when this directory is gone, as every
     * operation on a deleted inode fails (NFS STALE). The tree's reads see the removal as a deleted inode (the
     * object holding the root) or a deleted node, reached through a cached root. Checked on that failure only, by

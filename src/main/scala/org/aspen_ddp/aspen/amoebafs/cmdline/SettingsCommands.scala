@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.cmdline
 
 import org.aspen_ddp.aspen.amoebafs.*
-import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, UnknownAllocator, UnsuitableDataAllocator,
+import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, RootNeedsAllocator, UnknownAllocator, UnsuitableDataAllocator,
   UnusableImplementation}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleImplementations
 import org.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
@@ -124,6 +124,9 @@ object SettingsCommands:
       yield
         ()
     .recover:
+      case _: RootNeedsAllocator =>
+        throw ConfigError("The allocators of / cannot be removed with 'none', as it has no parent directory. Give " +
+          "another allocator instead")
       case UnknownAllocator(id) =>
         throw ConfigError(s"No storage pool or allocation group has the UUID '${id.uuid}'")
       case _: UnsuitableDataAllocator =>

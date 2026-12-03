@@ -235,8 +235,8 @@ trait FileSystem extends Logging {
     * Includes every change this server has reported as made. Any other is included once its gossip arrives, or within a
     * minute (DirectorySettingsCache): those of other servers, and one reported as failed that did commit.
     *
-    * Fails with InvalidInode if it finds the directory deleted, and with CircularAncestors if its ancestors form a
-    * circle. While their entries are cached, it does not look
+    * Fails with InvalidInode if it finds the directory deleted, with CircularAncestors if its ancestors form a
+    * circle, and with CorruptedInode if the root lacks an allocator. While their entries are cached, it does not look
     */
   def effectiveSettings(directory: DirectoryPointer): Future[EffectiveSettings] =
     given ExecutionContext = executionContext
@@ -244,15 +244,12 @@ trait FileSystem extends Logging {
       readInode(ancestor, settled = true).map: (inode, _, _) =>
         val dir = inode.asInstanceOf[DirectoryInode]
         (dir.settings, dir.oparent)
-    .map(EffectiveSettings(_, defaultAllocatorId))
+    .map(EffectiveSettings(_))
 
   /** Whatever changes a directory's settings or parent must invalidate its entry once that has committed, before
     * reporting success
     */
   private[amoebafs] def settingsCache: DirectorySettingsCache
-
-  /** Allocates everything that nothing else chooses an allocator for */
-  private[amoebafs] def defaultAllocatorId: ObjectAllocatorId
 
   /** Fails with UnknownAllocator if there is no such pool or group */
   private[amoebafs] def allocator(id: ObjectAllocatorId): Future[ObjectAllocator] = FileSystem.allocator(client, id)

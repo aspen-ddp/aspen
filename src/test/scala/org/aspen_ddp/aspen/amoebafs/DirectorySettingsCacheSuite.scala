@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs
 
 import com.github.benmanes.caffeine.cache.Ticker
-import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, InvalidInode}
+import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, CorruptedInode, InvalidInode}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleImplementations
 import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import org.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
@@ -111,21 +111,31 @@ class DirectorySettingsCacheSuite extends AnyFunSuite with Matchers:
     f.set(dirB, DirectorySettings(dataAllocator = Some(pool(8)), fileImplementation = Some(new UUID(9, 9))))
     f.set(dirC, DirectorySettings(directoryImplementation = Some(new UUID(10, 10))))
 
-    EffectiveSettings(f.chain(dirC), pool(0)) should be (EffectiveSettings(
+    EffectiveSettings(f.chain(dirC)) should be (EffectiveSettings(
       inodeAllocator = Setting(pool(1), Some(root)),
       directoryAllocator = Setting(group(6), Some(dirA)),
       dataAllocator = Setting(pool(8), Some(dirB)),
       fileImplementation = Setting(new UUID(9, 9), Some(dirB)),
       directoryImplementation = Setting(new UUID(10, 10), Some(dirC))))
 
-  test("without any setting the filesystem's allocator and the Simple implementations apply, with no source"):
+  test("without an implementation setting the Simple implementations apply, with no source"):
     val f = new Fixture
-    EffectiveSettings(f.chain(dirC), pool(0)) should be (EffectiveSettings(
-      inodeAllocator = Setting(pool(0), None),
-      directoryAllocator = Setting(pool(0), None),
-      dataAllocator = Setting(pool(0), None),
+    f.set(root, DirectorySettings(Some(pool(1)), Some(pool(2)), Some(pool(3))))
+    EffectiveSettings(f.chain(dirC)) should be (EffectiveSettings(
+      inodeAllocator = Setting(pool(1), Some(root)),
+      directoryAllocator = Setting(pool(2), Some(root)),
+      dataAllocator = Setting(pool(3), Some(root)),
       fileImplementation = Setting(SimpleImplementations.RegularFile.typeUUID, None),
       directoryImplementation = Setting(SimpleImplementations.Directory.typeUUID, None)))
+
+  test("a root without one of the allocators is corrupted"):
+    val all = DirectorySettings(Some(pool(1)), Some(pool(2)), Some(pool(3)))
+    for incomplete <- List(all.copy(inodeAllocator = None), all.copy(directoryAllocator = None),
+                           all.copy(dataAllocator = None)) do
+      val f = new Fixture
+      f.set(root, incomplete)
+      val err = the [CorruptedInode] thrownBy EffectiveSettings(f.chain(dirC))
+      err.inodeNumber should be (root.number)
 
   test("a second walk reads nothing, and a sibling's walk reads only the sibling"):
     val f = new Fixture

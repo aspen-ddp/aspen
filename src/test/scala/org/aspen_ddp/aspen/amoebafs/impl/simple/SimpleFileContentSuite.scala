@@ -355,7 +355,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
         base <- SimpleFileSystem.load(client, fsRoot)
         kvos <- client.read(fsRoot)
       yield
-        new SimpleFileSystem(client, kvos, alloc, new FailingTaskExecutor(base.taskExecutor))
+        new SimpleFileSystem(client, kvos, new FailingTaskExecutor(base.taskExecutor))
 
     for
       file <- boot(Some(5), failingDeletes())
@@ -449,7 +449,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       _ <- waitForTransactionsToComplete()
       base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
-      small = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor, contentCacheBytes = 2000)
+      small = new SimpleFileSystem(client, kvos, base.taskExecutor, contentCacheBytes = 2000)
       root <- small.loadRoot()
       contents <- Future.sequence((1 to 8).map(i => writeAndRead(root, "f" * i)))
     yield

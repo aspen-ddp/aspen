@@ -83,7 +83,8 @@ object Main extends CommandLineProgram[AmoebafsArgs]("amoebafs"):
                        (set: (AmoebafsArgs, Option[String]) => AmoebafsArgs): OptionDef[?, AmoebafsArgs] =
       p.opt[String](name).valueName("<allocator>").
         text(s"$use. Name or UUID of a storage pool or allocation group. \"none\" always removes the setting, so " +
-          "that the parent directory's applies; give an allocator named \"none\" by UUID").
+          "that the parent directory's applies; give an allocator named \"none\" by UUID. " +
+          "Allocators cannot be removed from /").
         action((x, c) => set(c, Some(x)))
 
     List(

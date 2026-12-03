@@ -6,7 +6,8 @@ import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectSta
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NodeSizeExceeded, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NameTooLong, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory,
+  InvalidInode, IsADirectory, NameTooLong, NotADirectory, RootNeedsAllocator}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode,
   DirectoryPointer, FileSystem, FileType, Inode, InodePointer, SettingsChange, SettingsGossip, Timespec}
 import scribe.Logging
@@ -51,6 +52,9 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   override def changeSettings(change: SettingsChange): Future[Unit] =
     if change.isEmpty then
       Future.unit
+    else if change.removesAllocator && inode.oparent.isEmpty then
+      // Only the root has no parent
+      Future.failed(RootNeedsAllocator())
     else
       for
         _ <- requireUsable(change)

@@ -2,8 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.client.TestTransactions
 
-import org.aspen_ddp.aspen.client.Transaction
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import org.aspen_ddp.aspen.client.{PoolObjectAllocatorId, Transaction}
 import org.aspen_ddp.aspen.common.objects.IntegerKeyOrdering
 import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, DirectoryPointer, FileInode, FileType}
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
@@ -59,7 +58,8 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
     for {
       fs <- bootstrap()
       root = Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(fs.client, radicle.poolId))
-      initInode = FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 0, 1, root, fs.defaultAllocatorId, 4096)
+      initInode = FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 0, 1, root,
+        PoolObjectAllocatorId(radicle.poolId), 4096)
       (rootInode, rootPointer, rootRevision) <- fs.readInode(1)
       dir = new SimpleDirectory(rootPointer.asInstanceOf[DirectoryPointer],
         rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)
@@ -78,7 +78,8 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
     for {
       fs <- bootstrap()
       root = Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(fs.client, radicle.poolId))
-      initInode = FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 0, 1, root, fs.defaultAllocatorId, 4096)
+      initInode = FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 0, 1, root,
+        PoolObjectAllocatorId(radicle.poolId), 4096)
       (rootInode, rootPointer, rootRevision) <- fs.readInode(1)
       dir = new SimpleDirectory(rootPointer.asInstanceOf[DirectoryPointer],
         rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)

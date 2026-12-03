@@ -2,11 +2,12 @@ package org.aspen_ddp.aspen.amoebafs
 
 import java.util.UUID
 
+import org.aspen_ddp.aspen.amoebafs.error.CorruptedInode
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleImplementations
 import org.aspen_ddp.aspen.client.ObjectAllocatorId
 
 /** What a directory sets for everything created in and below it. A setting it lacks is that of its nearest
-  * ancestor with one
+  * ancestor with one. The root always has all three allocators
   *
   * @param inodeAllocator allocates the inodes of every file type
   * @param directoryAllocator allocates the tree nodes of directories, and the index tree nodes of files
@@ -29,6 +30,8 @@ case class SettingsChange(inodeAllocator: Option[Option[ObjectAllocatorId]] = No
 
   def isEmpty: Boolean = this == SettingsChange()
 
+  def removesAllocator: Boolean = List(inodeAllocator, directoryAllocator, dataAllocator).contains(Some(None))
+
   def applyTo(settings: DirectorySettings): DirectorySettings =
     DirectorySettings(
       inodeAllocator = inodeAllocator.getOrElse(settings.inodeAllocator),
@@ -37,7 +40,7 @@ case class SettingsChange(inodeAllocator: Option[Option[ObjectAllocatorId]] = No
       fileImplementation = fileImplementation.getOrElse(settings.fileImplementation),
       directoryImplementation = directoryImplementation.getOrElse(settings.directoryImplementation))
 
-/** @param source the directory that sets it. None for the filesystem's default */
+/** @param source the directory that sets it. None for the default implementation */
 case class Setting[T](value: T, source: Option[DirectoryPointer])
 
 /** The settings that apply to what is created in a directory */
@@ -49,19 +52,28 @@ case class EffectiveSettings(inodeAllocator: Setting[ObjectAllocatorId],
 
 object EffectiveSettings:
 
-  /** @param chain a directory's own settings, then those of each ancestor, up to the root's */
-  def apply(chain: List[(DirectoryPointer, DirectorySettings)],
-            defaultAllocator: ObjectAllocatorId): EffectiveSettings =
+  /** Throws CorruptedInode, for the root's, if no directory sets one of the allocators
+    *
+    * @param chain a directory's own settings, then those of each ancestor, up to the root's
+    */
+  def apply(chain: List[(DirectoryPointer, DirectorySettings)]): EffectiveSettings =
 
-    def nearest[T](setting: DirectorySettings => Option[T], default: T): Setting[T] =
+    def nearest[T](setting: DirectorySettings => Option[T]): Option[Setting[T]] =
       chain.iterator
         .flatMap((directory, settings) => setting(settings).map(Setting(_, Some(directory))))
         .nextOption()
-        .getOrElse(Setting(default, None))
+
+    def allocator(setting: DirectorySettings => Option[ObjectAllocatorId]): Setting[ObjectAllocatorId] =
+      nearest(setting).getOrElse:
+        val (root, _) = chain.last
+        throw CorruptedInode(root.number, new NoSuchElementException("The root directory lacks an allocator"))
+
+    def implementation(setting: DirectorySettings => Option[UUID], default: UUID): Setting[UUID] =
+      nearest(setting).getOrElse(Setting(default, None))
 
     EffectiveSettings(
-      inodeAllocator = nearest(_.inodeAllocator, defaultAllocator),
-      directoryAllocator = nearest(_.directoryAllocator, defaultAllocator),
-      dataAllocator = nearest(_.dataAllocator, defaultAllocator),
-      fileImplementation = nearest(_.fileImplementation, SimpleImplementations.RegularFile.typeUUID),
-      directoryImplementation = nearest(_.directoryImplementation, SimpleImplementations.Directory.typeUUID))
+      inodeAllocator = allocator(_.inodeAllocator),
+      directoryAllocator = allocator(_.directoryAllocator),
+      dataAllocator = allocator(_.dataAllocator),
+      fileImplementation = implementation(_.fileImplementation, SimpleImplementations.RegularFile.typeUUID),
+      directoryImplementation = implementation(_.directoryImplementation, SimpleImplementations.Directory.typeUUID))

@@ -1,8 +1,8 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.*
-import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, UnknownAllocator, UnsuitableDataAllocator,
-  UnusableImplementation}
+import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, CorruptedInode, UnknownAllocator,
+  UnsuitableDataAllocator, UnusableImplementation}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FileImplementationSuite.{OtherDirectory, OtherDirectoryImplementation,
   OtherFile, OtherFileImplementation}
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root}
@@ -298,6 +298,17 @@ class CreationSettingsSuite extends FilesSystemTestSuite:
       missingErr should be (UnknownAllocator(missing))
       contents.map(_.name) should be (List("sub"))
       rootContents.map(_.name) should contain theSameElementsAs List("d", "plain")
+
+  atest("creations fail if the root lacks an allocator"):
+    for
+      (_, root) <- bootstrapped()
+      _ <- storeSettings(root, DirectorySettings())
+      errs <- Future.sequence(List(mkfile(root, "x").failed, mkdir(root, "x").failed))
+    yield
+      errs.foreach:
+        case CorruptedInode(number, _) => number should be (1)
+        case err => fail(s"unexpected $err")
+      succeed
 
   atest("a creation in a directory that is its own ancestor fails"):
     for

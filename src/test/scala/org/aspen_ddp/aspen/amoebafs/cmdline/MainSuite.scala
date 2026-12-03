@@ -57,4 +57,6 @@ class MainSuite extends CommandLineProgramTests:
       parsed.path shouldBe "/foo"
 
   test("the help of set-allocator explains none"):
-    Main.helpRequest(Seq("set-allocator", "--help")).get should include("none")
+    val help = Main.helpRequest(Seq("set-allocator", "--help")).get
+    help should include("none")
+    help should include("cannot be removed from /")

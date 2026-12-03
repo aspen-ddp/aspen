@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.amoebafs.*
 import org.aspen_ddp.aspen.amoebafs.error.UnknownFileImplementation
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
-import org.aspen_ddp.aspen.client.{RegisteredTypeFactory, Transaction}
+import org.aspen_ddp.aspen.client.{PoolObjectAllocatorId, RegisteredTypeFactory, Transaction}
 import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, IntegerKeyOrdering, KeyValueObjectPointer, ObjectRevision}
 
@@ -40,7 +40,8 @@ object FileImplementationSuite:
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FileInode] =
       Future.successful(
-        FileInode.init(typeUUID, mode, uid, gid, emptyFileTree(fs, parent), fs.defaultAllocatorId, 4096))
+        FileInode.init(typeUUID, mode, uid, gid, emptyFileTree(fs, parent),
+          PoolObjectAllocatorId(parent.pointer.poolId), 4096))
 
     override def prepareContentDeletion(fs: FileSystem, inode: FileInode)
                                        (using tx: Transaction): Future[Future[Unit]] =
@@ -88,7 +89,7 @@ class FileImplementationSuite extends FilesSystemTestSuite:
       kvos <- client.read(fsRoot)
     yield
       other = false
-      fs = new SimpleFileSystem(client, kvos, alloc, base.taskExecutor):
+      fs = new SimpleFileSystem(client, kvos, base.taskExecutor):
         override private[amoebafs] def newInodeImplementation(directory: Directory, fileType: FileType.Value) =
           fileType match
             case FileType.File if other => Future.successful(OtherFileImplementation)
@@ -117,7 +118,8 @@ class FileImplementationSuite extends FilesSystemTestSuite:
       (sd, od)
 
   private def fileOf(typeUUID: UUID, dir: Directory): FileInode =
-    FileInode.init(typeUUID, 0, 1, 2, emptyFileTree(dir.fs, dir.pointer), dir.fs.defaultAllocatorId, 4096)
+    FileInode.init(typeUUID, 0, 1, 2, emptyFileTree(dir.fs, dir.pointer),
+      PoolObjectAllocatorId(dir.pointer.pointer.poolId), 4096)
 
   atest("two implementations share a filesystem, and every server loads each inode as its own"):
     def classes(f: FileSystem, dirs: List[DirectoryPointer], files: List[FilePointer]): Future[List[Class[?]]] =

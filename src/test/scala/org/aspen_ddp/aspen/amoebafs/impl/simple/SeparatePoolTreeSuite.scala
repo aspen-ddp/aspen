@@ -3,7 +3,6 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import org.aspen_ddp.aspen.amoebafs.error.DirectoryEntryDoesNotExist
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FilePointer,
   FileSystem, SettingsChange}
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator,
   TieredKeyValueList}
 import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId, Transaction}
@@ -68,9 +67,8 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       fsId <- client.getRegisteredId(FileSystem.RegistryNamespace, "test-fs")
       fsRoot <- client.getRegisteredKeyValueObject(fsId)
       kvos <- client.read(fsRoot)
-      pool <- client.getStoragePool(fsRoot.poolId)
     yield
-      new SimpleFileSystem(client, kvos, new PoolObjectAllocator(client, pool), neverRun)
+      new SimpleFileSystem(client, kvos, neverRun)
 
   /** Runs `act` on this server once `change`, another's, is acknowledged, but not applied in `pool`: its stores hear
     * the outcome 100 ms later

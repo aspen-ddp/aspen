@@ -151,12 +151,12 @@ object SimpleFileSystem {
       // The inode table's allocator never changes, and is the one the filesystem was created with
       inodeTable = Root(client, kvos.contents(InodeTableRootKey).value.bytes)
       (allocatorId, _) = inodeTable.nodeAllocator.tiers.head
-      defaultAllocator <- FileSystem.allocator(client, allocatorId)
+      allocator <- FileSystem.allocator(client, allocatorId)
       executorRoot = KeyValueObjectPointer(kvos.contents(TaskExecutorRootKey).value.bytes)
-      executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot)
+      executor <- SimpleTaskExecutor(client, allocator, executorRoot)
     yield
       executor.takeOverTasksEvery(takeOverPeriod)
-      new SimpleFileSystem(client, kvos, defaultAllocator, executor)
+      new SimpleFileSystem(client, kvos, executor)
   }
 }
 
@@ -166,7 +166,6 @@ object SimpleFileSystem {
   */
 class SimpleFileSystem(aclient: AspenClient,
                        fsRoot: KeyValueObjectState,
-                       defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
                        private[simple] val writeBufferSize: Int = 1024 * 1024,
                        contentCacheBytes: Long = ContentCache.defaultMaxBytes,
@@ -210,8 +209,6 @@ class SimpleFileSystem(aclient: AspenClient,
   override private[amoebafs] val retryStrategy: org.aspen_ddp.aspen.client.RetryStrategy = new ExponentialBackoffRetryStrategy(client)
 
   override private[amoebafs] def taskExecutor = executor
-
-  override private[amoebafs] def defaultAllocatorId: ObjectAllocatorId = defaultAllocator.allocatorId
 
   override private[amoebafs] def client = aclient
 

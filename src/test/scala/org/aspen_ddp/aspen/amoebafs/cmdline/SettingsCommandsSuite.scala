@@ -114,6 +114,18 @@ class SettingsCommandsSuite extends FilesSystemTestSuite:
       removed should be (DirectorySettings(directoryAllocator = Some(metadataPool)))
       implementations should be (removed.copy(fileImplementation = Some(fileUUID)))
 
+  atest("none is refused for the allocators of /"):
+    for
+      _ <- populated()
+      before <- settings()
+      err <- refusal(setAllocators(fs, "/", Some(metadataPoolName), None, Some("none")))
+      after <- settings()
+      _ <- setImplementations(fs, "/", Some("none"), None)
+    yield
+      err should include ("'none'")
+      err should include ("another allocator")
+      after should be (before)
+
   atest("a path may end in a slash, and / is the root"):
     for
       _ <- populated()

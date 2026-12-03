@@ -2,8 +2,8 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import com.github.benmanes.caffeine.cache.Ticker
 import org.aspen_ddp.aspen.amoebafs.*
-import org.aspen_ddp.aspen.amoebafs.error.{UnknownAllocator, UnsuitableDataAllocator, UnusableImplementation}
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import org.aspen_ddp.aspen.amoebafs.error.{RootNeedsAllocator, UnknownAllocator, UnsuitableDataAllocator,
+  UnusableImplementation}
 import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import org.aspen_ddp.aspen.common.metadata.IDAPolicy
 import org.aspen_ddp.aspen.common.network.{ClientGossip, TxMessage, TxPrepare}
@@ -96,6 +96,26 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       changed.mtime should be (all.mtime)
       changed.oparent.map(_.number) should be (all.oparent.map(_.number))
 
+  atest("an allocator of the root can be replaced but not removed"):
+    for
+      (_, root, a, _) <- directories()
+      before <- storedInode(root)
+      errs <- Future.traverse(List(
+        SettingsChange(inodeAllocator = Some(None)),
+        SettingsChange(directoryAllocator = Some(None)),
+        SettingsChange(dataAllocator = Some(None)),
+        inodesToMetadataPool.copy(dataAllocator = Some(None))))(root.changeSettings(_).failed)
+      refused <- storedInode(root)
+      _ <- root.changeSettings(inodesToMetadataPool)
+      _ <- root.changeSettings(SettingsChange(fileImplementation = Some(None), directoryImplementation = Some(None)))
+      replaced <- storedInode(root)
+      _ <- a.changeSettings(SettingsChange(Some(None), Some(None), Some(None)))
+    yield
+      errs.toSet should be (Set(RootNeedsAllocator()))
+      refused.settings should be (before.settings)
+      refused.ctime should be (before.ctime)
+      replaced.settings should be (before.settings.copy(inodeAllocator = Some(metadataPool)))
+
   atest("two servers changing different settings at once both succeed"):
     for
       (_, _, a, _) <- directories()
@@ -175,9 +195,7 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       base <- SimpleFileSystem.load(client, "test-fs")
       fsRoot <- client.getRegisteredKeyValueObject(f.uuid)
       kvos <- client.read(fsRoot)
-      rootPool <- client.getStoragePool(radicle.poolId)
-      second = new SimpleFileSystem(client, kvos, new PoolObjectAllocator(client, rootPool),
-        base.taskExecutor, settingsTicker = ticker)
+      second = new SimpleFileSystem(client, kvos, base.taskExecutor, settingsTicker = ticker)
       _ <- inodeAllocator(second, b)
       _ <- a.changeSettings(inodesToMetadataPool)
       _ = nanos += 59.seconds.toNanos

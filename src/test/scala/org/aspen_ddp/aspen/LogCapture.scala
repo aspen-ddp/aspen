@@ -8,7 +8,7 @@ import scribe.handler.LogHandler
   * back a copy, with nothing between them. Suites run in parallel in one sbt JVM, so two unserialized swaps of the same
   * logger lose one of the handlers, and the test that added it misses its lines. Every swap here holds one lock, and
   * each targets a named logger, never the root: the root is also replaced outside this helper (`TestLoggingConfig`,
-  * `Main.configureLogging`).
+  * `CommandSupport.configureLogging`).
   */
 object LogCapture:
   /** The logger every Aspen class's logger descends from, for assertions about all the lines Aspen logs */

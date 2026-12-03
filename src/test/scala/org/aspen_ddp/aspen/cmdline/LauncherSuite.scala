@@ -42,7 +42,8 @@ class LauncherSuite extends AnyFunSuite with Matchers:
         Launch(r.exitCode, lines.head, lines(cp + 2), lines.drop(cp + 3))
 
   private def withSandbox(fn: Sandbox => Unit): Unit =
-    val dir = os.temp.dir(prefix = "aspen-launcher", deleteOnExit = false)
+    // The real path, as the launched process reports its working directory, in case the temp directory is a link
+    val dir = os.Path(os.temp.dir(prefix = "aspen-launcher", deleteOnExit = false).toNIO.toRealPath())
     try
       fn(Sandbox(dir))
     finally

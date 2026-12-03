@@ -70,7 +70,7 @@ votes on one object" argument rely on.
 | Expiry margin | `MaxStartLead` + `txHeartbeatTimeout` + one heartbeat (8 s) | `Frontend.expiryMargin` |
 | Host heartbeat / `txHeartbeatTimeout` | 1 s / 5 s | `cmdline/Main`, `Host.txHeartbeatTimeout` |
 | Driver retransmit | first send after 100 ms for the designated leader's first driver, after a random delay below 200 ms for every other (its constructor starts a new round); then every 3 s (`maxDelay`); backoff on a new round doubles up to 3 s, random delay below it | `SimpleTransactionDriver`, `cmdline/Main` |
-| Client retransmit | 1 s | `cmdline/Main`, `SimpleAspenClient` |
+| Client retransmit | 1 s | `cmdline/ClientSession`, `SimpleAspenClient` |
 | Prefer-abort wait | 5 s from the Tx's creation | `Frontend.MissingDataWait` |
 | Collision wait | 500 ms, checked at the store heartbeat: a wait for a lock holder built on, or for a colliding commit waiting in lock order | `Tx.CollisionWait` |
 | UnackedCommits lookup stall warning | 5 s | `Frontend.UnackedLookupTimeout` |

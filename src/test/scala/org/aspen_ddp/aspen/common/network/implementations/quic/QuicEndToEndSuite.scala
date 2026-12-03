@@ -91,6 +91,7 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
       val host = Main.startHost(tmp / "bootstrap-host")
       try
         host.network shouldBe a [QuicNet]
+        host.network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe QuicConfig().eventLoopThreads
 
         val session = ClientSession.open(tmp / "aspen-client-config.yaml", None)
         val (client, network, _) = ClientSession.createAspenClient(session)

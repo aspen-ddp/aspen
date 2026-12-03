@@ -828,7 +828,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         RandomAccessReedSolomon(args.width, args.readThreshold, args.writeThreshold, args.cellSize)
       case _ => throw new Exception(s"Invalid IDA type: ${args.idaType}")
 
-  /** QUIC settings for a host (`ohost` defined) or a client command. A client command gets a single event loop. */
+  /** The network of a running host: it listens on `dataPort`, keeps its caches in the host directory and, unlike a
+   *  client command, gets the default number of event loops.
+   */
   private def createHostNetwork(bootstrapConfig: BootstrapConfig.Config,
                                 onRefresh: (String, BootstrapConfig.Config) => Unit,
                                 hostId: HostId,

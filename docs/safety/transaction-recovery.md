@@ -41,7 +41,7 @@ time; Paxos makes that safe.
 
 * **Client** (`client/internal/transaction/SimpleClientTransactionDriver`, `ClientTransactionDriver`): builds the
   `TransactionDescription` (txd), sends `TxPrepare(fromClient = true)` with each store's object data to every store
-  of every referenced pool, and retransmits every `retransmitDelay` (1 s in `cmdline/Main`) until it hears the
+  of every referenced pool, and retransmits every `retransmitDelay` (1 s in `cmdline/ClientSession`) until it hears the
   leader's `TransactionResolved`/`TransactionFinalized` or passes `startTimestamp + horizon + MaxStartLead`
   (`TransactionHorizon.clientGiveUp`, 22 s), when it completes `Unknown` (`TransactionOutcomeUnknown`). It also learns
   commit from the stores' `TransactionVote`s (a write threshold of `VoteCommit` per object). It has no role in
@@ -75,8 +75,8 @@ time; Paxos makes that safe.
 
 ## 3. Timers and their required relationships
 
-Production defaults (`cmdline/Main`): heartbeat period 1 s; driver `initialDelay` 100 ms, `maxDelay` 3 s; client
-retransmit 1 s. `TestNetwork` builds recovery drivers with 10 ms / 100 ms.
+Production defaults (`cmdline/Main`; the client's in `cmdline/ClientSession`): heartbeat period 1 s; driver
+`initialDelay` 100 ms, `maxDelay` 3 s; client retransmit 1 s. `TestNetwork` builds recovery drivers with 10 ms / 100 ms.
 
 | Timer | Value (prod) | Defined at | Role |
 |-------|--------------|-----------|------|

@@ -21,10 +21,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-55. rename(x, x) succeeds when x does not exist
-    Directory.scala (rename), impl/simple/SimpleDirectory.scala (prepareRename)
-    Both return before looking up the entry; POSIX requires ENOENT. Fix: look the entry up first.
-
 56. A malformed file handle gives SERVERFAULT instead of BADHANDLE/STALE
     nfs/AmoebaNFS.scala:40 (inode2long)
     A file id under 8 bytes throws BufferUnderflowException; one over 8 bytes is silently truncated, aliasing

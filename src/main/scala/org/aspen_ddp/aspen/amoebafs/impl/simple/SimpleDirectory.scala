@@ -198,27 +198,25 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
   }
 
   override def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[Unit] =
-    if oldName == newName then
-      Future.unit
-    else
-      goneAsInvalidInode:
-        val oldKey = entryKey(oldName)
-        val newKey = entryKey(newName)
-        val tr = tree
-        for
-          _ <- Directory.requireNameFits(newName)
-          oold <- tr.get(oldKey)
-          onew <- tr.get(newKey)
-          old = oold.getOrElse(throw DirectoryEntryDoesNotExist(pointer, oldName))
-          _ <- onew match
-            // Both names link the same file: POSIX rename does nothing. Committed only if both entries are still as
-            // read, so the no-op is decided on one state of the directory
-            case Some(vs) if InodePointer(vs.value.bytes).number == InodePointer(old.value.bytes).number =>
-              tr.prepareRequireRevisions(List(oldKey -> old.revision, newKey -> vs.revision)).map: _ =>
-                tx.replaySafe("rename between two links of one file only checks both entries")
-            case _ => prepareRenameEntry(tr, oldKey, old, newKey, onew)
-        yield
-          ()
+    goneAsInvalidInode:
+      val oldKey = entryKey(oldName)
+      val newKey = entryKey(newName)
+      val tr = tree
+      for
+        _ <- Directory.requireNameFits(newName)
+        oold <- tr.get(oldKey)
+        // Read once if the names are equal, so a concurrent change cannot make one entry look like two
+        onew <- if oldName == newName then Future.successful(oold) else tr.get(newKey)
+        old = oold.getOrElse(throw DirectoryEntryDoesNotExist(pointer, oldName))
+        _ <- onew match
+          // Both names link the same file, or are equal: POSIX rename does nothing. Committed only if both entries are
+          // still as read, so the no-op is decided on one state of the directory
+          case Some(vs) if InodePointer(vs.value.bytes).number == InodePointer(old.value.bytes).number =>
+            tr.prepareRequireRevisions(List(oldKey -> old.revision, newKey -> vs.revision).distinct).map: _ =>
+              tx.replaySafe("rename between two links of one file only checks both entries")
+          case _ => prepareRenameEntry(tr, oldKey, old, newKey, onew)
+      yield
+        ()
 
   private def prepareRenameEntry(tr: TieredKeyValueList,
                                  oldKey: Key,

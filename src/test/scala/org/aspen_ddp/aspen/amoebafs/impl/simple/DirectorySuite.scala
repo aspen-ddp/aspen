@@ -480,6 +480,17 @@ class DirectorySuite extends FilesSystemTestSuite:
       contents.length should be (20)
       contents.map(_.name).toSet should be ((1 to 20).map(i => s"concurrent$i").toSet)
 
+  atest("Rename of a missing entry to its own name fails"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      _ <- recoverToSucceededIf[DirectoryEntryDoesNotExist](rootDir.rename("missing", "missing"))
+      tx = client.newTransaction()
+      err <- rootDir.prepareRename("missing", "missing")(using tx).failed
+      _ = tx.abort(err)
+    yield
+      err shouldBe a [DirectoryEntryDoesNotExist]
+
   atest("Rename with same source and destination name"):
     for
       fs <- bootstrap()

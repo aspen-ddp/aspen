@@ -72,7 +72,9 @@ trait Directory extends BaseFile with Logging {
     */
   def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit]
 
-  /** Renames entry `oldName` to `newName`, replacing an existing `newName` as POSIX rename does (see `prepareMoveIn`) */
+  /** Renames entry `oldName` to `newName`, replacing an existing `newName` as POSIX rename does (see `prepareMoveIn`).
+    * Renaming an entry to its own name changes nothing, but still fails with DirectoryEntryDoesNotExist if it is missing.
+    */
   def prepareRename(oldName: String, newName: String)(using tx: Transaction): Future[Unit]
 
   /** Stages a new entry `name` linking `file`. Fails with DirectoryEntryExists if `name` exists, and with
@@ -158,9 +160,6 @@ trait Directory extends BaseFile with Logging {
   }
 
   def rename(oldName: String, newName: String): Future[Unit] = {
-    if oldName == newName then
-      return Future.unit
-
     def onFail(err: Throwable): Future[Unit] =
       err match
         case e: InvalidInode => throw StopRetrying(e)

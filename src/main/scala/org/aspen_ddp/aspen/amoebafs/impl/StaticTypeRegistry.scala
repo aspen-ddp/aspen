@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl
 
 
 import org.aspen_ddp.aspen.client.RegisteredTypeFactory
-import org.aspen_ddp.aspen.amoebafs.impl.simple.{SimpleDirectory, SimpleDirectoryRootManager, SimpleFileContent, SimpleFileRootManager}
+import org.aspen_ddp.aspen.amoebafs.impl.simple.{SimpleDirectory, SimpleDirectoryRootManager, SimpleFileContent, SimpleFileRootManager, SimpleImplementations}
 
 object StaticTypeRegistry {
 
@@ -11,5 +11,5 @@ object StaticTypeRegistry {
     SimpleFileRootManager,
     SimpleDirectory.DeleteDirectoryContentTask,
     SimpleFileContent.DeleteFileContentTask,
-  )
+  ) ++ SimpleImplementations.all
 }

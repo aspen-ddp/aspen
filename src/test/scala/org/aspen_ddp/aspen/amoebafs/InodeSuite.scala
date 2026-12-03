@@ -14,6 +14,7 @@ import java.util.UUID
 
 class InodeSuite extends AnyFunSuite with Matchers:
 
+  private val typeUUID = new UUID(-9, 10)
   private val poolId = PoolId(new UUID(1, 2))
   private val kvPointer = KeyValueObjectPointer(ObjectId(new UUID(-3, 4)), poolId, Array[Byte](5, 6))
   private val parent = new DirectoryPointer(Long.MinValue, DataObjectPointer(ObjectId(new UUID(7, -8)), poolId))
@@ -27,23 +28,23 @@ class InodeSuite extends AnyFunSuite with Matchers:
 
   // uid -2 is nobody, 4294967294 unsigned
   private def file(root: Root = fullRoot, xattrs: Option[KeyValueObjectPointer] = Some(kvPointer)): FileInode =
-    new FileInode(Long.MinValue, FileMode.S_IFREG | 0xfff, -2, Int.MinValue, Int.MaxValue, ctime, mtime, atime, xattrs,
-      Long.MaxValue, Long.MinValue, -1, root)
+    new FileInode(typeUUID, Long.MinValue, FileMode.S_IFREG | 0xfff, -2, Int.MinValue, Int.MaxValue, ctime, mtime, atime,
+      xattrs, Long.MaxValue, Long.MinValue, -1, root)
 
   private def directory(oparent: Option[DirectoryPointer], root: Root): DirectoryInode =
-    new DirectoryInode(-1, FileMode.S_IFDIR | 0x1ed, 0, 0, 1, ctime, mtime, atime, None, oparent, root)
+    new DirectoryInode(typeUUID, -1, FileMode.S_IFDIR | 0x1ed, 0, 0, 1, ctime, mtime, atime, None, oparent, root)
 
   private def symlink(target: Array[Byte]): SymlinkInode =
-    new SymlinkInode(1, FileMode.S_IFLNK, 1, 2, 1, ctime, mtime, atime, None, target)
+    new SymlinkInode(typeUUID, 1, FileMode.S_IFLNK, 1, 2, 1, ctime, mtime, atime, None, target)
 
   private val inodes: Seq[Inode] = Seq(
     file(), file(emptyRoot, None),
     directory(Some(parent), fullRoot), directory(None, emptyRoot),
     symlink("target".getBytes), symlink(Array[Byte](-1, 0, -128)), symlink(Array.emptyByteArray),
-    UnixSocketInode.init(0x1ff, 1, 2),
-    FIFOInode.init(0, 0, 0),
-    CharacterDeviceInode.init(0x1b6, 1, 2, -1),
-    BlockDeviceInode.init(0x1b6, 1, 2, 0x801))
+    UnixSocketInode.init(typeUUID, 0x1ff, 1, 2),
+    FIFOInode.init(typeUUID, 0, 0, 0),
+    CharacterDeviceInode.init(typeUUID, 0x1b6, 1, 2, -1),
+    BlockDeviceInode.init(typeUUID, 0x1b6, 1, 2, 0x801))
 
   private def typeFields(inode: Inode): Any = inode match
     case f: FileInode => (f.size, f.version, f.lastStep, f.contents.encode().toSeq)
@@ -54,7 +55,8 @@ class InodeSuite extends AnyFunSuite with Matchers:
     case _: UnixSocketInode | _: FIFOInode => ()
 
   private def fields(i: Inode): Any =
-    (i.getClass, i.inodeNumber, i.mode, i.uid, i.gid, i.links, i.ctime, i.mtime, i.atime, i.oxattrs, typeFields(i))
+    (i.getClass, i.typeUUID, i.inodeNumber, i.mode, i.uid, i.gid, i.links, i.ctime, i.mtime, i.atime, i.oxattrs,
+      typeFields(i))
 
   private def decode(m: codec.Inode): Inode = Inode(null, DataBuffer(m.toByteArray))
 
@@ -93,6 +95,9 @@ class InodeSuite extends AnyFunSuite with Matchers:
     an [Exception] should be thrownBy decode(f.clearCtime)
     an [Exception] should be thrownBy decode(f.clearMtime)
     an [Exception] should be thrownBy decode(f.clearAtime)
+    an [Exception] should be thrownBy decode(f.withTypeUuid(ByteString.EMPTY))
+    an [Exception] should be thrownBy decode(f.withTypeUuid(ByteString.copyFrom(new Array[Byte](15))))
+    an [Exception] should be thrownBy decode(f.withTypeUuid(ByteString.copyFrom(new Array[Byte](17))))
     an [Exception] should be thrownBy decode(f.withContent(codec.Inode.Content.Empty))
     an [Exception] should be thrownBy decode(f.withFile(f.getFile.withRoot(ByteString.EMPTY)))
     an [Exception] should be thrownBy decode(d.withDirectory(d.getDirectory.withRoot(ByteString.EMPTY)))
@@ -106,3 +111,15 @@ class InodeSuite extends AnyFunSuite with Matchers:
     do
       an [Exception] should be thrownBy decode(m.withMode(other.mode))
     an [Exception] should be thrownBy decode(messages.head.withMode(0))
+
+  test("every update keeps the implementation"):
+    val dir = directory(Some(parent), fullRoot)
+    val updated = inodes.map(_.update(mode = Some(0x1ff | FileMode.S_IFREG), links = Some(2), inodeNumber = Some(5))) ++
+      Seq(
+        dir.setParentDirectory(None), dir.setContentTree(emptyRoot),
+        file().setContentTree(emptyRoot), file().updateContent(9, ContentChange(), complete = true),
+        symlink(Array[Byte](1)).setContents(Array[Byte](2)),
+        CharacterDeviceInode.init(typeUUID, 0, 1, 2, 3).setDeviceType(4),
+        BlockDeviceInode.init(typeUUID, 0, 1, 2, 3).setDeviceType(4))
+    for inode <- updated do
+      inode.typeUUID should be (typeUUID)

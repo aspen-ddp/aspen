@@ -1149,7 +1149,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       for
         pool <- client.getStoragePool(parent.pointer.pointer.poolId)
         root = Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, pool.poolId, nodeSize))
-        inode = DirectoryInode.init(0, 1, 2, Some(parent.pointer), None, root)
+        inode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, 0, 1, 2, Some(parent.pointer), None, root)
         dptr <- parent.prepareCreateInode(name, inode)
       yield dptr
     }.map(_.asInstanceOf[DirectoryPointer])

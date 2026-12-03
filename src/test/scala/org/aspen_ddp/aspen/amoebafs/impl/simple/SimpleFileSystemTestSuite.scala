@@ -59,7 +59,7 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
     for {
       fs <- bootstrap()
       root = Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(fs.client, radicle.poolId))
-      initInode = FileInode.init(0, 0, 1, root)
+      initInode = FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 0, 1, root)
       (rootInode, rootPointer, rootRevision) <- fs.readInode(1)
       dir = new SimpleDirectory(rootPointer.asInstanceOf[DirectoryPointer],
         rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)
@@ -78,7 +78,7 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
     for {
       fs <- bootstrap()
       root = Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(fs.client, radicle.poolId))
-      initInode = FileInode.init(0, 0, 1, root)
+      initInode = FileInode.init(SimpleImplementations.RegularFile.typeUUID, 0, 0, 1, root)
       (rootInode, rootPointer, rootRevision) <- fs.readInode(1)
       dir = new SimpleDirectory(rootPointer.asInstanceOf[DirectoryPointer],
         rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)

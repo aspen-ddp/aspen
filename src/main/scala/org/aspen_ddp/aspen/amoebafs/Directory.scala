@@ -1,8 +1,8 @@
 package org.aspen_ddp.aspen.amoebafs
 
-import org.aspen_ddp.aspen.client.tkvl.{NodeSizeExceeded, Root, SinglePoolNodeAllocator}
+import org.aspen_ddp.aspen.client.tkvl.NodeSizeExceeded
 import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError, TransactionOutcomeUnknown}
-import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
+import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.amoebafs.error.{FSError, MoveIntoOwnSubtree, NameTooLong}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile
 
@@ -191,40 +191,51 @@ trait Directory extends BaseFile {
     */
   def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[InodePointer]
 
-  def prepareCreateDirectory(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[DirectoryPointer] =
+  private def createInode[T <: FileImplementation[?, ?, ?]](name: String, fileType: FileType.Value)
+                                                           (initialInode: T => Future[Inode])
+                                                           (using tx: Transaction): Future[InodePointer] =
     for
-      // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
-      pool <- fs.client.getStoragePool(pointer.pointer.poolId)
-      root = Root(0, DirectoryKey.ordering, None,
-        SinglePoolNodeAllocator.forPool(fs.client, pool, FileSystem.NamespaceNodeSize))
-      fptr <- prepareCreateInode(name, DirectoryInode.init(mode, uid, gid, Some(pointer), None, root))
+      implementation <- fs.newInodeImplementation(this, fileType)
+      inode <- initialInode(implementation.asInstanceOf[T])
+      iptr <- prepareCreateInode(name, inode)
     yield
-      fptr.asInstanceOf[DirectoryPointer]
+      iptr
+
+  def prepareCreateDirectory(name: String, mode: Int, uid: Int, gid: Int)
+                            (using tx: Transaction): Future[DirectoryPointer] =
+    createInode[DirectoryImplementation](name, FileType.Directory)(_.createInode(fs, pointer, mode, uid, gid))
+      .map(_.asInstanceOf[DirectoryPointer])
 
   def prepareCreateFile(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[FilePointer] =
-    for
-      // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
-      pool <- fs.client.getStoragePool(pointer.pointer.poolId)
-      root = Root(0, IntegerKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
-      fptr <- prepareCreateInode(name, FileInode.init(mode, uid, gid, root))
-    yield
-      fptr.asInstanceOf[FilePointer]
+    createInode[RegularFileImplementation](name, FileType.File)(_.createInode(fs, pointer, mode, uid, gid))
+      .map(_.asInstanceOf[FilePointer])
 
-  def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)(using tx: Transaction): Future[SymlinkPointer] =
+  def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)
+                          (using tx: Transaction): Future[SymlinkPointer] =
     Directory.requireLinkTargetFits(link).flatMap: _ =>
-      prepareCreateInode(name, SymlinkInode.init(mode, uid, gid, link)).map(_.asInstanceOf[SymlinkPointer])
+      createInode[SymlinkImplementation](name, FileType.Symlink)(_.createInode(fs, pointer, mode, uid, gid, link))
+    .map(_.asInstanceOf[SymlinkPointer])
 
-  def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[UnixSocketPointer] =
-    prepareCreateInode(name, UnixSocketInode.init(mode, uid, gid)).map(_.asInstanceOf[UnixSocketPointer])
+  def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)
+                             (using tx: Transaction): Future[UnixSocketPointer] =
+    createInode[UnixSocketImplementation](name, FileType.UnixSocket)(_.createInode(fs, pointer, mode, uid, gid))
+      .map(_.asInstanceOf[UnixSocketPointer])
 
   def prepareCreateFIFO(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[FIFOPointer] =
-    prepareCreateInode(name, FIFOInode.init(mode, uid, gid)).map(_.asInstanceOf[FIFOPointer])
+    createInode[FIFOImplementation](name, FileType.FIFO)(_.createInode(fs, pointer, mode, uid, gid))
+      .map(_.asInstanceOf[FIFOPointer])
 
-  def prepareCreateCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[CharacterDevicePointer] =
-    prepareCreateInode(name, CharacterDeviceInode.init(mode, uid, gid, rdev)).map(_.asInstanceOf[CharacterDevicePointer])
+  def prepareCreateCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)
+                                  (using tx: Transaction): Future[CharacterDevicePointer] =
+    createInode[CharacterDeviceImplementation](name, FileType.CharacterDevice):
+      _.createInode(fs, pointer, mode, uid, gid, rdev)
+    .map(_.asInstanceOf[CharacterDevicePointer])
 
-  def prepareCreateBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[BlockDevicePointer] =
-    prepareCreateInode(name, BlockDeviceInode.init(mode, uid, gid, rdev)).map(_.asInstanceOf[BlockDevicePointer])
+  def prepareCreateBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)
+                              (using tx: Transaction): Future[BlockDevicePointer] =
+    createInode[BlockDeviceImplementation](name, FileType.BlockDevice):
+      _.createInode(fs, pointer, mode, uid, gid, rdev)
+    .map(_.asInstanceOf[BlockDevicePointer])
 }
 
 object Directory:

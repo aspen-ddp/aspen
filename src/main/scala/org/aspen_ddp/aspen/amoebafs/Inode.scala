@@ -1,6 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs
 
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.ThreadLocalRandom
 
 import com.google.protobuf.{ByteString, CodedInputStream, InvalidProtocolBufferException}
@@ -8,6 +9,7 @@ import org.aspen_ddp.aspen.client.AspenClient
 import org.aspen_ddp.aspen.client.tkvl.Root
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
+import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import scribe.Logging
 
 object Inode:
@@ -20,6 +22,7 @@ object Inode:
 
     val m = codec.Inode.parseFrom(CodedInputStream.newInstance(content.asReadOnlyBuffer()))
 
+    val typeUUID = decodeTypeUUID(m.typeUuid)
     val ctime = decodeTime("ctime", m.ctime)
     val mtime = decodeTime("mtime", m.mtime)
     val atime = decodeTime("atime", m.atime)
@@ -27,32 +30,33 @@ object Inode:
 
     val (contentType, inode) = m.content match
       case Content.File(c) =>
-        (FileType.File, new FileInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime, oxattrs,
-          c.size, c.version, c.lastStep, Root(client, c.root.toByteArray)))
+        (FileType.File, new FileInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
+          oxattrs, c.size, c.version, c.lastStep, Root(client, c.root.toByteArray)))
 
       case Content.Directory(c) =>
         val oparent = c.parent.map(p => InodePointer(p.toByteArray).asInstanceOf[DirectoryPointer])
-        (FileType.Directory, new DirectoryInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
-          oxattrs, oparent, Root(client, c.root.toByteArray)))
+        (FileType.Directory, new DirectoryInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
+          atime, oxattrs, oparent, Root(client, c.root.toByteArray)))
 
       case Content.Symlink(c) =>
-        (FileType.Symlink, new SymlinkInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime, oxattrs,
-          c.target.toByteArray))
+        (FileType.Symlink, new SymlinkInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
+          atime, oxattrs, c.target.toByteArray))
 
       case Content.UnixSocket(_) =>
-        (FileType.UnixSocket, new UnixSocketInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
-          oxattrs))
+        (FileType.UnixSocket, new UnixSocketInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
+          atime, oxattrs))
 
       case Content.CharacterDevice(c) =>
-        (FileType.CharacterDevice, new CharacterDeviceInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime,
-          atime, oxattrs, c.rdev))
+        (FileType.CharacterDevice, new CharacterDeviceInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links,
+          ctime, mtime, atime, oxattrs, c.rdev))
 
       case Content.BlockDevice(c) =>
-        (FileType.BlockDevice, new BlockDeviceInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
-          oxattrs, c.rdev))
+        (FileType.BlockDevice, new BlockDeviceInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime,
+          mtime, atime, oxattrs, c.rdev))
 
       case Content.Fifo(_) =>
-        (FileType.FIFO, new FIFOInode(m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime, oxattrs))
+        (FileType.FIFO, new FIFOInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
+          oxattrs))
 
       case Content.Empty =>
         throw new InvalidProtocolBufferException("Inode has no content")
@@ -65,13 +69,20 @@ object Inode:
   private[amoebafs] def wrongType(expected: FileType.Value, actual: FileType.Value): InvalidProtocolBufferException =
     new InvalidProtocolBufferException(s"Expected the inode of a $expected, found that of a $actual")
 
+  private def decodeTypeUUID(bytes: ByteString): UUID =
+    if bytes.size != 16 then
+      throw new InvalidProtocolBufferException(s"Inode has a type UUID of ${bytes.size} bytes")
+    byte2uuid(bytes.toByteArray)
+
   private def decodeTime(name: String, otime: Option[codec.Timespec]): Timespec = otime match
     case Some(t) => Timespec(t.seconds, t.nanoseconds)
     case None => throw new InvalidProtocolBufferException(s"Inode has no $name")
 
   private def encodeTime(t: Timespec): Option[codec.Timespec] = Some(codec.Timespec(t.seconds, t.nanoseconds))
 
-sealed abstract class Inode(val inodeNumber: Long,
+/** @param typeUUID the FileImplementation of the inode, which no update here changes */
+sealed abstract class Inode(val typeUUID: UUID,
+                            val inodeNumber: Long,
                             val mode: Int,
                             val uid: Int,
                             val gid: Int,
@@ -102,6 +113,7 @@ sealed abstract class Inode(val inodeNumber: Long,
       mtime = Inode.encodeTime(mtime),
       atime = Inode.encodeTime(atime),
       xattrs = oxattrs.map(p => ByteString.copyFrom(p.toArray)),
+      typeUuid = ByteString.copyFrom(uuid2byte(typeUUID)),
       content = encodedContent
     ).toByteArray
 
@@ -115,14 +127,14 @@ object DirectoryInode {
     * inode's links. rmdir relies on it: removing the entry deletes the directory in the same transaction. NFS clients,
     * GNU find and ls read nlink 1 on a directory as "unknown subdirectory count".
     */
-  def init(mode: Int, uid: Int,
+  def init(typeUUID: UUID, mode: Int, uid: Int,
            gid: Int,
            parentDirectory: Option[DirectoryPointer],
            oinodeNumber: Option[Long],
            contents: Root): DirectoryInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.Directory)
-    new DirectoryInode(oinodeNumber.getOrElse(0), correctedMode, uid, gid, 1, now, now, now, None,
+    new DirectoryInode(typeUUID, oinodeNumber.getOrElse(0), correctedMode, uid, gid, 1, now, now, now, None,
       parentDirectory, contents)
   }
 
@@ -131,7 +143,8 @@ object DirectoryInode {
     case other => throw Inode.wrongType(FileType.Directory, other.fileType)
 }
 
-class DirectoryInode(inodeNumber: Long,
+class DirectoryInode(typeUUID: UUID,
+                     inodeNumber: Long,
                      mode: Int,
                      uid: Int,
                      gid: Int,
@@ -141,25 +154,25 @@ class DirectoryInode(inodeNumber: Long,
                      atime: Timespec,
                      oxattrs: Option[KeyValueObjectPointer],
                      val oparent: Option[DirectoryPointer],
-                     val contents: Root) extends Inode(inodeNumber, mode, uid, gid, links,
+                     val contents: Root) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new DirectoryInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
-      gid.getOrElse(this.gid),
+    new DirectoryInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
+      uid.getOrElse(this.uid), gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), this.oparent, this.contents)
   }
 
   def setParentDirectory(newParent: Option[DirectoryPointer]): DirectoryInode = {
-    new DirectoryInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newParent, contents)
+    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newParent, contents)
   }
 
   def setContentTree(newContents: Root): DirectoryInode = {
-    new DirectoryInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, newContents)
+    new DirectoryInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, oparent, newContents)
   }
 
   override protected def encodedContent: codec.Inode.Content =
@@ -170,10 +183,10 @@ class DirectoryInode(inodeNumber: Long,
 
 object FileInode {
 
-  def init(mode: Int, uid: Int, gid: Int, contents: Root): FileInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int, contents: Root): FileInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.File)
-    new FileInode(0, correctedMode, uid, gid, 1, now, now, now, None, 0, newStep(), 0, contents)
+    new FileInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None, 0, newStep(), 0, contents)
   }
 
   def apply(client: AspenClient, content: DataBuffer): FileInode = Inode(client, content) match
@@ -189,7 +202,8 @@ object FileInode {
   *                again. The inode's revision would, and so cannot serve
   * @param lastStep the step of the last content change, which tells whether the version includes a change
   */
-class FileInode(inodeNumber: Long,
+class FileInode(typeUUID: UUID,
+                inodeNumber: Long,
                 mode: Int,
                 uid: Int,
                 gid: Int,
@@ -201,14 +215,15 @@ class FileInode(inodeNumber: Long,
                 val size: Long,
                 val version: Long,
                 val lastStep: Long,
-                val contents: Root) extends Inode(inodeNumber, mode, uid, gid, links,
+                val contents: Root) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) with Logging {
 
   //logger.info(s"Created FileInode with ocontents ${ocontents.map(dp => dp.uuid)}")
 
   /** Not a change of the file itself, so the version stays */
   def setContentTree(newContents: Root): FileInode =
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, version, lastStep, newContents)
+    new FileInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, version, lastStep,
+      newContents)
 
   /** Applies a content change (write, truncate), or the next part of one that is not `complete` with it. It updates both
     * the mtime and the ctime. It may be applied after a later change of the attributes, whose ctime stays. Applied again,
@@ -217,14 +232,14 @@ class FileInode(inodeNumber: Long,
   def updateContent(newSize: Long, change: ContentChange, complete: Boolean): FileInode =
     val step = if complete then change.step else change.partStep
     val newVersion = if step == lastStep then version else version + step
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime.max(change.time), change.time, atime, oxattrs, newSize,
-      newVersion, step, contents)
+    new FileInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime.max(change.time), change.time, atime, oxattrs,
+      newSize, newVersion, step, contents)
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new FileInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
+    new FileInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
       gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), size,
@@ -237,15 +252,16 @@ class FileInode(inodeNumber: Long,
 
 object SymlinkInode {
 
-  def init(mode: Int, uid: Int, gid: Int, content: String): SymlinkInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int, content: String): SymlinkInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.Symlink)
-    new SymlinkInode(0, correctedMode, uid, gid, 1, now, now, now, None,
+    new SymlinkInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None,
       content.getBytes(StandardCharsets.UTF_8))
   }
 }
 
-class SymlinkInode(inodeNumber: Long,
+class SymlinkInode(typeUUID: UUID,
+                   inodeNumber: Long,
                    mode: Int,
                    uid: Int,
                    gid: Int,
@@ -254,21 +270,21 @@ class SymlinkInode(inodeNumber: Long,
                    mtime: Timespec,
                    atime: Timespec,
                    oxattrs: Option[KeyValueObjectPointer],
-                   val content: Array[Byte]) extends Inode(inodeNumber, mode, uid, gid, links,
+                   val content: Array[Byte]) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new SymlinkInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
-      gid.getOrElse(this.gid),
+    new SymlinkInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
+      uid.getOrElse(this.uid), gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime), atime.getOrElse(this.atime),
       oxattrs.getOrElse(this.oxattrs), content)
   }
 
   def setContents(newContents: Array[Byte]): SymlinkInode = {
-    new SymlinkInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newContents)
+    new SymlinkInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newContents)
   }
 
   def size: Int = content.length
@@ -282,14 +298,15 @@ class SymlinkInode(inodeNumber: Long,
 
 object UnixSocketInode {
 
-  def init(mode: Int, uid: Int, gid: Int): UnixSocketInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int): UnixSocketInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.UnixSocket)
-    new UnixSocketInode(0, correctedMode, uid, gid, 1, now, now, now, None)
+    new UnixSocketInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None)
   }
 }
 
-class UnixSocketInode(inodeNumber: Long,
+class UnixSocketInode(typeUUID: UUID,
+                      inodeNumber: Long,
                       mode: Int,
                       uid: Int,
                       gid: Int,
@@ -297,15 +314,15 @@ class UnixSocketInode(inodeNumber: Long,
                       ctime: Timespec,
                       mtime: Timespec,
                       atime: Timespec,
-                      oxattrs: Option[KeyValueObjectPointer]) extends Inode(inodeNumber, mode, uid, gid, links,
-  ctime, mtime, atime, oxattrs) {
+                      oxattrs: Option[KeyValueObjectPointer]) extends Inode(typeUUID, inodeNumber, mode, uid, gid,
+  links, ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new UnixSocketInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
-      gid.getOrElse(this.gid),
+    new UnixSocketInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
+      uid.getOrElse(this.uid), gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs))
   }
@@ -317,14 +334,15 @@ class UnixSocketInode(inodeNumber: Long,
 
 object FIFOInode {
 
-  def init(mode: Int, uid: Int, gid: Int): FIFOInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int): FIFOInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.FIFO)
-    new FIFOInode(0, correctedMode, uid, gid, 1, now, now, now, None)
+    new FIFOInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None)
   }
 }
 
-class FIFOInode(inodeNumber: Long,
+class FIFOInode(typeUUID: UUID,
+                inodeNumber: Long,
                 mode: Int,
                 uid: Int,
                 gid: Int,
@@ -332,14 +350,14 @@ class FIFOInode(inodeNumber: Long,
                 ctime: Timespec,
                 mtime: Timespec,
                 atime: Timespec,
-                oxattrs: Option[KeyValueObjectPointer]) extends Inode(inodeNumber, mode, uid, gid, links,
+                oxattrs: Option[KeyValueObjectPointer]) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new FIFOInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
+    new FIFOInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
       gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs))
@@ -351,14 +369,15 @@ class FIFOInode(inodeNumber: Long,
 
 object CharacterDeviceInode {
 
-  def init(mode: Int, uid: Int, gid: Int, rdev: Int): CharacterDeviceInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int, rdev: Int): CharacterDeviceInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.CharacterDevice)
-    new CharacterDeviceInode(0, correctedMode, uid, gid, 1, now, now, now, None, rdev)
+    new CharacterDeviceInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None, rdev)
   }
 }
 
-class CharacterDeviceInode(inodeNumber: Long,
+class CharacterDeviceInode(typeUUID: UUID,
+                           inodeNumber: Long,
                            mode: Int,
                            uid: Int,
                            gid: Int,
@@ -367,21 +386,21 @@ class CharacterDeviceInode(inodeNumber: Long,
                            mtime: Timespec,
                            atime: Timespec,
                            oxattrs: Option[KeyValueObjectPointer],
-                           val rdev: Int) extends Inode(inodeNumber, mode, uid, gid, links,
+                           val rdev: Int) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new CharacterDeviceInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
+    new CharacterDeviceInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
       uid.getOrElse(this.uid), gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), rdev)
   }
 
   def setDeviceType(newrdev: Int): CharacterDeviceInode = {
-    new CharacterDeviceInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newrdev)
+    new CharacterDeviceInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newrdev)
   }
 
   override protected def encodedContent: codec.Inode.Content =
@@ -391,14 +410,15 @@ class CharacterDeviceInode(inodeNumber: Long,
 
 object BlockDeviceInode {
 
-  def init(mode: Int, uid: Int, gid: Int, rdev: Int): BlockDeviceInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int, rdev: Int): BlockDeviceInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.BlockDevice)
-    new BlockDeviceInode(0, correctedMode, uid, gid, 1, now, now, now, None, rdev)
+    new BlockDeviceInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None, rdev)
   }
 }
 
-class BlockDeviceInode(inodeNumber: Long,
+class BlockDeviceInode(typeUUID: UUID,
+                       inodeNumber: Long,
                        mode: Int,
                        uid: Int,
                        gid: Int,
@@ -407,21 +427,21 @@ class BlockDeviceInode(inodeNumber: Long,
                        mtime: Timespec,
                        atime: Timespec,
                        oxattrs: Option[KeyValueObjectPointer],
-                       val rdev: Int) extends Inode(inodeNumber, mode, uid, gid, links,
+                       val rdev: Int) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) {
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
                       inodeNumber: Option[Long] = None): Inode = {
-    new BlockDeviceInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
-      gid.getOrElse(this.gid),
+    new BlockDeviceInode(typeUUID, inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode),
+      uid.getOrElse(this.uid), gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), rdev)
   }
 
   def setDeviceType(newrdev: Int): BlockDeviceInode = {
-    new BlockDeviceInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newrdev)
+    new BlockDeviceInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, newrdev)
   }
 
   override protected def encodedContent: codec.Inode.Content =

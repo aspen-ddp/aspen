@@ -208,6 +208,10 @@ trait FileSystem extends Logging {
 
   protected val fileFactory: FileFactory
 
+  /** The implementation for a new inode of `fileType` in `directory`. Nothing else decides it. Must be of that type */
+  private[amoebafs] def newInodeImplementation(directory: Directory,
+                                               fileType: FileType.Value): Future[FileImplementation[?, ?, ?]]
+
   /** A new handle for `file`. Use File.open, which shares one handle per file. */
   def openFileHandle(file: File): FileHandle
 

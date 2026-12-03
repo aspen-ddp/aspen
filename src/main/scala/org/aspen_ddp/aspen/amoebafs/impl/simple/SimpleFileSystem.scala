@@ -9,7 +9,7 @@ import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObje
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, DirectoryKey, DirectoryPointer, File, FileFactory, FileHandle, FileMode, FileSystem}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, File, FileFactory, FileHandle, FileImplementation, FileMode, FileSystem, FileType}
 
 import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
@@ -70,7 +70,8 @@ object SimpleFileSystem {
         taskPool <- client.getStoragePool(taskRoot.poolId)
         nodeAllocator = SinglePoolNodeAllocator.forPool(client, taskPool, FileSystem.NamespaceNodeSize)
         rootRoot = new Root(0, DirectoryKey.ordering, None, nodeAllocator)
-        rootDirInode = DirectoryInode.init(rootDirMode, 0, 0, None, Some(1), rootRoot)
+        rootDirInode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, rootDirMode, 0, 0, None, Some(1),
+          rootRoot)
         rootDirectory <- allocator.allocateDataObject(rootDirInode.toArray)
         rootDirectoryPointer = new DirectoryPointer(1, rootDirectory)
         inodeTableContentRoot <- allocator.allocateKeyValueObject(Map(Key(1) -> Value(rootDirectoryPointer.toArray)))
@@ -157,6 +158,10 @@ class SimpleFileSystem(aclient: AspenClient,
   def defaultSegmentSize: Int = NodeAllocator.fittingNodeSize(PreferredSegmentSize, defaultAllocator.maxObjectSize)
 
   override protected val fileFactory: FileFactory = new SimpleFileFactory
+
+  override private[amoebafs] def newInodeImplementation(directory: Directory,
+                                                        fileType: FileType.Value): Future[FileImplementation[?, ?, ?]] =
+    Future.successful(SimpleImplementations.of(fileType))
 
   override private[amoebafs] val retryStrategy: org.aspen_ddp.aspen.client.RetryStrategy = new ExponentialBackoffRetryStrategy(client)
 

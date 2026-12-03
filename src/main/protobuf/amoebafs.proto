@@ -21,8 +21,9 @@ message Inode {
   Timespec mtime = 7;
   Timespec atime = 8;
   optional bytes xattrs = 9; // KeyValueObjectPointer
+  bytes type_uuid = 10;      // FileImplementation, 16 bytes
 
-  // Numbered after every common field, 10 to 15 being free for more. Content is thus written last, and data cut short
+  // Numbered after every common field, 11 to 15 being free for more. Content is thus written last, and data cut short
   // lacks it
   oneof content {
     FileContent file = 16;

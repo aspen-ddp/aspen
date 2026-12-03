@@ -5,6 +5,9 @@
 - There are two key Managers:
   - ReadManager - Ensures reads complete
   - TransactionManager - Ensures transactions complete
+- `GossipDispatcher` (one per client) runs the gossip listeners, one task per listener on the client's
+  ExecutionContext, and drops repeats by message id. A sent message's id is recorded before the send, so its echo from
+  a relay is a repeat
 - Subpackages with their own guides: `transaction/` (builder, pin rule, missed-update marking), `allocation/`
 - `ReadManager` releases a read the moment its result completes. A response that arrives after that is dropped
   (logged at trace), except that a late `StoreNotFound` still drops the sender's cached endpoint. Stale stores found by

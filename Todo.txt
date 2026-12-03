@@ -1,18 +1,6 @@
 TODO
 ====
 
-Open up the Gossip messaging system to Aspen clients.
-  - Add a GossipListener trait with the following attributes
-    - val messageTypes: Set[UUID]
-    - def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit
-  - Clearly document the best-effort nature of the protocol how duplicate messages are possible and any other
-    pertinent usage information that users should know about the nature of the gossip library we're using
-  - Add an AspenClient.registerGossipListener(listener: GossipListener): Unit
-  - Add AspenClient.sendGossip(messageType: UUID, data: Array[Byte]): Unit
-  - Clients like AmoebaFS will use this for best-effort delivery of messages for things like cache invalidation.
-    The gossip protocol is still run only by the hosts but are relayed to clients using the same mechanism as
-    host online/offline events.
-
 Switch to using Protocol Buffers for encoding/decoding inode objects. Use a new .proto file inside the amoebafs package
 rather than the existing Aspen protocol buffers file as amoebafs will be split off into a separate repository in the
 future.

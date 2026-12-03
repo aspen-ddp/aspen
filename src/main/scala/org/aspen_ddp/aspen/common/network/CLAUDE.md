@@ -14,6 +14,9 @@
   commit vote may still count, and (`committed`) ones known committed and not finalized (`Frontend.heldVotes`)
 - `TransactionVote` (client response): a store's durable vote (`TransactionDisposition`) on a transaction, sent to
   the originating client. `TransactionManager.receive(vote)` hands it to the registered driver and keeps the driver
+- `ClientGossip` is the one `Gossip` message applications send (`AspenClient.sendGossip`); the others are hosts'
+  announcements. It reaches the client through `MessageHandler.onClientGossipReceived`, on hosts too, and is never
+  retransmitted by `GossipRetransmitter`
 - Low-level networking dealing with things like network endpoints, transport protocols, and the like are mostly 
   handled by the networking plugin.
 - The Network Layer is pluggable via `common.network.NetworkPlugin`. QUIC is the only plugin

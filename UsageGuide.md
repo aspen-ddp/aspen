@@ -69,6 +69,7 @@ functions.
 * Provides registries for storing and retrieving the ObjectPointers to your application's root objects
 * Provides the ability to register DurableTasks
 * Provides a BackgroundTaskManager for scheduling polling operations and other periodic operations
+* Sends and receives [gossip](#gossip): small best-effort messages to every other client
 
 AspenClient also provides a few convenience mechanisms that continually retry operations in the
 event of failure. The retries employ and exponential backoff mechanism to prevent overloading the
@@ -103,6 +104,60 @@ def readIfAvailable(ptr: KeyValueObjectPointer): Future[Option[KeyValueObjectSta
 
 This example runs as a test (`src/test/scala/org/aspen_ddp/aspen/examples/TimedReadsSuite.scala`), which shows
 it returning the object while the stores are reachable and `None` while every store is silent.
+
+### Gossip
+Hosts use a gossip protocol among themselves to spread news such as a host going offline. Applications can use it too:
+`client.sendGossip(messageType, data)` sends a small message to every other client in the system, and
+`client.registerGossipListener(listener)` receives those of the message types it names. Clients do not run the protocol
+themselves. They hand their messages to a few hosts, and receive everyone else's from them.
+
+Gossip is a hint that makes things faster. The typical use is cache invalidation: a client that changes something tells
+the others to drop their cached copies now rather than when they expire.
+
+```scala
+// One fixed random UUID per message type, the same in every process
+val CacheEntryChanged = UUID.fromString("8ae3971d-8c10-41be-9b79-c9f6dc1f733d")
+
+// The expiry time bounds how long an entry stays stale when its message is lost
+val cache: Cache[String, String] = Scaffeine().expireAfterWrite(5.minutes).build[String, String]()
+
+client.registerGossipListener(new GossipListener:
+  val messageTypes: Set[UUID] = Set(CacheEntryChanged)
+  def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit =
+    cache.invalidate(new String(data, UTF_8)))
+
+// Call only after the transaction that changed the entry has committed
+def announceChange(key: String): Unit =
+  cache.invalidate(key) // our own listener does not hear our own message
+  client.sendGossip(CacheEntryChanged, key.getBytes(UTF_8))
+```
+
+Delivery is best-effort, and code using gossip has to be written with that in mind:
+
+* **Messages can be lost, and the sender is never told.** Never depend on a message arriving for correctness.
+* **Nothing is replayed.** A client misses whatever is sent while it is disconnected, or before it has first subscribed
+  to a host's gossip shortly after starting. Give cached data an expiry time as well, so an entry whose message was
+  missed does not stay stale forever.
+* **Messages can be duplicated.** Each one reaches a client several times by different routes. The client filters the
+  repeats, but only remembers recent messages, so handling a message twice must be harmless.
+* **Messages can be delayed and reordered.** Prefer messages that say "re-read this" to ones carrying new values. A late
+  "re-read this" costs one extra read, while a late value would put old state back.
+* **Send only after the transaction commits.** A receiver acting on an earlier message would re-read, and cache again,
+  the old state.
+* **A client does not normally hear its own messages.** Apply the change to your own state directly.
+* **Every message goes to every host and every client**, whether or not it listens for that type. Use gossip for rare
+  events, not on every write, and keep messages small. `sendGossip` refuses more than 8 KiB of data.
+* **Any client with credentials for the system can send any message type.** Treat the data as untrusted input.
+* **Use one fixed random UUID per message type**, so that applications sharing a system do not receive each other's
+  messages.
+* **A short-lived process must let its messages leave before it exits**, by calling
+  `NetworkPlugin.awaitPendingMessagesSent` and then `shutdown`. Otherwise the message may never be sent.
+
+Listeners run on the client's ExecutionContext, possibly several at once and in no guaranteed order, and should not block
+for long. An exception thrown by one is logged and affects no other. A listener stays registered for the life of the
+client.
+
+This example runs as a test (`src/test/scala/org/aspen_ddp/aspen/examples/GossipSuite.scala`).
 
 ### DataObject & KeyValueObject
 Objects come in two flavors: Data and KeyValue. Both share the same metadata of ObjectRevision,

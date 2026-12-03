@@ -11,6 +11,9 @@
   connections; a connection may queue below its floor (256 KiB) always, or below its ceiling (a quarter of that
   budget, at least 64 MiB) while the shared budget has room. A stream whose writes wait over 500 ms is logged. The
   pre-handshake queue has its own bound (16 MiB) outside the shared budget
+- Client gossip: a client sends `ClientGossip` to all its relays, since one may have died unnoticed, on the caller's
+  thread so that `awaitPendingMessagesSent` covers it. Arriving directly at a host it is a submission: the host spreads
+  it through membership and to its subscribers. Other gossip arriving directly at a host is ignored
 - Stale host endpoint repair: after `peerQueryDelay` (2 min) of failed dials to a host reported online, it asks
   `peerQueryFanout` (3) peers (clients ask their relays). Newer answers replace the entry.
 - Envelopes carry the intended HostId. A host receiving one meant for another HostId drops it and replies `WrongHost`

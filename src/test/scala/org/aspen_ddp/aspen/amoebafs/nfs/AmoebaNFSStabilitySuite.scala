@@ -1,12 +1,26 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
+import org.aspen_ddp.aspen.amoebafs.{File, FileHandle}
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
+import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
 import org.dcache.nfs.vfs.VirtualFileSystem.StabilityLevel
 
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Future, Promise}
 
+object AmoebaNFSStabilitySuite:
+  /** A handle that failed with `cause` */
+  class FailedHandle(cause: Throwable) extends FileHandle:
+    val file: File = null
+    def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = Future.failed(cause)
+    def write(offset: Long, buffers: List[DataBuffer]): Future[Unit] = Future.failed(cause)
+    def truncate(offset: Long): Future[Future[Unit]] = Future.failed(cause)
+    def flush(): Future[Unit] = Future.failed(cause)
+    def failed: Boolean = true
+
 class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
+  import AmoebaNFSStabilitySuite.FailedHandle
 
   private val data = Array[Byte](1, 2, 3)
 
@@ -104,4 +118,40 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
     for
       _ <- Future.unit
     yield
+      ef.isEmpty should be (true)
+
+  atest("COMMIT records a handle failure that came after its own flush succeeded"):
+    val cause = WriteFailed(new RuntimeException("write failed after the COMMIT's flush"))
+    val fh = new FailedHandle(cause)
+    val handles = TrieMap[Long, FileHandle](1L -> fh)
+    val ef = new EvictedFlushes
+    AmoebaNFS.releaseCommittedHandle(1, fh, Future.unit, handles, ef)
+    for
+      err <- recoverToExceptionIf[WriteFailed](ef.drain(1))
+    yield
+      handles.isEmpty should be (true)
+      err should be (cause)
+
+  atest("COMMIT records a handle failure when it failed before its own flush completed"):
+    val cause = WriteFailed(new RuntimeException("injected"))
+    val fh = new FailedHandle(cause)
+    val handles = TrieMap[Long, FileHandle](1L -> fh)
+    val ef = new EvictedFlushes
+    AmoebaNFS.releaseCommittedHandle(1, fh, Promise[Unit]().future, handles, ef)
+    for
+      err <- recoverToExceptionIf[WriteFailed](ef.drain(1))
+    yield
+      handles.isEmpty should be (true)
+      err should be (cause)
+
+  atest("COMMIT does not record a handle failure it reported itself"):
+    val cause = WriteFailed(new RuntimeException("injected"))
+    val fh = new FailedHandle(cause)
+    val handles = TrieMap[Long, FileHandle](1L -> fh)
+    val ef = new EvictedFlushes
+    AmoebaNFS.releaseCommittedHandle(1, fh, fh.flush(), handles, ef)
+    for
+      _ <- Future.unit
+    yield
+      handles.isEmpty should be (true)
       ef.isEmpty should be (true)

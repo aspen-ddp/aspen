@@ -147,8 +147,23 @@ object AmoebaNFS {
     * (`evicted`), is durable. Fails if any of them failed.
     */
   def commitHandle(fh: FileHandle, evicted: Future[Unit])(using ExecutionContext): Future[Unit] =
-    val current = fh.flush()
-    evicted.flatMap(_ => current)
+    commitFlush(fh.flush(), evicted)
+
+  /** COMMIT of a handle whose flush is `flushed`: completes once it and the `evicted` flushes have. */
+  def commitFlush(flushed: Future[Unit], evicted: Future[Unit])(using ExecutionContext): Future[Unit] =
+    evicted.flatMap(_ => flushed)
+
+  /** After a COMMIT of `inode`, whose own flush of its cached handle `fh` is `flushed`: a failed handle is dropped
+    * from `handles`, so the next operation opens a fresh one. Its failure is recorded in `evictedFlushes` for the
+    * next COMMIT unless `flushed` failed, i.e. this COMMIT reported it. A write queued after this COMMIT's flush can
+    * fail after the flush succeeded (or before it completed, if the COMMIT failed first on an evicted flush): that
+    * failure is not this COMMIT's to report, and dropping it would let a COMMIT on the fresh handle report success
+    * for the lost data. Conditional, so that of concurrent callers only the one that removes it records its failure.
+    */
+  def releaseCommittedHandle(inode: Long, fh: FileHandle, flushed: Future[Unit],
+                             handles: scala.collection.concurrent.Map[Long, FileHandle], evictedFlushes: EvictedFlushes): Unit =
+    if fh.failed && handles.remove(inode, fh) && !flushed.value.exists(_.isFailure) then
+      evictedFlushes.add(inode, fh.flush())
 
   /** READDIR entries for `entries` (cookie, name, pointer), their inodes read in parallel straight from the pointers.
     * An entry whose inode was deleted after the directory was read (InvalidInode) is left out, as if the listing had
@@ -630,13 +645,14 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def commit(inode: Inode, offset: Long, count: Int): Unit =
     // Not getFileHandle: this COMMIT reports a failed handle's error itself, so the handle is dropped afterwards
-    // rather than replaced with its failure recorded for the next COMMIT
+    // without its failure recorded for the next COMMIT, unless the failure came after this COMMIT's flush
     val fh = cachedFileHandle(inode)
+    val evicted = evictedFlushes.drain(inode2long(inode))
+    val flushed = fh.flush()
     try
-      blockingCall { commitHandle(fh, evictedFlushes.drain(inode2long(inode))) }
+      blockingCall { commitFlush(flushed, evicted) }
     finally
-      if fh.failed then
-        fileHandles.asMap().remove(inode2long(inode), fh)
+      releaseCommittedHandle(inode2long(inode), fh, flushed, fileHandles.asMap(), evictedFlushes)
 
   /**
     * Get file system object's attributes.

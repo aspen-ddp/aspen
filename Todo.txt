@@ -16,13 +16,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-54. COMMIT can drop a write failure that lands just after its flush
-    nfs/AmoebaNFS.scala:607 (commit)
-    The finally removes the handle whenever fh.failed, even when this COMMIT's flush succeeded. A queued write that
-    fails after the flush but before the finally is then dropped without evictedFlushes.add, so a later COMMIT on
-    the fresh handle reports success for lost data. Fix: remove the handle only when this COMMIT failed; otherwise
-    record the failure as getFileHandle does.
-
 
 
 P4 - Minor bugs

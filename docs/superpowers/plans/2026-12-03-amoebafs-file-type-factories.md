@@ -281,7 +281,7 @@ Expected: does not compile (`newHandle` overrides nothing)
 
 - [ ] **Step 4: Update the documents**
 
-Remove the first item of `Todo.txt` (lines 4 to 7 and the blank line after) and the "Embed a type UUID in the Inode" item of `Amoebafs.md`. Add to the allocator item of `Todo.txt`, as its last point:
+Remove the first item of `Todo.txt` (lines 4 to 7 and the blank line after). In `Amoebafs.md:29`, replace "Embed a type UUID in the Inode to support multiple File implementations" with "Additional File implementations, selected by the type UUID in the Inode", keeping its two sub-items. Add to the allocator item of `Todo.txt`, as its last point:
 
 ```
   - Let a directory also name the FileImplementation for new files and the one for new directories below it, with the

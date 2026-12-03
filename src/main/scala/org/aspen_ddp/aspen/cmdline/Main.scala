@@ -66,7 +66,12 @@ import scala.language.implicitConversions
 import ClientSession.createAspenClient
 import CommandSupport.*
 
-object Main {
+object Main extends CommandLineProgram[AspenArgs]("aspen") {
+
+  type Args = AspenArgs
+  val Args = AspenArgs
+
+  def emptyArgs: AspenArgs = AspenArgs()
 
   // Default listening ports for a newly created host. Shared by every subcommand that
   // creates one so the ports a host is given do not depend on which command created it.
@@ -87,69 +92,6 @@ object Main {
 
   // event-log waits this much past the read's own timeout, which fails the read first (with a message, not a trace)
   val EventLogAwaitMargin: FiniteDuration = FiniteDuration(10, SECONDS)
-
-  case class Args(mode:String="",
-                  hostDirectory:os.Path=null,
-                  clientConfigFile:os.Path=null,
-                  bootstrapHost:Option[ClientConfig.BootstrapEndpoint]=None,
-                  hostName:String="",
-                  storeName:String="",
-                  force:Boolean=false,
-                  deviceId:String="",
-                  deviceName:String="",
-                  address:String="",
-                  host:String="",
-                  port:Int=0,
-                  dataPort:Int=DefaultDataPort,
-                  httpPort:Int=DefaultHttpPort,
-                  storeTransferPort:Int=DefaultStoreTransferPort,
-                  newPoolName: String="",
-                  idaType: String="",
-                  width:Int=0,
-                  readThreshold:Int=0,
-                  writeThreshold:Int=0,
-                  cellSize:Int=RandomAccessReedSolomon.DefaultCellSize,
-                  deviceSetName:String="",
-                  maximumStoreSize:Long=0L,
-                  maxSliceSize:Option[Int]=None,
-                  backend:String="rocksdb",
-                  maxObjectSize:Option[Int]=None,
-                  segmentCount:Option[Int]=None,
-                  allowAnyIda:Boolean=false,
-                  newGroupMetadata:Boolean=false,
-                  metadataGroup:Option[String]=None,
-                  setId:String="",
-                  newSetName:String="",
-                  newSetLevel:Int=0,
-                  parentSetName:String="",
-                  newGroupName:String="",
-                  poolName:String="",
-                  srcGroupName:String="",
-                  newGroupLevel:Int=0,
-                  entityRef:String="",
-                  fsName:String="",
-                  diskName:String="",
-                  diskSize:Long=0L,
-                  diskBlockSize:Int=4096,
-                  diskGroupName:String="",
-                  rebalancePeriod:Option[String]=None,
-                  rebalancePeriodUnit:Option[String]=None,
-                  eventSince:Option[HLCTimestamp]=None,
-                  eventUntil:Option[HLCTimestamp]=None,
-                  eventType:Option[UUID]=None,
-                  eventLimit:Option[Int]=None,
-                  eventTimeout:FiniteDuration=EventLogReader.DefaultReadTimeout,
-                  observerFactory:String="",
-                  observerConfigFile:Option[os.Path]=None,
-                  networkCacheDir:Option[os.Path]=None,
-                  exportsFile:Option[os.Path]=None,
-                  loadJars:Option[String]=None,
-                  storeThreads:Option[Int]=None,
-                  deviceIoThreads:Int=DeviceIo.Config().dataThreads,
-                  deviceReadBound:Int=DeviceIo.Config().readBound,
-                  deviceProbeInterval:Int=HealthProbe.Config().interval.toSeconds.toInt,
-                  deviceHangThreshold:Int=HealthProbe.Config().hangThreshold.toSeconds.toInt,
-                  outputClientConfig:Option[os.Path]=None)
 
   /** The `host` command's device I/O configuration, from its `--device-*` flags */
   def deviceIoConfig(cfg: Args): DeviceIo.Config =
@@ -193,83 +135,10 @@ object Main {
   def logUncaughtExceptions(log: scribe.Logger): Thread.UncaughtExceptionHandler =
     (thread, err) => log.error(s"Uncaught exception on thread ${thread.getName}", err)
 
-  /** Maps a command failure the CLI reports as a one-line message onto that message.
-   *
-   *  Deliberately partial, and deliberately not NonFatal: anything outside this set is a bug,
-   *  and a bug should reach the user as a stack trace rather than as a tidy sentence. What is
-   *  in the set is the set of ways a user can get it wrong -- a config that does not parse, a
-   *  config that parses but does not validate, an argument naming something that is not there,
-   *  a storage system that does not answer, a client config whose cached bootstrap hosts are
-   *  all unreachable or belong to another system.
-   *
-   *  YAMLException is the SnakeYAML side of a bad config: ScannerException for a tab indent,
-   *  ParserException for an unclosed flow sequence, ComposerException for an undefined alias.
-   *  None of them is a FormatError, which covers only Aspen's own validation, so without this
-   *  clause a truncated config unwinds out of main and skips both drainAndShutdown and the
-   *  explicit exit.
-   *
-   *  Extracted from main's catch so the mapping is reachable from a test; main itself is not.
-   */
-  private[cmdline] def commandErrorMessage: PartialFunction[Throwable, String] =
-    case e: YamlFormat.FormatError   => s"Error loading config file: $e"
-    case e: YAMLException            => s"Error parsing config file: $e"
-    case e: ConfigError              => s"Error: ${e.getMessage}"
-    case e: UserJarLoader.LoadError  => s"Error: ${e.getMessage}"
-    case _: TimeoutException         => "Error: operation timed out waiting for the storage system to respond"
-    case e: IllegalArgumentException => s"Error: ${e.getMessage}"
-    case e: BootstrapFetcher.NoReachableHosts => "Error: " + e.getMessage
-    case e: BootstrapFetcher.SystemIdMismatch => "Error: " + e.getMessage
-
-  val Version: String = "0.1"
-
-  /** The flag that asks for help. See helpRequest. */
-  private val HelpFlag = "--help"
-
-  private type ArgParser = scopt.OptionParser[Args]
-
-  // Relative path arguments are resolved against the directory the user invoked the CLI from
-  private given scopt.Read[os.Path] = scopt.Read.reads(os.Path(_, os.pwd))
-
-  /** One subcommand of the CLI.
-   *
-   *  Commands, below, is the single source of truth for the command set: buildParser
-   *  generates the parser's cmd() entries from it and helpRequest generates every line of
-   *  --help output from it. Neither the parser nor the help can list a command the other
-   *  does not, and a command cannot be added without a description.
-   *
-   *  `children` takes the parser to attach to rather than returning ready-made OptionDefs
-   *  because scopt records the owning parser on each one. buildParser and the throwaway
-   *  parser commandUsage renders from therefore each need their own instances -- the same
-   *  reason portOptions is a def.
-   */
-  case class Command(name: String,
-                     description: String,
-                     children: ArgParser => List[OptionDef[?, Args]])
-
-  // Every argument builder below is a def over the parser for the reason given above. Each
+  // Every argument builder below is a def over the parser for the reason given on Command. Each
   // opens with "import p.*" to bring scopt's arg/opt builders and its success/failure
   // results into scope, which is what lets these read the same as they did when they were
   // written inline in the parser body.
-
-  /** The client config file, named identically by every command that reaches a running
-   *  system. Only bootstrap and host do not: bootstrap has no system to reach yet, and host
-   *  reads the bootstrap config from its own directory so MetadataManager can keep it up to date.
-   */
-  private def clientConfigArg(p: ArgParser): OptionDef[os.Path, Args] =
-    import p.*
-    arg[os.Path]("<client-config-file>").text("Client configuration file (aspen-client-config.yaml)").
-      action((x, c) => c.copy(clientConfigFile = x)).
-      validate(x => if (os.exists(x)) success else failure(s"Config file does not exist: $x"))
-
-  /** Accompanies clientConfigArg on every command that takes it. Lets the user reach a system
-   *  whose cached bootstrap hosts have all moved or gone.
-   */
-  private def bootstrapHostOption(p: ArgParser): OptionDef[String, Args] =
-    import p.*
-    opt[String]("bootstrap-host").valueName("<host[:port]>").
-      text(s"Host to fetch the bootstrap config from, tried before the cached hosts (default port: $DefaultHttpPort)").
-      validate(x => ClientConfig.BootstrapEndpoint.parse(x, DefaultHttpPort).map(_ => ())).
-      action((x, c) => c.copy(bootstrapHost = ClientConfig.BootstrapEndpoint.parse(x, DefaultHttpPort).toOption))
 
   /** The listening ports of a host being created. Shared by every subcommand that creates
    *  one so the ports a host is given do not depend on which command created it.
@@ -447,9 +316,8 @@ object Main {
       clientConfigArg(p),
       bootstrapHostOption(p),
 
-      p.opt[os.Path]("network-cache-dir").valueName("<dir>").
-        text("Directory in which to cache network lookups across restarts. It must not be shared by two AmoebaFS processes").
-        action((x, c) => c.copy(networkCacheDir = Some(x))),
+      networkCacheDirOption(p,
+        "Directory in which to cache network lookups across restarts. It must not be shared by two AmoebaFS processes"),
 
       p.opt[os.Path]("exports").valueName("<file>").
         text(s"NFS export table in exports(5) syntax, as nfs4j parses it. Default: ${AmoebaFSDefaultExports.trim}").
@@ -466,9 +334,8 @@ object Main {
       clientConfigArg(p),
       bootstrapHostOption(p),
 
-      p.opt[os.Path]("network-cache-dir").valueName("<dir>").
-        text("Directory in which to cache network lookups across restarts. It must not be shared by two processes").
-        action((x, c) => c.copy(networkCacheDir = Some(x)))
+      networkCacheDirOption(p,
+        "Directory in which to cache network lookups across restarts. It must not be shared by two processes")
     )
 
   private def createPoolArgs(p: ArgParser): List[OptionDef[?, Args]] =
@@ -879,9 +746,6 @@ object Main {
     )
 
   /** The list-* commands, which take nothing beyond the config file. */
-  private def configOnlyArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    List(clientConfigArg(p), bootstrapHostOption(p))
-
   private def listDevicesArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
     List(
@@ -918,250 +782,128 @@ object Main {
 
   /** The full command set, in the order it is presented to the user.
    *
-   *  Each command's handler is dispatched on a mode string equal to its name -- see the
-   *  match in main -- so buildParser derives the action rather than storing it here.
+   *  Handlers take the session by calling c.session, so that only the commands that reach a
+   *  running system fetch the bootstrap config.
    */
-  val Commands: List[Command] = List(
-    Command("bootstrap", "Bootstrap a new Aspen system", bootstrapArgs),
-
-    // OBSOLETE: the "debug" command is defunct and needs rework before it can be
-    // re-enabled. run_debug_code is retained for reference but is not reachable.
-    //Command("debug", "Runs debugging code", configOnlyArgs),
-
-    Command("host", "Starts an Aspen Storage Host, logging to the terminal and <host-directory>/logs/host.log", hostArgs),
-    Command("amoebafs", "Launches an AmoebaFS NFS server", amoebafsArgs),
-    Command("create-pool", "Creates a new storage pool", createPoolArgs),
-    Command("create-metadata-pool", "Creates a new storage pool that holds other pools' metadata", createMetadataPoolArgs),
-    Command("create-device-set", "Creates a new storage device set", createDeviceSetArgs),
-    Command("create-allocation-group", "Creates a new allocation group", createAllocationGroupArgs),
-    Command("create-filesystem", "Creates a new AmoebaFS filesystem", createFilesystemArgs),
-    Command("vdisk-server", "Serves virtual disks to the Linux kernel's TCMU target (requires root)", vdiskServerArgs),
-    Command("create-disk", "Creates a new virtual disk", createDiskArgs),
-    Command("list-disks", "Lists all virtual disks", configOnlyArgs),
-    Command("grow-disk", "Grows a virtual disk", growDiskArgs),
-    Command("delete-disk", "Deletes a virtual disk and all of its data", deleteDiskArgs),
-    Command("add-pool-to-group", "Adds a storage pool to an allocation group", addPoolToGroupArgs),
-    Command("add-group-to-group", "Nests one allocation group inside another", addGroupToGroupArgs),
-    Command("move-device-to-set", "Moves a storage device into a different level-0 device set", moveDeviceToSetArgs),
-    Command("fail-storage-device", "Declares a physically failed storage device dead and rebuilds its stores elsewhere", failStorageDeviceArgs),
-    Command("shutdown-device", "Shuts down a storage device so that its disk may be moved to another host", failStorageDeviceArgs),
-    Command("restart-device", "Returns a shut down storage device to service", failStorageDeviceArgs),
-    Command("add-host", "Registers a new host and initializes its root directory", addHostArgs),
-    Command("create-storage-device", "Registers a new storage device on a host", createStorageDeviceArgs),
-    Command("transfer-store", "Transfers a store to a different storage device", transferStoreArgs),
-    Command("accept-rebuild-loss", "Lets a store's rebuild finish without the objects its pool cannot supply, recording each in the ErrorTree", acceptRebuildLossArgs),
-    Command("rebalance", "Rebalances a level-0 storage device set", rebalanceArgs),
-    Command("system-rebalance-period", "Displays or sets the automatic rebalancing period", systemRebalancePeriodArgs),
-    Command("event-log", "Displays the system event log", eventLogArgs),
-    Command("event-log-observers", "Lists the system event log's observers", configOnlyArgs),
-    Command("event-log-add-observer", "Adds an observer to the system event log", eventLogObserverArgs),
-    Command("event-log-remove-observer", "Removes an observer from the system event log", eventLogObserverArgs),
-    Command("migrate-pool", "Migrates a storage pool to a different storage device set", migratePoolArgs),
-    Command("list-pools", "Lists all storage pools", configOnlyArgs),
-    Command("list-hosts", "Lists all hosts", configOnlyArgs),
-    Command("list-allocation-groups", "Lists all allocation groups", configOnlyArgs),
-    Command("list-device-sets", "Lists all storage device sets", configOnlyArgs),
-    Command("list-filesystems", "Lists all AmoebaFS filesystems", configOnlyArgs),
-    Command("list-devices", "Lists all storage devices for a host", listDevicesArgs),
-    Command("show-host", "Displays the full state of a host", showArgs("Host name or UUID")),
-    Command("show-device", "Displays the full state of a storage device", showDeviceArgs),
-    Command("show-pool", "Displays the full state of a storage pool", showArgs("Pool name or UUID")),
-    Command("show-device-set", "Displays the full state of a storage device set", showArgs("Device set name or UUID")),
-    Command("show-allocation-group", "Displays the full state of an allocation group", showArgs("Allocation group name or UUID")),
+  val Commands: List[Command[AspenArgs]] = List(
+    Command("bootstrap", "Bootstrap a new Aspen system", bootstrapArgs,
+      c => bootstrap(createIDA(c), c.hostDirectory, c.hostName, c.address, c.dataPort, c.httpPort, c.storeTransferPort,
+                     c.outputClientConfig.getOrElse(os.pwd / ClientConfig.configFilename))),
+    Command("host", "Starts an Aspen Storage Host, logging to the terminal and <host-directory>/logs/host.log", hostArgs,
+      c => run_host(c.hostDirectory, c.loadJars, c.storeThreads, deviceIoConfig(c))),
+    Command("amoebafs", "Launches an AmoebaFS NFS server", amoebafsArgs,
+      c => run_amoebafs(c.session, c.fsName, c.client.networkCacheDir, c.exportsFile)),
+    Command("create-pool", "Creates a new storage pool", createPoolArgs,
+      c =>
+        val ida = createIDA(c)
+        create_pool(c.session, c.newPoolName, ida, c.deviceSetName, c.maximumStoreSize, c.maxSliceSize,
+          poolBackendConfig(c, ida), c.metadataGroup)),
+    Command("create-metadata-pool", "Creates a new storage pool that holds other pools' metadata", createMetadataPoolArgs,
+      c =>
+        val ida = createIDA(c)
+        create_pool(c.session, c.newPoolName, ida, c.deviceSetName, c.maximumStoreSize, c.maxSliceSize,
+          poolBackendConfig(c, ida), metadataPool = true)),
+    Command("create-device-set", "Creates a new storage device set", createDeviceSetArgs,
+      c => create_device_set(c.session, c.newSetName, c.newSetLevel, c.parentSetName)),
+    Command("create-allocation-group", "Creates a new allocation group", createAllocationGroupArgs,
+      c =>
+        val (policy, ida) =
+          if c.allowAnyIda then (IDAPolicy.AllowAll, None)
+          else (IDAPolicy.ExactMatch, Some(createIDA(c)))
+        create_allocation_group(c.session, c.newGroupName, c.newGroupLevel, c.maxSliceSize, policy, ida,
+                                c.newGroupMetadata)),
+    Command("create-filesystem", "Creates a new AmoebaFS filesystem", createFilesystemArgs,
+      c => create_filesystem(c.session, c.fsName, c.poolName)),
+    Command("vdisk-server", "Serves virtual disks to the Linux kernel's TCMU target (requires root)", vdiskServerArgs,
+      c => run_vdisk_server(c.session, c.client.networkCacheDir)),
+    Command("create-disk", "Creates a new virtual disk", createDiskArgs,
+      c => create_disk(c.session, c.diskName, c.diskGroupName, c.diskSize, c.diskBlockSize)),
+    Command("list-disks", "Lists all virtual disks", configOnlyArgs,
+      c => list_disks(c.session)),
+    Command("grow-disk", "Grows a virtual disk", growDiskArgs,
+      c => grow_disk(c.session, c.diskName, c.diskSize)),
+    Command("delete-disk", "Deletes a virtual disk and all of its data", deleteDiskArgs,
+      c => delete_disk(c.session, c.diskName)),
+    Command("add-pool-to-group", "Adds a storage pool to an allocation group", addPoolToGroupArgs,
+      c => add_pool_to_group(c.session, c.poolName, c.newGroupName)),
+    Command("add-group-to-group", "Nests one allocation group inside another", addGroupToGroupArgs,
+      c => add_group_to_group(c.session, c.srcGroupName, c.newGroupName)),
+    Command("move-device-to-set", "Moves a storage device into a different level-0 device set", moveDeviceToSetArgs,
+      c => move_device_to_set(c.session, c.deviceId, c.deviceSetName)),
+    Command("fail-storage-device", "Declares a physically failed storage device dead and rebuilds its stores elsewhere", failStorageDeviceArgs,
+      c => fail_storage_device(c.session, c.deviceId)),
+    Command("shutdown-device", "Shuts down a storage device so that its disk may be moved to another host", failStorageDeviceArgs,
+      c => shutdown_device(c.session, c.deviceId)),
+    Command("restart-device", "Returns a shut down storage device to service", failStorageDeviceArgs,
+      c => restart_device(c.session, c.deviceId)),
+    Command("add-host", "Registers a new host and initializes its root directory", addHostArgs,
+      c => add_host(c.session, c.hostDirectory, c.hostName, c.address, c.dataPort, c.httpPort, c.storeTransferPort)),
+    Command("create-storage-device", "Registers a new storage device on a host", createStorageDeviceArgs,
+      c => create_storage_device(c.session, c.hostDirectory, c.deviceName, c.deviceSetName)),
+    Command("transfer-store", "Transfers a store to a different storage device", transferStoreArgs,
+      c => transfer_store(c.session, c.storeName, c.host, c.force)),
+    Command("accept-rebuild-loss", "Lets a store's rebuild finish without the objects its pool cannot supply, recording each in the ErrorTree", acceptRebuildLossArgs,
+      c => accept_rebuild_loss(c.session, c.storeName)),
+    Command("rebalance", "Rebalances a level-0 storage device set", rebalanceArgs,
+      c => rebalance(c.session, c.setId)),
+    Command("system-rebalance-period", "Displays or sets the automatic rebalancing period", systemRebalancePeriodArgs,
+      c => systemRebalancePeriod(c.session, c.rebalancePeriod, c.rebalancePeriodUnit)),
+    Command("event-log", "Displays the system event log", eventLogArgs,
+      c => event_log(c.session, c.eventSince, c.eventUntil, c.eventType, c.eventLimit, c.eventTimeout)),
+    Command("event-log-observers", "Lists the system event log's observers", configOnlyArgs,
+      c => event_log_observers(c.session)),
+    Command("event-log-add-observer", "Adds an observer to the system event log", eventLogObserverArgs,
+      c => event_log_observer_change(c.session, c.observerFactory, c.observerConfigFile, add = true)),
+    Command("event-log-remove-observer", "Removes an observer from the system event log", eventLogObserverArgs,
+      c => event_log_observer_change(c.session, c.observerFactory, c.observerConfigFile, add = false)),
+    Command("migrate-pool", "Migrates a storage pool to a different storage device set", migratePoolArgs,
+      c => migrate_pool(c.session, c.poolName, c.deviceSetName)),
+    Command("list-pools", "Lists all storage pools", configOnlyArgs,
+      c => list_entries(c.session, "Storage Pools", _.listStoragePools(), _.uuid)),
+    Command("list-hosts", "Lists all hosts", configOnlyArgs,
+      c => list_entries(c.session, "Hosts", _.listHosts(), _.uuid)),
+    Command("list-allocation-groups", "Lists all allocation groups", configOnlyArgs,
+      c => list_entries(c.session, "Allocation Groups", _.listAllocationGroups(), _.uuid)),
+    Command("list-device-sets", "Lists all storage device sets", configOnlyArgs,
+      c => list_entries(c.session, "Device Sets", _.listStorageDeviceSets(), _.uuid)),
+    Command("list-filesystems", "Lists all AmoebaFS filesystems", configOnlyArgs,
+      c => list_entries(c.session, "Filesystems", _.listRegisteredIds(FileSystem.RegistryNamespace), identity)),
+    Command("list-devices", "Lists all storage devices for a host", listDevicesArgs,
+      c => list_devices(c.session, c.hostName)),
+    Command("show-host", "Displays the full state of a host", showArgs("Host name or UUID"),
+      c => show_host(c.session, c.entityRef)),
+    Command("show-device", "Displays the full state of a storage device", showDeviceArgs,
+      c => show_device(c.session, c.entityRef)),
+    Command("show-pool", "Displays the full state of a storage pool", showArgs("Pool name or UUID"),
+      c => show_pool(c.session, c.entityRef)),
+    Command("show-device-set", "Displays the full state of a storage device set", showArgs("Device set name or UUID"),
+      c => show_device_set(c.session, c.entityRef)),
+    Command("show-allocation-group", "Displays the full state of an allocation group", showArgs("Allocation group name or UUID"),
+      c => show_allocation_group(c.session, c.entityRef)),
   )
 
-  private[cmdline] def buildParser: ArgParser = new scopt.OptionParser[Args]("aspen") {
-    head("aspen", Version)
-
-    // Never fires: helpRequest intercepts --help before parse() is called, because scopt's
-    // help option can only print the whole usage text -- its action is fixed to the full
-    // render no matter where the option is declared. It is declared anyway because scopt
-    // only ends a parse error with "Try --help for more information." when a help option
-    // exists. Drop it and every usage error dumps the usage text instead.
-    help("help").text("Prints this usage text")
-
-    Commands.foreach: command =>
-      cmd(command.name).text(command.description).
-        action((_, c) => c.copy(mode = command.name)).
-        children(command.children(this)*)
-
-    checkConfig { c =>
-      if c.mode == "" then
-        failure("Invalid command")
-      else if Set(c.dataPort, c.httpPort, c.storeTransferPort).size != 3 then
-        failure("data-port, http-port, and store-transfer-port must all be different")
-      else if c.mode == "create-allocation-group" then
-        validateGroupIda(c)
-      else if c.mode == "create-pool" || c.mode == "create-metadata-pool" then
-        validatePoolBackend(c)
-      else if c.mode == "system-rebalance-period" then
-        // Validated here rather than in the handler so a malformed period is a usage error,
-        // reported before any client or network is built.
-        parseRebalancePeriod(c.rebalancePeriod, c.rebalancePeriodUnit) match
-          case Left(msg) => failure(msg)
-          case Right(_) => success
-      else
-        success
-    }
-  }
-
-  /** Renders the help for a single command.
-   *
-   *  The command's arguments are handed to a throwaway parser holding nothing else, so scopt
-   *  renders them as that parser's own top-level arguments: the two-column layout the CLI
-   *  has always produced, minus the other twenty-seven commands. Reusing scopt's renderer
-   *  rather than formatting here is what keeps this identical in style to the usage text
-   *  scopt still prints of its own accord.
-   */
-  private[cmdline] def commandUsage(command: Command): String =
-    val p = new scopt.OptionParser[Args](s"aspen ${command.name}") {
-      head("aspen", Version)
-      // The trailing newline separates the description from the argument list below it.
-      note(command.description + "\n")
-      command.children(this)
-      help("help").text("Prints this usage text")
-    }
-    p.usage
-
-  /** Renders the command list shown for a bare --help.
-   *
-   *  Deliberately not scopt's rendering, which expands every command's arguments inline and
-   *  runs to well over a hundred lines. The details now have somewhere better to live.
-   */
-  private[cmdline] def topLevelHelp: String =
-    val column = (HelpFlag.length :: Commands.map(_.name.length)).max + 2
-    def row(left: String, right: String): String = s"  ${left.padTo(column, ' ')}$right"
-
-    (s"aspen $Version" ::
-     "Usage: aspen <command> [options] <args>..." ::
-     "" ::
-     row(HelpFlag, "Prints this usage text") ::
-     "" ::
-     "Commands:" ::
-     Commands.map(c => row(c.name, c.description)) :::
-     "" ::
-     s"Run 'aspen <command> $HelpFlag' for command-specific help." :: Nil).mkString("\n")
-
-  /** The help text `args` asks for, or None if they are not a help request.
-   *
-   *  Handled here rather than in the parser because scopt's help option cannot be made
-   *  command-specific: see the comment on the one buildParser declares.
-   *
-   *  Only the leading token selects a command, so "aspen show-pool --help" is show-pool's
-   *  help however many arguments follow. Everything else falls back to the command list,
-   *  which is the useful answer both to a bare --help and to a name that is not a command.
-   */
-  private[cmdline] def helpRequest(args: Seq[String]): Option[String] =
-    if !args.contains(HelpFlag) then
-      None
+  override protected def checkArgs(c: AspenArgs): Either[String, Unit] =
+    if Set(c.dataPort, c.httpPort, c.storeTransferPort).size != 3 then
+      Left("data-port, http-port, and store-transfer-port must all be different")
+    else if c.mode == "create-allocation-group" then
+      validateGroupIda(c)
+    else if c.mode == "create-pool" || c.mode == "create-metadata-pool" then
+      validatePoolBackend(c)
+    else if c.mode == "system-rebalance-period" then
+      // Validated here rather than in the handler so a malformed period is a usage error,
+      // reported before any client or network is built.
+      parseRebalancePeriod(c.rebalancePeriod, c.rebalancePeriodUnit).map(_ => ())
     else
-      Some(args.headOption.flatMap(name => Commands.find(_.name == name)) match
-        case Some(command) => commandUsage(command)
-        case None => topLevelHelp)
+      Right(())
 
-  def main(args: Array[String]): Unit = {
-    // Before the parser, and before anything is started: a help request builds no client and
-    // no network, so there is nothing for drainAndShutdown() to do on the way out.
-    helpRequest(args.toSeq).foreach: text =>
-      println(text)
-      System.exit(0)
+  override def commandErrorMessage: PartialFunction[Throwable, String] =
+    val jarErrors: PartialFunction[Throwable, String] =
+      case e: UserJarLoader.LoadError => s"Error: ${e.getMessage}"
+    jarErrors.orElse(super.commandErrorMessage)
 
-    val parser = buildParser
-
-    val exitCode = parser.parse(args, Args()) match
-      case Some(cfg) =>
-        // A def so that only the commands that reach a running system fetch the bootstrap config.
-        def session: ClientSession =
-          ClientSession.open(cfg.clientConfigFile, cfg.bootstrapHost)
-
-        try
-          //println(s"Config file: $config")
-          cfg.mode match
-            case "bootstrap" => bootstrap(createIDA(cfg), cfg.hostDirectory, cfg.hostName, cfg.address,
-                                          cfg.dataPort, cfg.httpPort, cfg.storeTransferPort,
-                                          cfg.outputClientConfig.getOrElse(os.pwd / ClientConfig.configFilename))
-            case "host" => run_host(cfg.hostDirectory, cfg.loadJars, cfg.storeThreads, deviceIoConfig(cfg))
-            case "amoebafs" => run_amoebafs(session, cfg.fsName, cfg.networkCacheDir, cfg.exportsFile)
-            case "vdisk-server" => run_vdisk_server(session, cfg.networkCacheDir)
-            // OBSOLETE: see the commented-out "debug" parser entry above.
-            //case "debug" => run_debug_code(session)
-            case "create-pool" =>
-              val ida = createIDA(cfg)
-              create_pool(session, cfg.newPoolName, ida, cfg.deviceSetName, cfg.maximumStoreSize,
-                cfg.maxSliceSize, poolBackendConfig(cfg, ida), cfg.metadataGroup)
-            case "create-metadata-pool" =>
-              val ida = createIDA(cfg)
-              create_pool(session, cfg.newPoolName, ida, cfg.deviceSetName, cfg.maximumStoreSize,
-                cfg.maxSliceSize, poolBackendConfig(cfg, ida), metadataPool = true)
-            case "create-device-set" => create_device_set(session, cfg.newSetName, cfg.newSetLevel, cfg.parentSetName)
-            case "create-allocation-group" =>
-              val (policy, ida) =
-                if cfg.allowAnyIda then (IDAPolicy.AllowAll, None)
-                else (IDAPolicy.ExactMatch, Some(createIDA(cfg)))
-              create_allocation_group(session, cfg.newGroupName, cfg.newGroupLevel, cfg.maxSliceSize, policy, ida,
-                                      cfg.newGroupMetadata)
-            case "create-filesystem" => create_filesystem(session, cfg.fsName, cfg.poolName)
-            case "create-disk" =>
-              create_disk(session, cfg.diskName, cfg.diskGroupName, cfg.diskSize, cfg.diskBlockSize)
-            case "list-disks" => list_disks(session)
-            case "grow-disk" => grow_disk(session, cfg.diskName, cfg.diskSize)
-            case "delete-disk" => delete_disk(session, cfg.diskName)
-            case "add-pool-to-group" => add_pool_to_group(session, cfg.poolName, cfg.newGroupName)
-            case "add-group-to-group" => add_group_to_group(session, cfg.srcGroupName, cfg.newGroupName)
-            case "move-device-to-set" => move_device_to_set(session, cfg.deviceId, cfg.deviceSetName)
-            case "fail-storage-device" => fail_storage_device(session, cfg.deviceId)
-            case "shutdown-device" => shutdown_device(session, cfg.deviceId)
-            case "restart-device" => restart_device(session, cfg.deviceId)
-            case "add-host" => add_host(session,
-                                        cfg.hostDirectory, cfg.hostName, cfg.address,
-                                        cfg.dataPort, cfg.httpPort, cfg.storeTransferPort)
-            case "create-storage-device" => create_storage_device(session,
-                                                                  cfg.hostDirectory, cfg.deviceName,
-                                                                  cfg.deviceSetName)
-            case "transfer-store" => transfer_store(session, cfg.storeName, cfg.host, cfg.force)
-            case "accept-rebuild-loss" => accept_rebuild_loss(session, cfg.storeName)
-            case "rebalance" => rebalance(session, cfg.setId)
-            case "system-rebalance-period" =>
-              systemRebalancePeriod(session, cfg.rebalancePeriod, cfg.rebalancePeriodUnit)
-            case "event-log" =>
-              event_log(session, cfg.eventSince, cfg.eventUntil, cfg.eventType, cfg.eventLimit, cfg.eventTimeout)
-            case "event-log-observers" => event_log_observers(session)
-            case "event-log-add-observer" =>
-              event_log_observer_change(session, cfg.observerFactory, cfg.observerConfigFile, add = true)
-            case "event-log-remove-observer" =>
-              event_log_observer_change(session, cfg.observerFactory, cfg.observerConfigFile, add = false)
-            case "migrate-pool" => migrate_pool(session, cfg.poolName, cfg.deviceSetName)
-            case "list-pools"             => list_entries(session, "Storage Pools",     _.listStoragePools(),      _.uuid)
-            case "list-hosts"             => list_entries(session, "Hosts",             _.listHosts(),             _.uuid)
-            case "list-allocation-groups" => list_entries(session, "Allocation Groups", _.listAllocationGroups(),  _.uuid)
-            case "list-device-sets"       => list_entries(session, "Device Sets",       _.listStorageDeviceSets(), _.uuid)
-            case "list-filesystems"       => list_entries(session, "Filesystems",
-                                                          _.listRegisteredIds(FileSystem.RegistryNamespace), identity)
-            case "list-devices"           => list_devices(session, cfg.hostName)
-            case "show-host"              => show_host(session, cfg.entityRef)
-            case "show-device"            => show_device(session, cfg.entityRef)
-            case "show-pool"              => show_pool(session, cfg.entityRef)
-            case "show-device-set"        => show_device_set(session, cfg.entityRef)
-            case "show-allocation-group"  => show_allocation_group(session, cfg.entityRef)
-        catch
-          // Rethrowing from applyOrElse's default is what keeps an unrecognized exception
-          // loud. It still unwinds out of main and still skips the drain, which is the right
-          // trade for a bug: the stack trace is the point.
-          case e: Throwable =>
-            println(commandErrorMessage.applyOrElse(e, (t: Throwable) => throw t))
-            1
-
-      // scopt has already printed the usage message
-      case None => 1
-
-    // All of Aspen's threads are daemon threads, so the process would exit here anyway.
-    // The explicit exit is what carries the status code out to the shell. The drain first is
-    // what keeps a nudge sent moments ago from dying with the process.
-    ClientSession.drainAndShutdown(
-      "Could not confirm all notifications left this process. Affected hosts will " +
-      s"act on their next periodic check, within $CheckStorageDevicesPeriod.")
-    System.exit(exitCode)
-  }
+  override protected def unconfirmedMessage: String =
+    "Could not confirm all notifications left this process. Affected hosts will " +
+    s"act on their next periodic check, within $CheckStorageDevicesPeriod."
 
   /** --max-object-size and --segment-count go with --backend fsif, which requires both. Metadata pools can't use
    *  FSIF: the allocation strategy keeps its bitmap in the pool's own metadata group.
@@ -1323,64 +1065,6 @@ object Main {
       case Success(_) => println(s"Deleted disk '$diskName'")
       case Failure(err) =>
         println(s"Error: ${diskErrorMessage(err).getOrElse(s"deleting disk failed: ${err.getMessage}")}")
-
-  /** OBSOLETE: not reachable from the CLI. Retained for reference; needs rework. */
-  def run_debug_code(session: ClientSession): Unit = {
-    configureLogging()
-
-    val (client, network, radicle) = createAspenClient(session)
-
-    network.startIoThread(client)
-
-    given ExecutionContext = client.clientContext
-
-    def randomContent: Array[Byte] =
-      val arr = new Array[Byte](16)
-      val r = UUID.randomUUID()
-      val bb = ByteBuffer.wrap(arr)
-      bb.order(ByteOrder.BIG_ENDIAN)
-      bb.putLong(r.getMostSignificantBits)
-      bb.putLong(r.getLeastSignificantBits)
-      arr
-
-    def allocObject(ovalue: Option[ValueState],
-                    kvos: KeyValueObjectState,
-                    alloc: ObjectAllocator): Future[DataObjectPointer] = ovalue match
-      case Some(v) =>
-        println("------------- Using existing object -------------")
-        Future.successful(ObjectPointer(v.value.bytes).asInstanceOf[DataObjectPointer])
-      case None =>
-        println("------------- Allocating new Object ------------")
-        val tx = client.newTransaction()
-        val key = Key(100)
-        for
-          ptr <- alloc.allocateDataObject(randomContent)(using tx)
-          _ = tx.update(kvos.pointer, None, None, DoesNotExist(key) :: Nil, Insert(key, ptr.toArray) :: Nil)
-          _ <- tx.commit()
-        yield
-            ptr
-
-
-    println("------------ Reading Radicle ---------------")
-    for
-      kvos <- client.read(radicle)
-      _ = println("------------ Getting Storage Pool---------------")
-      pool <- client.getStoragePool(kvos.pointer.poolId)
-      alloc = pool.allocator
-      _ = println("------------ Allocating Data Object ---------------")
-      key = Key(100)
-      dptr <- allocObject(kvos.contents.get(key), kvos, alloc)
-
-      _ = println("------------ Reading Object r---------------")
-      os <- client.read(dptr)
-
-      tx = client.newTransaction()
-      _ = tx.overwrite(dptr, os.revision, DataBuffer(randomContent))
-      _ = println("------------ Committing random update ---------------")
-      _ <- tx.commit()
-    yield
-      ()
-  }
 
   def run_vdisk_server(session: ClientSession, onetworkCacheDir: Option[os.Path] = None): Int = {
     if Libc.geteuid() != 0 then

@@ -1,9 +1,6 @@
 package org.aspen_ddp.aspen.cmdline
 
 import java.io.OutputStream
-import org.scalatest.funsuite.AnyFunSuite
-import org.scalatest.matchers.should.Matchers
-
 import org.aspen_ddp.aspen.TestTLS
 import org.aspen_ddp.aspen.client.BootstrapFetcher
 import org.aspen_ddp.aspen.common.metadata.*
@@ -33,20 +30,9 @@ import scala.collection.mutable
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.{DAYS, Duration, DurationInt, HOURS, MINUTES, SECONDS}
 
-class MainSuite extends AnyFunSuite with Matchers:
+class MainSuite extends CommandLineProgramTests:
 
-  /** Temp trees created by the current test, removed by withTempDir. */
-  private def withTempDir[T](prefix: String)(fn: os.Path => T): T =
-    val dir = os.temp.dir(prefix = prefix, deleteOnExit = false)
-    try
-      fn(dir)
-    finally
-      os.remove.all(dir)
-
-  /** Creates an empty file and returns its path as a command-line argument */
-  private def emptyFile(p: os.Path): String =
-    os.write(p, "")
-    p.toString
+  programTests(Main, Set("bootstrap", "host"))
 
   test("formatDiskInfo renders one line for a disk"):
     val id = UUID.fromString("3f1ca5f7-74be-405d-aa48-739fc23651a4")
@@ -321,8 +307,8 @@ class MainSuite extends AnyFunSuite with Matchers:
     val parsed = parseCmd("vdisk-server", "--network-cache-dir", "/tmp/nc")
       .getOrElse(fail("vdisk-server did not parse"))
     parsed.mode shouldBe "vdisk-server"
-    parsed.networkCacheDir shouldBe Some(os.Path("/tmp/nc"))
-    parseCmd("vdisk-server").getOrElse(fail("vdisk-server did not parse")).networkCacheDir shouldBe None
+    parsed.client.networkCacheDir shouldBe Some(os.Path("/tmp/nc"))
+    parseCmd("vdisk-server").getOrElse(fail("vdisk-server did not parse")).client.networkCacheDir shouldBe None
     parseCmd("vdisk-server", "--socket", "/tmp/x/v.sock") shouldBe None
 
   test("vdisk-server is described as serving the kernel's TCMU target"):
@@ -841,33 +827,6 @@ class MainSuite extends AnyFunSuite with Matchers:
 
   //--- Help ------------------------------------------------------------------------------
 
-  test("every command's help names that command in its usage line"):
-    Main.Commands.foreach: c =>
-      val help = Main.helpRequest(Seq(c.name, "--help")).getOrElse(
-        fail(s"no help for command '${c.name}'"))
-      withClue(s"command '${c.name}':\n$help\n"):
-        help should include(s"Usage: aspen ${c.name}")
-        help should include(c.description)
-
-  test("a command's help describes only that command"):
-    // The point of the feature: "aspen show-pool --help" must not spill the other 27
-    // commands. Compared as whole lines rather than substrings, because a description is
-    // rendered on a line of its own and because both names and descriptions overlap as
-    // substrings -- "show-device" is a prefix of "show-device-set", and so is its
-    // description.
-    Main.Commands.foreach: c =>
-      val help = Main.helpRequest(Seq(c.name, "--help")).get
-      val lines = help.linesIterator.map(_.trim).toSet
-
-      withClue(s"'${c.name}' help:\n$help\n"):
-        lines should contain(c.description)
-        // "Commands:" heads the top-level listing; a command's own help must not carry one.
-        lines should not contain "Commands:"
-
-        Main.Commands.filter(_.name != c.name).foreach: other =>
-          withClue(s"leaked '${other.name}': "):
-            lines should not contain other.description
-
   test("a command's help lists that command's own arguments and options"):
     val help = Main.helpRequest(Seq("bootstrap", "--help")).get
     help should include("<host-directory>")
@@ -879,25 +838,12 @@ class MainSuite extends AnyFunSuite with Matchers:
   test("command help is offered for an optional trailing argument"):
     Main.helpRequest(Seq("create-pool", "--help")).get should include("<maximum-store-size>")
 
-  test("top-level help lists every command with its description"):
-    val help = Main.helpRequest(Seq("--help")).getOrElse(fail("no top-level help"))
-    Main.Commands.foreach: c =>
-      help should include(c.name)
-      help should include(c.description)
-
-  test("top-level help points at the per-command help"):
-    Main.helpRequest(Seq("--help")).get should include("aspen <command> --help")
-
   test("top-level help omits the individual commands' arguments"):
     // The reason the top level was compacted: it used to render every argument of every
     // command inline, which ran to 148 lines.
     val help = Main.helpRequest(Seq("--help")).get
     help should not include "<target-directory>"
     help should not include "--data-port"
-
-  test("an unrecognized command falls back to the top-level help"):
-    val help = Main.helpRequest(Seq("bogus", "--help")).getOrElse(fail("no fallback help"))
-    help should include("Run 'aspen <command> --help'")
 
   test("--help after a command's arguments is still a help request"):
     Main.helpRequest(Seq("show-pool", "mypool", "--help")).get should
@@ -913,11 +859,6 @@ class MainSuite extends AnyFunSuite with Matchers:
   // The parser is generated from Main.Commands, so these guard the generation: that each
   // command still sets its own mode, that positional arguments still bind in declared
   // order, and that the shared port options still reach the commands that take them.
-
-  test("command names are unique"):
-    // The table is keyed by name for both dispatch and help, so a duplicate would shadow.
-    val names = Main.Commands.map(_.name)
-    names.distinct.size shouldBe names.size
 
   test("an unparseable path argument is a usage error"):
     Console.withErr(new java.io.ByteArrayOutputStream):
@@ -1098,28 +1039,17 @@ class MainSuite extends AnyFunSuite with Matchers:
       val parsed = Main.buildParser.parse(
         Seq("list-pools", cfg, "--bootstrap-host", "[fd00::5]:4800"), Main.Args()).
         getOrElse(fail("list-pools did not parse"))
-      parsed.clientConfigFile.toString shouldBe cfg
-      parsed.bootstrapHost shouldBe Some(BootstrapEndpoint("[fd00::5]", 4800))
+      parsed.client.configFile.toString shouldBe cfg
+      parsed.client.bootstrapHost shouldBe Some(BootstrapEndpoint("[fd00::5]", 4800))
 
       // The default port is the HTTP port a host is created with.
       Main.buildParser.parse(Seq("show-pool", cfg, "mypool", "--bootstrap-host", "node-a"),
-        Main.Args()).flatMap(_.bootstrapHost) shouldBe Some(BootstrapEndpoint("node-a", CommandSupport.DefaultHttpPort))
+        Main.Args()).flatMap(_.client.bootstrapHost) shouldBe Some(BootstrapEndpoint("node-a", CommandSupport.DefaultHttpPort))
 
       val help = Main.helpRequest(Seq("list-pools", "--help")).get
       help should include("<client-config-file>")
       help should include("Client configuration file (aspen-client-config.yaml)")
       help should include("Host to fetch the bootstrap config from, tried before the cached hosts (default port: 4751)")
-
-  test("every command but bootstrap and host takes --bootstrap-host"):
-    Main.Commands.foreach: c =>
-      val help = Main.helpRequest(Seq(c.name, "--help")).get
-      withClue(s"command '${c.name}':\n$help\n"):
-        if c.name == "bootstrap" || c.name == "host" then
-          help should not include "--bootstrap-host"
-          help should not include "<client-config-file>"
-        else
-          help should include("--bootstrap-host")
-          help should include("<client-config-file>")
 
   test("--bootstrap-host with a bad port is a usage error"):
     withTempDir("parse-bshost-bad"): dir =>

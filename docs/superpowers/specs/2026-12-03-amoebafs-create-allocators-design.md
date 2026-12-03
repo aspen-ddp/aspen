@@ -1,6 +1,6 @@
 # AmoebaFS: choosing allocators when a filesystem is created
 
-Status: awaiting approval
+Status: approved 2026-12-03
 
 Builds on `2026-12-03-amoebafs-directory-allocators-design.md`, and replaces what it says about the filesystem's pool
 as the default allocator.

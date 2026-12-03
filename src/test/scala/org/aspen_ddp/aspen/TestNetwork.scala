@@ -15,7 +15,8 @@ import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.ida.Replication
-import org.aspen_ddp.aspen.common.network.{ClientId, ClientRequest, ClientResponse, Gossip, HostMessage, Read, ReadResponse, TxMessage, TxPrepare}
+import org.aspen_ddp.aspen.common.network.{ClientGossip, ClientId, ClientRequest, ClientResponse, Gossip,
+  HostMessage, Read, ReadResponse, TxMessage, TxPrepare}
 import org.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, Value}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.store.StoreId
@@ -299,6 +300,7 @@ class TestNetwork(executionContext: ExecutionContext,
   var handleDepth = 0
   var capturedHostMessages: List[HostMessage] = Nil
   var capturedGossip: List[Gossip] = Nil
+  private var capturedClientGossip: List[ClientGossip] = Nil
 
   val bootstrapSD = StorageDeviceState(
     storageDeviceId,
@@ -513,6 +515,9 @@ class TestNetwork(executionContext: ExecutionContext,
 
     def sendHostMessage(msg: HostMessage): Unit = TestNetwork.this.synchronized:
       capturedHostMessages = capturedHostMessages :+ msg
+
+    override def sendClientGossip(msg: ClientGossip): Unit = TestNetwork.this.synchronized:
+      capturedClientGossip = capturedClientGossip :+ msg
 
     def dropCacheForStore(storeId: StoreId): Unit = ()
 
@@ -846,6 +851,12 @@ class TestNetwork(executionContext: ExecutionContext,
   def takeCapturedGossip(): List[Gossip] = synchronized:
     val gs = capturedGossip
     capturedGossip = Nil
+    gs
+
+  /** Remove and return all gossip the client has sent so far. It is not delivered to anyone. */
+  def takeCapturedClientGossip(): List[ClientGossip] = synchronized:
+    val gs = capturedClientGossip
+    capturedClientGossip = Nil
     gs
 
   /** Remove and return all currently-captured host messages (best-effort delivery is the

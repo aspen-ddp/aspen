@@ -42,6 +42,7 @@ class DirectorySettingsCache(ticker: Ticker = Ticker.systemTicker())(using Execu
 
   /** `directory` and its ancestors, nearest first. `read` yields a directory's own settings and parent, and must
     * include every change acknowledged before it, or an invalidation could be followed by a read of the old state.
+    * It must fail with InvalidInode for a deleted directory, which is how a walk over an outdated parent shows.
     *
     * Cached parents can be out of date after moves by other servers, and then lead to a deleted directory or in a
     * circle. Such a walk starts again without the entries it used, once. Fails with InvalidInode or

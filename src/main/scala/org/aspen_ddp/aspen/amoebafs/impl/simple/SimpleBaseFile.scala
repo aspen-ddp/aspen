@@ -5,7 +5,8 @@ import org.aspen_ddp.aspen.client.{AllocationError, FatalReadError, StopRetrying
 import org.aspen_ddp.aspen.client.tkvl.{BrokenTree, CorruptedLinkedList, InvalidRoot}
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, UnknownAllocator}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDeviceInode, CharacterDeviceInode, FileMode, FileSystem, Inode, InodePointer, SetAttributes, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDeviceInode, CharacterDeviceInode, DirectoryInode, FileMode,
+  FileSystem, Inode, InodePointer, SetAttributes, SettingsChange, Timespec}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -124,6 +125,13 @@ object SimpleBaseFile {
 
   case class SetAtime(ts: Timespec) extends SimpleSet {
     def update(inode: Inode): Inode = inode.update(atime = Some(ts))
+  }
+
+  /** For directories only */
+  case class SetSettings(change: SettingsChange) extends SimpleSet {
+    def update(inode: Inode): Inode =
+      val directory = inode.asInstanceOf[DirectoryInode]
+      directory.setSettings(change.applyTo(directory.settings))
   }
 
   case class SetAttr(attrs: SetAttributes) extends SimpleSet {

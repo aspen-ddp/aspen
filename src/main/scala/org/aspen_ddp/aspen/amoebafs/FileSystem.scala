@@ -10,7 +10,7 @@ import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownAllocator, UnknownFileImplementation,
-  UnsuitableDataAllocator}
+  UnsuitableDataAllocator, UnusableImplementation}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -108,14 +108,20 @@ trait FileSystem extends Logging {
     * or not for an implementation of its file type
     */
   private[amoebafs] def implementationOf(inode: Inode): Try[FileImplementation[InodePointer, Inode, BaseFile]] =
-    client.typeRegistry.getType[RegisteredTypeFactory](inode.typeUUID) match
-      case Some(i: FileImplementation[?, ?, ?]) if i.fileType == inode.fileType =>
+    implementation(inode.typeUUID, inode.fileType) match
+      case Success(i) =>
         // Its file type determines its type parameters
         Success(i.asInstanceOf[FileImplementation[InodePointer, Inode, BaseFile]])
-      case _ =>
+      case Failure(_) =>
         val err = UnknownFileImplementation(inode.inodeNumber, inode.typeUUID)
         logger.error(err.getMessage)
         Failure(err)
+
+  /** The implementation of `fileType` registered under `typeUUID`, else fails with UnusableImplementation */
+  private[amoebafs] def implementation(typeUUID: UUID, fileType: FileType.Value): Try[FileImplementation[?, ?, ?]] =
+    client.typeRegistry.getType[RegisteredTypeFactory](typeUUID) match
+      case Some(i: FileImplementation[?, ?, ?]) if i.fileType == fileType => Success(i)
+      case _ => Failure(UnusableImplementation(typeUUID, fileType))
 
   /** The live object of `pointer`'s inode, shared by every caller that loads it while it is reachable, so that its
     * operations are serialised by one op queue (SimpleBaseFile). A cached object is refreshed before it is returned,
@@ -221,6 +227,23 @@ trait FileSystem extends Logging {
   /** The implementation for a new inode of `fileType` in `directory`. Nothing else decides it. Must be of that type */
   private[amoebafs] def newInodeImplementation(directory: Directory,
                                                fileType: FileType.Value): Future[FileImplementation[?, ?, ?]]
+
+  /** The settings for what is created in `directory`: its own, or else those of its nearest ancestor with one.
+    * Includes every change this server has made, and those of other servers once their gossip arrives, or within a
+    * minute (DirectorySettingsCache). Fails with InvalidInode if the directory was deleted
+    */
+  def effectiveSettings(directory: DirectoryPointer): Future[EffectiveSettings] =
+    given ExecutionContext = executionContext
+    settingsCache.chain(directory): ancestor =>
+      readInode(ancestor, settled = true).map: (inode, _, _) =>
+        val dir = inode.asInstanceOf[DirectoryInode]
+        (dir.settings, dir.oparent)
+    .map(EffectiveSettings(_, defaultAllocatorId))
+
+  /** Whatever changes a directory's settings or parent must invalidate its entry once that has committed, before
+    * reporting success
+    */
+  private[amoebafs] def settingsCache: DirectorySettingsCache
 
   /** Allocates everything that nothing else chooses an allocator for */
   private[amoebafs] def defaultAllocatorId: ObjectAllocatorId

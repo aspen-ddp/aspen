@@ -7,7 +7,8 @@ import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, N
 import org.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NameTooLong, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, Inode, InodePointer, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode,
+  DirectoryPointer, FileSystem, FileType, Inode, InodePointer, SettingsChange, SettingsGossip, Timespec}
 import scribe.Logging
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 
@@ -39,6 +40,30 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
     */
   override protected def enqueueOp(op: SimpleBaseFile.FileOperation): Future[Unit] =
     inTurn(() => refresh().transformWith(_ => super.enqueueOp(op)))
+
+  override def changeSettings(change: SettingsChange): Future[Unit] =
+    if change.isEmpty then
+      Future.unit
+    else
+      for
+        _ <- requireUsable(change)
+        _ <- enqueueOp(SimpleBaseFile.SetSettings(change))
+      yield
+        // Only now: whoever hears of the change reads the inode again, and must find it there
+        fs.settingsCache.invalidate(pointer.pointer.id)
+        fs.client.sendGossip(SettingsGossip.MessageType, SettingsGossip.encode(fs.uuid, pointer.pointer.id))
+
+  /** Fails if a creation could not use one of the settings `change` makes */
+  private def requireUsable(change: SettingsChange): Future[Unit] =
+    for
+      _ <- Future.traverse(List(change.inodeAllocator, change.directoryAllocator).flatMap(_.flatten))(fs.allocator)
+      _ <- Future.traverse(change.dataAllocator.flatten.toList)(fs.dataIDA)
+      _ <- Future.traverse(change.fileImplementation.flatten.toList): typeUUID =>
+        Future.fromTry(fs.implementation(typeUUID, FileType.File))
+      _ <- Future.traverse(change.directoryImplementation.flatten.toList): typeUUID =>
+        Future.fromTry(fs.implementation(typeUUID, FileType.Directory))
+    yield
+      ()
 
   /** Fails `f`'s proof that an object it read is deleted with InvalidInode when this directory is gone, as every
     * operation on a deleted inode fails (NFS STALE). The tree's reads see the removal as a deleted inode (the

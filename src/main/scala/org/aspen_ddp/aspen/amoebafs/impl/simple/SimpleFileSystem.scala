@@ -1,5 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
+import com.github.benmanes.caffeine.cache.Ticker
+
 import java.util.UUID
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator}
@@ -10,8 +12,8 @@ import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObje
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileImplementation,
-  FileMode, FileSystem, FileType}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer,
+  DirectorySettingsCache, FileImplementation, FileMode, FileSystem, FileType, SettingsGossip}
 
 import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
@@ -141,6 +143,7 @@ object SimpleFileSystem {
 
 /** @param writeBufferSize writes queued on a file's handle beyond this many bytes make its writer wait for them
   *                        (SimpleFileHandle)
+  * @param settingsTicker the clock by which cached directory settings expire
   */
 class SimpleFileSystem(aclient: AspenClient,
                        fsRoot: KeyValueObjectState,
@@ -148,7 +151,8 @@ class SimpleFileSystem(aclient: AspenClient,
                        defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
                        private[simple] val writeBufferSize: Int = 1024 * 1024,
-                       contentCacheBytes: Long = ContentCache.defaultMaxBytes) extends FileSystem {
+                       contentCacheBytes: Long = ContentCache.defaultMaxBytes,
+                       settingsTicker: Ticker = Ticker.systemTicker()) extends FileSystem {
 
   import SimpleFileSystem._
 
@@ -157,6 +161,11 @@ class SimpleFileSystem(aclient: AspenClient,
   override def shutdown(): Unit = ()
 
   private[simple] val contentCache: ContentCache = new ContentCache(contentCacheBytes)
+
+  override private[amoebafs] val settingsCache: DirectorySettingsCache =
+    new DirectorySettingsCache(settingsTicker)(using aclient.clientContext)
+
+  aclient.registerGossipListener(new SettingsGossip.Listener(uuid, settingsCache))
 
   /** 4 MiB, or the allocator's maxObjectSize when that is smaller, so a full segment always fits in one object of the
     * pool it is allocated from

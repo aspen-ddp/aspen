@@ -52,6 +52,14 @@ trait Directory extends BaseFile {
         oentry.foreach(fs.sawPointer)
         oentry
 
+  /** Changes the settings for what is created in and below this directory from now on. Nothing that exists changes.
+    * Creations by this server follow once this completes, those by others usually soon after, and within a minute.
+    *
+    * Fails, changing nothing, if a setting given cannot be used: with UnknownAllocator, UnsuitableDataAllocator or
+    * UnusableImplementation
+    */
+  def changeSettings(change: SettingsChange): Future[Unit]
+
   def isEmpty(): Future[Boolean]
 
   /** Stages a requirement, writing nothing, that the directory still has no entries when `tx` commits, so an entry
@@ -334,7 +342,11 @@ object Directory:
 
     fmoved.flatMap: moved =>
       retrying(src, dst)(tx => prepareMove(src, oldName, dst, newName)(using tx))(src.links(oldName, _).map(!_), moved)
-    .map(_ => ())
+    .map:
+      // Its parent has changed, and so may have the settings it inherits. Other servers are not told: moves are too
+      // common for gossip
+      case dptr: DirectoryPointer => src.fs.settingsCache.invalidate(dptr.pointer.id)
+      case _ => ()
 
   /** Stages the move of the entry `oldName` of `src` to `newName` in `dst`, a different directory. The returned
     * future completes once everything is staged, so the caller commits only then.

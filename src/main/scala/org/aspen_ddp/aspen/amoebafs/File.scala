@@ -65,6 +65,9 @@ trait File extends BaseFile {
     case Some(fh) => fh.flush()
     case None => Future.unit
 
+  /** A new handle for this file. Only `open` uses it, which shares one handle per file */
+  protected def newHandle(): FileHandle
+
   /** The file's handle. Every caller shares one, so all buffered writes to the file go through one queue and are
     * applied in the order they were issued. A failed handle is replaced: it holds no queued writes (a failure drops
     * them all), so the new one cannot reorder anything, and its error has already been reported to its callers.
@@ -73,7 +76,7 @@ trait File extends BaseFile {
     handle match
       case Some(fh) if !fh.failed => fh
       case _ =>
-        val fh = fs.openFileHandle(this)
+        val fh = newHandle()
         handle = Some(fh)
         fh
   }

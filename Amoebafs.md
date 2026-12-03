@@ -26,7 +26,7 @@ kinds of features. To name a few:
 * Geo-dispersed base FS with per-site cache for hot files
 * Background compression / deduplication
 * Btrfs-style COW implementation with snapshotting support
-* Embed a type UUID in the Inode to support multiple File implementations
+* Additional File implementations, selected by the type UUID in the Inode
   * Could have implementation optimized for concurrent write access
   * Optimizations for append-only log files
 

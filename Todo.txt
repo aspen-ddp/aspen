@@ -1,11 +1,6 @@
 TODO
 ====
 
-To facilitate future extensions, switch to using RegisteredTypeFactories for creating all File instances. Embed the
-UUID for the file implementation type inside the inode object and use this to create instances when the files are
-loaded. The goal is to transparently allow different Directory & File implementations to be mixed in the same file
-system.
-
 Add optional inode, directory, and data object allocator UUIDs to the inode object.
   - When allocating an inode object, look up the ObjectAllocator UUID by starting with the current directory
     then chaining up through the parent directories until a UUID is found.
@@ -31,5 +26,5 @@ Add optional inode, directory, and data object allocator UUIDs to the inode obje
     - Shows the names and UUIDs of the allocators used for the specified path
     - Also, show the path at which the allocators are defined. So, if the request is for /foo/bar/baz/bish and the
       allocators are set on /foo/bar, the output should clearly indicate that
-
-
+  - Let a directory also name the FileImplementation for new files and the one for new directories below it, with the
+    same chaining, cache, invalidation and CLI treatment. FileSystem.newInodeImplementation is where it is decided

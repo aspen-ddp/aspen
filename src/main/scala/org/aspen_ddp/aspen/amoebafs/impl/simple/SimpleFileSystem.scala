@@ -9,7 +9,7 @@ import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObje
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, File, FileHandle, FileImplementation, FileMode, FileSystem, FileType}
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileImplementation, FileMode, FileSystem, FileType}
 
 import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
@@ -136,12 +136,16 @@ object SimpleFileSystem {
       new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor)
   }
 }
+
+/** @param writeBufferSize writes queued on a file's handle beyond this many bytes make its writer wait for them
+  *                        (SimpleFileHandle)
+  */
 class SimpleFileSystem(aclient: AspenClient,
                        fsRoot: KeyValueObjectState,
                        val ida: IDA,
                        defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
-                       writeBufferSize: Int = 1024 * 1024,
+                       private[simple] val writeBufferSize: Int = 1024 * 1024,
                        contentCacheBytes: Long = ContentCache.defaultMaxBytes) extends FileSystem {
 
   import SimpleFileSystem._
@@ -178,7 +182,4 @@ class SimpleFileSystem(aclient: AspenClient,
     defaultAllocator,
     new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer),
     new KVObjectRootManager(client, InodeTableRootKey, fsRoot.pointer, readWith = Some(client.settledReader)))
-  
-  /** Writes queued on the handle beyond `writeBufferSize` bytes make its writer wait for them (SimpleFileHandle) */
-  override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, writeBufferSize)
 }

@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
-import org.aspen_ddp.aspen.amoebafs.{ContentChange, File, FileInode, FilePointer, FileSystem, Inode}
+import org.aspen_ddp.aspen.amoebafs.{ContentChange, File, FileHandle, FileInode, FilePointer, FileSystem, Inode}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
@@ -24,6 +24,9 @@ class SimpleFile(override val pointer: FilePointer,
   override def inodeState: (FileInode, ObjectRevision) =
     val t = super.inodeState
     (t._1.asInstanceOf[FileInode], t._2)
+
+  override protected def newHandle(): FileHandle =
+    new SimpleFileHandle(this, fs.asInstanceOf[SimpleFileSystem].writeBufferSize)
 
   def debugReadFully(): Future[Array[Byte]] = sfc.debugReadFully()
 

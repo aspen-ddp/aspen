@@ -13,7 +13,10 @@ import scala.concurrent.Future
 
 object FileImplementationSuite:
   class OtherFile(pointer: FilePointer, revision: ObjectRevision, inode: FileInode, fs: FileSystem)
-    extends SimpleFile(pointer, revision, inode, fs)
+    extends SimpleFile(pointer, revision, inode, fs):
+    override protected def newHandle(): FileHandle = new OtherHandle(this)
+
+  class OtherHandle(file: File) extends SimpleFileHandle(file, 0)
 
   class OtherDirectory(pointer: DirectoryPointer, revision: ObjectRevision, inode: DirectoryInode, fs: FileSystem)
     extends SimpleDirectory(pointer, revision, inode, fs)
@@ -221,3 +224,16 @@ class FileImplementationSuite extends FilesSystemTestSuite:
     yield
       err shouldBe an [UnknownFileImplementation]
       d.map(_.number) should be (Some(ptr.number))
+
+  atest("a file is opened with its own implementation's handle"):
+    for
+      f <- mixedFileSystem()
+      root <- f.loadRoot()
+      (sPtr, oPtr) <- createFiles(root)
+      s <- f.loadFile(sPtr)
+      o <- f.loadFile(oPtr)
+    yield
+      s.open().getClass should be (classOf[SimpleFileHandle])
+      s.open().asInstanceOf[SimpleFileHandle].writeBufferSize should be (1024 * 1024)
+      o.open().getClass should be (classOf[OtherHandle])
+      o.open() should be theSameInstanceAs o.open()

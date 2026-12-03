@@ -113,6 +113,34 @@ class SharedFileSuite extends FilesSystemTestSuite:
       applied.getCTime should be (changed)
       applied.getMTime should be (accepted.getMTime)
 
+  atest("A read waits only for pending changes that can affect it"):
+    val gate = Promise[Unit]()
+    for
+      (f, fptr) <- newFile()
+      _ <- foreignWrite(f, fptr, 0, "abcdef")
+      (inode, _, revision) <- f.readInode(fptr)
+      h = new GatedFile(fptr, revision, inode.asInstanceOf[FileInode], f, gate).open()
+      _ <- h.write(1, List(bytes("xy")))
+      before <- h.read(0, 1)
+      after <- h.read(3, 3)
+      overlapping = h.read(2, 2)
+      // Past the stored size, which a pending write may extend
+      pastEnd = h.read(4, 10)
+      ftruncated = h.truncate(5)
+      truncated = h.read(3, 3)
+      _ <- f.readInode(fptr) // lets anything that does not wait for the gate finish
+      _ <- waitForTransactionsToComplete()
+      waited = List(overlapping, pastEnd, truncated).map(!_.isCompleted)
+      _ = gate.success(())
+      results <- Future.sequence(List(overlapping, pastEnd, truncated))
+      _ <- ftruncated
+    yield
+      str(before) should be ("a")
+      str(after) should be ("def")
+      waited should be (List(true, true, true))
+      str(results.head) should be ("yd")
+      str(results(2)) should be ("de")
+
   atest("A failed handle is replaced by the next open"):
     val gate = Promise[Unit]()
     for

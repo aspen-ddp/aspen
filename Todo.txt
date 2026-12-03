@@ -22,10 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-87. A READ waits for every queued write, also those outside its range
-    impl/simple/SimpleFileHandle.scala (read)
-    Fix: wait only if a queued truncate exists, a queued write overlaps the range, or the range passes the file's size.
-
 88. Dead code
     - AmoebaNFS's inodeCacheMax; FileSystem's defaultFileIndexNodeSize, defaultFileContentTierAllocator and
       getObjectAllocator; SimpleFileSystem's numContextThreads.

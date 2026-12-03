@@ -93,11 +93,19 @@ class SimpleFileHandle(
       Some(PendingChanges(changeSequence, lastChange, size => resize.foldLeft(size)((s, r) => r(s))))
   }
 
-  /** Waits for the changes queued before the read, so that it sees them. If one of them fails, the read is served what
-    * the file holds: the failure is reported to whoever waits for the write's durability (flush)
+  /** Sees the changes accepted before the read. Waits for them if any can affect the bytes read. If one of them fails,
+    * the read is served what the file holds: the failure is reported to whoever waits for the write's durability (flush)
     */
   def read(offset: Long, nbytes: Int): Future[Option[DataBuffer]] = synchronized {
-    if ocurrentWrite.isEmpty && writeQueue.isEmpty then
+    val end = offset + nbytes
+
+    def affectsRead(op: PendingOp): Boolean = op match
+      case _: PendingTruncate => true
+      case pw: PendingWrite => pw.offset < end && offset < pw.endOffset
+
+    val pending = ocurrentWrite.toList ++ writeQueue
+    // Past the stored size, any write may extend the file over the range, with zeros where it wrote nothing
+    if pending.isEmpty || (end <= file.size && !pending.exists(affectsRead)) then
       file.read(offset, nbytes)
     else
       flush().transformWith(_ => file.read(offset, nbytes))

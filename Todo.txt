@@ -10,8 +10,50 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
+75. A second server of one filesystem can erase the first one's durable tasks (reproduced)
+    compute/impl/SimpleTaskExecutor.scala (resumeTasks, deallocateTask)
+    Loading a filesystem resumes every task its executor object lists, also those another live server is running.
+    Both servers then free the task object when their copy completes, and deallocateTask empties whatever the object
+    holds by then. Once A has freed it and reused it for a new task, B's deallocation deletes that new task: a lost
+    DeleteFileContentTask leaks the file's segments, a lost CreateFileTask leaks an inode or hangs the create
+    (SteppedDurableTask.doNextStep does not handle a failed read or a missing step key). Needs two processes to overlap,
+    e.g. a new server started before the old one is gone.
+    Fix: deallocate only while TaskTypeKey is at the revision the instance was created from (only an enrollment writes
+    it), else leave the object alone. Make doNextStep end the task if its object was emptied or reused.
+
+76. A READ racing another thread's refresh can cache pre-change data under the new revision (reproduced)
+    impl/simple/SimpleBaseFile.scala (refresh), SimpleFileHandle.readStored
+    refresh installs the foreign inode, then drops the segment and tree caches outside the lock. A READ between the
+    two reads the old cached segment and stores it in the handle's readCache tagged with the new revision. Nothing
+    clears that: every later READ of the range returns the old data until the file changes again, also after
+    close-to-open revalidation. The window is small.
+    Fix: call onForeignUpdate within the synchronized block that installs the inode, before installing it.
+
 P2 - Hangs / liveness
 =====================
+
+77. File.open and SimpleFileHandle take their locks in opposite orders: deadlock (reproduced, within 12 ms of a loop)
+    File.scala (open), impl/simple/SimpleFileHandle.scala
+    open holds the file's monitor and calls fh.failed, which takes the handle's. Every handle operation (read, write,
+    beginNextWrite) holds the handle's monitor and takes the file's (file.revision, file.inode, enqueueOp). It needs an
+    open of a file whose handle is in use: AmoebaNFS's handle cache evicts a busy handle (over 250 files) and the
+    next READ or WRITE reopens it. Both threads, the file and the cache entry's loader then hang until a restart.
+    Fix: make writeError @volatile and let failed read it without the lock.
+
+78. Removing, replacing or linking a file that is being written starves until the writes stop (reproduced)
+    impl/simple/UnlinkFileTask.scala (prepareRemoveLink), SimpleDirectory.scala (prepareIncref)
+    These read the inode, then stage several more reads, and require its revision at commit. Back-to-back writes move
+    the revision first every time, and the backoff (up to 60 s) keeps growing. In a test with an 8 s write stream,
+    the unlink took 15 s and 84,000 writes committed meanwhile. Since 86b4c9bf the NFS REMOVE/RENAME waits for
+    it, holding a worker thread.
+    Fix: run the directory transaction as an operation on the file's op queue, so this server's writes wait for it.
+
+79. Idle files keep up to 21 MiB of cached content each; 250 cached handles can exhaust the heap
+    impl/simple/SimpleFileContent.scala (dosCache), SimpleFileHandle.scala (readCache), nfs/AmoebaNFS.scala
+    dosCache holds 5 segments of 4 MiB with expireAfterAccess(10 s), but Caffeine drops expired entries only during
+    later activity on that cache (checked: all 5 still held an hour after expiry). readCache (1 MiB) never expires.
+    fileHandles keeps the files reachable, so reading 250 files pins about 5 GiB.
+    Fix: one segment cache for the filesystem, bounded by bytes (a weigher), keyed by file and offset.
 
 P3 - NFS protocol correctness
 =============================
@@ -19,12 +61,63 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
+80. The mtime reported for an accepted write is not the one stored
+    FileHandle.scala (PendingChanges.lastChange), impl/simple/SimpleFile.scala (Write, Truncate)
+    GETATTR reports when the write was accepted, but applying it stamps the time of the attempt that commits. The mtime
+    and ctime so move once more after the last write, with no change made (make, rsync and backup tools compare them).
+    Fix: queue the acceptance time with each write and truncate, and stamp that.
+
 P5 - Performance / cleanup
 ==========================
+
+81. All file I/O is whole-segment: a 4 KiB synchronous write into a full segment rewrites 4 MiB on every replica
+    impl/simple/SimpleFileContent.scala (updateExistingSegment, readSegment)
+    Small random reads fetch 4 MiB likewise. Fix: tx.rangedWrites / append and client.readRanges where the pool's IDA
+    supports them (Replication, RandomAccessReedSolomon), as vdisk does; whole segments for classic Reed-Solomon.
+
+82. Concurrent READs of one uncached segment each fetch it (measured: four 1 MiB READs, four 4 MiB reads)
+    impl/simple/SimpleFileContent.scala (readSegment)
+    This is the normal case: NFS clients read ahead with parallel READs. Each also repeats the tree lookup.
+    Fix: keep the read in flight per segment and cacheGeneration, and share it.
+
+83. A create is a durable task of two steps, so at least three transactions in sequence, plus one to free the task
+    impl/simple/CreateFileTask.scala, Directory.scala (prepareCreateInode)
+    Measured on the in-memory test network: 9 ms per create, 4 ms per remove (a single transaction).
+    Fix: allocate the inode and insert the table entry and the directory entry in one transaction (prepareInodeAllocation
+    and prepareInsert with incref = false). CreateFileTask and its rollback paths go away, and with them a create's
+    exposure to item 75.
+
+84. Namespace operations read the directory's inode again and again
+    nfs/AmoebaNFSOperationExecutor.scala, nfs/AmoebaNFS.scala (getDirectory)
+    Measured: LOOKUP reads it 4 times (6 object reads in all), REMOVE makes 8 inode reads (22 in all), one after
+    the other. Fix: run LOOKUP, LOOKUPP, READLINK and READDIR in sharingLoads too, with getDirectory and getSymLink using
+    sharedLoad. For changing operations, share the loads before the change and drop them once it commits.
+
+85. The NFS server runs at most 2 x CPUs operations at a time (at least 5)
+    cmdline/Main.scala (run_amoebafs)
+    oncrpc4j's default worker pool is that size, and each operation blocks its thread for its whole Aspen I/O. A few
+    stuck operations (items 77, 78) stop the server, lease renewals included.
+    Fix: withWorkerThreadPoolSize (e.g. 256), or a virtual-thread executor via withWorkerThreadExecutionService.
+
+86. Deleting a file reads all its data
+    impl/simple/SimpleFileContent.scala (DeleteFileContentTask.deleteDataSegment)
+    It reads each whole segment for its refcount, then deletes the segments one at a time with two transactions each.
+    Fix: client.readMetadata instead of readOptional; delete segments in parallel, bounded.
+
+87. A READ waits for every queued write, also those outside its range
+    impl/simple/SimpleFileHandle.scala (read)
+    Fix: wait only if a queued truncate exists, a queued write overlaps the range, or the range passes the file's size.
+
+88. Dead code
+    - AmoebaNFS's inodeCacheMax; FileSystem's defaultFileIndexNodeSize, defaultFileContentTierAllocator and
+      getObjectAllocator; SimpleFileSystem's numContextThreads.
+    - UnlinkFileTask (the task class) serves only DeleteDirectoryContentTask's drain of a removed directory, which
+      is always empty: the removal commits only if it is, and every insert requires the directory's inode.
 
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
   reports rawdev 0.
 - nfs4j's v4 SETATTR ignores the atime, so utimensat, touch -a and cp -p cannot set it.
+- nfs4j's v4 CREATE (mkdir, symlink, mknod) returns times, not change attributes, as the directory's change_info.
 
 

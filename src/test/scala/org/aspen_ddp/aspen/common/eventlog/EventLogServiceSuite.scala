@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.common.eventlog
 
 import org.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
-import org.aspen_ddp.aspen.client.{DataObjectState, RegisteredTypeFactory, Transaction}
+import org.aspen_ddp.aspen.client.{DataObjectState, ObjectReader, RegisteredTypeFactory, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TreeKind}
 import org.aspen_ddp.aspen.common.HLCTimestamp
 import org.aspen_ddp.aspen.common.metadata.HostId
@@ -68,11 +68,11 @@ abstract class EventLogSuiteBase extends IntegrationTestSuite:
                                        tails: EventLogState.Tails,
                                        tailFloor: HLCTimestamp)
 
-  protected def readState(): Future[StateView] =
+  protected def readState(reader: ObjectReader = client): Future[StateView] =
     given ExecutionContext = executionContext
     for
       ptr <- SystemEventLog.statePointer(client)
-      kvos <- client.read(ptr)
+      kvos <- reader.read(ptr)
     yield
       def bytes(k: Key) = kvos.contents(k).value.bytes
       StateView(
@@ -94,8 +94,11 @@ abstract class EventLogSuiteBase extends IntegrationTestSuite:
     for
       st <- readState()
       contents <- Future.traverse(st.tails.pointers)(p => client.read(p))
+      // The tails can hold entries moved since the first read, of types it did not have. Ids are never removed, and a
+      // settled read has those of every move that the tails show
+      typeIds <- readState(client.settledReader).map(_.typeIds)
     yield
-      val uuidOf = st.typeIds.map(_.swap)
+      val uuidOf = typeIds.map(_.swap)
       contents.flatMap(c => LogRecords.decodeFrames(c.data.getByteArray))
         .map(r => EventLogEntry(r.timestamp, uuidOf(r.typeId), r.data))
 

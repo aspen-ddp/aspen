@@ -140,24 +140,25 @@ object AmoebaNFS {
     else
       written.flatMap(_ => fh.flush())
 
-  /** READ: copies up to `count` bytes at `offset` into `data` and yields how many: 0 at or past the end of file, as
-    * POSIX requires (nfs4j turns a negative count into an I/O error and decides EOF from the file size itself). The
-    * file read refreshes the inode when `count` passes the cached end of file, so another client or server's extension of
-    * the file is seen.
+  /** READ: copies up to `count` bytes at `offset` of a file of `size` bytes into `data` and yields how many: 0 at or
+    * past the end of file, as POSIX requires (nfs4j turns a negative count into an I/O error and decides EOF from the
+    * file size itself). `size` is current, accepted writes included. Clients round their reads up to whole pages, and
+    * the file itself would refresh its inode for a read that passes its end.
     */
-  def readHandle(fh: FileHandle, data: Array[Byte], offset: Long, count: Int)(using ExecutionContext): Future[Int] =
-    // A negative offset is a uint64 of 2^63 or more. One at or past MaxFileSize lies past every file's end: reading
-    // there is simply 0 bytes, and keeps offset + count (and the read-ahead) from overflowing in the handle.
+  def readHandle(fh: FileHandle, data: Array[Byte], offset: Long, count: Int, size: Long)
+                (using ExecutionContext): Future[Int] =
+    // A negative offset is a uint64 of 2^63 or more
     if offset < 0 then
       throw new InvalException(s"READ offset $offset exceeds the maximum file size $MaxFileSize")
-    if offset >= MaxFileSize then
-      return Future.successful(0)
-    fh.read(offset, count).map {
-      case None => 0
-      case Some(db) =>
-        db.asReadOnlyBuffer().get(data, 0, db.size)
-        db.size
-    }
+    if offset >= size then
+      Future.successful(0)
+    else
+      fh.read(offset, math.min(count, size - offset).toInt).map {
+        case None => 0
+        case Some(db) =>
+          db.asReadOnlyBuffer().get(data, 0, db.size)
+          db.size
+      }
 
   /** COMMIT: completes once every write buffered in `fh`, and in handles evicted before it
     * (`evicted`), is durable. Fails if any of them failed.
@@ -342,8 +343,12 @@ class AmoebaNFS(val fs: FileSystem,
     }
   }
 
+  /** A loaded file and its attributes, the same ones however often they are asked for */
+  private class Loaded(val file: BaseFile):
+    lazy val stat: Stat = nfsStat(file)
+
   /** The files loaded so far by the operation this thread runs, or null outside sharingLoads */
-  private val operationLoads = new ThreadLocal[mutable.Map[Long, BaseFile]]
+  private val operationLoads = new ThreadLocal[mutable.Map[Long, Loaded]]
 
   /** Runs `operation`, one NFS operation, on this thread with `sharedLoad` loading each inode only once. The load
     * starts after the operation did, so it sees every change committed before the operation. After a change the
@@ -360,9 +365,11 @@ class AmoebaNFS(val fs: FileSystem,
     finally Option(operationLoads.get).foreach(_.clear())
 
   /** `load`, or the result of an earlier one within the same `sharingLoads` */
-  private def sharedLoad(inode: Long): BaseFile = operationLoads.get match
-    case null => load(inode)
-    case loads => loads.getOrElseUpdate(inode, load(inode))
+  private def sharedLoad(inode: Long): BaseFile = shared(inode).file
+
+  private def shared(inode: Long): Loaded = operationLoads.get match
+    case null => Loaded(load(inode))
+    case loads => loads.getOrElseUpdate(inode, Loaded(load(inode)))
 
   private def getDirectory(inode: Long): Directory = sharedLoad(inode) match {
     case d: Directory => d
@@ -585,7 +592,8 @@ class AmoebaNFS(val fs: FileSystem,
 
 
   /**
-    * Read data from file with a given inode into data.
+    * Read data from file with a given inode into data. The file ends where the operation's getattr said: nfs4j decides
+    * EOF from that size, so bytes another writer has added since are left to the next READ.
     *
     * @param inode  inode of the file to read from.
     * @param data   byte array for writing.
@@ -597,7 +605,8 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def read(inode: Inode, data: Array[Byte], offset: Long, count: Int): Int = {
     logger.debug(s"read ${inode2long(inode)} offset $offset count $count")
-    blockingCall { readHandle(getFileHandle(inode), data, offset, count) }
+    val fh = getFileHandle(inode)
+    blockingCall { readHandle(fh, data, offset, count, shared(inode).stat.getSize) }
   }
 
   /**
@@ -709,7 +718,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def getattr(inode: Inode): Stat = {
-    val stat = nfsStat(sharedLoad(inode))
+    val stat = shared(inode).stat
     logger.debug(s"getattr ${inode2long(inode)}: $stat")
     stat
   }

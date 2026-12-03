@@ -197,7 +197,7 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
       handle <- bootGatedHandle(writeBufferSize = 1024, gate)
       _ <- AmoebaNFS.stableWrite(handle, 0, data, StabilityLevel.UNSTABLE)
       buffer = new Array[Byte](3)
-      fread = AmoebaNFS.readHandle(handle, buffer, 0, 3)
+      fread = AmoebaNFS.readHandle(handle, buffer, 0, 3, size = 3)
       _ = gate.success(())
       n <- fread
     yield

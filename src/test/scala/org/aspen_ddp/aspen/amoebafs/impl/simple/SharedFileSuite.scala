@@ -376,8 +376,8 @@ class SharedFileSuite extends FilesSystemTestSuite:
       _ <- foreignWrite(f, fptr, 3, "def")
       appended <- h.read(3, 3)
       buf = new Array[Byte](3)
-      nfsRead <- AmoebaNFS.readHandle(h, buf, 3, 3)
-      pastEnd <- AmoebaNFS.readHandle(h, new Array[Byte](3), 10, 3)
+      nfsRead <- AmoebaNFS.readHandle(h, buf, 3, 3, local.size)
+      pastEnd <- AmoebaNFS.readHandle(h, new Array[Byte](3), 10, 3, local.size)
     yield
       str(first) should be ("abc")
       str(appended) should be ("def")

@@ -39,12 +39,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-99. A READ that passes the end of the file reads the inode twice (reproduced)
-    nfs/AmoebaNFS.scala (read, readHandle), impl/simple/SimpleFile.scala (read)
-    The operation has just refreshed the file, but SimpleFile.read refreshes again if offset + count passes the size. A
-    client rounds its reads up to pages, so this is nearly every read of a small file, and the last one of any file.
-    The second refresh can also find a larger file than nfs4j's getattr did: the reply then says EOF before the end.
-    Fix: AmoebaNFS.read limits the count to the size that the operation's getattr reported (pending writes included).
 100. Deleted content can stay allocated until a server next loads the filesystem (reproduced)
     ../compute/impl/SimpleTaskExecutor.scala (prepareTask)
     If a delete or truncate commits but its outcome is unknown to the server, the executor finds the enrolled content

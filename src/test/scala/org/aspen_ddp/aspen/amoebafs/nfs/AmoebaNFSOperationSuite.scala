@@ -22,7 +22,14 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
 
   /** Serves the file "f" of the root directory. Blocks, so it is created and used within `nfs` */
   private class Server(f: FileSystem, inodeReads: AtomicInteger):
-    private val vfs = new AmoebaNFS(f, f.executionContext)
+    /** Runs within each READ, after its getattrs and before it reads the file */
+    @volatile var beforeRead: () => Unit = () => ()
+
+    private val vfs = new AmoebaNFS(f, f.executionContext):
+      override def read(inode: Inode, data: Array[Byte], offset: Long, count: Int): Int =
+        beforeRead()
+        super.read(inode, data, offset, count)
+
     private val executor = new AmoebaNFSOperationExecutor(vfs)
     private val exports = new ExportFile(new StringReader("/ *(rw,no_root_squash)\n"))
 
@@ -49,6 +56,10 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
       a
 
     def read(offset: Long, count: Int): String =
+      readToEof(offset, count)._1
+
+    /** The bytes read and whether the reply says that the file ends with them */
+    def readToEof(offset: Long, count: Int): (String, Boolean) =
       val a = args(nfs_opnum4.OP_READ)
       a.opread = new READ4args
       a.opread.stateid = Stateids.ZeroStateId
@@ -58,7 +69,7 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
       res.status should be (nfsstat.NFS_OK)
       val data = new Array[Byte](res.resok4.data.remaining)
       res.resok4.data.get(data)
-      new String(data, "UTF-8")
+      (new String(data, "UTF-8"), res.resok4.eof)
 
     def write(offset: Long, data: String): Unit =
       val a = args(nfs_opnum4.OP_WRITE)
@@ -131,6 +142,8 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
         List(
           "first READ, opening the handle" -> server.readsOf(server.read(0, 3)),
           "READ" -> server.readsOf(server.read(3, 3)),
+          "READ past the end of the file" -> server.readsOf(server.read(3, 4096)),
+          "READ at the end of the file" -> server.readsOf(server.read(6, 4096)),
           "WRITE" -> server.readsOf(server.write(0, "xyz")),
           "GETATTR" -> server.readsOf(server.getattr()))
       content <- nfs(server.read(0, 6))
@@ -167,6 +180,18 @@ class AmoebaNFSOperationSuite extends FilesSystemTestSuite:
     yield
       before should be ("abcdef")
       after should be ("xyzdef")
+
+  atest("a READ that passes the end of the file returns what the file held when the operation began"):
+    for
+      (server, f, fptr) <- newServer()
+      // Between nfs4j's getattr, which decides EOF, and the read itself
+      _ = server.beforeRead = () => Await.result(foreignWrite(f, fptr, 6, "ghi"), 10.seconds)
+      first <- nfs(server.readToEof(0, 4096))
+      _ = server.beforeRead = () => ()
+      second <- nfs(server.readToEof(0, 4096))
+    yield
+      first should be (("abcdef", true))
+      second should be (("abcdefghi", true))
 
   atest("a SETATTR of the mode changes it"):
     for

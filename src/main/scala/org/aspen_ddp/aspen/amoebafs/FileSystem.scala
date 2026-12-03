@@ -22,10 +22,20 @@ trait FileSystem extends Logging {
       case Some(iptr) => readInode(iptr)
     }
   }
-  def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] = {
+  def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] = readInode(iptr, settled = false)
+
+  /** With `settled`, the result includes every change acknowledged before the read, by any server. An ordinary read can
+    * miss one that the stores have not applied yet. A settled read waits for the transactions changing the inode, so it
+    * is for reads that show other servers' changes. Reads for a transaction need not be: its requirements catch a stale one.
+    *
+    * The trees and segments an inode leads to need no settled reads to be as new as the inode: they are in its pool, and
+    * a store applies a transaction's objects together.
+    */
+  def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] = {
     given ExecutionContext = executionContext
 
-    client.read(iptr.pointer).transform {
+    val reader = if settled then client.settledReader else client
+    reader.read(iptr.pointer).transform {
       case Success(dos) =>
         Try(Inode(client, dos.data)) match
           case Success(inode) => Success((inode, iptr, dos.revision))
@@ -107,7 +117,7 @@ trait FileSystem extends Logging {
           loading.get(pointer.number) match {
             case Some(f) => Right(f)
             case None =>
-              val f = readInode(pointer).flatMap { t =>
+              val f = readInode(pointer, settled = true).flatMap { t =>
                 val (inode, _, revision) = t
                 createFn(this, pointer, inode.asInstanceOf[InodeType], revision)
               }.map { file =>

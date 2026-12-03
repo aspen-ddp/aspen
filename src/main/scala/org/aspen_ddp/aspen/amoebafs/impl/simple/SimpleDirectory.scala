@@ -32,6 +32,8 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
   def tree: TieredKeyValueList = contentTree
 
+  override protected def changing: Boolean = super.changing || changingEntries
+
   /** Fails `f`'s proof that an object it read is deleted with InvalidInode when this directory is gone, as every
     * operation on a deleted inode fails (NFS STALE). The tree's reads see the removal as a deleted inode (the
     * object holding the root) or a deleted node, reached through a cached root. Checked on that failure only, by

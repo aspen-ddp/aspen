@@ -6,6 +6,7 @@ import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
 import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.network.{TxFinalized, TxMessage, TxResolved}
 
 import org.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
@@ -14,6 +15,7 @@ import org.aspen_ddp.aspen.amoebafs.Inode
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
 /** Loads of one inode share a single live object, which is refreshed by every load and by reads that reach its cached
@@ -305,6 +307,38 @@ class SharedFileSuite extends FilesSystemTestSuite:
     yield
       reloaded should be theSameInstanceAs local
       local.size should be (3)
+
+  /** Runs `change`, another server's, to its acknowledgement, with the stores yet to hear its outcome: they hold its
+    * locks and, but for its leader, have not applied it. Yields a release that delivers the outcome
+    */
+  private def acknowledgedOnly(change: => Future[Unit]): Future[() => Unit] =
+    var held = List[TxMessage]()
+    net.dropTxMessage =
+      case m @ (_: TxResolved | _: TxFinalized) =>
+        held = held :+ m
+        true
+      case _ => false
+    change.map: _ =>
+      () =>
+        net.dropTxMessage = _ => false
+        held.foreach(net.deliverTransactionMessage)
+
+  atest("Refreshes and loads see a change another server acknowledged before the stores applied it"):
+    for
+      (f, fptr) <- newFile()
+      foreign <- foreignFile(f, fptr)
+      live <- f.loadFile(fptr)
+      _ <- waitForTransactionsToComplete()
+      release <- acknowledgedOnly(foreign.setUID(42))
+      // Both wait for the outcome, which is delivered only once their reads have been answered
+      frefreshed = live.refresh()
+      floaded = SimpleFileSystem.load(client, "test-fs").flatMap(_.loadFile(fptr))
+      _ = client.backgroundTaskManager.schedule(100.millis)(f.executionContext.execute(() => release()))
+      _ <- frefreshed
+      loaded <- floaded
+    yield
+      live.uid should be (42)
+      loaded.uid should be (42)
 
   atest("A read past the cached end of file sees data another writer appended"):
     for

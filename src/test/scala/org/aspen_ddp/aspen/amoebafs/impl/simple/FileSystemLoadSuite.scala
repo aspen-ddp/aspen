@@ -27,11 +27,11 @@ class FileSystemLoadSuite extends FilesSystemTestSuite:
       reads = new AtomicInteger(0)
       // The same filesystem, whose first inode read times out
       flaky = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
-        override def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] =
+        override def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] =
           if reads.getAndIncrement() == 0 then
             Future.failed(new ReadTimeout(iptr.pointer))
           else
-            super.readInode(iptr)
+            super.readInode(iptr, settled)
       _ = fs = flaky
       err <- flaky.loadRoot().failed
       root <- flaky.loadRoot()

@@ -26,6 +26,8 @@ trait Directory extends BaseFile {
     entryChanges = result.transform(_ => Success(()))
     result
 
+  protected def changingEntries: Boolean = synchronized(!entryChanges.isCompleted)
+
   def getInode(): Future[(DirectoryInode, ObjectRevision)] =
     fs.readInode(pointer).map(t => (t._1.asInstanceOf[DirectoryInode], t._3))
 

@@ -188,10 +188,13 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     * installed its read) is repeated rather than installed: it may predate that change, and an older inode installed
     * over a newer one makes the next operation collide. So once this completes, the cached inode is at least as new
     * as the stored one was when this was called.
+    *
+    * Not settled while this server is changing the inode, which would make every refresh of a busy file wait for its
+    * writes. Another server's unapplied change then aborts this server's, whose retry refreshes again.
     */
   def refresh(): Future[Unit] = {
-    val generation = synchronized { inodeGeneration }
-    fs.readInode(pointer).flatMap { (newInode, _, newRevision) =>
+    val (generation, settled) = synchronized { (inodeGeneration, !changing) }
+    fs.readInode(pointer, settled).flatMap { (newInode, _, newRevision) =>
       val current = synchronized {
         if generation != inodeGeneration then
           false
@@ -205,6 +208,9 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       if current then Future.unit else refresh()
     }
   }
+
+  /** Whether this object has a change of the inode in progress */
+  protected def changing: Boolean = synchronized { activeOp.nonEmpty }
 
   /** Called when a refresh finds that the inode changed by a transaction this object did not commit (another client,
     * another server), before the new inode is visible. Caches derived from the old state must be dropped. Holds this

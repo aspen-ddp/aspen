@@ -47,10 +47,10 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
       kvos <- client.read(fsRoot)
     yield
       val faulty = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
-        override def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] =
+        override def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] =
           fault(iptr) match
             case Some(err) => Future.failed(err)
-            case None => super.readInode(iptr)
+            case None => super.readInode(iptr, settled)
       fs = faulty
       faulty
 

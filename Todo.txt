@@ -15,13 +15,6 @@ P2 - Hangs / liveness
 P3 - NFS protocol correctness
 =============================
 
-90. With two servers, an operation can miss a change another server has just acknowledged (from the docs, not reproduced)
-    FileSystem.scala (readInode)
-    A commit is acknowledged from the stores' votes, before they apply it. An ordinary read by a client that does not know
-    the commit can return the inode from before it, so close-to-open consistency has a gap of about one round trip.
-    Fix: read the inode with client.settledReader when refreshing or loading a file. The content and directory trees
-    need no settled reads: they are in the inode's pool, and a store applies a transaction's objects together.
-
 P4 - Minor bugs
 ===============
 

@@ -26,11 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-61. Truncate-extend rewrites an existing segment with its own data
-    impl/simple/SimpleFileContent.scala (truncate -> write(endOffset - 1, Empty))
-    When the target segment exists this overwrites it unchanged (a segment-sized write and a collision risk);
-    reads already zero-fill past a short segment. Fix: skip the segment write for a pure extend.
-
 62. NFS handle cache does not save the inode read it claims to
     nfs/AmoebaNFS.scala (fileHandles) and FileSystem.doLoad
     nfs4j's PseudoFs calls getattr before READ/WRITE, and getattr loads (inode-table lookup + refresh), so each

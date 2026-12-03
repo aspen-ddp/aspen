@@ -161,10 +161,9 @@ class SimpleFileContent(file: SimpleFile,
               (using tx: Transaction, ec: ExecutionContext): Future[Future[Unit]] =
     val inode = file.inode
 
-    if endOffset > inode.size then
-      write(endOffset - 1, List(DataBuffer.Empty)).map(_ => Future.unit)
-
-    else if inode.size == endOffset then
+    // Only a shortened file has content to change. An extension is the new size alone: no segment holds data past the
+    // end of file, and reads and writes zero-fill past a short or missing one. So a file can have a size and no tree.
+    if endOffset >= inode.size || inode.contents.orootObject.isEmpty then
       Future.successful(Future.unit)
 
     else

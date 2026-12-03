@@ -251,6 +251,50 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       file.inode.size should be(6)
       a should be(Array[Byte](0, 0, 0, 0, 0, 0))
 
+  atest("Truncate extending a file does not write the segment holding the new end"):
+    for
+      file <- boot(Some(5))
+      _ <- file.write(0, Array[Byte](1, 2))
+      _ <- waitForTransactionsToComplete()
+      tree = new TieredKeyValueList(client, new SimpleFileRootManager(client, file.pointer.pointer))
+      ovs <- tree.get(Key(0L))
+      segment = DataObjectPointer(ovs.get.value.bytes)
+      before <- client.read(segment)
+      fcomplete <- file.truncate(4)
+      _ <- fcomplete
+      _ <- waitForTransactionsToComplete()
+      after <- client.read(segment)
+      a <- file.read(0, 100)
+    yield
+      after.revision should be(before.revision)
+      file.inode.size should be(4)
+      a.get.getByteArray should be(Array[Byte](1, 2, 0, 0))
+
+  atest("A file extended with no content tree can be shortened"):
+    for
+      file <- boot(Some(5))
+      fc1 <- file.truncate(12)
+      _ <- fc1
+      fc2 <- file.truncate(7)
+      _ <- fc2
+      a <- readFully(file)
+    yield
+      file.inode.contents.orootObject should be(None)
+      file.inode.size should be(7)
+      a should be(new Array[Byte](7))
+
+  atest("A write into a file extended with no content tree is read back after its zeros were read"):
+    for
+      file <- boot(Some(5))
+      fcomplete <- file.truncate(12)
+      _ <- fcomplete
+      zeros <- readFully(file)
+      _ <- file.write(6, Array[Byte](1, 2))
+      a <- readFully(file)
+    yield
+      zeros should be(new Array[Byte](12))
+      a should be(Array[Byte](0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0))
+
   atest("Truncate shortens segment"):
     val w = Array[Byte](1, 2, 3, 4, 5)
     for

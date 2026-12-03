@@ -48,9 +48,7 @@ class SimpleFile(override val pointer: FilePointer,
     */
   override protected def onForeignUpdate(): Unit = sfc.invalidateForeignUpdate()
 
-  /** A zero-byte write changes nothing (RFC 1813), not even the size or mtime. Truncate-extend calls
-    * SimpleFileContent.write directly and is unaffected.
-    */
+  /** A zero-byte write changes nothing (RFC 1813), not even the size or mtime */
   def write(offset: Long,
             buffers: List[DataBuffer]): Future[(Long, List[DataBuffer])] =
     if buffers.forall(_.size == 0) then
@@ -60,14 +58,9 @@ class SimpleFile(override val pointer: FilePointer,
         val op = Write(this, offset, buffers)
         enqueueOp(op).map(_ => op.remaining)
 
-  /** An extension writes a segment, so, as for write, the content tree is created first in its own transaction.
-    * Created inside the Truncate op, it would change the inode under the op and collide with it once.
-    */
   def truncate(offset: Long): Future[Future[Unit]] =
-    val finit = if offset > inode.size then sfc.initializeContentTree().map(_ => ()) else Future.unit
-    finit.flatMap: _ =>
-      val op = Truncate(this, offset)
-      enqueueOp(op).map(_ => op.deleteComplete)
+    val op = Truncate(this, offset)
+    enqueueOp(op).map(_ => op.deleteComplete)
 
 
 object SimpleFile:

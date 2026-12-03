@@ -77,16 +77,17 @@ object AmoebaNFS {
 
   def nfsFileType(pointer: InodePointer): Int = FileType.toMode(pointer.ftype)
 
-  /** The NFSv4 change attribute of an inode at `revision`. Every write of an inode gives it a new revision (directory
-    * entry changes write the directory's inode too), and nfs4j does not advertise change_attr_type, so clients only
-    * compare the value for equality: a hash of the revision's UUID serves.
+  /** The NFSv4 change attribute of an inode at `revision`, for all but regular files (FileInode.version). Every write of
+    * an inode gives it a new revision (directory entry changes write the directory's inode too), and nfs4j does not
+    * advertise change_attr_type, so clients only compare the value for equality: a hash of the revision's UUID serves.
     */
   def changeId(revision: ObjectRevision): Long =
     revision.lastUpdateTxUUID.getMostSignificantBits ^ revision.lastUpdateTxUUID.getLeastSignificantBits
 
   /** The attributes of `file`, all of one state of its inode and so consistent with its change attribute, including
     * the writes (UNSTABLE) and truncates its handle has accepted and not yet applied: clients must see an acknowledged
-    * write's size and mtime, and a change attribute that differs from the one before it.
+    * write's size and mtime, and a change attribute that differs from the one before it. That is the one the file has
+    * once the changes are applied, too: a client takes a new one for another client's change and drops its cached pages.
     */
   def nfsStat(file: BaseFile): Stat =
     // Before the inode, see FileHandle.pendingChanges
@@ -98,7 +99,9 @@ object AmoebaNFS {
     val stats = new Stat
     stats.setMode(inode.mode)
     stats.setNlink(inode.links) // Always 1 for a directory (see DirectoryInode.init)
-    stats.setGeneration(changeId(revision) ^ pending.fold(0L)(_.sequence))
+    stats.setGeneration(inode match
+      case f: FileInode => pending.fold(f.version)(_.versionAfter(f))
+      case _ => changeId(revision))
     stats.setIno(file.pointer.number)
     stats.setATime(inode.atime.millis)
     stats.setMTime(pending.fold(inode.mtime)(_.lastChange).millis)

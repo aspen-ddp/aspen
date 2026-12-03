@@ -1,15 +1,17 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, File, FileHandle, FileInode, PendingChanges, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, File, FileHandle, FileInode, Inode, PendingChanges, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.amoebafs.impl.simple.FilesSystemTestSuite
+import org.aspen_ddp.aspen.common.objects.ObjectRevision
+import org.aspen_ddp.aspen.amoebafs.impl.simple.{FilesSystemTestSuite, SimpleFile}
 import org.dcache.nfs.vfs.Stat
 import org.dcache.nfs.vfs.VirtualFileSystem.StabilityLevel
 
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 object AmoebaNFSStabilitySuite:
   /** A handle that failed with `cause` */
@@ -258,7 +260,69 @@ class AmoebaNFSStabilitySuite extends FilesSystemTestSuite:
       overwritten.getSize should be (7)
       truncated.getSize should be (2)
       after.getSize should be (2)
-      List(before, extended, overwritten, truncated, after).map(_.getGeneration).distinct.size should be (5)
+      List(before, extended, overwritten, truncated).map(_.getGeneration).distinct.size should be (4)
+      after.getGeneration should be (truncated.getGeneration)
+
+  // An NFS client takes a change attribute it has not seen for another client's change, and drops the file's cached data
+  atest("the change attribute does not move when accepted writes are applied, whatever else changes the file"):
+    val gate = Promise[Unit]()
+    for
+      (vfs, inode, file) <- gatedVfs(gate)
+      _ <- file.open().write(0, DataBuffer(data))
+      _ <- file.open().write(10, DataBuffer(data))
+      accepted <- nfs(vfs.getattr(inode))
+      _ <- file.setMode(0x1ff)
+      modeSet <- nfs(vfs.getattr(inode))
+      _ <- foreignWrite(file.fs, file.pointer, 4, "xyz")
+      _ <- file.refresh()
+      foreignWritten <- nfs(vfs.getattr(inode))
+      _ = gate.success(())
+      _ <- file.open().flush()
+      applied <- nfs(vfs.getattr(inode))
+      reloaded <- foreignFile(file.fs, file.pointer)
+    yield
+      List(accepted, modeSet, foreignWritten).map(_.getGeneration).distinct.size should be (3)
+      applied.getGeneration should be (foreignWritten.getGeneration)
+      AmoebaNFS.nfsStat(reloaded).getGeneration should be (applied.getGeneration)
+
+  atest("a write applied by several transactions moves the change attribute once here, and each time for other servers"):
+    val here, elsewhere = new java.util.concurrent.ConcurrentLinkedQueue[Long]()
+    for
+      f <- bootstrap()
+      _ = fs = f
+      root <- f.loadRoot()
+      fptr <- root.createFile("f", mode = 0x1a4, uid = 1, gid = 2)
+      (inode, _, revision) <- f.readInode(fptr)
+      file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f, osegmentSize = Some(8)):
+        override private[amoebafs] def installCommitted(requiredRevision: ObjectRevision, newInode: Inode,
+                                                        newRevision: ObjectRevision): Boolean =
+          val installed = super.installCommitted(requiredRevision, newInode, newRevision)
+          here.add(AmoebaNFS.nfsStat(this).getGeneration)
+          elsewhere.add(AmoebaNFS.nfsStat(new SimpleFile(fptr, newRevision, newInode.asInstanceOf[FileInode], f)).getGeneration)
+          installed
+      before = AmoebaNFS.nfsStat(file).getGeneration
+      _ <- file.open().write(0, DataBuffer(new Array[Byte](20)))
+      _ <- file.open().flush()
+      after = AmoebaNFS.nfsStat(file).getGeneration
+    yield
+      after should not be before
+      here.asScala.toList should be (List(after, after, after))
+      elsewhere.asScala.toList.distinct.size should be (3)
+      elsewhere.asScala.last should be (after)
+
+  atest("a write made again because the outcome of the first attempt was unknown moves the change attribute once"):
+    val gate = Promise[Unit]()
+    for
+      (vfs, inode, file) <- gatedVfs(gate)
+      _ <- file.open().write(0, DataBuffer(data))
+      accepted <- nfs(vfs.getattr(inode))
+      _ = net.reportCommitAsUnknown(_.allReferencedObjectsSet.exists(_.id == file.pointer.pointer.id))
+      _ = gate.success(())
+      _ <- file.open().flush()
+      applied <- nfs(vfs.getattr(inode))
+    yield
+      net.pendingUnknownCommits should be (0)
+      applied.getGeneration should be (accepted.getGeneration)
 
   atest("an mtime set after an UNSTABLE write was acknowledged stays when the write is applied"):
     val gate = Promise[Unit]()

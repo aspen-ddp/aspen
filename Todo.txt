@@ -18,15 +18,6 @@ P3 - NFS protocol correctness
 P4 - Minor bugs
 ===============
 
-98. The change attribute of a file moves again when its accepted writes are applied (reproduced; client's part not tested)
-    nfs/AmoebaNFS.scala (nfsStat, changeId), FileHandle.scala (PendingChanges)
-    It is the inode revision XOR the handle's sequence while writes are pending. So it differs after a COMMIT from what
-    the last WRITE reported, although nothing else changed the file. An NFS client takes that for another client's change
-    and can drop its cached pages, so a file just written would be read back from the server.
-    Fix: keep a content change number in the FileInode. A write or truncate stores the sequence of the last change it
-    includes, and every other change of the inode moves a second number. The attribute combines the second number with
-    the pending sequence, or with the stored one if nothing is pending.
-
 P5 - Performance / cleanup
 ==========================
 

@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, PendingChanges, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{ContentChange, File, FileHandle, PendingChanges, Timespec}
 import org.aspen_ddp.aspen.amoebafs.error.WriteFailed
 import scribe.Logging
 
@@ -14,6 +14,9 @@ object SimpleFileHandle {
 
   /** An entry in the handle's write queue. Entries are applied to the file one at a time, in order. */
   private sealed trait PendingOp {
+    /** What is yet to be applied */
+    def change: ContentChange
+
     def complete: Future[Unit]
 
     def fail(err: Throwable): Unit
@@ -23,7 +26,7 @@ object SimpleFileHandle {
                              var offset: Long,
                              var nbytes: Int,
                              var reversedBuffers: List[DataBuffer],
-                             var time: Timespec) extends PendingOp {
+                             var change: ContentChange) extends PendingOp {
 
     val completePromise: Promise[Unit] = Promise()
 
@@ -37,7 +40,7 @@ object SimpleFileHandle {
   /** A barrier: applied after every write queued before it and before every write queued after it. The
     * promise carries the file's background-deletion future.
     */
-  private class PendingTruncate(val offset: Long, val time: Timespec) extends PendingOp {
+  private class PendingTruncate(val offset: Long, val change: ContentChange) extends PendingOp {
 
     val truncatePromise: Promise[Future[Unit]] = Promise()
 
@@ -69,14 +72,12 @@ class SimpleFileHandle(
   // Written while synchronized. Volatile so that `failed` reads it without this handle's lock
   @volatile private var writeError: Option[WriteFailed] = None
 
-  // The sequence and time of the newest accepted write or truncate. The sequence starts at random, so that a handle
-  // replacing a failed one does not repeat its sequences
-  private var changeSequence: Long = java.util.concurrent.ThreadLocalRandom.current().nextLong()
+  // When the newest write or truncate was accepted
   private var lastChange: Timespec = Timespec.now
 
-  private def changeAccepted(): Unit = synchronized {
-    changeSequence += 1
+  private def changeAccepted(): ContentChange = synchronized {
     lastChange = Timespec.now
+    ContentChange(lastChange)
   }
 
   def pendingChanges: Option[PendingChanges] = synchronized {
@@ -90,7 +91,7 @@ class SimpleFileHandle(
         case pw: PendingWrite =>
           val end = pw.endOffset
           size => math.max(size, end)
-      Some(PendingChanges(changeSequence, lastChange, size => resize.foldLeft(size)((s, r) => r(s))))
+      Some(PendingChanges(pending.map(_.change), lastChange, size => resize.foldLeft(size)((s, r) => r(s))))
   }
 
   /** Sees the changes accepted before the read. Waits for them if any can affect the bytes read. If one of them fails,
@@ -121,8 +122,7 @@ class SimpleFileHandle(
     writeError match
       case Some(err) => Future.failed(err)
       case None =>
-        changeAccepted()
-        val pt = new PendingTruncate(offset, lastChange)
+        val pt = new PendingTruncate(offset, changeAccepted())
         writeQueue = writeQueue.enqueue(pt)
         beginNextWrite()
         pt.truncatePromise.future
@@ -162,7 +162,7 @@ class SimpleFileHandle(
     val rbuffers = copies.reverse
 
     nbuffered += wsize
-    changeAccepted()
+    val change = changeAccepted()
 
     // Merge only into the newest queued write. Merging into an older one would apply this write before the
     // queued writes behind it, letting their older data win wherever they overlap it.
@@ -172,7 +172,7 @@ class SimpleFileHandle(
       case None =>
         writeCount += 1
         logger.debug(s"Queuing new write number $writeCount at offset $offset, end offset ${offset + wsize}.")
-        val p = new PendingWrite(writeCount, offset, wsize, rbuffers, lastChange)
+        val p = new PendingWrite(writeCount, offset, wsize, rbuffers, change)
         writeQueue = writeQueue.enqueue(p)
         p
 
@@ -180,7 +180,7 @@ class SimpleFileHandle(
         val ooff = p.offset
         val oend = p.offset + p.nbytes
         p.nbytes += wsize
-        p.time = lastChange
+        p.change = ContentChange(change.time, p.change.step + change.step)
         if (p.offset == offset + wsize) {
           p.reversedBuffers = p.reversedBuffers ++ rbuffers
           p.offset -= wsize
@@ -224,7 +224,7 @@ class SimpleFileHandle(
     * lost, and the writes queued behind it are still applied in order.
     */
   private def beginTruncate(pt: PendingTruncate): Unit =
-    file.truncate(pt.offset, pt.time).onComplete { result =>
+    file.truncate(pt.offset, pt.change).onComplete { result =>
       synchronized {
         ocurrentWrite = None
         pt.truncatePromise.complete(result)
@@ -245,7 +245,7 @@ class SimpleFileHandle(
         sb.toString
       }
 
-      file.write(offset, buffers, pw.time).onComplete {
+      file.write(offset, buffers, pw.change).onComplete {
         case Success((_, Nil)) =>
           synchronized {
             nbuffered -= pw.nbytes
@@ -256,6 +256,8 @@ class SimpleFileHandle(
           }
 
         case Success((remainingOffset, remainingBuffers)) =>
+          synchronized:
+            pw.change = pw.change.rest
           writeSome(remainingOffset, remainingBuffers)
 
         case Failure(cause) =>

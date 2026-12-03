@@ -3,6 +3,7 @@ package org.aspen_ddp.aspen.amoebafs
 import scala.language.implicitConversions
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ThreadLocalRandom
 
 import org.aspen_ddp.aspen.client.AspenClient
 import org.aspen_ddp.aspen.client.tkvl.{Root, RootManager}
@@ -181,19 +182,30 @@ object FileInode {
   def init(mode: Int, uid: Int, gid: Int, contents: Root): FileInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.File)
-    new FileInode(0, correctedMode, uid, gid, 1, now, now, now, None, 0, contents)
+    new FileInode(0, correctedMode, uid, gid, 1, now, now, now, None, 0, newStep(), 0, contents)
   }
 
   def apply(client: AspenClient, content: DataBuffer): FileInode = {
     val bb = content.asReadOnlyBuffer()
     val (_, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs) = Inode.decode(bb)
     val size = bb.getLong()
+    val version = bb.getLong()
+    val lastStep = bb.getLong()
     val root = Root(client, bb)
 
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, root)
+    new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, version,
+      lastStep, root)
   }
+
+  private[amoebafs] def newStep(): Long = ThreadLocalRandom.current().nextLong()
 }
 
+/** @param version the file's NFS change attribute. Every change of the file adds a random step to it, so that it has
+  *                a different value for every different history of the file. A content change is given its step when
+  *                it is accepted (ContentChange), and the attribute has moved by then: applying the change must not move it
+  *                again. The inode's revision would, and so cannot serve
+  * @param lastStep the step of the last content change, which tells whether the version includes a change
+  */
 class FileInode(inodeNumber: Long,
                 mode: Int,
                 uid: Int,
@@ -204,20 +216,27 @@ class FileInode(inodeNumber: Long,
                 atime: Timespec,
                 oxattrs: Option[KeyValueObjectPointer],
                 val size: Long,
+                val version: Long,
+                val lastStep: Long,
                 val contents: Root) extends Inode(inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) with Logging {
 
   //logger.info(s"Created FileInode with ocontents ${ocontents.map(dp => dp.uuid)}")
 
+  /** Not a change of the file itself, so the version stays */
   def setContentTree(newContents: Root): FileInode =
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, newContents)
+    new FileInode(inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, version, lastStep, newContents)
 
-  /** A content change (write, truncate) made at `time` updates both the mtime and the ctime. It may be applied after a
-    * later change of the attributes, whose ctime stays
+  /** Applies a content change (write, truncate), or the next part of one that is not `complete` with it. It updates both
+    * the mtime and the ctime. It may be applied after a later change of the attributes, whose ctime stays. Applied again,
+    * after an outcome that was unknown, it does not move the version again
     */
-  def updateContent(newSize: Long, time: Timespec): FileInode =
-    new FileInode(inodeNumber, mode, uid, gid, links, ctime.max(time), time, atime, oxattrs, newSize, contents)
-    
+  def updateContent(newSize: Long, change: ContentChange, complete: Boolean): FileInode =
+    val step = if complete then change.step else change.partStep
+    val newVersion = if step == lastStep then version else version + step
+    new FileInode(inodeNumber, mode, uid, gid, links, ctime.max(change.time), change.time, atime, oxattrs, newSize,
+      newVersion, step, contents)
+
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
                       atime: Option[Timespec] = None, oxattrs: Option[Option[KeyValueObjectPointer]] = None,
@@ -225,16 +244,19 @@ class FileInode(inodeNumber: Long,
     new FileInode(inodeNumber.getOrElse(this.inodeNumber), mode.getOrElse(this.mode), uid.getOrElse(this.uid),
       gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
-      atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), size, contents)
+      atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), size,
+      version + FileInode.newStep(), lastStep, contents)
   }
   
   override def encodedSize: Int = {
-    super.encodedSize + 8 + contents.encodedSize
+    super.encodedSize + 8*3 + contents.encodedSize
   }
 
   override def encodeInto(bb: ByteBuffer): Unit = {
     super.encodeInto(bb)
     bb.putLong(size)
+    bb.putLong(version)
+    bb.putLong(lastStep)
     contents.encodeInto(bb)
   }
 }

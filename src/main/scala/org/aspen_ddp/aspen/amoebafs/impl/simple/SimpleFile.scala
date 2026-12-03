@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
-import org.aspen_ddp.aspen.amoebafs.{File, FileInode, FilePointer, FileSystem, Inode, Timespec}
+import org.aspen_ddp.aspen.amoebafs.{ContentChange, File, FileInode, FilePointer, FileSystem, Inode}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
@@ -51,20 +51,20 @@ class SimpleFile(override val pointer: FilePointer,
   /** A zero-byte write changes nothing (RFC 1813), not even the size or mtime */
   def write(offset: Long,
             buffers: List[DataBuffer],
-            time: Timespec = Timespec.now): Future[(Long, List[DataBuffer])] =
+            change: ContentChange = ContentChange()): Future[(Long, List[DataBuffer])] =
     if buffers.forall(_.size == 0) then
       Future.successful((offset, Nil))
     else
-      val op = Write(this, offset, buffers, time)
+      val op = Write(this, offset, buffers, change)
       enqueueOp(op).map(_ => op.remaining)
 
-  def truncate(offset: Long, time: Timespec = Timespec.now): Future[Future[Unit]] =
-    val op = Truncate(this, offset, time)
+  def truncate(offset: Long, change: ContentChange = ContentChange()): Future[Future[Unit]] =
+    val op = Truncate(this, offset, change)
     enqueueOp(op).map(_ => op.deleteComplete)
 
 
 object SimpleFile:
-  case class Truncate(file: SimpleFile, offset: Long, time: Timespec) extends FileOperation:
+  case class Truncate(file: SimpleFile, offset: Long, change: ContentChange) extends FileOperation:
 
     private val p = Promise[Unit]()
 
@@ -79,13 +79,13 @@ object SimpleFile:
         tx.result.foreach: _ =>
           p.completeWith(fdeleteComplete)
 
-        val updatedInode = inode.asInstanceOf[FileInode].updateContent(offset, time)
+        val updatedInode = inode.asInstanceOf[FileInode].updateContent(offset, change, complete = true)
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)
 
         // Runs before the op completes, so no later read or write sees a truncated segment
         (updatedInode, () => Future.successful(file.sfc.invalidateSegmentCache()))
 
-  case class Write(file: SimpleFile, offset: Long, buffers: List[DataBuffer], time: Timespec) extends FileOperation:
+  case class Write(file: SimpleFile, offset: Long, buffers: List[DataBuffer], change: ContentChange) extends FileOperation:
     /** Set by each attempt's preparation. Attempts run one at a time, so once the op completes this holds the
       * committed attempt's (remainingOffset, remainingData)
       */
@@ -99,7 +99,8 @@ object SimpleFile:
                           (using tx: Transaction, ec: ExecutionContext): Future[(Inode, () => Future[Unit])] =
 
       file.sfc.write(offset, buffers).map: result =>
-        val resized = inode.asInstanceOf[FileInode].updateContent(result.newFileSize, time)
+        val resized = inode.asInstanceOf[FileInode].
+          updateContent(result.newFileSize, change, complete = result.remainingData.isEmpty)
         val updatedInode = result.onewRoot.fold(resized)(resized.setContentTree)
 
         tx.overwrite(pointer, revision, updatedInode.toDataBuffer)

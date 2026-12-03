@@ -145,11 +145,12 @@ object DirectoryInode {
            gid: Int,
            parentDirectory: Option[DirectoryPointer],
            oinodeNumber: Option[Long],
-           contents: Root): DirectoryInode = {
+           contents: Root,
+           settings: DirectorySettings = DirectorySettings()): DirectoryInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.Directory)
     new DirectoryInode(typeUUID, oinodeNumber.getOrElse(0), correctedMode, uid, gid, 1, now, now, now, None,
-      parentDirectory, contents)
+      parentDirectory, contents, settings)
   }
 
   def apply(client: AspenClient, content: DataBuffer): DirectoryInode = Inode(client, content) match

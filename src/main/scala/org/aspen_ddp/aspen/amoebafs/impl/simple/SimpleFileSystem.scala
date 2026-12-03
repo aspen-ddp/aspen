@@ -3,27 +3,27 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import com.github.benmanes.caffeine.cache.Ticker
 
 import java.util.UUID
-import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator}
+import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root}
 import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator,
   ObjectAllocatorId, Transaction}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, Value}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer,
+import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, DirectorySettings,
   DirectorySettingsCache, EffectiveSettings, FileImplementation, FileMode, FileSystem, FileType, Setting,
   SettingsGossip}
 
 import scala.concurrent.duration.{Duration, MINUTES}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.language.implicitConversions
+import scala.util.Try
 
 object SimpleFileSystem {
 
   private val FileSystemUUIDKey    = Key(1)
   private[simple] val TaskExecutorRootKey  = Key(2)
-  private val InodeTableRootKey    = Key(3)
+  private[simple] val InodeTableRootKey    = Key(3)
 
   /** Segment size of new files whose data allocator allows it (see segmentSizeFor) */
   val PreferredSegmentSize: Int = 4 * 1024 * 1024
@@ -43,10 +43,17 @@ object SimpleFileSystem {
    *  Fails with KeyAlreadyExists if `fsName` is already taken. Note that this is the bare
    *  exception, not a StopRetrying wrapper: the registration is staged into the transaction
    *  rather than issued through a retry strategy.
+   *
+   *  `allocator` holds the root object, the inode table and the tasks. The others become the settings of the root
+   *  directory, and hold its own inode and tree. Each is `allocator` unless given. Fails with UnsuitableDataAllocator,
+   *  before anything is allocated, if the one for data has no fixed IDA.
    */
   def create(client: AspenClient,
              allocator: ObjectAllocator,
-             fsName: String): Future[(UUID, KeyValueObjectPointer)] = {
+             fsName: String,
+             inodeAllocator: Option[ObjectAllocator] = None,
+             directoryAllocator: Option[ObjectAllocator] = None,
+             dataAllocator: Option[ObjectAllocator] = None): Future[(UUID, KeyValueObjectPointer)] = {
 
     given ExecutionContext = client.clientContext
 
@@ -57,13 +64,24 @@ object SimpleFileSystem {
     val rootDirMode = FileMode.S_IFDIR | FileMode.S_IRWXU | FileMode.S_IRGRP | FileMode.S_IXGRP |
                       FileMode.S_IROTH | FileMode.S_IXOTH
 
+    val rootInodeAllocator = inodeAllocator.getOrElse(allocator)
+    val rootTreeAllocator = directoryAllocator.getOrElse(allocator)
+    val rootDataAllocator = dataAllocator.getOrElse(allocator)
+
+    val rootDirInode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, rootDirMode, 0, 0, None, Some(1),
+      SimpleImplementations.newTree(client, rootTreeAllocator, DirectoryKey.ordering, FileSystem.NamespaceNodeSize),
+      DirectorySettings(
+        inodeAllocator = Some(rootInodeAllocator.allocatorId),
+        directoryAllocator = Some(rootTreeAllocator.allocatorId),
+        dataAllocator = Some(rootDataAllocator.allocatorId)))
+
     // A single attempt rather than a retry loop. Each attempt allocates four fresh objects, so
     // retrying would strand the previous attempt's rather than reuse them, and the failure this
     // is most likely to see -- a name already taken -- is not one a retry could fix.
     //
     // The four allocations and both registrations commit together, so there is no window in
     // which a name resolves to nothing or a filesystem exists that nothing can name.
-    client.transact { t =>
+    def createAll(): Future[(UUID, KeyValueObjectPointer)] = client.transact { t =>
       given tx: Transaction = t
 
       for
@@ -71,15 +89,12 @@ object SimpleFileSystem {
         // key already present, so a taken name costs nothing beyond the containing node's read.
         _ <- client.prepareRegisterId(FileSystem.RegistryNamespace, fsName, fileSystemUUID)
         taskRoot <- allocator.allocateKeyValueObject(Map())
-        taskPool <- client.getStoragePool(taskRoot.poolId)
-        nodeAllocator = SinglePoolNodeAllocator.forPool(client, taskPool, FileSystem.NamespaceNodeSize)
-        rootRoot = new Root(0, DirectoryKey.ordering, None, nodeAllocator)
-        rootDirInode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, rootDirMode, 0, 0, None, Some(1),
-          rootRoot)
-        rootDirectory <- allocator.allocateDataObject(rootDirInode.toArray)
+        rootDirectory <- rootInodeAllocator.allocateDataObject(rootDirInode.toArray)
         rootDirectoryPointer = new DirectoryPointer(1, rootDirectory)
-        inodeTableContentRoot <- allocator.allocateKeyValueObject(Map(Key(1) -> Value(rootDirectoryPointer.toArray)))
-        inodeTableRoot = new Root(0, IntegerKeyOrdering, Some(inodeTableContentRoot), nodeAllocator)
+        // An empty tree with the node size and allocator for the inode table
+        emptyTable = SimpleImplementations.newTree(client, allocator, IntegerKeyOrdering, FileSystem.NamespaceNodeSize)
+        inodeTableRoot <- Root.create(client, emptyTable.ordering, emptyTable.nodeAllocator,
+          Map(Key(1) -> Value(rootDirectoryPointer.toArray)))
         content = Map( FileSystemUUIDKey -> Value(uuid2byte(fileSystemUUID)),
           TaskExecutorRootKey -> Value(taskRoot.toArray),
           InodeTableRootKey -> Value(inodeTableRoot.encode()))
@@ -88,6 +103,8 @@ object SimpleFileSystem {
       yield
         (fileSystemUUID, fsRootPointer)
     }
+
+    Future.fromTry(Try(FileSystem.fixedIDA(rootDataAllocator))).flatMap(_ => createAll())
   }
 
   /** Create a filesystem named `fsName` and load it. */
@@ -131,8 +148,10 @@ object SimpleFileSystem {
 
     for
       kvos <- client.read(fsRoot)
-      rootPool <- client.getStoragePool(kvos.pointer.poolId)
-      defaultAllocator = new PoolObjectAllocator(client, rootPool)
+      // The inode table's allocator never changes, and is the one the filesystem was created with
+      inodeTable = Root(client, kvos.contents(InodeTableRootKey).value.bytes)
+      (allocatorId, _) = inodeTable.nodeAllocator.tiers.head
+      defaultAllocator <- FileSystem.allocator(client, allocatorId)
       executorRoot = KeyValueObjectPointer(kvos.contents(TaskExecutorRootKey).value.bytes)
       executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot)
     yield

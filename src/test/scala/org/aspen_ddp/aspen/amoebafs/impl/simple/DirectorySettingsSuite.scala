@@ -63,13 +63,13 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       _ <- a.changeSettings(SettingsChange(inodeAllocator = Some(None)))
       after <- inodeAllocator(f, b)
     yield
-      before should be ((defaultPool, None))
-      above should be ((defaultPool, None))
+      before should be ((defaultPool, Some(1L)))
+      above should be ((defaultPool, Some(1L)))
       on should be ((metadataPool, Some(a.pointer.number)))
       below should be ((metadataPool, Some(a.pointer.number)))
       nearest should be ((group, Some(b.pointer.number)))
       chained should be ((metadataPool, Some(a.pointer.number)))
-      after should be ((defaultPool, None))
+      after should be ((defaultPool, Some(1L)))
 
   atest("a change keeps the settings it does not name, and updates the ctime"):
     val file = SimpleImplementations.RegularFile.typeUUID
@@ -162,8 +162,8 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       _ <- Future.unit.flatMap(_ => Future(()))
       told <- inodeAllocator(second, b)
     yield
-      cached should be ((defaultPool, None))
-      unaware should be ((defaultPool, None))
+      cached should be ((defaultPool, Some(1L)))
+      unaware should be ((defaultPool, Some(1L)))
       told should be ((metadataPool, Some(a.pointer.number)))
 
   atest("another server follows a change without gossip once its entries expire"):
@@ -185,7 +185,7 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       _ = nanos += 2.seconds.toNanos
       expired <- inodeAllocator(second, b)
     yield
-      unaware should be ((defaultPool, None))
+      unaware should be ((defaultPool, Some(1L)))
       expired should be ((metadataPool, Some(a.pointer.number)))
 
   atest("a change sends one gossip message, after it has committed"):
@@ -246,5 +246,5 @@ class DirectorySettingsSuite extends FilesSystemTestSuite:
       yield
         net.pendingUnknownCommits should be (0)
         before should be ((metadataPool, Some(a.pointer.number)))
-        after should be ((defaultPool, None))
+        after should be ((defaultPool, Some(1L)))
         net.takeCapturedClientGossip() should be (Nil)

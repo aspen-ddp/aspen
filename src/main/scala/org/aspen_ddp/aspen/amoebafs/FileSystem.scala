@@ -255,22 +255,14 @@ trait FileSystem extends Logging {
   private[amoebafs] def defaultAllocatorId: ObjectAllocatorId
 
   /** Fails with UnknownAllocator if there is no such pool or group */
-  private[amoebafs] def allocator(id: ObjectAllocatorId): Future[ObjectAllocator] =
-    given ExecutionContext = executionContext
-    client.getAllocator(id).recover:
-      case _: NoSuchElementException => throw UnknownAllocator(id)
+  private[amoebafs] def allocator(id: ObjectAllocatorId): Future[ObjectAllocator] = FileSystem.allocator(client, id)
 
   /** The IDA of every segment allocated from `id`. Fails with UnsuitableDataAllocator if it is a group without a fixed
     * one
     */
   private[amoebafs] def dataIDA(id: ObjectAllocatorId): Future[IDA] =
     given ExecutionContext = executionContext
-    allocator(id).map: alloc =>
-      val oida = alloc match
-        case p: PoolObjectAllocator => Some(p.pool.ida)
-        case g: GroupObjectAllocator => g.state.ida
-        case _ => None
-      oida.getOrElse(throw UnsuitableDataAllocator(id))
+    allocator(id).map(FileSystem.fixedIDA)
 
   /** The segment size of new files with the data allocator `id`. Must be at or below its maxObjectSize, or writes that
     * fill a segment fail.
@@ -299,4 +291,18 @@ object FileSystem {
     * holds over 100 entries.
     */
   val NamespaceNodeSize: Int = 16 * 1024
+
+  /** Fails with UnknownAllocator if there is no such pool or group */
+  private[amoebafs] def allocator(client: AspenClient, id: ObjectAllocatorId): Future[ObjectAllocator] =
+    given ExecutionContext = client.clientContext
+    client.getAllocator(id).recover:
+      case _: NoSuchElementException => throw UnknownAllocator(id)
+
+  /** The IDA of every object from `allocator`. Throws UnsuitableDataAllocator if it is a group without a fixed one */
+  private[amoebafs] def fixedIDA(allocator: ObjectAllocator): IDA =
+    val oida = allocator match
+      case p: PoolObjectAllocator => Some(p.pool.ida)
+      case g: GroupObjectAllocator => g.state.ida
+      case _ => None
+    oida.getOrElse(throw UnsuitableDataAllocator(allocator.allocatorId))
 }

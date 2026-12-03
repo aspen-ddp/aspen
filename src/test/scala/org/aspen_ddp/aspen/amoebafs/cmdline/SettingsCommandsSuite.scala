@@ -124,7 +124,8 @@ class SettingsCommandsSuite extends FilesSystemTestSuite:
       shown <- showAllocators(fs, "/foo/bar/")
     yield
       bar should be (DirectorySettings(inodeAllocator = Some(metadataPool)))
-      root should be (DirectorySettings(directoryAllocator = Some(metadataPool)))
+      val bootstrapPool = PoolObjectAllocatorId(radicle.poolId)
+      root should be (DirectorySettings(Some(bootstrapPool), Some(metadataPool), Some(bootstrapPool)))
       shown.linesIterator.next() should endWith ("  set on /foo/bar")
 
   atest("a path is refused if it is relative, or has . or .., a missing component or a file in the middle"):
@@ -218,7 +219,7 @@ class SettingsCommandsSuite extends FilesSystemTestSuite:
       on <- showAllocators(fs, "/foo/bar")
       above <- showAllocators(fs, "/foo")
     yield
-      val default = s"pool   aspen-bootstrap  ${radicle.poolId.uuid}  filesystem default"
+      val default = s"pool   aspen-bootstrap  ${radicle.poolId.uuid}  set on /"
       below should be (
         s"""Inode:      pool   nvme         ${nvme.uuid}  set on /foo/bar
            |Directory:  pool   nvme         ${nvme.uuid}  set on /foo/bar

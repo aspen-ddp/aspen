@@ -1,16 +1,19 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.*
-import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, UnknownAllocator, UnusableImplementation}
+import org.aspen_ddp.aspen.amoebafs.error.{CircularAncestors, UnknownAllocator, UnsuitableDataAllocator,
+  UnusableImplementation}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.FileImplementationSuite.{OtherDirectory, OtherDirectoryImplementation,
   OtherFile, OtherFileImplementation}
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root}
-import org.aspen_ddp.aspen.client.{AllocationError, GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId,
-  RegisteredTypeFactory}
+import org.aspen_ddp.aspen.client.{AllocationError, GroupObjectAllocatorId, ObjectAllocator, ObjectAllocatorId,
+  PoolObjectAllocatorId, RegisteredTypeFactory}
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import org.aspen_ddp.aspen.common.metadata.{AllocationGroupState, IDAPolicy}
+import org.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 import org.aspen_ddp.aspen.common.pool.PoolId
+import org.aspen_ddp.aspen.common.util.runSequentially
 
 import java.util.UUID
 import scala.concurrent.Future
@@ -324,3 +327,133 @@ class CreationSettingsSuite extends FilesSystemTestSuite:
     yield
       err shouldBe an [AllocationError]
       file.inode.size should be (0)
+
+  private def allocator(id: PoolId): Future[ObjectAllocator] = client.getAllocator(PoolObjectAllocatorId(id))
+
+  private def readBack(file: File): Future[List[Byte]] =
+    file.asInstanceOf[SimpleFile].debugReadFully().map(_.toList)
+
+  private def executorObject(fsRoot: KeyValueObjectPointer): Future[KeyValueObjectPointer] =
+    client.read(fsRoot).map: kvos =>
+      KeyValueObjectPointer(kvos.contents(SimpleFileSystem.TaskExecutorRootKey).value.bytes)
+
+  /** The pools of the filesystem's root object, its task executor and the inode table's root node */
+  private def ownPools(fsRoot: KeyValueObjectPointer): Future[Set[PoolId]] =
+    for
+      kvos <- client.read(fsRoot)
+      executor <- executorObject(fsRoot)
+    yield
+      val table = Root(client, kvos.contents(SimpleFileSystem.InodeTableRootKey).value.bytes)
+      Set(fsRoot.poolId, executor.poolId, table.orootObject.get.poolId)
+
+  for (inode, directory, data) <- List((false, false, false), (true, false, false), (false, true, false),
+                                       (false, false, true), (true, true, true)) do
+    atest(s"a filesystem is created with its own allocators: inode $inode, directory $directory, data $data"):
+      for
+        main <- servedPool("main")
+        i <- servedPool("i")
+        d <- servedPool("d")
+        c <- servedPool("c")
+        mainAllocator <- allocator(main)
+        inodeAllocator <- allocator(i)
+        directoryAllocator <- allocator(d)
+        dataAllocator <- allocator(c)
+        (_, fsRoot) <- SimpleFileSystem.create(client, mainAllocator, "test-fs", Option.when(inode)(inodeAllocator),
+          Option.when(directory)(directoryAllocator), Option.when(data)(dataAllocator))
+        _ <- waitForTransactionsToComplete()
+        own <- ownPools(fsRoot)
+        f <- SimpleFileSystem.load(client, "test-fs")
+        _ = fs = f
+        root <- f.loadRoot()
+        (rootInode, _) <- root.getInode()
+        file <- mkfile(root, "file")
+        sub <- mkdir(root, "sub")
+        _ <- mkfile(sub, "entry")
+        _ <- write(file, 0, bytes(100))
+        trees <- Future.traverse(List(root, sub, file))(x => treePool(x.pointer))
+        segments <- segmentPools(file)
+      yield
+        val inodePool = if inode then i else main
+        val directoryPool = if directory then d else main
+        val dataPool = if data then c else main
+        own should be (Set(main))
+        rootInode.settings should be (DirectorySettings(pool(inodePool), pool(directoryPool), pool(dataPool)))
+        List(root, file, sub).map(_.pointer.pointer.poolId).toSet should be (Set(inodePool))
+        trees.toSet should be (Set(directoryPool))
+        segments should be (Set(dataPool))
+
+  atest("a filesystem on a group of two pools is written, loaded again, read and deleted from"):
+    val names = (0 until 20).map(i => s"file$i").toList
+    for
+      a <- servedPool("a")
+      b <- servedPool("b")
+      groupId <- client.createAllocationGroup("both", level = 0, ida = Some(net.ida))
+      _ <- AllocationGroupState.addPool(client, a, groupId)
+      _ <- AllocationGroupState.addPool(client, b, groupId)
+      groupAllocator <- client.getAllocator(GroupObjectAllocatorId(groupId))
+      (_, fsRoot) <- SimpleFileSystem.create(client, groupAllocator, "test-fs")
+      _ <- waitForTransactionsToComplete()
+      own <- ownPools(fsRoot)
+      first <- SimpleFileSystem.load(client, "test-fs")
+      firstRoot <- first.loadRoot()
+      (rootInode, _) <- firstRoot.getInode()
+      _ <- runSequentially(names)(name => mkfile(firstRoot, name).flatMap(write(_, 0, bytes(100))))
+
+      second <- SimpleFileSystem.load(client, "test-fs")
+      _ = fs = second
+      root <- second.loadRoot()
+      contents <- root.getContents()
+      files <- Future.traverse(contents)(e => second.loadFile(e.pointer.asInstanceOf[FilePointer]))
+      read <- Future.traverse(files)(readBack)
+      pointer <- root.lookup(names.head)
+      written <- segments(second, pointer.get.asInstanceOf[FilePointer])
+      _ <- root.delete(names.head).flatten
+      _ <- waitForTransactionsToComplete()
+      deleted <- Future.traverse(written)(client.readOptional(_))
+      executor <- executorObject(fsRoot)
+      tasks <- client.read(executor).map(_.contents.values.map(v => KeyValueObjectPointer(v.value.bytes)).toList)
+    yield
+      rootInode.settings should be (DirectorySettings(group(groupId), group(groupId), group(groupId)))
+      (own -- Set(a, b)) shouldBe empty
+      contents.map(_.name) should contain theSameElementsAs names
+      (contents.map(_.pointer.pointer.poolId).toSet -- Set(a, b)) shouldBe empty
+      read.toSet should be (Set(bytes(100).toList))
+      written should not be empty
+      deleted.flatten shouldBe empty
+      tasks should not be empty
+      (tasks.map(_.poolId).toSet -- Set(a, b)) shouldBe empty
+
+  atest("a group without a fixed IDA needs another allocator for data"):
+    for
+      a <- servedPool("a")
+      groupId <- client.createAllocationGroup("any", level = 0, idaPolicy = IDAPolicy.AllowAll)
+      _ <- AllocationGroupState.addPool(client, a, groupId)
+      groupAllocator <- client.getAllocator(GroupObjectAllocatorId(groupId))
+      err <- SimpleFileSystem.create(client, groupAllocator, "test-fs").failed
+      _ <- waitForTransactionsToComplete()
+      names <- client.listRegisteredIds(FileSystem.RegistryNamespace)
+      dataAllocator <- allocator(a)
+      _ <- SimpleFileSystem.create(client, groupAllocator, "test-fs", dataAllocator = Some(dataAllocator))
+      _ <- waitForTransactionsToComplete()
+      f <- SimpleFileSystem.load(client, "test-fs")
+      _ = fs = f
+      root <- f.loadRoot()
+      file <- mkfile(root, "file")
+      _ <- write(file, 0, bytes(100))
+      read <- readBack(file)
+    yield
+      err should be (UnsuitableDataAllocator(GroupObjectAllocatorId(groupId)))
+      names shouldBe empty
+      read should be (bytes(100).toList)
+
+  atest("a filesystem cannot be created on an empty group"):
+    for
+      groupId <- client.createAllocationGroup("no-pools", level = 0, ida = Some(net.ida))
+      groupAllocator <- client.getAllocator(GroupObjectAllocatorId(groupId))
+      err <- SimpleFileSystem.create(client, groupAllocator, "test-fs").failed
+      _ <- waitForTransactionsToComplete()
+      names <- client.listRegisteredIds(FileSystem.RegistryNamespace)
+    yield
+      err shouldBe an [AllocationError]
+      err.getMessage should include ("no-pools")
+      names shouldBe empty

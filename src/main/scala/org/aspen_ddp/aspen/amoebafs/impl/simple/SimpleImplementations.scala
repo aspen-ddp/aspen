@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.amoebafs.*
-import org.aspen_ddp.aspen.client.{ObjectAllocatorId, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root, SinglePoolNodeAllocator, TreeKind}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, KeyOrdering, ObjectRevision}
 
@@ -24,8 +24,8 @@ object SimpleImplementations:
       for
         settings <- fs.effectiveSettings(parent)
         dataAllocator = settings.dataAllocator.value
-        root <- newTree(fs, settings.directoryAllocator.value, IntegerKeyOrdering,
-          SinglePoolNodeAllocator.DefaultMaxNodeSize)
+        treeAllocator <- fs.allocator(settings.directoryAllocator.value)
+        root = newTree(fs.client, treeAllocator, IntegerKeyOrdering, SinglePoolNodeAllocator.DefaultMaxNodeSize)
         segmentSize <- fs.segmentSizeFor(dataAllocator)
       yield
         FileInode.init(typeUUID, mode, uid, gid, root, dataAllocator, segmentSize)
@@ -50,7 +50,8 @@ object SimpleImplementations:
       given ExecutionContext = fs.executionContext
       for
         settings <- fs.effectiveSettings(parent)
-        root <- newTree(fs, settings.directoryAllocator.value, DirectoryKey.ordering, FileSystem.NamespaceNodeSize)
+        treeAllocator <- fs.allocator(settings.directoryAllocator.value)
+        root = newTree(fs.client, treeAllocator, DirectoryKey.ordering, FileSystem.NamespaceNodeSize)
       yield
         DirectoryInode.init(typeUUID, mode, uid, gid, Some(parent), None, root)
 
@@ -119,13 +120,10 @@ object SimpleImplementations:
 
   def of(fileType: FileType.Value): FileImplementation[?, ?, ?] = all.find(_.fileType == fileType).get
 
-  /** An empty tree with all its nodes from `allocatorId`, of `preferredNodeSize`, or the allocator's limit when that is
+  /** An empty tree with all its nodes from `allocator`, of `preferredNodeSize`, or the allocator's limit when that is
     * smaller. Allocates nothing: the first entry does
     */
-  def newTree(fs: FileSystem, allocatorId: ObjectAllocatorId, ordering: KeyOrdering,
-              preferredNodeSize: Int): Future[Root] =
-    given ExecutionContext = fs.executionContext
-    fs.allocator(allocatorId).map: allocator =>
-      val nodeSize = NodeAllocator.fittingNodeSize(preferredNodeSize,
-        NodeAllocator.nodeSizeLimit(allocator, TreeKind.KeyValueObjects))
-      Root(0, ordering, None, new NodeAllocator(fs.client, List(allocatorId -> nodeSize)))
+  def newTree(client: AspenClient, allocator: ObjectAllocator, ordering: KeyOrdering, preferredNodeSize: Int): Root =
+    val nodeSize = NodeAllocator.fittingNodeSize(preferredNodeSize,
+      NodeAllocator.nodeSizeLimit(allocator, TreeKind.KeyValueObjects))
+    Root(0, ordering, None, new NodeAllocator(client, List(allocator.allocatorId -> nodeSize)))

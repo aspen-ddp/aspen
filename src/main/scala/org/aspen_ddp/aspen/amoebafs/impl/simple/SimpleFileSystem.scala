@@ -4,8 +4,9 @@ import com.github.benmanes.caffeine.cache.Ticker
 
 import java.util.UUID
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root}
-import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator,
-  ObjectAllocatorId, Transaction}
+import org.aspen_ddp.aspen.client.internal.allocation.GroupObjectAllocator
+import org.aspen_ddp.aspen.client.{AllocationError, AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState,
+  ObjectAllocator, ObjectAllocatorId, Transaction}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, Value}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.TaskExecutor
@@ -45,8 +46,9 @@ object SimpleFileSystem {
    *  rather than issued through a retry strategy.
    *
    *  `allocator` holds the root object, the inode table and the tasks. The others become the settings of the root
-   *  directory, and hold its own inode and tree. Each is `allocator` unless given. Fails with UnsuitableDataAllocator,
-   *  before anything is allocated, if the one for data has no fixed IDA.
+   *  directory, and hold its own inode and tree. Each is `allocator` unless given. Before anything is allocated, fails
+   *  with AllocationError if one is a group without members, and with UnsuitableDataAllocator if the one for data has
+   *  no fixed IDA.
    */
   def create(client: AspenClient,
              allocator: ObjectAllocator,
@@ -104,7 +106,15 @@ object SimpleFileSystem {
         (fileSystemUUID, fsRootPointer)
     }
 
-    Future.fromTry(Try(FileSystem.fixedIDA(rootDataAllocator))).flatMap(_ => createAll())
+    // The transaction allocates nothing from those for trees and data, so would not find out
+    def requireUsable(): Unit =
+      List(allocator, rootInodeAllocator, rootTreeAllocator, rootDataAllocator).foreach:
+        case g: GroupObjectAllocator if g.state.members.isEmpty =>
+          throw new AllocationError(s"Allocation Group ${g.state.name} is empty. Unable to create a filesystem with it")
+        case _ => ()
+      FileSystem.fixedIDA(rootDataAllocator)
+
+    Future.fromTry(Try(requireUsable())).flatMap(_ => createAll())
   }
 
   /** Create a filesystem named `fsName` and load it. */

@@ -457,14 +457,22 @@ class CreationSettingsSuite extends FilesSystemTestSuite:
       names shouldBe empty
       read should be (bytes(100).toList)
 
-  atest("a filesystem cannot be created on an empty group"):
+  atest("a filesystem cannot be created with an empty group as any of its allocators"):
     for
+      a <- servedPool("a")
+      usable <- allocator(a)
       groupId <- client.createAllocationGroup("no-pools", level = 0, ida = Some(net.ida))
-      groupAllocator <- client.getAllocator(GroupObjectAllocatorId(groupId))
-      err <- SimpleFileSystem.create(client, groupAllocator, "test-fs").failed
-      _ <- waitForTransactionsToComplete()
+      emptyGroup <- client.getAllocator(GroupObjectAllocatorId(groupId))
+      errs <- runSequentially(List(
+        () => SimpleFileSystem.create(client, emptyGroup, "test-fs"),
+        () => SimpleFileSystem.create(client, emptyGroup, "test-fs", Some(usable), Some(usable), Some(usable)),
+        () => SimpleFileSystem.create(client, usable, "test-fs", inodeAllocator = Some(emptyGroup)),
+        () => SimpleFileSystem.create(client, usable, "test-fs", directoryAllocator = Some(emptyGroup)),
+        () => SimpleFileSystem.create(client, usable, "test-fs", dataAllocator = Some(emptyGroup))
+      ))(create => create().failed.flatMap(err => waitForTransactionsToComplete().map(_ => err)))
       names <- client.listRegisteredIds(FileSystem.RegistryNamespace)
     yield
-      err shouldBe an [AllocationError]
-      err.getMessage should include ("no-pools")
+      errs.foreach: err =>
+        err shouldBe an [AllocationError]
+        err.getMessage should include ("no-pools")
       names shouldBe empty

@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.amoebafs.*
 import org.aspen_ddp.aspen.amoebafs.impl.simple.{FilesSystemTestSuite, SimpleFileSystem}
 import org.aspen_ddp.aspen.client.PoolObjectAllocatorId
 import org.aspen_ddp.aspen.cmdline.ConfigError
-import org.aspen_ddp.aspen.common.metadata.IDAPolicy
+import org.aspen_ddp.aspen.common.metadata.{AllocationGroupState, IDAPolicy}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.util.runSequentially
 
@@ -70,8 +70,9 @@ class CreateCommandSuite extends FilesSystemTestSuite:
       (() => create("one", "any")) -> List("'any'", "--data"),
       (() => create("one", "a", data = Some("any"))) -> List("'any'", "no fixed IDA"))
     for
-      _ <- servedPool("a")
-      _ <- client.createAllocationGroup("any", level = 0, idaPolicy = IDAPolicy.AllowAll)
+      a <- servedPool("a")
+      any <- client.createAllocationGroup("any", level = 0, idaPolicy = IDAPolicy.AllowAll)
+      _ <- AllocationGroupState.addPool(client, a, any)
       messages <- runSequentially(refused)((attempt, _) => refusal(attempt()))
       names <- client.listRegisteredIds(FileSystem.RegistryNamespace)
     yield

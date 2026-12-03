@@ -277,17 +277,17 @@ the directory itself.
 
 In a second terminal, create a filesystem. A freshly bootstrapped system has exactly one
 storage pool, `aspen-bootstrap`, so that is what to allocate it in. Any number of
-filesystems may coexist, each under its own name; `./aspen list-filesystems <config>` shows
+filesystems may coexist, each under its own name; `./amoebafs list <config>` shows
 them.
 ```
-./aspen create-filesystem /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
+./amoebafs create /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
 ```
 
 Then launch the AmoebaFS NFS server process to allow clients to attach to the file system via the
 normal NFS mounting process for the client machine. Only NFSv4 (4.1) is served, on TCP port
 2049; NFSv3 is not supported, and no rpcbind service is needed.
 ```
-./aspen amoebafs /tmp/aspen-test/aspen-client-config.yaml myfs
+./amoebafs serve /tmp/aspen-test/aspen-client-config.yaml myfs
 ```
 
 To use the AmoebaFS file system, just mount it like you would any other NFS filesystem. On Linux,

@@ -112,5 +112,6 @@ Further design docs: `docs/superpowers/specs/` (dated designs), `docs/safety`, `
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability
 - Prefer indented if/then/else syntax. Avoid single lines e.g. "if a == 1 then value" unless it enhances readability
-- `cmdline` is a work-in-progress; treat its interfaces as unstable
+- `cmdline` is a work-in-progress; treat its interfaces as unstable. `aspen`, `amoebafs` and `vdisk` are separate
+  programs on the `cmdline` toolkit (`CommandLineProgram`); `ProgramBoundarySuite` enforces what each may import
 - When changing a subsystem's behavior, update its module CLAUDE.md, not this file, unless an invariant above changes

@@ -22,8 +22,8 @@ sbt 'testOnly *KeyValueObjectReaderSuite -- -z min/max'
 
 ./aspen host /tmp/aspen-test/bootstrap-host
 
-./aspen create-filesystem /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
-./aspen amoebafs /tmp/aspen-test/aspen-client-config.yaml myfs
+./amoebafs create /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
+./amoebafs serve /tmp/aspen-test/aspen-client-config.yaml myfs
 
 On Client:
     ssh rakis@192.168.64.2

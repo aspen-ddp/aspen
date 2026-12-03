@@ -1,6 +1,7 @@
 #!/bin/bash
 #
-# Launcher for the Aspen command line client.
+# Launcher for the command line programs: aspen, amoebafs and vdisk. The latter two are symlinks
+# to this script, which runs the program named by the link it was invoked through.
 #
 # The runtime classpath is exported from sbt and cached under target/ rather than being
 # hardcoded here, so this script contains no machine-specific paths and can be checked in.
@@ -26,14 +27,32 @@ invocation_dir="$PWD"
 # ELOOP and never gets here.
 src="${BASH_SOURCE[0]}"
 
+# The first name in the chain that is a program's decides which one runs, so a link of any name to
+# vdisk runs vdisk. A chain that names neither amoebafs nor vdisk runs aspen.
+program=""
+note_program() {
+  case "${1##*/}" in
+    amoebafs|vdisk) program="${program:-${1##*/}}" ;;
+  esac
+}
+note_program "$src"
+
 while [[ -L $src ]]
 do
   link_dir="$(cd -P "$(dirname "$src")" && pwd)" || exit 1
   src="$(readlink "$src")"
+  note_program "$src"
 
   # A relative link target resolves against the directory holding the link, not the cwd.
   [[ $src == /* ]] || src="$link_dir/$src"
 done
+
+program="${program:-aspen}"
+
+case "$program" in
+  aspen) main_class=org.aspen_ddp.aspen.cmdline.Main ;;
+  *) main_class="org.aspen_ddp.aspen.$program.cmdline.Main" ;;
+esac
 
 repo_root="$(cd -P "$(dirname "$src")" && pwd)" || exit 1
 cd "$repo_root" || exit 1
@@ -53,7 +72,7 @@ fi
 
 if [[ ! -x "$JAVA_BIN" ]]
 then
-  echo "aspen: no java found; set JAVA_HOME or put java on the PATH" >&2
+  echo "$program: no java found; set JAVA_HOME or put java on the PATH" >&2
   exit 1
 fi
 
@@ -84,7 +103,7 @@ needs_refresh() {
 
 if needs_refresh
 then
-  echo "aspen: regenerating the classpath (this invokes sbt and may take a moment)..." >&2
+  echo "$program: regenerating the classpath (this invokes sbt and may take a moment)..." >&2
 
   cp_new="$(sbt -batch --error 'export runtime:fullClasspath' 2>/dev/null | tail -n 1 | tr -d '\r')"
 
@@ -92,7 +111,7 @@ then
   # failed export must not leave a truncated cache behind.
   if [[ -z $cp_new || $cp_new != /* ]]
   then
-    echo "aspen: failed to export the runtime classpath from sbt" >&2
+    echo "$program: failed to export the runtime classpath from sbt" >&2
     exit 1
   fi
 
@@ -116,7 +135,7 @@ fi
 # working from here.
 cd "$invocation_dir" || exit 1
 
-"$JAVA_BIN" --enable-native-access=ALL-UNNAMED -cp "$CLASSPATH" org.aspen_ddp.aspen.cmdline.Main "$@"
+"$JAVA_BIN" --enable-native-access=ALL-UNNAMED -cp "$CLASSPATH" "$main_class" "$@"
 
 rc=$?
 

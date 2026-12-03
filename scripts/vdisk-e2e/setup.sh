@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Serves an existing Aspen disk over iSCSI through vdisk-server's native TCMU frontend, then formats, mounts and
+# Serves an existing Aspen disk over iSCSI through vdisk serve's native TCMU frontend, then formats, mounts and
 # runs the fio smoke job against it. Run as root. Idempotent: steps already done are skipped, and an existing
 # filesystem is kept unless MKFS=1.
 #
 # Variables (see common.sh for defaults): CLIENT_CONFIG (required), DISK, SIZE (must equal the disk's Aspen size, or
 # be larger to grow the disk on add), BLOCK_SIZE (the disk's logical block size), CONTROL (the target_core_user
-# control string), IQN, INITIATOR_IQN, MOUNT, ASPEN (the aspen launcher), NETWORK_CACHE_DIR, LOG, MKFS, SMOKE (0
+# control string), IQN, INITIATOR_IQN, MOUNT, VDISK (the vdisk launcher), NETWORK_CACHE_DIR, LOG, MKFS, SMOKE (0
 # skips fio).
 set -euo pipefail
 

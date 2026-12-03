@@ -38,7 +38,7 @@ class TcmuDbusServiceSuite extends AnyFunSuite with Matchers:
     msg should startWith ("could not reach Aspen: ")
 
   test("ChangeMedium is refused"):
-    logic("vd1").changeMedium("so1", 1024L, "aspen/vd1") should be ((-95, "ChangeMedium is not supported by vdisk-server"))
+    logic("vd1").changeMedium("so1", 1024L, "aspen/vd1") should be ((-95, "ChangeMedium is not supported by vdisk serve"))
 
   test("disk existence maps DiskNotFound to false and passes other failures on"):
     given ExecutionContext = ExecutionContext.parasitic

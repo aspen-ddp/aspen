@@ -852,24 +852,24 @@ A virtual disk is a block device stored in Aspen. Disks are managed with the CLI
 config and `--bootstrap-host` options):
 
 ```
-aspen create-disk <disk-name> <size> --group <group-name> [--block-size 512|4096]
-aspen list-disks
-aspen grow-disk <disk-name> <new-size>
-aspen delete-disk <disk-name>
+vdisk create <disk-name> <size> --group <group-name> [--block-size 512|4096]
+vdisk list
+vdisk grow <disk-name> <new-size>
+vdisk delete <disk-name>
 ```
 
 Sizes are byte counts with an optional `K`, `M`, `G` or `T` binary suffix (`100G`). The size must be a multiple of
 the logical block size (4096 by default). The disk's objects, its block map included, are allocated from the given
 allocation group, which must have a maximum slice size; a disk can then grow beyond any one pool by adding pools to
-the group. Disks can only grow. `delete-disk` removes the disk and
+the group. Disks can only grow. `vdisk delete` removes the disk and
 all of its data.
 
 ### Serving virtual disks
-`vdisk-server` is a daemon that serves disks to the Linux kernel's TCMU target (LIO's `user:aspen` backstore), so
+`vdisk serve` is a daemon that serves disks to the Linux kernel's TCMU target (LIO's `user:aspen` backstore), so
 they can be exported as iSCSI LUNs. It replaces tcmu-runner, which must be stopped, and must run as root:
 
 ```
-sudo aspen vdisk-server <client-config> [--network-cache-dir <dir>] [--bootstrap-host ...]
+sudo vdisk serve <client-config> [--network-cache-dir <dir>] [--bootstrap-host ...]
 ```
 
 It owns the `org.kernel.TCMUService1` D-Bus name (install `deploy/dbus/org.kernel.TCMUService1.conf` in

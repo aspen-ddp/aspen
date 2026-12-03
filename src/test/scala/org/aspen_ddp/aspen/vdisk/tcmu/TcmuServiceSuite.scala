@@ -196,7 +196,7 @@ class TcmuServiceSuite extends AnyFunSuite with Matchers:
       fx.kernel.addDevice(3, "dev1", "aspen/vd1", 16 * Mi)
       val f = fx.service.added(3, reopen = false)
       val acquire = await(dev.call(0))
-      // A grow-disk elsewhere commits while the acquire is in flight
+      // A vdisk grow elsewhere commits while the acquire is in flight
       dev.geo = dev.geo.copy(size = 16 * Mi)
       dev.auto = true
       acquire.succeed()

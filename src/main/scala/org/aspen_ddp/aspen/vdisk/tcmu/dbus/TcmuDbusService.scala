@@ -36,7 +36,7 @@ final class HandlerLogic(diskExists: String => Future[Boolean]):
           case NonFatal(e) => (false, s"could not reach Aspen: ${Option(e.getMessage).getOrElse(e.toString)}")
 
   def changeMedium(name: String, size: Long, cfg: String): (Int, String) =
-    (-Linux.EOPNOTSUPP, "ChangeMedium is not supported by vdisk-server")
+    (-Linux.EOPNOTSUPP, "ChangeMedium is not supported by vdisk serve")
 
 object HandlerLogic:
   /** Disk existence as recorded in the `DiskCatalog`. */

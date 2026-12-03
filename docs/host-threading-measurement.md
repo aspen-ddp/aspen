@@ -16,10 +16,10 @@ The runs need root and the TCMU setup, so nothing here runs automatically. Steps
 
 Use the same hardware and Aspen system as the runs behind the "Store commit delay" entry in `Todo.txt`:
 - one host, with a 16-store RS 16/10/12 FSIF pool, all 16 stores on one disk;
-- one vdisk in that pool, served by `aspen vdisk-server` and mounted through `scripts/vdisk-e2e/setup.sh`.
+- one vdisk in that pool, served by `vdisk serve` and mounted through `scripts/vdisk-e2e/setup.sh`.
 
 The prerequisites are in `scripts/vdisk-e2e/README.md` and `docs/vdisk-tcmu-setup.md`. Keep everything except the
-host build the same between the two runs: the system, pool, disk, mount, vdisk-server build and fio jobs. Leave the
+host build the same between the two runs: the system, pool, disk, mount, vdisk build and fio jobs. Leave the
 machine otherwise idle.
 
 ## 1. Build both versions

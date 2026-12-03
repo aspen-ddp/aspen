@@ -23,7 +23,7 @@ Related documents:
  LIO target (kernel) ── target_core_user (TCMU)
         │  shared-memory command ring, mmap of /dev/uioN    vdisk/tcmu/ring/
         │  generic netlink TCM-USER (device add/remove/reconfig)  vdisk/tcmu/Netlink.scala
- aspen vdisk-server (JVM, root, FFM downcalls)             vdisk/tcmu/sys/Libc.scala
+ vdisk serve (JVM, root, FFM downcalls)                    vdisk/tcmu/sys/Libc.scala
         │  TcmuService (lifecycle) ── TcmuDevice (one per device)   vdisk/tcmu/
         │  ScsiCommands + Emulation (SCSI emulation)       vdisk/tcmu/scsi/
         │  LockableBlockDevice                             vdisk/BlockDevice.scala
@@ -31,13 +31,13 @@ Related documents:
         │  AspenClient transactions and ranged reads/writes
  Aspen objects: config KV object, fence DataObject, DataObjectTKVL block map, block DataObjects
 
- targetcli ──(system D-Bus: org.kernel.TCMUService1)──> vdisk-server   vdisk/tcmu/dbus/
+ targetcli ──(system D-Bus: org.kernel.TCMUService1)──> vdisk serve   vdisk/tcmu/dbus/
 ```
 
-There is no tcmu-runner and no plugin. `vdisk-server` talks to the kernel's TCMU interface directly, through
+There is no tcmu-runner and no plugin. `vdisk serve` talks to the kernel's TCMU interface directly, through
 Java's Foreign Function & Memory API (`vdisk.tcmu.sys.Libc`), and does the SCSI emulation tcmu-runner used to do
 in Scala (`vdisk.tcmu.scsi`). It also owns tcmu-runner's D-Bus name, `org.kernel.TCMUService1`, so targetcli still
-sees the `user:aspen` backstore type. The two cannot run on one host: `vdisk-server` refuses to start when the name
+sees the `user:aspen` backstore type. The two cannot run on one host: `vdisk serve` refuses to start when the name
 is already owned. It also refuses to start unless it runs as root.
 
 The engine below `LockableBlockDevice` knows nothing about SCSI or TCMU. `ScsiCommands` turns each CDB into
@@ -115,7 +115,7 @@ not emit for primitive type arguments.
 
 | Path | What it holds |
 |------|---------------|
-| `cmdline/Main.scala` | `create-disk`, `list-disks`, `grow-disk`, `delete-disk`, and `vdisk-server [--network-cache-dir]` (`run_vdisk_server`, `tcmuEventLoop`). |
+| `cmdline/Main.scala` | The `vdisk` program: `create`, `list`, `grow`, `delete`, and `serve [--network-cache-dir]` (`run_vdisk_server`, `tcmuEventLoop`). |
 | `deploy/dbus/org.kernel.TCMUService1.conf` | The D-Bus policy that lets root own `org.kernel.TCMUService1`. Installed in `/etc/dbus-1/system.d/`. |
 | `scripts/vdisk-e2e/` | Root-only end-to-end scripts: setup, restart under I/O, grow, teardown, and fio jobs. |
 | `aspen`, `.jvmopts` | Both pass `--enable-native-access=ALL-UNNAMED` (the launcher's java command and the sbt test JVM). |
@@ -160,7 +160,7 @@ Deleting a disk (`DiskCatalog.delete`) takes ownership first, which fences any l
 3. removes the object registration;
 4. removes the name.
 
-Each step can be re-run, so a crash midway leaves a disk that `delete-disk` can finish.
+Each step can be re-run, so a crash midway leaves a disk that `vdisk delete` can finish.
 
 ## 4. Ownership and fencing
 
@@ -309,7 +309,7 @@ cases cover these races.
 - otherwise: commits the new size under a key-revision requirement.
 
 The disk then switches to the new geometry. Because grow is idempotent, a size reconfig whose reply was lost, or
-one that follows a CLI `grow-disk`, succeeds. `DiskHandle.grow` short-circuits a grow to the size already being
+one that follows a CLI `vdisk grow`, succeeds. `DiskHandle.grow` short-circuits a grow to the size already being
 served.
 
 ### Stop and close
@@ -414,7 +414,7 @@ waits for a reply to each event. (If the kernel answers EOPNOTSUPP it logs a war
 Events that arrive before the SET_FEATURES ack are kept for the first `receive`. Each event (`TcmuEvent.Added`,
 `Removed`, `Reconfig`) is answered with the matching `*_DONE` command, `TCMU_ATTR_CMD_STATUS` (`0` or `-errno`) and
 the device id. The kernel blocks the targetcli operation until the reply, so a failed add is a failed targetcli
-command, and the reason is in vdisk-server's log.
+command, and the reason is in vdisk serve's log.
 
 **`Main.tcmuEventLoop`** never returns. A failed or throwing `onEvent` replies `-EIO`, because the kernel waits for
 every reply. An unparseable message is logged at warn and dropped. A `receive` failure (for example ENOBUFS after
@@ -440,7 +440,7 @@ rejected with a message saying it was removed.
    must be a multiple of it.
 5. `acquire` (takes ownership, fencing any previous owner), with the same timeout.
 6. **Size.** A kernel size less than or equal to the Aspen size is served as is: READ CAPACITY and range checks use
-   the kernel's size, so a disk grown with `aspen grow-disk` but not yet resized in targetcli still opens. A kernel
+   the kernel's size, so a disk grown with `vdisk grow` but not yet resized in targetcli still opens. A kernel
    size larger than the Aspen size is a grow: the add logs a warning with both sizes and calls `grow` to the kernel
    size, and replies only once the grow has committed. Grow cannot be undone, so a targetcli size typo grows the
    disk for good; the warning makes it easy to spot.
@@ -458,13 +458,13 @@ kernel removes the device regardless.
 
 **Reconfig.** Size (`ReconfigChange.Size`): a smaller size or one not a multiple of the block size is `-EINVAL`; an
 equal size is a no-op. A larger size grows the Aspen disk if needed (a size the disk already has, after
-`aspen grow-disk`, needs no commit), then `ScsiCommands.resized` serves the new size and arms a CAPACITY DATA HAS
+`vdisk grow`, needs no commit), then `ScsiCommands.resized` serves the new size and arms a CAPACITY DATA HAS
 CHANGED unit attention. The reply is sent only after the grow committed. Reconfig of the cfgstring or the write
 cache setting, or an unknown attribute, is refused with `-EINVAL`. A reconfig for a minor that is not served is
 `-ENODEV`. A size reconfig is expected from targetcli's `set attribute dev_size=<bytes>` (configfs
 `attrib/dev_size`; not yet verified on a real kernel); targetcli has no resize command for user backstores.
 
-**Startup** (`Main.run_vdisk_server`), in order: check `geteuid() == 0` ("Error: vdisk-server must run as root"),
+**Startup** (`Main.run_vdisk_server`), in order: check `geteuid() == 0` ("Error: vdisk serve must run as root"),
 start the Aspen client, open netlink, take the D-Bus name, then `TcmuService.startupScan`. The scan adds every
 `aspen` UIO device already present, resetting each ring first, so commands left by a previous process are failed
 back to the kernel for retry and ownership is taken again through `acquire`. One device's failure does not stop
@@ -569,7 +569,7 @@ reply status. A D-Bus `CheckConfig` failure is logged at info.
 
 | Event | What happens |
 |-------|--------------|
-| `vdisk-server` crashes or restarts | Unflushed writes are lost, as on power loss; flushed data is safe. The kernel keeps the devices; the initiator stalls. The restarted server's startup scan resets each ring, takes ownership again and serves. Commands not completed within the kernel's `cmd_time_out` (30 s default) fail. |
+| `vdisk serve` crashes or restarts | Unflushed writes are lost, as on power loss; flushed data is safe. The kernel keeps the devices; the initiator stalls. The restarted server's startup scan resets each ring, takes ownership again and serves. Commands not completed within the kernel's `cmd_time_out` (30 s default) fail. |
 | A second server takes the disk | The new owner bumps the fence. The old owner's next commit aborts, its disk stops with `Fenced`, and its I/O returns NOT READY 0x040B. |
 | A commit reports failure but did commit | Resolved by revision (data) or by finding the map change (map); counted in `Stats`. |
 | A store serves an old revision | Bytes from the wrong revision are never returned or cached; the read retries. |
@@ -597,7 +597,7 @@ reply status. A D-Bus `CheckConfig` failure is logged at info.
 | `tcmu/TcmuServiceSuite` | Add/remove/reconfig against `FakeTcmuKernel`: geometry, grow on add, timeouts, serialization per minor, duplicate and stale adds, startup scan. |
 | `tcmu/TcmuDbusServiceSuite` | `HandlerLogic` (CheckConfig, ConfigDesc, ChangeMedium) without a bus. |
 | `tcmu/TcmuIntegrationSuite` | `FakeKernel` ring → real `TcmuDevice`/`ScsiCommands` → real `DiskHandle` on the in-process Aspen system: read-your-writes, FUA and FLUSH durability, UNMAP, grow before the targetcli resize, grow on add, fencing. |
-| `cmdline/MainSuite` | `vdisk-server` argument parsing and `tcmuEventLoop` (replies, `-EIO`, backoff, logging). |
+| `cmdline/MainSuite` | `vdisk` argument parsing and `tcmuEventLoop` (replies, `-EIO`, backoff, logging). |
 | `scripts/vdisk-e2e/` | Root-only: targetcli through our D-Bus service, iSCSI login, ext4, fio, restart under I/O, grow. Not run automatically. |
 
 `VirtualDisk` exposes `private[vdisk]` test hooks:

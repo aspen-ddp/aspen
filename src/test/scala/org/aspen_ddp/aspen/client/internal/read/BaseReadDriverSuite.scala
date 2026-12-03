@@ -302,7 +302,7 @@ class BaseReadDriverSuite  extends AsyncFunSuite with Matchers {
   }
 
   // A read racing a commit: a store replies with the old revision and a lock of a transaction not yet known to have
-  // committed. Without an immediate re-read the read waits for the next full resend (2 s for vdisk-server)
+  // committed. Without an immediate re-read the read waits for the next full resend (2 s for vdisk serve)
   val lockTx = TransactionId(new UUID(0, 9))
   val lockTxRev = ObjectRevision(lockTx)
 

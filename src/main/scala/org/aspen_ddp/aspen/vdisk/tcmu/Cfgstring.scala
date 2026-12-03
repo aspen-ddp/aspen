@@ -6,7 +6,7 @@ object Cfgstring:
 
   /** The help targetcli prints for `cfgstring=`. targetcli prepends `aspen/` itself, so users type only the disk. */
   val ConfigDesc: String =
-    "<disk>: the name of an Aspen virtual disk (see `aspen list-disks`); targetcli adds the aspen/ prefix"
+    "<disk>: the name of an Aspen virtual disk (see `vdisk list`); targetcli adds the aspen/ prefix"
 
   /** The disk name. Anything from the first `;` is dropped. */
   def parse(cfg: String): Either[String, String] =

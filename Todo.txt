@@ -1,10 +1,6 @@
 TODO
 ====
 
-Split the amobebafs and vdisk CLI commands into separate CLIs. They should operate just like the aspen CLI but with
-their own wrapper scripts, or maybe a single script that uses the name of the symlink it was invoked with to determine
-which CLI implementation to invoke.
-
 Open up the Gossip messaging system to Aspen clients.
   - Add a GossipListener trait with the following attributes
     - val messageTypes: Set[UUID]

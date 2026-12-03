@@ -211,7 +211,7 @@ final class TcmuService(kernel: TcmuKernel,
             checkGeometry(k, geometry)
             a.step = "acquire"
             mapped(withTimeout("acquired", d.acquire()))(PartialFunction.empty).flatMap: _ =>
-              // The size as of the acquire: a concurrent grow-disk may have changed it since the open
+              // The size as of the acquire: a concurrent vdisk grow may have changed it since the open
               val size = d.geometry.size
               if k.size > size then
                 a.step = "grow"

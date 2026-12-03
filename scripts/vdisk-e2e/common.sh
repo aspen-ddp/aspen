@@ -10,11 +10,11 @@ BLOCK_SIZE="${BLOCK_SIZE:-4096}"
 CONTROL="${CONTROL:-hw_block_size=$BLOCK_SIZE}"
 IQN="${IQN:-iqn.2026-10.org.aspen-ddp:${DISK}}"
 MOUNT="${MOUNT:-/mnt/$DISK}"
-ASPEN="${ASPEN:-$REPO/aspen}"
+VDISK="${VDISK:-$REPO/vdisk}"
 CLIENT_CONFIG="${CLIENT_CONFIG:-}"
 NETWORK_CACHE_DIR="${NETWORK_CACHE_DIR:-/var/lib/aspen/vdisk-cache}"
 LOG="${LOG:-/var/log/aspen-vdisk-server.log}"
-# How long vdisk-server may take to start (Aspen client, D-Bus, startup scan)
+# How long vdisk serve may take to start (Aspen client, D-Bus, startup scan)
 START_TIMEOUT="${START_TIMEOUT:-60}"
 
 BUS_NAME=org.kernel.TCMUService1
@@ -30,7 +30,7 @@ require_root() {
   [[ $EUID -eq 0 ]] || die "run as root"
 }
 
-# vdisk-server replaces tcmu-runner: both serve org.kernel.TCMUService1 and the TCMU devices
+# vdisk serve replaces tcmu-runner: both serve org.kernel.TCMUService1 and the TCMU devices
 refuse_tcmu_runner() {
   if systemctl is-active --quiet tcmu-runner 2>/dev/null || pgrep -x tcmu-runner >/dev/null; then
     die "tcmu-runner is running; stop and disable it first (systemctl disable --now tcmu-runner)"
@@ -38,7 +38,7 @@ refuse_tcmu_runner() {
 }
 
 # The JVM's command line. The aspen launcher runs java as its child, so the JVM is what has to be killed.
-SERVER_PATTERN='org\.aspen_ddp\.aspen\.cmdline\.Main vdisk-server'
+SERVER_PATTERN='org\.aspen_ddp\.aspen\.vdisk\.cmdline\.Main serve'
 
 server_pid() {
   local pids
@@ -46,41 +46,42 @@ server_pid() {
   echo "${pids%%$'\n'*}"
 }
 
-# The client config a running vdisk-server was started with: the argument after "vdisk-server" on its command line
+# The client config a running vdisk serve was started with: the argument after the main class and "serve" on its
+# command line
 server_config() {
   local args i
   mapfile -d '' args <"/proc/$1/cmdline"
-  for ((i = 0; i + 1 < ${#args[@]}; i++)); do
-    if [[ ${args[i]} == vdisk-server ]]; then
-      echo "${args[i + 1]}"
+  for ((i = 0; i + 2 < ${#args[@]}; i++)); do
+    if [[ ${args[i]} == org.aspen_ddp.aspen.vdisk.cmdline.Main && ${args[i + 1]} == serve ]]; then
+      echo "${args[i + 2]}"
       return 0
     fi
   done
   return 1
 }
 
-# vdisk-server reads its client config only at startup, so one started before the config was rewritten (say by
+# vdisk serve reads its client config only at startup, so one started before the config was rewritten (say by
 # bootstrapping a new system) still talks to the old system and every Aspen request times out
 check_running_server() {
   local pid=$1 config started
-  config="$(server_config "$pid")" || die "cannot find the client config on vdisk-server's (pid $pid) command line"
+  config="$(server_config "$pid")" || die "cannot find the client config on vdisk serve's (pid $pid) command line"
   if [[ -n $CLIENT_CONFIG && "$(realpath -m "$CLIENT_CONFIG")" != "$(realpath -m "$config")" ]]; then
-    die "vdisk-server (pid $pid) runs with client config $config, not $CLIENT_CONFIG; kill it first (teardown.sh)"
+    die "vdisk serve (pid $pid) runs with client config $config, not $CLIENT_CONFIG; kill it first (teardown.sh)"
   fi
-  [[ -f $config ]] || die "vdisk-server (pid $pid) client config $config no longer exists; kill it first (teardown.sh)"
+  [[ -f $config ]] || die "vdisk serve (pid $pid) client config $config no longer exists; kill it first (teardown.sh)"
   started=$((EPOCHSECONDS - $(ps -o etimes= -p "$pid")))
   if (($(stat -c %Y "$config") > started)); then
-    die "$config changed after vdisk-server (pid $pid) started, so it still uses the old one; kill it first (teardown.sh)"
+    die "$config changed after vdisk serve (pid $pid) started, so it still uses the old one; kill it first (teardown.sh)"
   fi
 }
 
-# Starts vdisk-server in the background and waits until it serves (its startup scan has finished).
+# Starts vdisk serve in the background and waits until it serves (its startup scan has finished).
 # A running server is reused only if it was started with CLIENT_CONFIG (when set) and that file is unchanged since.
 start_server() {
   local pid lines deadline
   if pid="$(server_pid)"; then
     check_running_server "$pid"
-    echo "vdisk-server already running (pid $pid)"
+    echo "vdisk serve already running (pid $pid)"
     return 0
   fi
   [[ -n $CLIENT_CONFIG ]] || die "set CLIENT_CONFIG to the aspen-client-config.yaml to use"
@@ -89,19 +90,19 @@ start_server() {
   touch "$LOG"
   lines="$(wc -l < "$LOG")"
   # Its own session, so that a ^C to this script does not reach it
-  setsid "$ASPEN" vdisk-server "$CLIENT_CONFIG" --network-cache-dir "$NETWORK_CACHE_DIR" </dev/null >>"$LOG" 2>&1 &
+  setsid "$VDISK" serve "$CLIENT_CONFIG" --network-cache-dir "$NETWORK_CACHE_DIR" </dev/null >>"$LOG" 2>&1 &
   # The launcher, which exits with the JVM
   pid=$!
   deadline=$((SECONDS + START_TIMEOUT))
   until grep -q "Serving virtual disks through TCMU" <<<"$(tail -n "+$((lines + 1))" "$LOG")"; do
     if ! kill -0 "$pid" 2>/dev/null; then
       tail -n "+$((lines + 1))" "$LOG" >&2
-      die "vdisk-server exited during startup; see $LOG"
+      die "vdisk serve exited during startup; see $LOG"
     fi
-    ((SECONDS < deadline)) || die "vdisk-server did not start within ${START_TIMEOUT}s; see $LOG"
+    ((SECONDS < deadline)) || die "vdisk serve did not start within ${START_TIMEOUT}s; see $LOG"
     sleep 0.5
   done
-  echo "vdisk-server serving (pid $(server_pid), log $LOG)"
+  echo "vdisk serve serving (pid $(server_pid), log $LOG)"
 }
 
 # Crash-only: there is no clean shutdown, so stopping is kill -9
@@ -111,14 +112,14 @@ kill_server() {
     pkill -9 -f "$SERVER_PATTERN"
     deadline=$((SECONDS + 10))
     while server_pid >/dev/null; do
-      ((SECONDS < deadline)) || die "vdisk-server (pid $pid) did not exit within 10s of kill -9"
+      ((SECONDS < deadline)) || die "vdisk serve (pid $pid) did not exit within 10s of kill -9"
       sleep 0.1
     done
-    echo "killed vdisk-server (pid $pid)"
+    echo "killed vdisk serve (pid $pid)"
   fi
 }
 
-# The Task 10 checks: vdisk-server exports the handler object and targetcli sees the user:aspen backstore type
+# The Task 10 checks: vdisk serve exports the handler object and targetcli sees the user:aspen backstore type
 check_dbus() {
   local intro
   intro="$(busctl introspect "$BUS_NAME" "$HANDLER_PATH")" ||

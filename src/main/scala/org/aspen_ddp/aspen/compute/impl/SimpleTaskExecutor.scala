@@ -17,7 +17,7 @@ object SimpleTaskExecutor:
   val TaskTypeKey = Key(UUID.fromString("f13fbfd4-85fa-449c-b279-9859ee5e7de0"))
 
   /** With `resume` false, the executor resumes its pending tasks only once `resumeTasks` is called: for an owner
-    * whose task factories need it set up first (an amoebafs FileSystem registered, say)
+    * whose task factories need it set up first
     */
   def apply(client: AspenClient,
             taskStateAllocator: ObjectAllocator,

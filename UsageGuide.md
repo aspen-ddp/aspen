@@ -641,7 +641,8 @@ object SimpleFileSystem {
 ```
 
 ### A Multi-Step Durable Task
-The next snippet makes use of the SteppedDurableTask class inside Aspen. This class handles the 
+The next snippet makes use of the SteppedDurableTask class inside Aspen. It is an illustration: AmoebaFS
+itself removes a link in the transaction that removes the directory entry. SteppedDurableTask handles the 
 details of tracking which step a durable task is on and restarting the last step when recovering from 
 a crash. At each step, the state map may be updated to track durable state that should be maintained 
 between each step. The steps themselves are defined in the `steps` array. The implementation starts at

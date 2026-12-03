@@ -3,17 +3,15 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
-import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NoCache, NodeSizeExceeded, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
-import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRevision, Value}
+import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NodeSizeExceeded, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
+import org.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NameTooLong, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, Inode, InodePointer, Timespec}
 import scribe.Logging
-import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success}
 
@@ -170,9 +168,9 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
         // Already gone: as in prepareRemoveLink, the caller's requirement on the entry decides
         fread.recover { case _: InvalidInode => None }.flatMap:
           case None => Future.successful(Future.unit)
-          case Some((inode, revision)) => UnlinkFileTask.prepareDeleteInode(fs, dptr, inode, revision)
+          case Some((inode, revision)) => InodeRemoval.prepareDeleteInode(fs, dptr, inode, revision)
 
-      case _ => UnlinkFileTask.prepareRemoveLink(fs, ptr)
+      case _ => InodeRemoval.prepareRemoveLink(fs, ptr)
 
   override def prepareDelete(name: String, decref: Boolean)(using tx: Transaction): Future[Future[Unit]] =
     goneAsInvalidInode(prepareDeleteEntry(name, decref).map(_._2))
@@ -278,13 +276,12 @@ object SimpleDirectory:
         val now = Timespec.now
         tx.overwrite(dptr.pointer, revision, inode.update(mtime = Some(now), ctime = Some(now)).toDataBuffer)
 
-  /** Deletes the content tree of a directory whose inode is gone, unlinking every entry still in it. The removal
-    * requires the directory empty, so normally none is; the drain keeps an entry from leaking its inode regardless. The tree's root is held in the task object, not the inode,
-    * since the transaction enrolling the task deletes the inode.
+  /** Deletes the content tree of a directory whose inode is gone. The tree holds no entries: the removal commits only if
+    * the directory is empty, and every insert requires its inode. The tree's root is held in the task object, not the
+    * inode, since the transaction enrolling the task deletes the inode.
     */
   object DeleteDirectoryContentTask extends DurableTaskFactory:
-    private val FileSystemUUIDKey: Key = Key(1)
-    private val RootKey: Key = Key(2)
+    private val RootKey: Key = Key(1)
 
     val typeUUID: UUID = UUID.fromString("c1fb782f-7f13-4921-8ddf-155123445730")
 
@@ -293,10 +290,7 @@ object SimpleDirectory:
                             revision: ObjectRevision,
                             state: Map[Key, KeyValueObjectState.ValueState],
                             taskExecutor: TaskExecutor): DurableTask =
-      val fsUUID = byte2uuid(state(FileSystemUUIDKey).value.bytes)
-      val fs = FileSystem.getRegisteredFileSystem(fsUUID).get
-
-      new DeleteDirectoryContentTask(client, pointer, fs, TaskEnrollment(client, pointer, state))
+      new DeleteDirectoryContentTask(client, pointer, TaskEnrollment(client, pointer, state))
 
     /** Returns a Future that completes when the task creation is prepared for commit of the transaction.
      * The inner future completes when the task finishes
@@ -304,21 +298,11 @@ object SimpleDirectory:
     def prepareTask(fs: FileSystem,
                     root: Root)
                    (using tx: Transaction, ec: ExecutionContext): Future[Future[Unit]] =
-      fs.taskExecutor.prepareTask(
-        DeleteDirectoryContentTask,
-        List(
-          FileSystemUUIDKey -> uuid2byte(fs.uuid),
-          RootKey -> root.encode()
-        )
-      ).map: fcomplete =>
+      fs.taskExecutor.prepareTask(DeleteDirectoryContentTask, List(RootKey -> root.encode())).map: fcomplete =>
         fcomplete.map(_ => ())
-
-    /** Signals an entry found by `deleteTree` after the drain: the drain runs again */
-    private class EntryRemains extends Exception("Directory entry remains after the drain")
 
   class DeleteDirectoryContentTask private(client: AspenClient,
                                            val taskPointer: DurableTaskPointer,
-                                           fs: FileSystem,
                                            enrollment: TaskEnrollment
                                           ) extends DurableTask:
 
@@ -333,34 +317,10 @@ object SimpleDirectory:
     resume()
 
     def resume(): Unit =
-      // Read fresh: an entry seen in a stale node would fail its KeyRevision on every pass
-      val tree = new TieredKeyValueList(client, new KVObjectRootManager(client, RootKey, taskPointer.kvPointer, NoCache))
-
-      // The entry's removal and its unlink commit together, so each entry is unlinked exactly once. A failed
-      // attempt (the entry moved or went) is logged by foreach and left for the next pass
-      def unlinkEntry(node: KeyValueListNode, key: Key, vs: ValueState): Future[Future[Unit]] =
-        val tx = client.newTransaction()
-        tx.update(node.pointer, None, None, List(KeyValueUpdate.KeyRevision(key, vs.revision)), List(Delete(key)))
-        for
-          funlinked <- UnlinkFileTask.prepareTask(fs, InodePointer(vs.value.bytes))(using tx)
-          _ <- tx.commit()
-        yield funlinked.map(_ => ())
-
-      // The unlinks enrolled by every pass, awaited before the task completes
-      val unlinked = new AtomicReference(List.empty[Future[Unit]])
-
-      // Unlinks every entry, then deletes the emptied tree. An entry deleteTree still finds (a pass that lost a
-      // race, or a late insert) fails the attempt, so the drain runs again rather than the entry being dropped
-      // without its unlink. Superseded: another server ran the task too and finished it
+      // Superseded: another server ran the task too and finished it
       client.retryStrategy.retryUntilSuccessful(_ => enrollment.requireCurrent()
         .recover { case e: TaskSuperseded => throw StopRetrying(e) }):
-        tree.foreach: (node, key, vs) =>
-          unlinkEntry(node, key, vs).map: funlinked =>
-            unlinked.updateAndGet(funlinked :: _)
-            ()
-        .flatMap: _ =>
-          tree.deleteTree(Some((_, _) => Future.failed(EntryRemains())))
-      .flatMap(_ => Future.sequence(unlinked.get))
+        new TieredKeyValueList(client, KVObjectRootManager(client, RootKey, taskPointer.kvPointer)).deleteTree(None)
       .onComplete:
         case Success(_) | Failure(_: TaskSuperseded) => promise.success(None)
         case Failure(err) => promise.failure(err)

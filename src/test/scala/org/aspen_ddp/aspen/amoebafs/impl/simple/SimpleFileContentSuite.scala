@@ -337,10 +337,10 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
         alloc = new PoolObjectAllocator(client, rootPool)
         (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
         _ <- waitForTransactionsToComplete()
-        base <- SimpleFileSystem.load(client, fsRoot, 1)
+        base <- SimpleFileSystem.load(client, fsRoot)
         kvos <- client.read(fsRoot)
       yield
-        new SimpleFileSystem(client, kvos, base.ida, alloc, new FailingTaskExecutor(base.taskExecutor), 1)
+        new SimpleFileSystem(client, kvos, base.ida, alloc, new FailingTaskExecutor(base.taskExecutor))
 
     for
       file <- boot(Some(5), failingDeletes())
@@ -425,9 +425,9 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
       alloc = new PoolObjectAllocator(client, rootPool)
       (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
       _ <- waitForTransactionsToComplete()
-      base <- SimpleFileSystem.load(client, fsRoot, 1)
+      base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
-      small = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1, contentCacheBytes = 250)
+      small = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, contentCacheBytes = 250)
       root <- small.loadRoot()
       contents <- Future.sequence((1 to 8).map(i => writeAndRead(root, "f" * i)))
     yield

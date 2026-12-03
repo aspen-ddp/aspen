@@ -22,12 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-88. Dead code
-    - AmoebaNFS's inodeCacheMax; FileSystem's defaultFileIndexNodeSize, defaultFileContentTierAllocator and
-      getObjectAllocator; SimpleFileSystem's numContextThreads.
-    - UnlinkFileTask (the task class) serves only DeleteDirectoryContentTask's drain of a removed directory, which
-      is always empty: the removal commits only if it is, and every insert requires the directory's inode.
-
 Outside AmoebaFS (nfs4j limitations, noted only)
 - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
   reports rawdev 0.

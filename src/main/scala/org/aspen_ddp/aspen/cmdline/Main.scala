@@ -1712,7 +1712,7 @@ object Main {
     //
     // awaitAndReport isn't usable here: this path has to keep the loaded filesystem rather
     // than just report on it, and it never returns to the caller once the server is up.
-    val fs = Await.ready(SimpleFileSystem.load(client, fsName, 3),
+    val fs = Await.ready(SimpleFileSystem.load(client, fsName),
                          Duration(10000, MILLISECONDS)).value.get match
       case Success(fs) => fs
       case Failure(_: NoSuchElementException) =>

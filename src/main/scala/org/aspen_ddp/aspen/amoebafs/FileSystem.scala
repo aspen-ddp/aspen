@@ -3,7 +3,7 @@ package org.aspen_ddp.aspen.amoebafs
 import java.util.UUID
 
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, ObjectAllocatorId, RetryStrategy}
+import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, RetryStrategy}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
 import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode}
@@ -197,7 +197,6 @@ trait FileSystem extends Logging {
     * keep it at or below the segment allocator's maxObjectSize, or writes that fill a segment fail.
     */
   def defaultSegmentSize: Int
-  def defaultFileIndexNodeSize(iter: Int): Int
 
   def shutdown(): Unit
 
@@ -205,10 +204,8 @@ trait FileSystem extends Logging {
   private[amoebafs] def taskExecutor: TaskExecutor
   private[amoebafs] def defaultInodeAllocator: ObjectAllocator
   private[amoebafs] def defaultSegmentAllocator(): Future[ObjectAllocator]
-  private[amoebafs] def defaultFileContentTierAllocator(tier: Int): Future[ObjectAllocator]
   private[amoebafs] def client: AspenClient
   private[amoebafs] def executionContext: ExecutionContext
-  private[amoebafs] def getObjectAllocator(id: ObjectAllocatorId): Future[ObjectAllocator]
   private[amoebafs] def inodeTable: InodeTable
 }
 
@@ -217,19 +214,6 @@ object FileSystem {
   /** Namespace under which filesystem *names* are registered in the client's namespaced UUID
    *  registry. The registered id then maps, in the object registry, to that filesystem's root
    *  object -- the same two-hop path storage pools, hosts, and device sets use.
-   *
-   *  Distinct from `register` / `getRegisteredFileSystem` below, which are an in-memory map of
-   *  the filesystems this process has loaded.
    */
   val RegistryNamespace: String = "filesystem"
-
-  private var loadedFileSystems = Map[UUID, FileSystem]()
-
-  def register(fs: FileSystem): Unit = synchronized {
-    loadedFileSystems += (fs.uuid -> fs)
-  }
-
-  def getRegisteredFileSystem(uuid: UUID): Option[FileSystem] = synchronized {
-    loadedFileSystems.get(uuid)
-  }
 }

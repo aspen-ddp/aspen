@@ -37,7 +37,7 @@ class FileSystemRegistrationSuite extends IntegrationTestSuite:
       (fsId, _) <- create("myfs")
       // Nothing of the created filesystem is carried over in memory, so this is the same path
       // a second process takes.
-      fs        <- SimpleFileSystem.load(client, "myfs", 1)
+      fs        <- SimpleFileSystem.load(client, "myfs")
     yield
       fs.uuid should be(fsId)
 
@@ -73,7 +73,7 @@ class FileSystemRegistrationSuite extends IntegrationTestSuite:
   atest("loading an unregistered name fails with NoSuchElementException"):
     given ExecutionContext = executionContext
     for
-      err <- SimpleFileSystem.load(client, "nosuchfs", 1).failed
+      err <- SimpleFileSystem.load(client, "nosuchfs").failed
     yield
       // The CLI's "filesystem 'X' not found" message keys off this type.
       err shouldBe a[NoSuchElementException]
@@ -83,8 +83,8 @@ class FileSystemRegistrationSuite extends IntegrationTestSuite:
     for
       (firstId, _)  <- create("myfs")
       (secondId, _) <- create("second")
-      first         <- SimpleFileSystem.load(client, "myfs", 1)
-      second        <- SimpleFileSystem.load(client, "second", 1)
+      first         <- SimpleFileSystem.load(client, "myfs")
+      second        <- SimpleFileSystem.load(client, "second")
       all           <- client.listRegisteredIds(FileSystem.RegistryNamespace)
     yield
       firstId should not be secondId
@@ -96,7 +96,7 @@ class FileSystemRegistrationSuite extends IntegrationTestSuite:
     given ExecutionContext = executionContext
     for
       _            <- create("myfs")
-      fs           <- SimpleFileSystem.load(client, "myfs", 1)
+      fs           <- SimpleFileSystem.load(client, "myfs")
       (rootInode, _, _) <- fs.readInode(1)
     yield
       // Proves the root object the registry handed back carries the inode table, not just

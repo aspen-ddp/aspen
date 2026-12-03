@@ -368,7 +368,7 @@ object SimpleFileContent:
       rfill(bb, buffs.tail)
 
   object DeleteFileContentTask extends DurableTaskFactory:
-    private val RootPointerKey: Key = Key(1)
+    private[simple] val RootPointerKey: Key = Key(1)
 
     val typeUUID: UUID = UUID.fromString("6f1c2a9e-3b7d-4e58-9a41-d2c0b8e7f310")
 

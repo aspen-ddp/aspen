@@ -155,23 +155,24 @@ that updates the task state to the next step. It's as simple as that. Aspen is a
 self-hosting system and makes use of this strategy to implement many of its internal
 features.
 
-For an example of how Aspen is used, the following is a snippet from the AmoebaFS 
-implementation. This method atomically decrements an inode's reference count and creates a
-durable task to delete the file content if the update to the reference count will set it
-to zero:
+For an example of how Aspen is used, the following is a simplified snippet from the AmoebaFS
+implementation. As part of the transaction that removes a file's directory entry, this method
+either decrements the inode's link count or, for the last link, deletes the inode and creates a
+durable task to delete the file content:
 ```scala
-def prepareUnlink()(using tx: Transaction): Future[Future[Unit]] = synchronized {
-    val updatedInode = inode.update(links=Some(inode.links-1))
-
-    tx.overwrite(pointer.pointer, cachedInodeRevision, updatedInode.toDataBuffer)
-
-    tx.result.foreach(_ => setCachedInode(updatedInode, tx.revision))
-
-    if (inode.links == 1)
-      UnlinkFileTask.prepareTask(fs, pointer).map(f => f.map(_=>()))
-    else
+def prepareRemoveLink(fs: FileSystem, iptr: InodePointer)(using tx: Transaction): Future[Future[Unit]] =
+  fs.readInode(iptr).flatMap: (inode, _, revision) =>
+    if inode.links > 1 then
+      tx.overwrite(iptr.pointer, revision, inode.update(links = Some(inode.links - 1)).toArray)
       Future.successful(Future.unit)
-}
+    else
+      for
+        fcontentFreed <- prepareContentDeletion(fs, inode) // enrolls the durable task
+        _ <- fs.inodeTable.delete(iptr)
+      yield
+        tx.bumpVersion(iptr.pointer, revision)
+        tx.setRefcount(iptr.pointer, ObjectRefcount(0, 1), ObjectRefcount(1, 0))
+        fcontentFreed
 ```
 
 Another example is from safely deleting an empty node from a distributed linked list:

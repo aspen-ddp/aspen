@@ -43,10 +43,10 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
       alloc = new PoolObjectAllocator(client, rootPool)
       (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
       _ <- waitForTransactionsToComplete()
-      base <- SimpleFileSystem.load(client, fsRoot, 1)
+      base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
     yield
-      val faulty = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1):
+      val faulty = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
         override def readInode(iptr: InodePointer): Future[(Inode, InodePointer, ObjectRevision)] =
           fault(iptr) match
             case Some(err) => Future.failed(err)

@@ -1,10 +1,9 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import java.util.UUID
-import java.util.concurrent.{Executors, TimeUnit}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator}
-import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator, ObjectAllocatorId, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator, Transaction}
 import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, Value}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -29,7 +28,7 @@ object SimpleFileSystem {
    *  Returns the new filesystem's UUID and the pointer to its root object. The name is
    *  registered in the namespaced registry under [[FileSystem.RegistryNamespace]] and the id
    *  is registered in the object registry against the root object, so that
-   *  `load(client, fsName, _)` finds it again on a later run -- and on a later process.
+   *  `load(client, fsName)` finds it again on a later run -- and on a later process.
    *
    *  Fails with KeyAlreadyExists if `fsName` is already taken. Note that this is the bare
    *  exception, not a StopRetrying wrapper: the registration is staged into the transaction
@@ -82,14 +81,13 @@ object SimpleFileSystem {
   /** Create a filesystem named `fsName` and load it. */
   def bootstrap(client: AspenClient,
                 allocator: ObjectAllocator,
-                fsName: String,
-                numContextThreads: Int = 4): Future[FileSystem] = {
+                fsName: String): Future[FileSystem] = {
 
     given ExecutionContext = client.clientContext
 
     for
       (_, fsRootPointer) <- create(client, allocator, fsName)
-      fs <- load(client, fsRootPointer, numContextThreads)
+      fs <- load(client, fsRootPointer)
     yield
       fs
   }
@@ -99,22 +97,20 @@ object SimpleFileSystem {
    *  Fails with NoSuchElementException if no filesystem of that name is registered.
    */
   def load(client: AspenClient,
-           fsName: String,
-           numContextThreads: Int): Future[SimpleFileSystem] = {
+           fsName: String): Future[SimpleFileSystem] = {
 
     given ExecutionContext = client.clientContext
 
     for
       fileSystemUUID <- client.getRegisteredId(FileSystem.RegistryNamespace, fsName)
       fsRoot <- client.getRegisteredKeyValueObject(fileSystemUUID)
-      fs <- load(client, fsRoot, numContextThreads)
+      fs <- load(client, fsRoot)
     yield
       fs
   }
 
   def load(client: AspenClient,
-           fsRoot: KeyValueObjectPointer,
-           numContextThreads: Int): Future[SimpleFileSystem] = {
+           fsRoot: KeyValueObjectPointer): Future[SimpleFileSystem] = {
     given ExecutionContext = client.clientContext
 
     for
@@ -122,14 +118,9 @@ object SimpleFileSystem {
       rootPool <- client.getStoragePool(kvos.pointer.poolId)
       defaultAllocator = new PoolObjectAllocator(client, rootPool)
       executorRoot = KeyValueObjectPointer(kvos.contents(TaskExecutorRootKey).value.bytes)
-      // The task factories look the filesystem up in the registry, so its pending tasks resume only once the
-      // constructor has registered it
-      executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot, resume = false)
+      executor <- SimpleTaskExecutor(client, defaultAllocator, executorRoot)
     yield
-      val fs = new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor, numContextThreads)
-      executor.resumeTasks()
-      fs
-
+      new SimpleFileSystem(client, kvos, rootPool.ida, defaultAllocator, executor)
   }
 }
 class SimpleFileSystem(aclient: AspenClient,
@@ -137,7 +128,6 @@ class SimpleFileSystem(aclient: AspenClient,
                        val ida: IDA,
                        defaultAllocator: ObjectAllocator,
                        executor: TaskExecutor,
-                       val numContextThreads: Int = 4,
                        writeBufferSize: Int = 1024 * 1024,
                        contentCacheBytes: Long = ContentCache.defaultMaxBytes) extends FileSystem {
 
@@ -153,7 +143,6 @@ class SimpleFileSystem(aclient: AspenClient,
     * object of the pool it is allocated from
     */
   def defaultSegmentSize: Int = NodeAllocator.fittingNodeSize(PreferredSegmentSize, defaultAllocator.maxObjectSize)
-  def defaultFileIndexNodeSize(iter: Int): Int = 1024*1024
 
   override protected val fileFactory: FileFactory = new SimpleFileFactory
 
@@ -165,13 +154,9 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override private[amoebafs] def defaultSegmentAllocator(): Future[ObjectAllocator] = Future.successful(defaultAllocator)
 
-  override private[amoebafs] def defaultFileContentTierAllocator(tier: Int): Future[ObjectAllocator] = Future.successful(defaultAllocator)
-
   override private[amoebafs] def client = aclient
 
-  override private[amoebafs] val executionContext: scala.concurrent.ExecutionContext = client.clientContext //ExecutionContext.fromExecutorService(sched)
-
-  override private[amoebafs] def getObjectAllocator(id: ObjectAllocatorId) = Future.successful(defaultAllocator)
+  override private[amoebafs] val executionContext: scala.concurrent.ExecutionContext = client.clientContext
 
   /** One table for the filesystem's life, so its allocation cursor and its tree's TierCache persist across calls */
   override private[amoebafs] lazy val inodeTable: org.aspen_ddp.aspen.amoebafs.InodeTable = new SimpleInodeTable(this,
@@ -179,6 +164,4 @@ class SimpleFileSystem(aclient: AspenClient,
   
   /** Writes queued on the handle beyond `writeBufferSize` bytes make its writer wait for them (SimpleFileHandle) */
   override def openFileHandle(file: File): FileHandle = new SimpleFileHandle(file, writeBufferSize)
-
-  FileSystem.register(this)
 }

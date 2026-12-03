@@ -244,10 +244,10 @@ class SharedFileSuite extends FilesSystemTestSuite:
       alloc = new PoolObjectAllocator(client, rootPool)
       (_, fsRoot) <- SimpleFileSystem.create(client, alloc, "test-fs")
       _ <- waitForTransactionsToComplete()
-      base <- SimpleFileSystem.load(client, fsRoot, 1)
+      base <- SimpleFileSystem.load(client, fsRoot)
       kvos <- client.read(fsRoot)
     yield
-      val f = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor, 1):
+      val f = new SimpleFileSystem(client, kvos, base.ida, alloc, base.taskExecutor):
         override private[amoebafs] lazy val inodeTable: InodeTable =
           val self = this
           new InodeTable:

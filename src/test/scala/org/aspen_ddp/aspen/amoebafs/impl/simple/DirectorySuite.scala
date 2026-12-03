@@ -10,9 +10,6 @@ import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, MoveIntoOwnSubtree, NameTooLong, NotADirectory}
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, FileInode, FileMode, FilePointer, FileSystem, Inode, InodePointer, Timespec}
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.network.Codec
-import org.aspen_ddp.aspen.common.util.{int2byte, uuid2byte}
-import org.aspen_ddp.aspen.compute.SteppedDurableTask
 
 import scala.concurrent.Future
 import scala.util.Success
@@ -1210,33 +1207,6 @@ class DirectorySuite extends FilesSystemTestSuite:
       oroot should be (None)
       oinode should be (None)
 
-  // A create racing an rmdir can leave an entry in a directory whose last link is gone. Its content deletion
-  // unlinks the entry, exactly once
-  atest("deleting a non-empty directory's content unlinks each entry once"):
-    for
-      fs <- bootstrap()
-      rootDir <- fs.loadRoot()
-      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
-      d <- fs.loadDirectory(dPtr)
-      filePtr <- createFile(rootDir, "f")
-      file <- fs.loadFile(filePtr)
-      _ <- client.transact { tx =>
-        given Transaction = tx
-        d.prepareHardLink("g", file)
-      }
-      (linked, _, _) <- fs.readInode(filePtr)
-      // Unlink d without the emptiness check
-      funlink <- client.transact { tx =>
-        UnlinkFileTask.prepareTask(fs, dPtr)(using tx)
-      }
-      _ <- funlink
-      (after, _, _) <- fs.readInode(filePtr)
-      oinode <- client.readOptional(dPtr.pointer)
-    yield
-      linked.links should be (2)
-      after.links should be (1)
-      oinode should be (None)
-
   atest("a create is a single transaction"):
     for
       fs <- bootstrap()
@@ -1313,28 +1283,6 @@ class DirectorySuite extends FilesSystemTestSuite:
       results.flatMap(_.failed.toOption).foreach(_ shouldBe a [DirectoryEntryExists])
       contents.size should be (1)
 
-  // A hard link committed between an unlink's two steps (step 1 took the count to zero, the link took it back to
-  // one) keeps the inode: the deletion step decides on the count it reads, not on step 1's
-  atest("an unlink whose count a hard link restored between its steps keeps the inode"):
-    for
-      fs <- bootstrap()
-      rootDir <- fs.loadRoot()
-      filePtr <- createFile(rootDir, "f")
-      // An UnlinkFileTask whose step 1 recorded links = 0, while the inode, linked by "f", has links = 1
-      fdone <- client.transact { tx =>
-        fs.taskExecutor.prepareTask(UnlinkFileTask, List(
-          SteppedDurableTask.StepStateKey ->
-            Codec.encodeSteppedDurableTaskState(1, Map("updatedLink" -> int2byte(0))),
-          UnlinkFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
-          UnlinkFileTask.InodePointerKey -> filePtr.toArray))(using tx)
-      }
-      _ <- fdone
-      (inode, _, _) <- fs.readInode(filePtr)
-      oentry <- rootDir.getEntry("f")
-    yield
-      inode.links should be (1)
-      oentry.map(_.number) should be (Some(filePtr.number))
-
   atest("a create staged in a directory that is then removed aborts, and its retry fails with InvalidInode"):
     for
       fs <- bootstrap()
@@ -1354,27 +1302,6 @@ class DirectorySuite extends FilesSystemTestSuite:
       retried should be (InvalidInode(dPtr.number))
       oiptr should be (None)
       inodeErr shouldBe an [InvalidInode]
-
-  // An unlink whose inode is already gone has no link to remove, and finishes rather than retrying forever
-  atest("an unlink of an inode that is already gone finishes"):
-    for
-      fs <- bootstrap()
-      rootDir <- fs.loadRoot()
-      filePtr <- createFile(rootDir, "f")
-      fdel <- rootDir.delete("f")
-      _ <- fdel
-      _ <- waitForTransactionsToComplete()
-      gone <- fs.readInode(filePtr).failed
-      fdone <- client.transact { tx =>
-        fs.taskExecutor.prepareTask(UnlinkFileTask, List(
-          SteppedDurableTask.StepStateKey -> Codec.encodeSteppedDurableTaskState(0, Map()),
-          UnlinkFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
-          UnlinkFileTask.InodePointerKey -> filePtr.toArray))(using tx)
-      }
-      result <- fdone
-    yield
-      gone shouldBe an [InvalidInode]
-      result should be (None)
 
   atest("a cross-directory move into a removed directory fails with InvalidInode instead of retrying forever"):
     for

@@ -3,16 +3,28 @@ package org.aspen_ddp.aspen.amoebafs
 import org.aspen_ddp.aspen.client.tkvl.{NodeSizeExceeded, Root, SinglePoolNodeAllocator}
 import org.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionCreationError}
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, ObjectRevision}
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryExists, FSError, MoveIntoOwnSubtree, NameTooLong}
-import org.aspen_ddp.aspen.amoebafs.impl.simple.{CreateFileTask, SimpleBaseFile}
+import org.aspen_ddp.aspen.amoebafs.error.{FSError, MoveIntoOwnSubtree, NameTooLong}
+import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Success
 
 trait Directory extends BaseFile {
   val pointer: DirectoryPointer
   val fs: FileSystem
 
   private given ExecutionContext = fs.executionContext
+
+  // Completes when the latest attempt to change this directory's entries has finished, successfully or not
+  private var entryChanges: Future[Unit] = Future.unit
+
+  /** Runs `attempt` once the attempts to change this directory's entries that came before it have finished. Each writes
+    * the inode (its mtime), so attempts made together would abort each other.
+    */
+  private def inTurn[T](attempt: () => Future[T]): Future[T] = synchronized:
+    val result = entryChanges.flatMap(_ => attempt())
+    entryChanges = result.transform(_ => Success(()))
+    result
 
   def getInode(): Future[(DirectoryInode, ObjectRevision)] =
     fs.readInode(pointer).map(t => (t._1.asInstanceOf[DirectoryInode], t._3))
@@ -83,8 +95,8 @@ trait Directory extends BaseFile {
     */
   def prepareHardLink(name: String, file: BaseFile)(using tx: Transaction): Future[Unit]
 
-  private def retryCreation[T](prepare: Transaction => Future[Future[T]]): Future[T] =
-    Directory.retrying(this)(prepare).flatten
+  private def retryCreation[T](prepare: Transaction => Future[T]): Future[T] =
+    Directory.retrying(this)(prepare)
 
   def insert(name: String, fpointer: InodePointer, incref: Boolean=true): Future[Unit] =
     Directory.retrying(this)(tx => prepareInsert(name, fpointer, incref)(using tx))
@@ -148,55 +160,52 @@ trait Directory extends BaseFile {
     tx.result.foreach: _ =>
       installCommitted(revision, updatedInode, tx.revision)
 
-  /** Stages the creation of `newInode` as entry `name`. Fails with DirectoryEntryExists if the name exists now; the
-    * inner future, with the new pointer, fails with it too if the name exists by the time the task inserts it. Fails
-    * with NameTooLong before enrolling the task if `name` is too long (`Directory.requireNameFits`).
+  /** Stages the creation of `newInode` as entry `name`: the inode's allocation, its inode table entry and the directory
+    * entry, so all of them exist once `tx` commits, or none. The result is the new inode's pointer, valid once it does.
+    * Fails as `prepareInsert` does, before allocating anything if `name` exists.
     */
-  private def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[Future[InodePointer]] =
-    Directory.requireNameFits(name).flatMap(_ => getEntry(name)).flatMap:
-      case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
-      case None => CreateFileTask.prepareTask(fs, pointer, name, newInode)
+  def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[InodePointer]
 
-  def prepareCreateDirectory(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[DirectoryPointer]] =
+  def prepareCreateDirectory(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[DirectoryPointer] =
     for
       // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
       pool <- fs.client.getStoragePool(pointer.pointer.poolId)
       root = Root(0, DirectoryKey.ordering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
       fptr <- prepareCreateInode(name, DirectoryInode.init(mode, uid, gid, Some(pointer), None, root))
     yield
-      fptr.map(_.asInstanceOf[DirectoryPointer])
+      fptr.asInstanceOf[DirectoryPointer]
 
-  def prepareCreateFile(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[FilePointer]] =
+  def prepareCreateFile(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[FilePointer] =
     for
       // The new tree's nodes live in this directory's pool, so its node size must fit that pool's limit
       pool <- fs.client.getStoragePool(pointer.pointer.poolId)
       root = Root(0, IntegerKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
       fptr <- prepareCreateInode(name, FileInode.init(mode, uid, gid, root))
     yield
-      fptr.map(_.asInstanceOf[FilePointer])
+      fptr.asInstanceOf[FilePointer]
 
-  def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)(using tx: Transaction): Future[Future[SymlinkPointer]] =
+  def prepareCreateSymlink(name: String, mode: Int, uid: Int, gid: Int, link: String)(using tx: Transaction): Future[SymlinkPointer] =
     Directory.requireLinkTargetFits(link).flatMap: _ =>
-      prepareCreateInode(name, SymlinkInode.init(mode, uid, gid, link)).map(_.map(_.asInstanceOf[SymlinkPointer]))
+      prepareCreateInode(name, SymlinkInode.init(mode, uid, gid, link)).map(_.asInstanceOf[SymlinkPointer])
 
-  def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[UnixSocketPointer]] =
-    prepareCreateInode(name, UnixSocketInode.init(mode, uid, gid)).map(_.map(_.asInstanceOf[UnixSocketPointer]))
+  def prepareCreateUnixSocket(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[UnixSocketPointer] =
+    prepareCreateInode(name, UnixSocketInode.init(mode, uid, gid)).map(_.asInstanceOf[UnixSocketPointer])
 
-  def prepareCreateFIFO(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[Future[FIFOPointer]] =
-    prepareCreateInode(name, FIFOInode.init(mode, uid, gid)).map(_.map(_.asInstanceOf[FIFOPointer]))
+  def prepareCreateFIFO(name: String, mode: Int, uid: Int, gid: Int)(using tx: Transaction): Future[FIFOPointer] =
+    prepareCreateInode(name, FIFOInode.init(mode, uid, gid)).map(_.asInstanceOf[FIFOPointer])
 
-  def prepareCreateCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[Future[CharacterDevicePointer]] =
-    prepareCreateInode(name, CharacterDeviceInode.init(mode, uid, gid, rdev)).map(_.map(_.asInstanceOf[CharacterDevicePointer]))
+  def prepareCreateCharacterDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[CharacterDevicePointer] =
+    prepareCreateInode(name, CharacterDeviceInode.init(mode, uid, gid, rdev)).map(_.asInstanceOf[CharacterDevicePointer])
 
-  def prepareCreateBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[Future[BlockDevicePointer]] =
-    prepareCreateInode(name, BlockDeviceInode.init(mode, uid, gid, rdev)).map(_.map(_.asInstanceOf[BlockDevicePointer]))
+  def prepareCreateBlockDevice(name: String, mode: Int, uid: Int, gid: Int, rdev: Int)(using tx: Transaction): Future[BlockDevicePointer] =
+    prepareCreateInode(name, BlockDeviceInode.init(mode, uid, gid, rdev)).map(_.asInstanceOf[BlockDevicePointer])
 }
 
 object Directory:
   /** The longest entry name, in UTF-8 bytes (POSIX NAME_MAX, ENAMETOOLONG). An unbounded name could fit no node of
     * the directory's tree, and its insert would fail on every retry. A node of about 2 KiB holds an entry of this
     * length along with the keys bounding it, so names of this length fit even a 4 KiB-slice pool's directories. A
-    * create whose name still fits no node fails with NameTooLong rather than retrying (`CreateFileTask`).
+    * new entry whose name still fits no node fails with NameTooLong as well.
     */
   val MaxNameLength: Int = 255
 
@@ -219,7 +228,8 @@ object Directory:
 
   /** Runs `prepare`, which changes entries of `dirs`, in new transactions until one commits or an attempt fails
     * permanently. Every attempt reads afresh, so a race lost to another change (the entry is gone, the name is taken)
-    * shows as the next attempt's own error.
+    * shows as the next attempt's own error. Attempts on one directory take turns in this process. A turn ends with its
+    * attempt, so a change that keeps failing does not hold up the others while it backs off.
     */
   private def retrying[T](dirs: Directory*)(prepare: Transaction => Future[T]): Future[T] =
     given ExecutionContext = dirs.head.fs.executionContext
@@ -230,7 +240,11 @@ object Directory:
       Future.traverse(dirs)(_.refresh()).map(_ => ()).recover:
         case e if isPermanent(e) => throw StopRetrying(e)
 
-    dirs.head.fs.client.transactUntilSuccessfulWithRecovery(onFail)(prepare)
+    // In one order, so that two moves between the same directories cannot each wait for the other's turn
+    val ordered = dirs.distinctBy(_.pointer.number).sortBy(_.pointer.number)
+    val client = dirs.head.fs.client
+    client.retryStrategy.retryUntilSuccessful(onFail):
+      ordered.foldRight(() => client.transact(prepare))((dir, attempt) => () => dir.inTurn(attempt))()
 
   /** Fails with NameTooLong if `name` is longer than `MaxNameLength` UTF-8 bytes. Every insert of an entry checks it
     * before reading or staging anything.

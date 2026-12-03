@@ -3,11 +3,11 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import scala.language.implicitConversions
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
-import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NoCache, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
+import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, NoCache, NodeSizeExceeded, PutRequirement, Root, TKVLInsert, TieredKeyValueList}
 import org.aspen_ddp.aspen.common.objects.{Delete, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NotADirectory}
-import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
+import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, DirectoryEntryExists, DirectoryNotEmpty, HardLinkToDirectory, InvalidInode, IsADirectory, NameTooLong, NotADirectory}
+import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, Inode, InodePointer, Timespec}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
@@ -74,19 +74,33 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
 
   override def prepareInsert(name: String,
                              pointer: InodePointer,
-                             incref: Boolean)(using tx: Transaction): Future[Unit] = goneAsInvalidInode:
+                             incref: Boolean)(using tx: Transaction): Future[Unit] =
+    prepareNewEntry(name):
+      (if incref then prepareIncref(pointer) else Future.unit).map(_ => pointer)
+    .map(_ => ())
+
+  override def prepareCreateInode(name: String, newInode: Inode)(using tx: Transaction): Future[InodePointer] =
+    prepareNewEntry(name)(fs.inodeTable.prepareInodeAllocation(newInode))
+
+  /** Stages the insert of an entry `name` for the inode whose link `prepareLink` stages, once `name` is seen absent.
+    * Never replaces: the name must still be absent at commit (MustNotExist), so an entry created concurrently (a
+    * create, or a rename onto the name) aborts the insert rather than being overwritten. For the pin, see prepareTouch
+    * and the incref's inode overwrite
+    */
+  private def prepareNewEntry(name: String)
+                             (prepareLink: => Future[InodePointer])
+                             (using tx: Transaction): Future[InodePointer] = goneAsInvalidInode:
     val key = entryKey(name)
-    // Never replaces: a name seen absent must still be absent at commit (MustNotExist), so an entry created
-    // concurrently (a create, or a rename onto the name) aborts the insert rather than being overwritten. For the pin,
-    // see prepareTouch and the incref's inode overwrite
     Directory.requireNameFits(name).flatMap(_ => tree.get(key)).flatMap:
       case Some(_) => Future.failed(DirectoryEntryExists(this.pointer, name))
       case None =>
         for
-          _ <- if incref then prepareIncref(pointer) else Future.unit
-          _ <- tree.set(key, Value(pointer.toArray), PutRequirement.MustNotExist)
+          ptr <- prepareLink
+          _ <- Future.delegate(tree.set(key, Value(ptr.toArray), PutRequirement.MustNotExist)).recover:
+            case _: NodeSizeExceeded => throw NameTooLong(name)
           _ <- prepareTouch(fs, this.pointer)
-        yield ()
+        yield
+          ptr
 
   private def prepareIncref(ptr: InodePointer)(using tx: Transaction): Future[Unit] =
     fs.readInode(ptr).map: (inode, _, revision) =>

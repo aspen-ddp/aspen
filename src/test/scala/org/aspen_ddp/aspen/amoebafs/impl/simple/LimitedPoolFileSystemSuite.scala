@@ -17,16 +17,10 @@ class LimitedPoolFileSystemSuite extends FilesSystemTestSuite:
   override def testStoreMaxSliceSize: Option[Long] = Some(4096L)
 
   private def mkdir(dir: Directory, name: String): Future[DirectoryPointer] =
-    given tx: Transaction = TestTransactions.replaySafe(dir.fs.client.newTransaction())
-    val fprep = dir.prepareCreateDirectory(name, mode = 0, uid = 1, gid = 2)
-    fprep.foreach(_ => tx.commit())
-    fprep.flatMap(fresult => fresult)
+    dir.createDirectory(name, mode = 0, uid = 1, gid = 2)
 
   private def mkfile(dir: Directory, name: String): Future[FilePointer] =
-    given tx: Transaction = TestTransactions.replaySafe(dir.fs.client.newTransaction())
-    val fprep = dir.prepareCreateFile(name, mode = 0, uid = 1, gid = 2)
-    fprep.foreach(_ => tx.commit())
-    fprep.flatMap(fresult => fresult)
+    dir.createFile(name, mode = 0, uid = 1, gid = 2)
 
   /** Writes until nothing remains; a single write call may stop part way, as in the "Resume write" test */
   private def writeAll(file: SimpleFile, offset: Long, data: List[DataBuffer]): Future[Unit] =

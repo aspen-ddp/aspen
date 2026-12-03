@@ -53,13 +53,6 @@ P5 - Performance / cleanup
     This is the normal case: NFS clients read ahead with parallel READs. Each also repeats the tree lookup.
     Fix: keep the read in flight per segment and cacheGeneration, and share it.
 
-83. A create is a durable task of two steps, so at least three transactions in sequence, plus one to free the task
-    impl/simple/CreateFileTask.scala, Directory.scala (prepareCreateInode)
-    Measured on the in-memory test network: 9 ms per create, 4 ms per remove (a single transaction).
-    Fix: allocate the inode and insert the table entry and the directory entry in one transaction (prepareInodeAllocation
-    and prepareInsert with incref = false). CreateFileTask and its rollback paths go away, and with them a create's
-    exposure to item 75.
-
 84. Namespace operations read the directory's inode again and again
     nfs/AmoebaNFSOperationExecutor.scala, nfs/AmoebaNFS.scala (getDirectory)
     Measured: LOOKUP reads it 4 times (6 object reads in all), REMOVE makes 8 inode reads (22 in all), one after

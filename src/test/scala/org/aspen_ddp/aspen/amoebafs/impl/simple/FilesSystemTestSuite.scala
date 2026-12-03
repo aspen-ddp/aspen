@@ -71,10 +71,7 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
   def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
     fs <- bootstrap()
     rootDir <- fs.loadRoot()
-    tx = TestTransactions.replaySafe(fs.client.newTransaction())
-    fdir <- rootDir.prepareCreateFile("testfile", mode=0, uid=1, gid=2)(using tx)
-    _ <- tx.commit()
-    newFilePointer <- fdir
+    newFilePointer <- rootDir.createFile("testfile", mode=0, uid=1, gid=2)
     (newInode, _, revision) <- fs.readInode(newFilePointer)
   yield
     new SimpleFileHandle(new GatedFile(newFilePointer, revision, newInode.asInstanceOf[FileInode], fs, gate),

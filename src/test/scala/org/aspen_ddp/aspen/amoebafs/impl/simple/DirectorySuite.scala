@@ -15,13 +15,11 @@ import org.aspen_ddp.aspen.common.util.{int2byte, uuid2byte}
 import org.aspen_ddp.aspen.compute.SteppedDurableTask
 
 import scala.concurrent.Future
+import scala.util.Success
 
 class DirectorySuite extends FilesSystemTestSuite:
   def cdir(dir: Directory, name: String, mode: Int, uid: Int, gid: Int): Future[DirectoryPointer] =
-    given tx: Transaction = dir.fs.client.newTransaction()
-    val fprep = dir.prepareCreateDirectory(name, mode, uid, gid)
-    fprep.foreach(_ => tx.commit())
-    fprep.flatMap(fresult => fresult)
+    dir.createDirectory(name, mode, uid, gid)
 
   atest("Amoeba Bootstrap"):
     for
@@ -296,11 +294,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       _ <- rootDir.getContents()
-      sptr <-
-        given tx: Transaction = rootDir.fs.client.newTransaction()
-        val fprep = rootDir.prepareCreateSymlink("foo", mode=0, uid=1, gid=2, link="bar")
-        fprep.foreach(_ => tx.commit())
-        fprep.flatMap(fresult => fresult)
+      sptr <- rootDir.createSymlink("foo", mode=0, uid=1, gid=2, link="bar")
       sl1 <- fs.loadSymlink(sptr)
       origSize = sl1.size
       origLink = sl1.symLinkAsString
@@ -319,11 +313,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       _ <- rootDir.getContents()
-      sptr <-
-        given tx: Transaction = rootDir.fs.client.newTransaction()
-        val fprep = rootDir.prepareCreateUnixSocket("foo", mode=0, uid=1, gid=2)
-        fprep.foreach(_ => tx.commit())
-        fprep.flatMap(fresult => fresult)
+      sptr <- rootDir.createUnixSocket("foo", mode=0, uid=1, gid=2)
       us <- fs.loadUnixSocket(sptr)
     yield
       us.uid should be (1)
@@ -333,11 +323,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       _ <- rootDir.getContents()
-      sptr <-
-        given tx: Transaction = rootDir.fs.client.newTransaction()
-        val fprep = rootDir.prepareCreateFIFO("foo", mode=0, uid=1, gid=2)
-        fprep.foreach(_ => tx.commit())
-        fprep.flatMap(fresult => fresult)
+      sptr <- rootDir.createFIFO("foo", mode=0, uid=1, gid=2)
       us <- fs.loadFIFO(sptr)
     yield
       us.uid should be (1)
@@ -347,11 +333,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       _ <- rootDir.getContents()
-      sptr <-
-        given tx: Transaction = rootDir.fs.client.newTransaction()
-        val fprep = rootDir.prepareCreateCharacterDevice("foo", mode=0, uid=1, gid=2, rdev=10)
-        fprep.foreach(_ => tx.commit())
-        fprep.flatMap(fresult => fresult)
+      sptr <- rootDir.createCharacterDevice("foo", mode=0, uid=1, gid=2, rdev=10)
       us <- fs.loadCharacterDevice(sptr)
       _ <- us.setrdev(20)
       reloaded <- fs.loadCharacterDevice(sptr)
@@ -366,11 +348,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       _ <- rootDir.getContents()
-      sptr <-
-        given tx: Transaction = rootDir.fs.client.newTransaction()
-        val fprep = rootDir.prepareCreateBlockDevice("foo", mode=0, uid=1, gid=2, rdev=10)
-        fprep.foreach(_ => tx.commit())
-        fprep.flatMap(fresult => fresult)
+      sptr <- rootDir.createBlockDevice("foo", mode=0, uid=1, gid=2, rdev=10)
       us <- fs.loadBlockDevice(sptr)
       _ <- us.setrdev(20)
       reloaded <- fs.loadBlockDevice(sptr)
@@ -385,11 +363,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       _ <- rootDir.getContents()
-      sptr <-
-        given tx: Transaction = rootDir.fs.client.newTransaction()
-        val fprep = rootDir.prepareCreateBlockDevice("foo", mode=0, uid=1, gid=2, rdev=10)
-        fprep.foreach(_ => tx.commit())
-        fprep.flatMap(fresult => fresult)
+      sptr <- rootDir.createBlockDevice("foo", mode=0, uid=1, gid=2, rdev=10)
       us <- fs.loadBlockDevice(sptr)
       _ <- fs.client.transact { tx =>
         given t: Transaction = tx
@@ -535,10 +509,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       dir1 <- fs.loadDirectory(dir1Ptr)
       _ <- cdir(dir1, "nested", mode=0, uid=1, gid=2)
 
-      _ <- fs.client.transact { tx =>
-        given t: Transaction = tx
-        rootDir.prepareCreateFile("file1", mode=0, uid=1, gid=2)
-      }.flatMap(identity)
+      _ <- rootDir.createFile("file1", mode=0, uid=1, gid=2)
 
       contents <- rootDir.getContents()
       isEmpty <- rootDir.isEmpty()
@@ -552,10 +523,7 @@ class DirectorySuite extends FilesSystemTestSuite:
       rootDir <- fs.loadRoot()
 
       // Create file and multiple hard links
-      filePtr <- fs.client.transact { tx =>
-        given t: Transaction = tx
-        rootDir.prepareCreateFile("original", mode=0, uid=1, gid=2)
-      }.flatMap(identity)
+      filePtr <- rootDir.createFile("original", mode=0, uid=1, gid=2)
 
       file <- fs.loadFile(filePtr)
       initialLinks = file.links
@@ -1083,9 +1051,9 @@ class DirectorySuite extends FilesSystemTestSuite:
         pool <- client.getStoragePool(parent.pointer.pointer.poolId)
         root = Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, pool.poolId, nodeSize))
         inode = DirectoryInode.init(0, 1, 2, Some(parent.pointer), None, root)
-        fcreated <- CreateFileTask.prepareTask(parent.fs, parent.pointer, name, inode)
-      yield fcreated
-    }.flatMap(identity).map(_.asInstanceOf[DirectoryPointer])
+        dptr <- parent.prepareCreateInode(name, inode)
+      yield dptr
+    }.map(_.asInstanceOf[DirectoryPointer])
 
   atest("a rename across tier-0 nodes unlinks the existing target entry"):
     val pad = "x" * 180
@@ -1196,10 +1164,7 @@ class DirectorySuite extends FilesSystemTestSuite:
     renameIntoJoinedNeighbor(replaceTarget = true)
 
   private def createFile(dir: Directory, name: String): Future[FilePointer] =
-    client.transact { tx =>
-      given Transaction = tx
-      dir.prepareCreateFile(name, mode=0, uid=1, gid=2)
-    }.flatMap(identity)
+    dir.createFile(name, mode=0, uid=1, gid=2)
 
   // The unlink's completion includes the release of the content it enrolled
   atest("unlinking a file frees its content tree and data segments"):
@@ -1272,49 +1237,81 @@ class DirectorySuite extends FilesSystemTestSuite:
       after.links should be (1)
       oinode should be (None)
 
-  /** Enrolls a CreateFileTask for `name` directly, without the caller's existence check, as a create that lost a race
-    * to another create of the name does
-    */
-  private def enrollCreate(dir: Directory, name: String, inode: Inode): Future[Future[InodePointer]] =
-    client.transact { tx =>
-      given Transaction = tx
-      CreateFileTask.prepareTask(dir.fs, dir.pointer, name, inode)
-    }
-
-  atest("a create of an existing name fails and leaves the existing file"):
+  atest("a create is a single transaction"):
     for
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
-      origPtr <- createFile(rootDir, "foo")
-      fcreated <- enrollCreate(rootDir, "foo",
-        FileInode.init(0, 1, 2, Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(client, rootDir.pointer.pointer.poolId))))
-      _ <- recoverToSucceededIf[DirectoryEntryExists](fcreated)
+      _ <- rootDir.createFile("first", mode=0, uid=1, gid=2) // creates the root's content tree
       _ <- waitForTransactionsToComplete()
-      oentry <- rootDir.getEntry("foo")
-      (origInode, _, _) <- fs.readInode(origPtr)
+      audit = new PinAudit(client)
+      fptr <- rootDir.createFile("f", mode=0, uid=1, gid=2)
+      _ <- waitForTransactionsToComplete()
+      _ = audit.stop()
+      oentry <- rootDir.getEntry("f")
+      otable <- fs.inodeTable.lookup(fptr.number)
+      (inode, _, _) <- fs.readInode(fptr)
     yield
-      oentry.map(_.number) should be (Some(origPtr.number))
-      origInode.links should be (1)
+      // Replay-safe: the pool's own records of the new object and missed updates
+      audit.built.filterNot(_.replaySafe).size should be (1)
+      audit.unpinned shouldBe empty
+      oentry.map(_.number) should be (Some(fptr.number))
+      otable.map(_.number) should be (Some(fptr.number))
+      inode.links should be (1)
 
-  atest("a mkdir of an existing name fails and leaves the existing directory's content"):
+  // Every change of a directory's entries writes its inode, so changes made together would abort each other
+  atest("concurrent changes of one directory's entries each commit on their first attempt"):
+    val n = 8
     for
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
-      origPtr <- cdir(rootDir, "foo", mode=0, uid=1, gid=2)
-      orig <- fs.loadDirectory(origPtr)
-      barPtr <- createFile(orig, "bar")
-      fcreated <- enrollCreate(rootDir, "foo",
-        DirectoryInode.init(0, 1, 2, Some(rootDir.pointer), None,
-          Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, rootDir.pointer.pointer.poolId))))
-      _ <- recoverToSucceededIf[DirectoryEntryExists](fcreated)
+      dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      _ <- createFile(d, "first")
+      _ <- Future.sequence((1 to n).map(i => createFile(d, s"old$i")))
+      _ <- waitForTransactionsToComplete()
+      audit = new PinAudit(client)
+      _ <- Future.sequence((1 to n).flatMap(i => List(createFile(d, s"new$i"), d.rename(s"old$i", s"renamed$i"))))
+      _ <- waitForTransactionsToComplete()
+      _ = audit.stop()
+      contents <- d.getContents()
+    yield
+      audit.touching(dPtr.pointer).size should be (2 * n)
+      contents.size should be (2 * n + 1)
+
+  // Both are staged while the name is absent, so the loser is refused by its commit, not by its own read of the entry
+  atest("of two creates of one name staged together, one commits and the other leaves nothing"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      _ <- createFile(rootDir, "other")
+      tx1 = client.newTransaction()
+      tx2 = client.newTransaction()
+      dptr <- rootDir.prepareCreateDirectory("foo", mode=0, uid=1, gid=2)(using tx1)
+      fptr <- rootDir.prepareCreateFile("foo", mode=0, uid=1, gid=2)(using tx2)
+      _ <- tx1.commit()
+      _ <- tx2.commit().failed
       _ <- waitForTransactionsToComplete()
       oentry <- rootDir.getEntry("foo")
-      obar <- orig.getEntry("bar")
-      (barInode, _, _) <- fs.readInode(barPtr)
+      owinner <- fs.inodeTable.lookup(dptr.number)
+      oloser <- fs.inodeTable.lookup(fptr.number)
+      loserInode <- fs.readInode(fptr).failed
     yield
-      oentry.map(_.number) should be (Some(origPtr.number))
-      obar.map(_.number) should be (Some(barPtr.number))
-      barInode.links should be (1)
+      oentry.map(_.number) should be (Some(dptr.number))
+      owinner.map(_.number) should be (Some(dptr.number))
+      oloser should be (None)
+      loserInode shouldBe an [InvalidInode]
+
+  atest("of concurrent creates of one name, one succeeds and the others fail with DirectoryEntryExists"):
+    for
+      fs <- bootstrap()
+      rootDir <- fs.loadRoot()
+      results <- Future.sequence((1 to 4).map(_ => createFile(rootDir, "foo").transform(Success(_))))
+      oentry <- rootDir.getEntry("foo")
+      contents <- rootDir.getContents()
+    yield
+      results.flatMap(_.toOption).map(_.number).toList should be (oentry.map(_.number).toList)
+      results.flatMap(_.failed.toOption).foreach(_ shouldBe a [DirectoryEntryExists])
+      contents.size should be (1)
 
   // A hard link committed between an unlink's two steps (step 1 took the count to zero, the link took it back to
   // one) keeps the inode: the deletion step decides on the count it reads, not on step 1's
@@ -1338,36 +1335,23 @@ class DirectorySuite extends FilesSystemTestSuite:
       inode.links should be (1)
       oentry.map(_.number) should be (Some(filePtr.number))
 
-  // An rmdir that commits between a create's two steps: step 2 finds the directory gone, frees the step-1 inode and
-  // finishes, rather than retrying forever
-  atest("a create whose directory was removed after its first step fails and frees the new inode"):
-    val fileInode = FileInode.init(0, 1, 2, Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(client, radicle.poolId)))
+  atest("a create staged in a directory that is then removed aborts, and its retry fails with InvalidInode"):
     for
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       dPtr <- cdir(rootDir, "d", mode=0, uid=1, gid=2)
+      d <- fs.loadDirectory(dPtr)
+      tx = client.newTransaction()
+      newPtr <- d.prepareCreateFile("f", mode=0, uid=1, gid=2)(using tx)
       frm <- rootDir.delete("d")
       _ <- frm
+      _ <- tx.commit().failed
       _ <- waitForTransactionsToComplete()
-      // The state a CreateFileTask's committed step 1 leaves: the inode is allocated and in the inode table
-      allocTx = TestTransactions.replaySafe(client.newTransaction())
-      newPtr <- fs.inodeTable.prepareInodeAllocation(fileInode)(using allocTx)
-      _ <- allocTx.commit()
-      fdone <- client.transact { tx =>
-        fs.taskExecutor.prepareTask(CreateFileTask, List(
-          SteppedDurableTask.StepStateKey ->
-            Codec.encodeSteppedDurableTaskState(1, Map("newFilePointer" -> newPtr.toArray)),
-          CreateFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
-          CreateFileTask.DirectoryInodeKey -> dPtr.toArray,
-          CreateFileTask.InodeKey -> fileInode.toArray,
-          CreateFileTask.FileNameKey -> "f".getBytes(StandardCharsets.UTF_8)))(using tx)
-      }
-      result <- fdone
-      _ <- waitForTransactionsToComplete()
+      retried <- createFile(d, "f").failed
       oiptr <- fs.inodeTable.lookup(newPtr.number)
       inodeErr <- fs.readInode(newPtr).failed
     yield
-      result should be (Some(InvalidInode(dPtr.number)))
+      retried should be (InvalidInode(dPtr.number))
       oiptr should be (None)
       inodeErr shouldBe an [InvalidInode]
 
@@ -1726,41 +1710,26 @@ class DirectorySuite extends FilesSystemTestSuite:
     yield
       entry.map(_.number) should be (Some(fPtr.number))
 
-  // A name the length bound lets through but that no node of the directory can hold: the create's insert step fails
-  // with NodeSizeExceeded on every attempt, so it frees the step-1 inode and finishes rather than retrying forever.
-  // The directory holds an entry: an empty tree's first node is created whatever its size
-  atest("a create whose name fits no node of its directory fails with NameTooLong and frees the new inode"):
-    val fileInode = FileInode.init(0, 1, 2, Root(0, IntegerKeyOrdering, None, new SinglePoolNodeAllocator(client, radicle.poolId)))
+  // A name the length bound lets through but that no node of the directory can hold. The directory holds an entry: an
+  // empty tree's first node is created whatever its size
+  atest("a create or link whose name fits no node of its directory fails with NameTooLong"):
     val name = "n" * 255
     for
       fs <- bootstrap()
       rootDir <- fs.loadRoot()
       dPtr <- smallNodeDirectory(rootDir, "d", 256)
       d <- fs.loadDirectory(dPtr)
-      _ <- createFile(d, "a")
-      // The state a CreateFileTask's committed step 1 leaves: the inode is allocated and in the inode table
-      allocTx = TestTransactions.replaySafe(client.newTransaction())
-      newPtr <- fs.inodeTable.prepareInodeAllocation(fileInode)(using allocTx)
-      _ <- allocTx.commit()
-      fdone <- client.transact { tx =>
-        fs.taskExecutor.prepareTask(CreateFileTask, List(
-          SteppedDurableTask.StepStateKey ->
-            Codec.encodeSteppedDurableTaskState(1, Map("newFilePointer" -> newPtr.toArray)),
-          CreateFileTask.FileSystemUUIDKey -> uuid2byte(fs.uuid),
-          CreateFileTask.DirectoryInodeKey -> dPtr.toArray,
-          CreateFileTask.InodeKey -> fileInode.toArray,
-          CreateFileTask.FileNameKey -> name.getBytes(StandardCharsets.UTF_8)))(using tx)
-      }
-      result <- fdone
-      _ <- waitForTransactionsToComplete()
-      oiptr <- fs.inodeTable.lookup(newPtr.number)
-      inodeErr <- fs.readInode(newPtr).failed
+      aPtr <- createFile(d, "a")
+      a <- fs.loadFile(aPtr)
+      created <- createFile(d, name).failed
+      linked <- d.hardLink(name, a).failed
       contents <- d.getContents()
+      (aInode, _, _) <- fs.readInode(aPtr)
     yield
-      result should be (Some(NameTooLong(name)))
-      oiptr should be (None)
-      inodeErr shouldBe an [InvalidInode]
+      created should be (NameTooLong(name))
+      linked should be (NameTooLong(name))
       contents.map(_.name) should be (List("a"))
+      aInode.links should be (1)
 
   // POSIX: st_nlink and the ctime are updated when unlink() or rename() returns, not some time after
   atest("a link count is decremented by the transaction that removes or replaces the entry"):

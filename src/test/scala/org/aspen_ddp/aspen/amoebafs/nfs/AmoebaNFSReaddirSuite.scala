@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.amoebafs.nfs
 
 import org.aspen_ddp.aspen.amoebafs.{Directory, DirectoryInode, DirectoryKey, DirectoryPointer, InodePointer}
-import org.aspen_ddp.aspen.amoebafs.impl.simple.{CreateFileTask, FilesSystemTestSuite, SimpleDirectory}
+import org.aspen_ddp.aspen.amoebafs.impl.simple.{FilesSystemTestSuite, SimpleDirectory}
 import org.aspen_ddp.aspen.client.{TestTransactions, Transaction}
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator, TKVLInsert}
 import org.aspen_ddp.aspen.common.objects.{Key, Value}
@@ -22,16 +22,15 @@ class AmoebaNFSReaddirSuite extends FilesSystemTestSuite:
       f <- bootstrap()
       _ = fs = f
       root <- f.loadRoot()
-      fptr <- client.transact { tx =>
+      dptr <- client.transact { tx =>
         given Transaction = tx
         for
           pool <- client.getStoragePool(root.pointer.pointer.poolId)
           tree = Root(0, DirectoryKey.ordering, None, new SinglePoolNodeAllocator(client, pool.poolId, 1024))
           inode = DirectoryInode.init(0x1ed, 1, 2, Some(root.pointer), None, tree)
-          fcreated <- CreateFileTask.prepareTask(f, root.pointer, "d", inode)
-        yield fcreated
+          dptr <- root.prepareCreateInode("d", inode)
+        yield dptr
       }
-      dptr <- fptr
       d <- f.loadDirectory(dptr.asInstanceOf[DirectoryPointer])
     yield
       d

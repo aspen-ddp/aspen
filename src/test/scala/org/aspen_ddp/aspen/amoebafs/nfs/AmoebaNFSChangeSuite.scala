@@ -10,10 +10,7 @@ import scala.concurrent.Future
 class AmoebaNFSChangeSuite extends FilesSystemTestSuite:
 
   private def createFile(dir: Directory, name: String): Future[FilePointer] =
-    client.transact { tx =>
-      given Transaction = tx
-      dir.prepareCreateFile(name, mode=0, uid=1, gid=2)
-    }.flatMap(identity)
+    dir.createFile(name, mode=0, uid=1, gid=2)
 
   atest("The change attribute changes with every update of a file or a directory's entries"):
     for

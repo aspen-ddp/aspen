@@ -42,13 +42,7 @@ class SimpleFileContentSuite extends FilesSystemTestSuite:
 
     rootDir <- fs.loadRoot()
 
-    tx = TestTransactions.replaySafe(fs.client.newTransaction())
-
-    fdir <- rootDir.prepareCreateFile("foo", mode=0, uid=1, gid=2)(using tx)
-
-    _ <- tx.commit()
-
-    newFilePointer <- fdir
+    newFilePointer <- rootDir.createFile("foo", mode=0, uid=1, gid=2)
 
     (newInode, _, revision) <- fs.readInode(newFilePointer)
   yield

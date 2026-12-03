@@ -5,7 +5,6 @@ import org.aspen_ddp.aspen.client.TestTransactions
 import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.objects.IntegerKeyOrdering
-import org.aspen_ddp.aspen.amoebafs.impl.simple.CreateFileTask
 import org.aspen_ddp.aspen.amoebafs.{DirectoryInode, DirectoryPointer, FileInode, FileType}
 import org.aspen_ddp.aspen.client.tkvl.{Root, SinglePoolNodeAllocator}
 
@@ -65,9 +64,8 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
       dir = new SimpleDirectory(rootPointer.asInstanceOf[DirectoryPointer],
         rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)
       tx = TestTransactions.replaySafe(client.newTransaction())
-      f <- CreateFileTask.prepareTask(fs, dir.pointer, "foo", initInode)(using tx)
+      _ <- dir.prepareCreateInode("foo", initInode)(using tx)
       _ <- tx.commit()
-      _ <- f
       ofile <- dir.getEntry("foo")
       (file, _, _) <- fs.readInode(ofile.get)
     } yield {
@@ -86,9 +84,8 @@ class SimpleFileSystemTestSuite extends FilesSystemTestSuite {
         rootRevision, rootInode.asInstanceOf[DirectoryInode], fs)
 
       tx = TestTransactions.replaySafe(client.newTransaction())
-      f <- CreateFileTask.prepareTask(fs, dir.pointer, "foo", initInode)(using tx)
+      _ <- dir.prepareCreateInode("foo", initInode)(using tx)
       _ <- tx.commit()
-      _ <- f
 
       tx = client.newTransaction()
       _ <- dir.prepareRename("foo", "bar")(using tx)

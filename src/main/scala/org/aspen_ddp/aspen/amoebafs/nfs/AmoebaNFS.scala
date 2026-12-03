@@ -349,7 +349,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def create(parent: Inode, `type`: Stat.Type, name: String, subject: Subject, mode: Int): Inode = {
-    logger.info(s"Create ${`type`} $name in directory ${inode2long(parent)}")
+    logger.debug(s"Create ${`type`} $name in directory ${inode2long(parent)}")
     requireEntryName(name, new ExistException(_))
 
     val dir = getDirectory(parent)
@@ -369,7 +369,7 @@ class AmoebaNFS(val fs: FileSystem,
         throw new NotSuppException("Unknown FileType")
     }
 
-    logger.info(s"Created ${iptr.ftype} with name $name and inode ${iptr.number}")
+    logger.debug(s"Created ${iptr.ftype} with name $name and inode ${iptr.number}")
 
     iptr.number
   }
@@ -405,7 +405,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def lookup(parent: Inode, name: String): Inode = {
-    logger.info(s"lookup ${inode2long(parent)} $name")
+    logger.debug(s"lookup ${inode2long(parent)} $name")
     val dir = getDirectory(parent)
 
     blockingCall { dir.lookup(name) } match {
@@ -427,7 +427,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def link(parent: Inode, link: Inode, name: String, subject: Subject): Inode = {
-    logger.info(s"link $name")
+    logger.debug(s"link $name")
     requireEntryName(name, new ExistException(_))
 
     val pdir = getDirectory(parent)
@@ -452,7 +452,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def list(inode: Inode, verifier: Array[Byte], cookie: Long): DirectoryStream = {
-    logger.info(s"List directory ${inode2long(inode)} from cookie $cookie")
+    logger.debug(s"List directory ${inode2long(inode)} from cookie $cookie")
 
     val dir = getDirectory(inode)
 
@@ -486,7 +486,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def mkdir(parent: Inode, name: String, subject: Subject, mode: Int): Inode = {
-    logger.info(s"mkdir in dir ${inode2long(parent)} name $name mode ${mode.toOctalString}")
+    logger.debug(s"mkdir in dir ${inode2long(parent)} name $name mode ${mode.toOctalString}")
     requireEntryName(name, new ExistException(_))
 
     val pdir = getDirectory(parent)
@@ -496,7 +496,7 @@ class AmoebaNFS(val fs: FileSystem,
 
     val iptr = blockingCall { pdir.createDirectory(name, mode, uid, gid) }
 
-    logger.info(s"Created new directory $name in parent dir ${pdir.inodeNumber} with inode number ${iptr.number}")
+    logger.debug(s"Created new directory $name in parent dir ${pdir.inodeNumber} with inode number ${iptr.number}")
 
     iptr.number
   }
@@ -519,7 +519,7 @@ class AmoebaNFS(val fs: FileSystem,
     val s = getDirectory(src)
     val d = getDirectory(dest)
 
-    logger.info(s"move $oldName to $newName. Src ${s.inodeNumber} Dst ${d.inodeNumber}")
+    logger.debug(s"move $oldName to $newName. Src ${s.inodeNumber} Dst ${d.inodeNumber}")
 
     val fcomplete = if s.inode.inodeNumber == d.inode.inodeNumber then
       s.rename(oldName, newName)
@@ -557,7 +557,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def read(inode: Inode, data: Array[Byte], offset: Long, count: Int): Int = {
-    logger.info(s"read ${inode2long(inode)} offset $offset count $count")
+    logger.debug(s"read ${inode2long(inode)} offset $offset count $count")
     blockingCall { readHandle(getFileHandle(inode), data, offset, count) }
   }
 
@@ -615,7 +615,7 @@ class AmoebaNFS(val fs: FileSystem,
 
     val iptr = blockingCall { pdir.createSymlink(name, mode, uid, gid, link) }
 
-    logger.info(s"Created new symlink $name in parent dir ${pdir.pointer.number} with inode number ${iptr.number} pointing to $link")
+    logger.debug(s"Created new symlink $name in parent dir ${pdir.pointer.number} with inode number ${iptr.number} pointing to $link")
 
     iptr.number
   }
@@ -633,7 +633,7 @@ class AmoebaNFS(val fs: FileSystem,
     */
   @throws[IOException]
   def write(inode: Inode, data: Array[Byte], offset: Long, count: Int, stabilityLevel: VirtualFileSystem.StabilityLevel): VirtualFileSystem.WriteResult = {
-    logger.info(s"write ${inode2long(inode)} offset $offset count $count")
+    logger.debug(s"write ${inode2long(inode)} offset $offset count $count")
 
     blockingCall { stableWrite(getFileHandle(inode), offset, data, count, stabilityLevel) }
 
@@ -671,7 +671,7 @@ class AmoebaNFS(val fs: FileSystem,
   @throws[IOException]
   def getattr(inode: Inode): Stat = {
     val stat = nfsStat(load(inode))
-    logger.info(s"getattr ${inode2long(inode)}: $stat")
+    logger.debug(s"getattr ${inode2long(inode)}: $stat")
     stat
   }
 

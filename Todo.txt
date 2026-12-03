@@ -26,11 +26,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-59. Per-operation logger.info on the NFS hot path
-    nfs/AmoebaNFS.scala (create, lookup, list, read, write, getattr, ...)
-    Every READ/WRITE/GETATTR/LOOKUP builds and writes an info line (getattr interpolates the whole Stat), and
-    logging is configured at Trace. Fix: debug level.
-
 60. Every handle read near EOF refreshes the inode
     impl/simple/SimpleFileHandle.scala (read) -> SimpleFile.read
     The handle reads at least 1 MiB, and SimpleFile.read refreshes when offset + nbytes > size, so every read of a

@@ -10,12 +10,12 @@ import org.aspen_ddp.aspen.amoebafs.error.{DirectoryEntryDoesNotExist, Directory
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, Directory, DirectoryEntry, DirectoryKey, DirectoryInode, DirectoryPointer, FileSystem, InodePointer, Timespec}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
-import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor}
+import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.Failure
+import scala.util.{Failure, Success}
 
 class SimpleDirectory(override val pointer: DirectoryPointer,
                       cachedInodeRevision: ObjectRevision,
@@ -280,7 +280,7 @@ object SimpleDirectory:
       val fsUUID = byte2uuid(state(FileSystemUUIDKey).value.bytes)
       val fs = FileSystem.getRegisteredFileSystem(fsUUID).get
 
-      new DeleteDirectoryContentTask(client, pointer, fs)
+      new DeleteDirectoryContentTask(client, pointer, fs, TaskEnrollment(client, pointer, state))
 
     /** Returns a Future that completes when the task creation is prepared for commit of the transaction.
      * The inner future completes when the task finishes
@@ -302,7 +302,8 @@ object SimpleDirectory:
 
   class DeleteDirectoryContentTask private(client: AspenClient,
                                            val taskPointer: DurableTaskPointer,
-                                           fs: FileSystem
+                                           fs: FileSystem,
+                                           enrollment: TaskEnrollment
                                           ) extends DurableTask:
 
     import DeleteDirectoryContentTask.*
@@ -334,8 +335,9 @@ object SimpleDirectory:
 
       // Unlinks every entry, then deletes the emptied tree. An entry deleteTree still finds (a pass that lost a
       // race, or a late insert) fails the attempt, so the drain runs again rather than the entry being dropped
-      // without its unlink
-      client.retryStrategy.retryUntilSuccessful:
+      // without its unlink. Superseded: another server ran the task too and finished it
+      client.retryStrategy.retryUntilSuccessful(_ => enrollment.requireCurrent()
+        .recover { case e: TaskSuperseded => throw StopRetrying(e) }):
         tree.foreach: (node, key, vs) =>
           unlinkEntry(node, key, vs).map: funlinked =>
             unlinked.updateAndGet(funlinked :: _)
@@ -343,5 +345,6 @@ object SimpleDirectory:
         .flatMap: _ =>
           tree.deleteTree(Some((_, _) => Future.failed(EntryRemains())))
       .flatMap(_ => Future.sequence(unlinked.get))
-      .onComplete: _ =>
-        promise.success(None)
+      .onComplete:
+        case Success(_) | Failure(_: TaskSuperseded) => promise.success(None)
+        case Failure(err) => promise.failure(err)

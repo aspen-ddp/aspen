@@ -5,7 +5,7 @@ import java.util.UUID
 import org.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import org.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, TaskExecutor}
+import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskPointer, DurableTaskFactory, TaskEnrollment, TaskExecutor}
 import scribe.Logging
 import org.aspen_ddp.aspen.common.util.{uuid2byte, byte2uuid}
 
@@ -65,6 +65,10 @@ class SimpleTaskExecutor(val client: AspenClient,
     */
   protected var inactive: List[(DurableTaskPointer, ObjectRevision)] = Nil
 
+  /** For tests */
+  private[compute] def activeCount: Int = synchronized(active.size)
+  private[compute] def inactiveCount: Int = synchronized(inactive.size)
+
   def shutdown(): Unit = synchronized:
     active.values.foreach(_.stop())
 
@@ -101,7 +105,7 @@ class SimpleTaskExecutor(val client: AspenClient,
             val task = dtt.createTask(client, taskPointer, kvos.revision, kvos.contents, this)
             active += taskPointer -> task
             task.completed.foreach: _ =>
-              deallocateTask(taskPointer)
+              deallocateTask(taskPointer, TaskEnrollment(client, taskPointer, kvos.contents))
           catch case err: Throwable =>
             logger.error(s"Task ${taskPointer.kvPointer} of type $taskType could not be resumed", err)
 
@@ -164,21 +168,28 @@ class SimpleTaskExecutor(val client: AspenClient,
 
   /** Empties a completed task's object for reuse. The write requires the object's revision as read, which pins it,
     * and its contents as read: a key Delete needs a KeyRevision on its key or a content lock (transaction-requirements
-    * 2.5), since an Insert moves no revision
+    * 2.5), since an Insert moves no revision.
+    *
+    * An object that no longer holds the completed task is left alone: another process that ran the task too has
+    * already freed it, and may have enrolled another task in it.
     */
-  private def deallocateTask(task: DurableTaskPointer): Unit =
+  private def deallocateTask(task: DurableTaskPointer, enrollment: TaskEnrollment): Unit =
     client.transactUntilSuccessful[Unit]: tx =>
       given Transaction = tx
 
       client.read(task.kvPointer).map: kvos =>
-        val deletes = kvos.contents.keys.map(k => Delete(k)).toList
-        val contentLock = KeyValueUpdate.FullContentLock(
-          kvos.contents.iterator.map((k, vs) => KeyValueUpdate.KeyRevision(k, vs.revision)).toList)
-        tx.update(task.kvPointer, Some(kvos.revision), Some(contentLock), Nil, deletes)
-        tx.result.foreach: _ =>
+        if !enrollment.isCurrent(kvos) then
           synchronized:
             active -= task
-            inactive = (task, tx.revision) :: inactive
+        else
+          val deletes = kvos.contents.keys.map(k => Delete(k)).toList
+          val contentLock = KeyValueUpdate.FullContentLock(
+            kvos.contents.iterator.map((k, vs) => KeyValueUpdate.KeyRevision(k, vs.revision)).toList)
+          tx.update(task.kvPointer, Some(kvos.revision), Some(contentLock), Nil, deletes)
+          tx.result.foreach: _ =>
+            synchronized:
+              active -= task
+              inactive = (task, tx.revision) :: inactive
 
   /** The task's write requires the reused object's revision, as this executor last saw it, which pins `tx` */
   override def prepareTask(taskType: DurableTaskFactory,
@@ -218,5 +229,5 @@ class SimpleTaskExecutor(val client: AspenClient,
 
             active += taskPointer -> task
             task.completed.foreach: _ =>
-              deallocateTask(taskPointer)
+              deallocateTask(taskPointer, TaskEnrollment(client, taskPointer, kvos.contents))
             task.completed

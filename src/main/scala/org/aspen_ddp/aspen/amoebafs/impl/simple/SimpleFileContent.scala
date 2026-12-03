@@ -3,10 +3,10 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import java.nio.ByteBuffer
 import java.util.UUID
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRefcount, ObjectRevision, Value}
-import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor}
+import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 import org.aspen_ddp.aspen.amoebafs.FileSystem
 import scribe.Logging
 import org.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -16,6 +16,7 @@ import scala.annotation.tailrec
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.language.implicitConversions
 import scala.concurrent.duration.*
+import scala.util.{Failure, Success}
 
 class SimpleFileContent(file: SimpleFile,
                         osegmentSize: Option[Int]=None) extends Logging:
@@ -338,6 +339,8 @@ object SimpleFileContent:
 
     private val promise = Promise[Option[AnyRef]]()
 
+    private val enrollment = TaskEnrollment(client, taskPointer, initialState)
+
     def completed: Future[Option[AnyRef]] = promise.future
 
     resume()
@@ -355,13 +358,17 @@ object SimpleFileContent:
               tx.setRefcount(dos.pointer, dos.refcount, dos.refcount.decrement())
               tx.commit().map(_ => ())
 
-      client.retryStrategy.retryUntilSuccessful:
+      // Superseded: another server ran the task too and finished it
+      client.retryStrategy.retryUntilSuccessful(_ => enrollment.requireCurrent()
+        .recover { case e: TaskSuperseded => throw StopRetrying(e) }):
         val contentTree = new TieredKeyValueList(
           client,
           KVObjectRootManager(client, RootPointerKey, taskPointer.kvPointer))
 
-        contentTree.deleteTree(Some(deleteDataSegment)).map: _ =>
-          promise.success(None)
+        contentTree.deleteTree(Some(deleteDataSegment))
+      .onComplete:
+        case Success(_) | Failure(_: TaskSuperseded) => promise.success(None)
+        case Failure(err) => promise.failure(err)
 
   
 

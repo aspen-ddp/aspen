@@ -1,7 +1,7 @@
 package org.aspen_ddp.aspen.compute
 
 import scribe.Logging
-import org.aspen_ddp.aspen.client.{AspenClient, StopRetrying, Transaction, TransactionAborted}
+import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction, TransactionAborted}
 import org.aspen_ddp.aspen.common.network.Codec
 import org.aspen_ddp.aspen.common.objects.{Insert, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
@@ -36,9 +36,12 @@ abstract class SteppedDurableTask(
 
   def completed: Future[Option[AnyRef]] = promise.future
 
+  // Of the first read: the task object may be freed and reused by another process that runs this task too
+  private var oenrollment: Option[TaskEnrollment] = None
+
   doNextStep()
 
-  private def scheduleRetry(step: Int): Unit =
+  private def scheduleRetry(): Unit =
     val delay = ThreadLocalRandom.current().nextInt(retryDelay)
     retryDelay = Math.min(retryDelay * 2, 60000)
     client.backgroundTaskManager.schedule(Duration(delay, MILLISECONDS)):
@@ -46,54 +49,63 @@ abstract class SteppedDurableTask(
 
   def doNextStep(): Unit =
     if isStopped then
-      synchronized:
-        if !promise.isCompleted then
-          promise.failure(new TaskStopped)
+      fail(new TaskStopped)
       return
 
-    for
-      kvos <- client.read(taskPointer.kvPointer)
-    yield
-      val vs = kvos.contents(StepStateKey)
-      val (step, stateMap) = Codec.decodeSteppedDurableTaskState(vs.value.bytes)
+    client.read(taskPointer.kvPointer).onComplete:
+      case Failure(e: InvalidObject) if e.provesDeletion => fail(new TaskSuperseded)
+      case Failure(err) =>
+        logger.error(s"Could not read task ${taskPointer.kvPointer}, retrying", err)
+        scheduleRetry()
+      case Success(kvos) =>
+        val enrollment = synchronized:
+          if oenrollment.isEmpty then
+            oenrollment = Some(TaskEnrollment(client, taskPointer, kvos.contents))
+          oenrollment.get
+        kvos.contents.get(StepStateKey) match
+          case Some(vs) if enrollment.isCurrent(kvos) => runStep(vs)
+          case _ => fail(new TaskSuperseded)
 
-      if step >= steps.length then
-        synchronized:
-          if !promise.isCompleted then
-            promise.success(resultFromState(stateMap))
-      else
-        val tx = client.newTransaction()
+  private def succeed(state: Map[String, Array[Byte]]): Unit = synchronized:
+    if !promise.isCompleted then
+      promise.success(resultFromState(state))
 
-        steps(step)(tx, stateMap, vs.revision).onComplete:
-          case Failure(err) => err match
-            case e: StopRetrying =>
-              synchronized:
-                if !promise.isCompleted then
-                  promise.failure(e)
-            case e =>
-              logger.error(s"Step $step failed for task ${taskPointer.kvPointer}, retrying", e)
-              scheduleRetry(step)
+  private def fail(err: Throwable): Unit = synchronized:
+    if !promise.isCompleted then
+      promise.failure(err)
 
-          case Success(newState) =>
-            val encoded = Codec.encodeSteppedDurableTaskState(step + 1, newState)
-            val requirements = KeyValueUpdate.KeyRevision(StepStateKey, vs.revision) :: Nil
-            val operations = Insert(StepStateKey, encoded) :: Nil
+  private def runStep(vs: KeyValueObjectState.ValueState): Unit =
+    val (step, stateMap) = Codec.decodeSteppedDurableTaskState(vs.value.bytes)
 
-            tx.update(taskPointer.kvPointer, None, None, requirements, operations)
+    if step >= steps.length then
+      succeed(stateMap)
+    else
+      val tx = client.newTransaction()
 
-            tx.commit().onComplete:
-              case Failure(err) =>
-                err match
-                  case _: TransactionAborted =>
-                    logger.warn(s"Commit aborted at step $step for task ${taskPointer.kvPointer}, retrying")
-                  case _ =>
-                    //logger.error(s"Commit failed at step $step for task ${taskPointer.kvPointer}, retrying", err)
-                scheduleRetry(step)
-              case Success(_) =>
-                retryDelay = 16
-                if step + 1 >= steps.length then
-                  synchronized:
-                    if !promise.isCompleted then
-                      promise.success(resultFromState(newState))
-                else
-                  doNextStep()
+      Future.delegate(steps(step)(tx, stateMap, vs.revision)).onComplete:
+        case Failure(e: StopRetrying) => fail(e)
+        case Failure(err) =>
+          logger.error(s"Step $step failed for task ${taskPointer.kvPointer}, retrying", err)
+          scheduleRetry()
+
+        case Success(newState) =>
+          val encoded = Codec.encodeSteppedDurableTaskState(step + 1, newState)
+          // Every enrollment in this object writes the step's key, so its revision also names the enrollment
+          val requirements = KeyValueUpdate.KeyRevision(StepStateKey, vs.revision) :: Nil
+          val operations = Insert(StepStateKey, encoded) :: Nil
+
+          tx.update(taskPointer.kvPointer, None, None, requirements, operations)
+
+          tx.commit().onComplete:
+            case Failure(err) =>
+              err match
+                case _: TransactionAborted =>
+                  logger.warn(s"Commit aborted at step $step for task ${taskPointer.kvPointer}, retrying")
+                case _ =>
+              scheduleRetry()
+            case Success(_) =>
+              retryDelay = 16
+              if step + 1 >= steps.length then
+                succeed(newState)
+              else
+                doNextStep()

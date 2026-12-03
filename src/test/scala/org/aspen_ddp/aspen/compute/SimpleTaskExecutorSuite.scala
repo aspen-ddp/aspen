@@ -76,10 +76,30 @@ object SimpleTaskExecutorSuite:
     yield
       taskPtr
 
+  /** Tasks that complete when the test says so */
+  object GatedTaskFactory extends DurableTaskFactory:
+    val typeUUID: UUID = UUID.fromString("0c9d4b7e-35a1-4e0f-9b64-7f1d2e8c5a06")
+    private var tasks: List[(KeyValueObjectPointer, Promise[Option[AnyRef]])] = Nil
+
+    /** The tasks created so far in object `ptr`, oldest first */
+    def tasksIn(ptr: KeyValueObjectPointer): List[Promise[Option[AnyRef]]] = synchronized:
+      tasks.reverse.collect { case (p, promise) if p.id == ptr.id => promise }
+
+    def createTask(client: AspenClient,
+                   pointer: DurableTaskPointer,
+                   revision: ObjectRevision,
+                   state: Map[Key, KeyValueObjectState.ValueState],
+                   taskExecutor: TaskExecutor): DurableTask =
+      val done = Promise[Option[AnyRef]]()
+      synchronized { tasks = (pointer.kvPointer, done) :: tasks }
+      new DurableTask:
+        val taskPointer: DurableTaskPointer = pointer
+        val completed: Future[Option[AnyRef]] = done.future
+
 class SimpleTaskExecutorSuite extends IntegrationTestSuite:
   import SimpleTaskExecutorSuite.*
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = List(PendingTaskFactory, CompletingTaskFactory, CountingTaskFactory)
+  override def userTypeFactories: List[RegisteredTypeFactory] = List(PendingTaskFactory, CompletingTaskFactory, CountingTaskFactory, GatedTaskFactory)
 
   /** The test client with a registry that lacks PendingTaskFactory. A second TClient cannot be built (replies
    *  reach only the TestNetwork's own client), so this forwards everything else to it.
@@ -295,3 +315,44 @@ class SimpleTaskExecutorSuite extends IntegrationTestSuite:
     yield
       deferred should be (0)
       CountingTaskFactory.created.get - before should be (1)
+
+  /** Polls until `cond`, failing after a 30 s deadline */
+  private def eventually(cond: => Boolean, until: Long = System.nanoTime() + 30_000_000_000L): Future[Unit] =
+    given ExecutionContext = executionContext
+    if cond then Future.unit
+    else if System.nanoTime() > until then Future.failed(new AssertionError("condition never held"))
+    else
+      Future(Thread.sleep(5))(using ExecutionContext.global)
+        .flatMap(_ => waitForTransactionsToComplete())
+        .flatMap(_ => eventually(cond, until))
+
+  // The second executor is another server's: it starts while the first still runs the task, so both run it
+  atest("a task that another executor finished and replaced leaves the new task alone"):
+    given ExecutionContext = executionContext
+    def enroll(executor: SimpleTaskExecutor): Future[Unit] =
+      val tx = client.newTransaction()
+      executor.prepareTask(GatedTaskFactory, Nil)(using tx).flatMap(_ => tx.commit()).map(_ => ())
+    for
+      (allocator, executorRoot) <- newExecutorRoot()
+      a <- SimpleTaskExecutor(client, allocator, executorRoot)
+      _ <- enroll(a)
+      root <- client.read(executorRoot)
+      taskPtr = KeyValueObjectPointer(root.contents.values.head.value.bytes)
+      _ <- eventually(GatedTaskFactory.tasksIn(taskPtr).size == 1)
+      b <- SimpleTaskExecutor(client, allocator, executorRoot)
+      _ <- eventually(GatedTaskFactory.tasksIn(taskPtr).size == 2)
+      _ = GatedTaskFactory.tasksIn(taskPtr).head.success(None)
+      _ <- awaitDeallocated(taskPtr)
+      _ <- eventually(a.inactiveCount == 1)
+      _ <- enroll(a)
+      _ <- eventually(GatedTaskFactory.tasksIn(taskPtr).size == 3)
+      enrolled <- client.read(taskPtr)
+      _ = GatedTaskFactory.tasksIn(taskPtr)(1).success(None)
+      _ <- eventually(b.activeCount == 0)
+      _ <- waitForTransactionsToComplete()
+      after <- client.read(taskPtr)
+    yield
+      enrolled.contents.keySet should be (Set(SimpleTaskExecutor.TaskTypeKey))
+      after.revision should be (enrolled.revision)
+      after.contents.keySet should be (enrolled.contents.keySet)
+      b.inactiveCount should be (0)

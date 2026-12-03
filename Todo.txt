@@ -10,17 +10,6 @@ P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P
 P1 - Data loss / corruption
 ===========================
 
-75. A second server of one filesystem can erase the first one's durable tasks (reproduced)
-    compute/impl/SimpleTaskExecutor.scala (resumeTasks, deallocateTask)
-    Loading a filesystem resumes every task its executor object lists, also those another live server is running.
-    Both servers then free the task object when their copy completes, and deallocateTask empties whatever the object
-    holds by then. Once A has freed it and reused it for a new task, B's deallocation deletes that new task: a lost
-    DeleteFileContentTask leaks the file's segments, a lost CreateFileTask leaks an inode or hangs the create
-    (SteppedDurableTask.doNextStep does not handle a failed read or a missing step key). Needs two processes to overlap,
-    e.g. a new server started before the old one is gone.
-    Fix: deallocate only while TaskTypeKey is at the revision the instance was created from (only an enrollment writes
-    it), else leave the object alone. Make doNextStep end the task if its object was emptied or reused.
-
 P2 - Hangs / liveness
 =====================
 

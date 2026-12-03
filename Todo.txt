@@ -1,28 +1,54 @@
 TODO
 ====
 
-AmoebaFS code review (2026-12-03)
----------------------------------
-Paths are relative to src/main/scala/org/aspen_ddp/aspen/amoebafs/ unless noted. Items are in priority order:
-P1 = data loss/corruption, P2 = hangs/liveness, P3 = NFS protocol correctness, P4 = minor bugs, P5 = perf/cleanup.
+Split the amobebafs and vdisk CLI commands into separate CLIs. They should operate just like the aspen CLI but with
+their own wrapper scripts, or maybe a single script that uses the name of the symlink it was invoked with to determine
+which CLI implementation to invoke.
 
-P1 - Data loss / corruption
-===========================
+Open up the Gossip messaging system to Aspen clients.
+  - Add a GossipListener trait with the following attributes
+    - val messageTypes: Set[UUID]
+    - def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit
+  - Clearly document the best-effort nature of the protocol how duplicate messages are possible and any other
+    pertinent usage information that users should know about the nature of the gossip library we're using
+  - Add an AspenClient.registerGossipListener(listener: GossipListener): Unit
+  - Add AspenClient.sendGossip(messageType: UUID, data: Array[Byte]): Unit
+  - Clients like AmoebaFS will use this for best-effort delivery of messages for things like cache invalidation.
+    The gossip protocol is still run only by the hosts but are relayed to clients using the same mechanism as
+    host online/offline events.
 
-P2 - Hangs / liveness
-=====================
+Switch to using Protocol Buffers for encoding/decoding inode objects. Use a new .proto file inside the amoebafs package
+rather than the existing Aspen protocol buffers file as amoebafs will be split off into a separate repository in the
+future.
 
-P3 - NFS protocol correctness
-=============================
+To facilitate future extensions, switch to using RegisteredTypeFactories for creating all File instances. Embed the
+UUID for the file implementation type inside the inode object and use this to create instances when the files are
+loaded. The goal is to transparently allow different Directory & File implementations to be mixed in the same file
+system.
 
-P4 - Minor bugs
-===============
+Add optional inode, directory, and data object allocator UUIDs to the inode object.
+  - When allocating an inode object, look up the ObjectAllocator UUID by starting with the current directory
+    then chaining up through the parent directories until a UUID is found.
+  - When allocating a directory, the TKVL Root for the directory should use the directory ObjectAllocator UUID for
+    allocating TKVL nodes. Chain up like for the inode
+  - When allocating objects to hold file data, use the data ObjectAllocator UUID. Chain up like for inode
+  - Use a cache to prevent repeated chain lookups for heavy allocations
+  - Use Gossip messages and listeners for cache invalidation
+    - When changing an allocator, send a gossip message containing the changed path
+    - AmoebaFS clients should listen for this message and drop the cached allocator UUIDs for anything affected
+  - Add a set-allocator command to the amoebafs CLI
+    - arguments: [options] <filesystem-name> <path>
+    - options:
+      --inode <object-allocator-uuid>
+      --directory <object-allocator-uuid>
+      --data <object-allocator-uuid>
+    - At least one option must be provided
+    - Special case "none" for the allocator uuid. When provided, remove any existing entry so that lookups will
+      chain up
+    - Send the cache expiry Gossip message to alert running AmoebaFS clients
+  - Add a show-allocator <filesystem-name> <path>
+    - Shows the names and UUIDs of the allocators used for the specified path
+    - Also, show the path at which the allocators are defined. So, if the request is for /foo/bar/baz/bish and the
+      allocators are set on /foo/bar, the output should clearly indicate that
 
-P5 - Performance / cleanup
-==========================
 
-Outside AmoebaFS (nfs4j limitations, noted only)
-- nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
-  reports rawdev 0.
-- nfs4j's v4 SETATTR ignores the atime, so utimensat, touch -a and cp -p cannot set it.
-- nfs4j's v4 CREATE (mkdir, symlink, mknod) returns times, not change attributes, as the directory's change_info.

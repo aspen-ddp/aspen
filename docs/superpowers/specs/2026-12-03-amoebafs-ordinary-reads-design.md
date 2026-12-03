@@ -24,6 +24,7 @@ take hours while a store of one of them is down.
 - Consistency between servers while a change is being applied. Any stale answer is allowed, including false errors:
   "no such file" for a file just created, "exists", "not empty", a refused move. Scripts spanning servers are out of
   scope (decided)
+- Special handling of files whose index is in the inode's pool. That is very uncommon in practice (decided)
 - Changing settled reads themselves. The event log and the task executor still use them
 
 ## Anti-goals
@@ -75,21 +76,24 @@ Each is rare, and a stale one would damage data or make a write fail for good. T
 | Read | Without it |
 |---|---|
 | The segment shortened by a truncate | It can seem shorter than it is and be left alone. Extending the file then exposes the old bytes |
-| A write's or truncate's index lookup of a segment, if the index is outside the inode's pool | The write goes to a segment or index node that another server's truncate has cut off, and is lost |
+| A write's or truncate's index lookup of a segment that is not cached | The write goes to a segment or index node that another server's truncate has cut off, and is lost |
 | The inode, after an object was found missing or broken | A write fails for good, though the file has only changed. For directories: a deleted one does not fail as STALE |
 
 ### Files: lookups for reads and for writes
 
 A segment found by an ordinary lookup must not serve a write: it may have been cut off but not yet deleted, so that
-the write would commit to it. If the index is outside the inode's pool:
+the write would commit to it. So every file has three views of its index tree, wherever the index is:
 
-- `ContentTrees` gets a third tree, for reads, with ordinary reads and its own cache. `lookups`, with its settled reads,
-  is then for writes and truncates only. `clear` and `suspendLookupsUntil` cover all caches
+| Tree | Reads | Cache | Used for |
+|---|---|---|---|
+| reads | Ordinary | Its own | Content shown to a caller |
+| lookups | Settled | Its own | Finding the segment a write or truncate changes |
+| writes | Ordinary | None | Staging changes. It is never cached today either, if the index is outside the inode's pool |
+
+- `ContentTrees` is then used by files only. `together`, `inInodesPool` and `everSplit` go. `clear` and
+  `suspendLookupsUntil` cover both caches
 - A cached `Segment` records whether a settled lookup or this object's own write found it. Writes and truncates ignore
   one that was not, and look it up again. Reads use either
-
-If the index is in the inode's pool, all are one tree and nothing is looked up twice, as today. `ContentTrees` is then
-used by files only.
 
 ### Documentation
 
@@ -106,6 +110,7 @@ With stores that hold back applying a transaction, as `SharedFileSuite` and `Sep
 - The tests of the three reads that stay settled keep passing: a truncate, then an extension, reads zeros; a write after
   another server's truncate is not lost; a write to a deleted segment succeeds
 - New: a read caches a segment that another server has cut off but not deleted. A write there is not lost
+- The test that a tree in its inode's pool is read with ordinary reads goes
 - Tests that require other servers' changes to be visible before they are applied are removed, or changed to require
   that they become visible once applied
 

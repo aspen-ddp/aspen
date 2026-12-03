@@ -13,14 +13,6 @@ P1 - Data loss / corruption
 P2 - Hangs / liveness
 =====================
 
-78. Removing, replacing or linking a file that is being written starves until the writes stop (reproduced)
-    impl/simple/UnlinkFileTask.scala (prepareRemoveLink), SimpleDirectory.scala (prepareIncref)
-    These read the inode, then stage several more reads, and require its revision at commit. Back-to-back writes move
-    the revision first every time, and the backoff (up to 60 s) keeps growing. In a test with an 8 s write stream,
-    the unlink took 15 s and 84,000 writes committed meanwhile. Since 86b4c9bf the NFS REMOVE/RENAME waits for
-    it, holding a worker thread.
-    Fix: run the directory transaction as an operation on the file's op queue, so this server's writes wait for it.
-
 79. Idle files keep up to 21 MiB of cached content each; 250 cached handles can exhaust the heap
     impl/simple/SimpleFileContent.scala (dosCache), SimpleFileHandle.scala (readCache), nfs/AmoebaNFS.scala
     dosCache holds 5 segments of 4 MiB with expireAfterAccess(10 s), but Caffeine drops expired entries only during

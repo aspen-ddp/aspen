@@ -103,8 +103,10 @@ class SimpleDirectory(override val pointer: DirectoryPointer,
           ptr
 
   private def prepareIncref(ptr: InodePointer)(using tx: Transaction): Future[Unit] =
-    fs.readInode(ptr).map: (inode, _, revision) =>
-      tx.overwrite(ptr.pointer, revision, inode.update(links = Some(inode.links + 1), ctime = Some(Timespec.now)).toArray)
+    SimpleBaseFile.stageInodeChange(fs, ptr): (inode, revision) =>
+      val updated = inode.update(links = Some(inode.links + 1), ctime = Some(Timespec.now))
+      tx.overwrite(ptr.pointer, revision, updated.toArray)
+      Future.successful((Some(updated), ()))
 
   /** An entry replaced must be of a type POSIX rename lets `pointer` replace (`checkReplaceable`) */
   override def prepareMoveIn(name: String, pointer: InodePointer)(using tx: Transaction): Future[Unit] =

@@ -19,7 +19,43 @@ object SimpleBaseFile {
     case _: FatalReadError | _: BrokenTree | _: CorruptedLinkedList | _: InvalidRoot => true
     case _ => false
 
-  trait FileOperation {
+  /** An entry in a file's queue. Entries run one at a time, in order */
+  sealed trait Queued
+
+  private class Hold(val until: Future[Unit]) extends Queued {
+    val acquired: Promise[Unit] = Promise()
+  }
+
+  /** Stages in `tx` a change of `iptr`'s inode that commits along with other objects: a directory entry and the link
+    * count. `stage` is given the inode and the revision to require, and yields the inode it stages, or None if it
+    * deletes it, with its result.
+    *
+    * The transaction takes its turn with the operations of the file's live object. Each of those moves the
+    * inode's revision, so a steady stream of writes would otherwise abort every attempt. A transaction may hold only one
+    * file so: two that each wait for the other's would never end. `tx` must be committed or aborted once staged.
+    */
+  private[simple] def stageInodeChange[T](fs: FileSystem, iptr: InodePointer)
+                                         (stage: (Inode, ObjectRevision) => Future[(Option[Inode], T)])
+                                         (using tx: Transaction, ec: ExecutionContext): Future[T] =
+    val live = fs.liveFile(iptr)
+    val finished = Promise[Unit]()
+    val fstaged =
+      for
+        _ <- live.fold(Future.unit)(_.holdOperations(finished.future))
+        (inode, _, revision) <- fs.readInode(iptr)
+        (oupdated, result) <- stage(inode, revision)
+      yield
+        (revision, oupdated, result)
+    fstaged.onComplete:
+      case Failure(_) => finished.success(())
+      case Success((revision, oupdated, _)) => tx.result.onComplete: committed =>
+        // Before the next operation runs, so that it neither collides nor takes this for another writer's change
+        if committed.isSuccess then
+          for file <- live; updated <- oupdated do file.installCommitted(revision, updated, tx.revision)
+        finished.success(())
+    fstaged.map(_._3)
+
+  trait FileOperation extends Queued {
     /** This promise completes after the file has been successfully updated and all internal data
       * structures (such as the FileIndex) have been updated to reflect the new file state.
       */
@@ -123,8 +159,8 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
 
   given ExecutionContext = fs.executionContext
 
-  private val pendingOps = new java.util.concurrent.ConcurrentLinkedQueue[FileOperation]()
-  private var activeOp: Option[FileOperation] = None
+  private val pendingOps = new java.util.concurrent.ConcurrentLinkedQueue[Queued]()
+  private var activeOp: Option[Queued] = None
 
   def inode: Inode = synchronized { cachedInode }
   def revision: ObjectRevision = synchronized { cachedInodeRevision }
@@ -140,7 +176,7 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     inodeGeneration += 1
   }
 
-  protected def installCommitted(requiredRevision: ObjectRevision, newInode: Inode,
+  private[amoebafs] def installCommitted(requiredRevision: ObjectRevision, newInode: Inode,
                                  newRevision: ObjectRevision): Boolean = synchronized {
     val current = cachedInodeRevision == requiredRevision
     if current then
@@ -210,6 +246,18 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     op.result.map(_=>())
   }
 
+  private[amoebafs] def holdOperations(until: Future[Unit]): Future[Unit] = {
+    val hold = new Hold(until)
+    pendingOps.add(hold)
+    beginNextOp()
+    hold.acquired.future
+  }
+
+  private def finishActiveOp(): Unit = synchronized {
+    activeOp = None
+    beginNextOp()
+  }
+
   private def beginNextOp(): Unit = synchronized {
     activeOp match {
       case Some(_) =>
@@ -218,7 +266,12 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
         if (next != null) {
           //println(s"Begining Inode operation on ${inode.pointer.pointer.uuid} with revision ${inode.revision}")
           activeOp = Some(next)
-          executeOp(next)
+          next match {
+            case op: FileOperation => executeOp(op)
+            case hold: Hold =>
+              hold.acquired.success(())
+              hold.until.onComplete(_ => finishActiveOp())
+          }
         }
     }
   }
@@ -315,9 +368,8 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
       // Success or failure, the op is finished: a failure (the inode was deleted, the operation can never
       // commit, ...) must not keep the ops queued behind it from running
       synchronized:
-        activeOp = None
         op.promise.complete(result)
-        beginNextOp()
+        finishActiveOp()
     }
   }
 }

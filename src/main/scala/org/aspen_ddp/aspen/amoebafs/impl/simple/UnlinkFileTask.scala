@@ -10,7 +10,7 @@ import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
+import scala.util.Success
 import scala.language.implicitConversions
 
 object UnlinkFileTask extends DurableTaskFactory:
@@ -51,14 +51,15 @@ object UnlinkFileTask extends DurableTaskFactory:
     */
   def prepareRemoveLink(fs: FileSystem, iptr: InodePointer)(using tx: Transaction): Future[Future[Unit]] =
     given ExecutionContext = fs.executionContext
-    fs.readInode(iptr).transformWith:
-      case Success((inode, _, revision)) if inode.links <= 1 => prepareDeleteInode(fs, iptr, inode, revision)
-      case Success((inode, _, revision)) =>
+    SimpleBaseFile.stageInodeChange(fs, iptr): (inode, revision) =>
+      if inode.links <= 1 then
+        prepareDeleteInode(fs, iptr, inode, revision).map(ffreed => (None, ffreed))
+      else
         val updated = inode.update(links = Some(inode.links - 1), ctime = Some(Timespec.now))
         tx.overwrite(iptr.pointer, revision, updated.toArray)
-        Future.successful(Future.unit)
-      case Failure(_: InvalidInode) => Future.successful(Future.unit)
-      case Failure(err) => Future.failed(err)
+        Future.successful((Some(updated), Future.unit))
+    .recover:
+      case _: InvalidInode => Future.unit
 
   /** Stages in `tx` the deletion of `iptr`'s inode, which must still be `inode`, at `revision`, when `tx` commits:
     * removes it from the inode table, deletes the inode object and enrolls the deletion of the content it owns. The

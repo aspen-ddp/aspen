@@ -22,7 +22,12 @@ trait BaseFile {
     * `requiredRevision`, unless the cached inode is no longer at that revision: a refresh has then already read this
     * change, or a later one that it must not replace. True if cached.
     */
-  protected def installCommitted(requiredRevision: ObjectRevision, newInode: Inode, newRevision: ObjectRevision): Boolean
+  private[amoebafs] def installCommitted(requiredRevision: ObjectRevision, newInode: Inode, newRevision: ObjectRevision): Boolean
+
+  /** Holds up this object's operations. Completes once those queued before have finished. Those queued after wait
+    * until `until` completes, so it must always complete, and not wait for an operation of this file.
+    */
+  private[amoebafs] def holdOperations(until: Future[Unit]): Future[Unit]
 
   def mode: Int
   def uid: Int

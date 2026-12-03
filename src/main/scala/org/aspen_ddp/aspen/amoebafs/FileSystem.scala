@@ -183,6 +183,9 @@ trait FileSystem extends Logging {
   private def getCachedFile(pointer: InodePointer): Option[BaseFile] =
     files.getIfPresent(pointer.number).filter(_.pointer.pointer.id == pointer.pointer.id)
 
+  /** The live object of `pointer`'s inode, if this process uses it. Not refreshed */
+  private[amoebafs] def liveFile(pointer: InodePointer): Option[BaseFile] = getCachedFile(pointer)
+
   private def cacheFile(file: BaseFile): Unit = files.put(file.pointer.number, file)
 
   protected val fileFactory: FileFactory

@@ -1,8 +1,9 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
+import org.aspen_ddp.aspen.PinAudit
 import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, WriteFailed}
 import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
-import org.aspen_ddp.aspen.amoebafs.{FileHandle, FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
+import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
 
@@ -337,6 +338,41 @@ class SharedFileSuite extends FilesSystemTestSuite:
       file.revision should be (revision)
       str(content) should be ("abc")
 
+  /** Back-to-back writes until `done`. At most `max`, so that a change losing to them shows as retries, not as a hang */
+  private def writeUntil(file: File, done: AtomicBoolean, max: Int): Future[Unit] =
+    if done.get || max == 0 then Future.unit
+    else file.write(0, List(bytes("b"))).flatMap(_ => writeUntil(file, done, max - 1))
+
+  // Every write moves the inode's revision, which a change of the link count requires
+  atest("Links to a file being written are added, removed and replaced on the first attempt"):
+    for
+      (f, fptr) <- newFile()
+      root <- f.loadRoot()
+      _ <- root.createFile("other", mode = 0, uid = 1, gid = 2)
+      file <- f.loadFile(fptr)
+      _ <- file.write(0, bytes("a"))
+      _ <- waitForTransactionsToComplete()
+      done = new AtomicBoolean(false)
+      audit = new PinAudit(client)
+      fwrites = writeUntil(file, done, 2000)
+      _ <- root.hardLink("g", file)
+      _ <- root.hardLink("h", file)
+      _ <- root.delete("g")
+      _ <- file.refresh()
+      linked = file.links
+      _ <- root.rename("other", "h")
+      _ <- file.refresh()
+      replaced = file.links
+      _ <- root.delete("f").flatMap(identity)
+      _ = done.set(true)
+      _ <- fwrites.recover { case _: InvalidInode => () }
+      _ <- waitForTransactionsToComplete()
+      _ = audit.stop()
+    yield
+      audit.touching(root.pointer.pointer).size should be (5)
+      linked should be (2)
+      replaced should be (1)
+
   atest("Refreshes racing writes never leave the cached inode behind the stored one"):
     for
       (f, fptr) <- newFile()
@@ -418,7 +454,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       (inode, _, revision) <- f.readInode(fptr)
       // The refresh lands between the operation's commit and its update of the cached inode
       file = new SimpleFile(fptr, revision, inode.asInstanceOf[FileInode], f):
-        override protected def installCommitted(required: ObjectRevision, updated: Inode, rev: ObjectRevision): Boolean =
+        override private[amoebafs] def installCommitted(required: ObjectRevision, updated: Inode, rev: ObjectRevision): Boolean =
           setCachedInode(updated.update(uid = Some(77)), newer)
           super.installCommitted(required, updated, rev)
       _ <- file.setGID(9)

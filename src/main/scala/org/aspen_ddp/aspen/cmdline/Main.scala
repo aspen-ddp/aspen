@@ -78,6 +78,10 @@ object Main {
   // user how long an un-notified host may take to pick up a new device, so the two cannot
   // drift.
   val CheckStorageDevicesPeriod: Duration = Duration(1, HOURS)
+  /** How many NFS operations the amoebafs server runs at once. Each blocks its thread for its whole Aspen I/O, so the
+    * library's default of two per CPU would let a few slow ones hold up the rest, lease renewals included. */
+  val NfsWorkerThreads: Int = 256
+
   /** How long transfer-store waits for the hosts' online state before giving up on the safety check. */
   val LivenessTimeout: Duration = Duration(10, SECONDS)
 
@@ -1729,6 +1733,7 @@ object Main {
       withPort(2049).
       withTCP.
       withWorkerThreadIoStrategy.
+      withWorkerThreadPoolSize(NfsWorkerThreads).
       build
 
     val exportFile = new ExportFile(new StringReader(exports))

@@ -22,12 +22,6 @@ P4 - Minor bugs
 P5 - Performance / cleanup
 ==========================
 
-85. The NFS server runs at most 2 x CPUs operations at a time (at least 5)
-    cmdline/Main.scala (run_amoebafs)
-    oncrpc4j's default worker pool is that size, and each operation blocks its thread for its whole Aspen I/O. A few
-    stuck operations (items 77, 78) stop the server, lease renewals included.
-    Fix: withWorkerThreadPoolSize (e.g. 256), or a virtual-thread executor via withWorkerThreadExecutionService.
-
 86. Deleting a file reads all its data
     impl/simple/SimpleFileContent.scala (DeleteFileContentTask.deleteDataSegment)
     It reads each whole segment for its refcount, then deletes the segments one at a time with two transactions each.

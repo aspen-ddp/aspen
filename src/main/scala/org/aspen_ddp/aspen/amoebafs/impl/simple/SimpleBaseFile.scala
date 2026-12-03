@@ -1,8 +1,9 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.client.{FatalReadError, StopRetrying, Transaction, TransactionCreationError, TransientReadError}
+import org.aspen_ddp.aspen.client.{AllocationError, FatalReadError, StopRetrying, Transaction, TransactionCreationError,
+  TransientReadError}
 import org.aspen_ddp.aspen.client.tkvl.{BrokenTree, CorruptedLinkedList, InvalidRoot}
-import org.aspen_ddp.aspen.amoebafs.error.InvalidInode
+import org.aspen_ddp.aspen.amoebafs.error.{InvalidInode, UnknownAllocator}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, BlockDeviceInode, CharacterDeviceInode, FileMode, FileSystem, Inode, InodePointer, SetAttributes, Timespec}
 import scribe.Logging
@@ -300,9 +301,10 @@ abstract class SimpleBaseFile(val pointer: InodePointer,
     * `foo`: refreshes the inode for the next attempt, or fails with StopRetrying if every attempt would fail
     */
   private def refreshForRetry(foo: Throwable, failedRevision: ObjectRevision): Future[Unit] = {
-    // Fails identically on every attempt: an oversized write, a ranged write past the end, ...
+    // Fails identically on every attempt: an oversized write, a ranged write past the end, ... An allocator that does
+    // not exist or has no pools needs an administrator, and waiting for one would hold up every later operation
     foo match
-      case err: TransactionCreationError => throw StopRetrying(err)
+      case err @ (_: TransactionCreationError | _: UnknownAllocator | _: AllocationError) => throw StopRetrying(err)
       case _ =>
 
     // A transient read error is retried: giving up fails the write, and with it every later write through the

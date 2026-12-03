@@ -3,7 +3,8 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 import java.util.UUID
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator}
-import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, KeyValueObjectState, ObjectAllocator,
+  ObjectAllocatorId, Transaction}
 import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{IntegerKeyOrdering, Key, KeyValueObjectPointer, KeyValueOperation, Value}
 import org.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -22,7 +23,7 @@ object SimpleFileSystem {
   private[simple] val TaskExecutorRootKey  = Key(2)
   private val InodeTableRootKey    = Key(3)
 
-  /** Segment size used when the segment allocator's pool allows it (see defaultSegmentSize) */
+  /** Segment size of new files whose data allocator allows it (see segmentSizeFor) */
   val PreferredSegmentSize: Int = 4 * 1024 * 1024
 
   /** Each look reads every task object of the filesystem, as many as it has had deletions running at once. Space that a
@@ -157,10 +158,12 @@ class SimpleFileSystem(aclient: AspenClient,
 
   private[simple] val contentCache: ContentCache = new ContentCache(contentCacheBytes)
 
-  /** 4 MiB, or the segment allocator's maxObjectSize when that is smaller, so a full segment always fits in one
-    * object of the pool it is allocated from
+  /** 4 MiB, or the allocator's maxObjectSize when that is smaller, so a full segment always fits in one object of the
+    * pool it is allocated from
     */
-  def defaultSegmentSize: Int = NodeAllocator.fittingNodeSize(PreferredSegmentSize, defaultAllocator.maxObjectSize)
+  override private[amoebafs] def segmentSizeFor(id: ObjectAllocatorId): Future[Int] =
+    given ExecutionContext = executionContext
+    allocator(id).map(alloc => NodeAllocator.fittingNodeSize(PreferredSegmentSize, alloc.maxObjectSize))
 
   override private[amoebafs] def newInodeImplementation(directory: Directory,
                                                         fileType: FileType.Value): Future[FileImplementation[?, ?, ?]] =
@@ -172,7 +175,7 @@ class SimpleFileSystem(aclient: AspenClient,
 
   override private[amoebafs] def defaultInodeAllocator = defaultAllocator
 
-  override private[amoebafs] def defaultSegmentAllocator(): Future[ObjectAllocator] = Future.successful(defaultAllocator)
+  override private[amoebafs] def defaultAllocatorId: ObjectAllocatorId = defaultAllocator.allocatorId
 
   override private[amoebafs] def client = aclient
 

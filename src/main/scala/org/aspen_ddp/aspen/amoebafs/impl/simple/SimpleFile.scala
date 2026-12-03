@@ -2,22 +2,33 @@ package org.aspen_ddp.aspen.amoebafs.impl.simple
 
 import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.amoebafs.impl.simple.SimpleBaseFile.FileOperation
 import org.aspen_ddp.aspen.amoebafs.{ContentChange, File, FileHandle, FileInode, FilePointer, FileSystem, Inode}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
+/** @param osegmentSize replaces the inode's segment size. For tests
+  * @param odataIDA the IDA of the inode's data allocator (FileSystem.dataIDA). None is the filesystem's own, for a file
+  *                 whose data is in the filesystem's pool
+  */
 class SimpleFile(override val pointer: FilePointer,
                  cachedInodeRevision: ObjectRevision,
                  initialInode: FileInode,
                  fs: FileSystem,
                  osegmentSize: Option[Int]=None,
-                 opageSize: Option[Int]=None) extends SimpleBaseFile(pointer, cachedInodeRevision, initialInode, fs) with File:
+                 opageSize: Option[Int]=None,
+                 odataIDA: Option[IDA]=None)
+  extends SimpleBaseFile(pointer, cachedInodeRevision, initialInode, fs) with File:
 
   import SimpleFile._
 
-  private[simple] val sfc: SimpleFileContent = new SimpleFileContent(this, osegmentSize, opageSize)
+  private val dataIDA: IDA = odataIDA.getOrElse:
+    require(initialInode.dataAllocator == fs.defaultAllocatorId, "A file with its own data allocator needs its IDA")
+    fs.asInstanceOf[SimpleFileSystem].ida
+
+  private[simple] val sfc: SimpleFileContent = new SimpleFileContent(this, dataIDA, osegmentSize, opageSize)
 
   override def inode: FileInode = super.inode.asInstanceOf[FileInode]
 

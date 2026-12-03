@@ -41,6 +41,8 @@ message FileContent {
   sfixed64 version = 2;   // Sums of random steps, so fixed width
   sfixed64 last_step = 3;
   bytes root = 4;         // TKVL Root
+  bytes data_allocator = 5; // ObjectAllocatorId, 17 bytes. Segments are allocated from it
+  uint32 segment_size = 6;  // Positive. Fixed for the file's life: segments are found by their multiples of it
 }
 
 message DirectoryContent {

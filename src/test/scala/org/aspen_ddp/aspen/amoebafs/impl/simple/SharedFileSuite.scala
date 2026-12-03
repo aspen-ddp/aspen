@@ -6,7 +6,6 @@ import org.aspen_ddp.aspen.amoebafs.nfs.AmoebaNFS
 import org.aspen_ddp.aspen.amoebafs.{File, FileHandle, FileInode, FilePointer, FileSystem, InodePointer, InodeTable}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.network.{TxFinalized, TxMessage, TxResolved}
 
 import org.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
@@ -332,21 +331,6 @@ class SharedFileSuite extends FilesSystemTestSuite:
     yield
       reloaded should be theSameInstanceAs local
       local.size should be (3)
-
-  /** Runs `change`, another server's, to its acknowledgement, with the stores yet to hear its outcome: they hold its
-    * locks and, but for its leader, have not applied it. Yields a release that delivers the outcome
-    */
-  private def acknowledgedOnly(change: => Future[Unit]): Future[() => Unit] =
-    var held = List[TxMessage]()
-    net.dropTxMessage =
-      case m @ (_: TxResolved | _: TxFinalized) =>
-        held = held :+ m
-        true
-      case _ => false
-    change.map: _ =>
-      () =>
-        net.dropTxMessage = _ => false
-        held.foreach(net.deliverTransactionMessage)
 
   atest("Refreshes and loads see a change another server acknowledged before the stores applied it"):
     for

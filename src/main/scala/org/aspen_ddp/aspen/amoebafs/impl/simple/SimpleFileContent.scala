@@ -5,7 +5,7 @@ import java.util.UUID
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, RangedWrite, RangedWriteState, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.ida.AppendableIDA
+import org.aspen_ddp.aspen.common.ida.{AppendableIDA, IDA}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
 import org.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment, TaskExecutor, TaskSuperseded}
 import org.aspen_ddp.aspen.amoebafs.FileSystem
@@ -21,14 +21,18 @@ import scala.util.{Failure, Success}
 /** A file's content: data objects (segments) of up to `segmentSize` bytes, found by their file offset in a tree. A
   * segment may be shorter than the part of the file it covers, or missing: the rest is zeros.
   *
-  * Content is read and cached in pages. Where the pool's IDA supports ranged I/O, a read fetches only the pages it needs
-  * and a write sends only its own bytes. Classic Reed-Solomon has whole-object I/O only, so there a page is a segment.
+  * Content is read and cached in pages. Where the IDA of the segments supports ranged I/O, a read fetches only the
+  * pages it needs and a write sends only its own bytes. Classic Reed-Solomon has whole-object I/O only, so there a page
+  * is a segment.
   *
   * What is cached is never older than the file's cached inode, as every change of the content writes the inode too:
   * this object's changes drop what they replace before they complete, and a refresh that finds another writer's change
   * drops everything. A transaction prepared from it requires both the inode's and the segment's revision.
+  *
+  * @param dataIDA the IDA of the file's data allocator, and so of every segment
   */
 class SimpleFileContent(file: SimpleFile,
+                        dataIDA: IDA,
                         osegmentSize: Option[Int]=None,
                         opageSize: Option[Int]=None):
 
@@ -36,7 +40,7 @@ class SimpleFileContent(file: SimpleFile,
 
   private val fs = file.fs.asInstanceOf[SimpleFileSystem]
 
-  private val rangedIO: Boolean = fs.ida.isInstanceOf[AppendableIDA]
+  private val rangedIO: Boolean = dataIDA.isInstanceOf[AppendableIDA]
 
   private val pages = new fs.contentCache.FilePart
 
@@ -75,7 +79,7 @@ class SimpleFileContent(file: SimpleFile,
     invalidateSegmentCache()
     rootManager.cache.clear()
 
-  private val segmentSize = osegmentSize.getOrElse(fs.defaultSegmentSize)
+  private val segmentSize = osegmentSize.getOrElse(file.inode.segmentSize)
 
   private val pageSize = if rangedIO then math.min(opageSize.getOrElse(PreferredPageSize), segmentSize) else segmentSize
 
@@ -195,14 +199,16 @@ class SimpleFileContent(file: SimpleFile,
       tx.result.failed.foreach(_ => invalidateSegmentCache())
       val segment = getSegmentOffset(endOffset)
 
-      // A segment that ends before the new size stays as it is: zeros follow its end
+      // A segment that ends before the new size stays as it is: zeros follow its end. Nothing then requires its
+      // revision, so the read is settled: in another pool than the inode, it could otherwise seem shorter than it is
       def shorten(pointer: DataObjectPointer): Future[Unit] =
         val keep = segment.offsetWithinSegment
         val fkept =
           if rangedIO then
-            fs.client.readRange(pointer, 0, Some(keep)).map(range => (range.revision, range.data))
+            fs.client.settledReader.readRange(pointer, 0, Some(keep)).map(range => (range.revision, range.data))
           else
-            fs.client.read(pointer).map(dos => (dos.revision, dos.data.slice(0, math.min(keep, dos.data.size))))
+            fs.client.settledReader.read(pointer).map: dos =>
+              (dos.revision, dos.data.slice(0, math.min(keep, dos.data.size)))
         fkept.map: (revision, kept) =>
           if kept.size == keep then
             tx.overwrite(pointer, revision, kept)
@@ -275,7 +281,7 @@ class SimpleFileContent(file: SimpleFile,
       val remaining = fill(bb)
 
       for
-        alloc <- fs.defaultSegmentAllocator()
+        alloc <- fs.allocator(file.inode.dataAllocator)
         ptr <- alloc.allocateDataObject(DataBuffer(bb))
         onewRoot <- root.orootObject match
           case Some(_) => contentTree.set(key, Value(ptr.toArray), PutRequirement.MustNotExist).map(_ => None)

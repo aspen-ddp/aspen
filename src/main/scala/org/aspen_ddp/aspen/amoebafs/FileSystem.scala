@@ -3,11 +3,14 @@ package org.aspen_ddp.aspen.amoebafs
 import java.util.UUID
 
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
-import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, RegisteredTypeFactory,
-  RetryStrategy}
+import org.aspen_ddp.aspen.client.{AspenClient, CorruptedObject, InvalidObject, ObjectAllocator, ObjectAllocatorId,
+  RegisteredTypeFactory, RetryStrategy}
+import org.aspen_ddp.aspen.client.internal.allocation.{GroupObjectAllocator, PoolObjectAllocator}
+import org.aspen_ddp.aspen.common.ida.IDA
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.compute.TaskExecutor
-import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownFileImplementation}
+import org.aspen_ddp.aspen.amoebafs.error.{CorruptedInode, InvalidInode, UnknownAllocator, UnknownFileImplementation,
+  UnsuitableDataAllocator}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -29,8 +32,8 @@ trait FileSystem extends Logging {
     * miss one that the stores have not applied yet. A settled read waits for the transactions changing the inode, so it
     * is for reads that show other servers' changes. Reads for a transaction need not be: its requirements catch a stale one.
     *
-    * The trees and segments an inode leads to need no settled reads to be as new as the inode: they are in its pool, and
-    * a store applies a transaction's objects together.
+    * The trees an inode leads to need no settled reads to be as new as the inode: they are in its pool, and a store
+    * applies a transaction's objects together. A file's segments can be in another pool.
     */
   def readInode(iptr: InodePointer, settled: Boolean): Future[(Inode, InodePointer, ObjectRevision)] = {
     given ExecutionContext = executionContext
@@ -219,17 +222,37 @@ trait FileSystem extends Logging {
   private[amoebafs] def newInodeImplementation(directory: Directory,
                                                fileType: FileType.Value): Future[FileImplementation[?, ?, ?]]
 
-  /** Size of the data objects holding a file's content when the file does not choose its own. Implementations must
-    * keep it at or below the segment allocator's maxObjectSize, or writes that fill a segment fail.
+  /** Allocates everything that nothing else chooses an allocator for */
+  private[amoebafs] def defaultAllocatorId: ObjectAllocatorId
+
+  /** Fails with UnknownAllocator if there is no such pool or group */
+  private[amoebafs] def allocator(id: ObjectAllocatorId): Future[ObjectAllocator] =
+    given ExecutionContext = executionContext
+    client.getAllocator(id).recover:
+      case _: NoSuchElementException => throw UnknownAllocator(id)
+
+  /** The IDA of every segment allocated from `id`. Fails with UnsuitableDataAllocator if it is a group without a fixed
+    * one
     */
-  def defaultSegmentSize: Int
+  private[amoebafs] def dataIDA(id: ObjectAllocatorId): Future[IDA] =
+    given ExecutionContext = executionContext
+    allocator(id).map: alloc =>
+      val oida = alloc match
+        case p: PoolObjectAllocator => Some(p.pool.ida)
+        case g: GroupObjectAllocator => g.state.ida
+        case _ => None
+      oida.getOrElse(throw UnsuitableDataAllocator(id))
+
+  /** The segment size of new files with the data allocator `id`. Must be at or below its maxObjectSize, or writes that
+    * fill a segment fail.
+    */
+  private[amoebafs] def segmentSizeFor(id: ObjectAllocatorId): Future[Int]
 
   def shutdown(): Unit
 
   private[amoebafs] def retryStrategy: RetryStrategy
   private[amoebafs] def taskExecutor: TaskExecutor
   private[amoebafs] def defaultInodeAllocator: ObjectAllocator
-  private[amoebafs] def defaultSegmentAllocator(): Future[ObjectAllocator]
   private[amoebafs] def client: AspenClient
   private[amoebafs] def executionContext: ExecutionContext
   private[amoebafs] def inodeTable: InodeTable

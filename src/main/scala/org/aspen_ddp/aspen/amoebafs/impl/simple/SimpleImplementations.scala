@@ -15,14 +15,20 @@ object SimpleImplementations:
     val typeUUID: UUID = UUID.fromString("74351f38-444d-4277-aea1-3244d6bfb1d0")
 
     def load(fs: FileSystem, pointer: FilePointer, inode: FileInode, revision: ObjectRevision): Future[File] =
-      Future.successful(new SimpleFile(pointer, revision, inode, fs))
+      given ExecutionContext = fs.executionContext
+      fs.dataIDA(inode.dataAllocator).map: ida =>
+        new SimpleFile(pointer, revision, inode, fs, odataIDA = Some(ida))
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FileInode] =
       given ExecutionContext = fs.executionContext
-      // The new tree's nodes live in the parent directory's pool, so its node size must fit that pool's limit
-      fs.client.getStoragePool(parent.pointer.poolId).map: pool =>
+      val dataAllocator = fs.defaultAllocatorId
+      for
+        // The new tree's nodes live in the parent directory's pool, so its node size must fit that pool's limit
+        pool <- fs.client.getStoragePool(parent.pointer.poolId)
+        segmentSize <- fs.segmentSizeFor(dataAllocator)
+      yield
         val root = Root(0, IntegerKeyOrdering, None, SinglePoolNodeAllocator.forPool(fs.client, pool))
-        FileInode.init(typeUUID, mode, uid, gid, root)
+        FileInode.init(typeUUID, mode, uid, gid, root, dataAllocator, segmentSize)
 
     /** Enrolls the task that deletes the content tree */
     override def prepareContentDeletion(fs: FileSystem, inode: FileInode)

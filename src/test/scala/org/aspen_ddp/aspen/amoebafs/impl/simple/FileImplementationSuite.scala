@@ -38,7 +38,8 @@ object FileImplementationSuite:
       Future.successful(new OtherFile(pointer, revision, inode, fs))
 
     def createInode(fs: FileSystem, parent: DirectoryPointer, mode: Int, uid: Int, gid: Int): Future[FileInode] =
-      Future.successful(FileInode.init(typeUUID, mode, uid, gid, emptyFileTree(fs, parent)))
+      Future.successful(
+        FileInode.init(typeUUID, mode, uid, gid, emptyFileTree(fs, parent), fs.defaultAllocatorId, 4096))
 
     override def prepareContentDeletion(fs: FileSystem, inode: FileInode)
                                        (using tx: Transaction): Future[Future[Unit]] =
@@ -114,12 +115,8 @@ class FileImplementationSuite extends FilesSystemTestSuite:
     yield
       (sd, od)
 
-  private def insertInode(dir: Directory, name: String, inode: Inode): Future[InodePointer] =
-    client.transact: tx =>
-      dir.prepareCreateInode(name, inode)(using tx)
-
   private def fileOf(typeUUID: UUID, dir: Directory): FileInode =
-    FileInode.init(typeUUID, 0, 1, 2, emptyFileTree(dir.fs, dir.pointer))
+    FileInode.init(typeUUID, 0, 1, 2, emptyFileTree(dir.fs, dir.pointer), dir.fs.defaultAllocatorId, 4096)
 
   atest("two implementations share a filesystem, and every server loads each inode as its own"):
     def classes(f: FileSystem, dirs: List[DirectoryPointer], files: List[FilePointer]): Future[List[Class[?]]] =

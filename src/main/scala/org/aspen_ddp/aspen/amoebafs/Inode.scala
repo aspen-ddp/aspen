@@ -5,7 +5,7 @@ import java.util.UUID
 import java.util.concurrent.ThreadLocalRandom
 
 import com.google.protobuf.{ByteString, CodedInputStream, InvalidProtocolBufferException}
-import org.aspen_ddp.aspen.client.AspenClient
+import org.aspen_ddp.aspen.client.{AspenClient, ObjectAllocatorId}
 import org.aspen_ddp.aspen.client.tkvl.Root
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
@@ -31,7 +31,8 @@ object Inode:
     val (contentType, inode) = m.content match
       case Content.File(c) =>
         (FileType.File, new FileInode(typeUUID, m.inodeNumber, m.mode, m.uid, m.gid, m.links, ctime, mtime, atime,
-          oxattrs, c.size, c.version, c.lastStep, Root(client, c.root.toByteArray)))
+          oxattrs, c.size, c.version, c.lastStep, Root(client, c.root.toByteArray),
+          ObjectAllocatorId(c.dataAllocator.toByteArray), decodeSegmentSize(c.segmentSize)))
 
       case Content.Directory(c) =>
         val oparent = c.parent.map(p => InodePointer(p.toByteArray).asInstanceOf[DirectoryPointer])
@@ -73,6 +74,11 @@ object Inode:
     if bytes.size != 16 then
       throw new InvalidProtocolBufferException(s"Inode has a type UUID of ${bytes.size} bytes")
     byte2uuid(bytes.toByteArray)
+
+  private def decodeSegmentSize(size: Int): Int =
+    if size <= 0 then
+      throw new InvalidProtocolBufferException(s"Inode has a segment size of $size")
+    size
 
   private def decodeTime(name: String, otime: Option[codec.Timespec]): Timespec = otime match
     case Some(t) => Timespec(t.seconds, t.nanoseconds)
@@ -183,10 +189,12 @@ class DirectoryInode(typeUUID: UUID,
 
 object FileInode {
 
-  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int, contents: Root): FileInode = {
+  def init(typeUUID: UUID, mode: Int, uid: Int, gid: Int, contents: Root, dataAllocator: ObjectAllocatorId,
+           segmentSize: Int): FileInode = {
     val now = Timespec.now
     val correctedMode = FileType.ensureModeFileType(mode, FileType.File)
-    new FileInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None, 0, newStep(), 0, contents)
+    new FileInode(typeUUID, 0, correctedMode, uid, gid, 1, now, now, now, None, 0, newStep(), 0, contents,
+      dataAllocator, segmentSize)
   }
 
   def apply(client: AspenClient, content: DataBuffer): FileInode = Inode(client, content) match
@@ -201,6 +209,9 @@ object FileInode {
   *                it is accepted (ContentChange), and the attribute has moved by then: applying the change must not move it
   *                again. The inode's revision would, and so cannot serve
   * @param lastStep the step of the last content change, which tells whether the version includes a change
+  * @param dataAllocator allocates the file's segments, all of one IDA. No update here changes it
+  * @param segmentSize the part of the file each segment covers. The content tree's keys are multiples of it, so no
+  *                    update here changes it
   */
 class FileInode(typeUUID: UUID,
                 inodeNumber: Long,
@@ -215,7 +226,9 @@ class FileInode(typeUUID: UUID,
                 val size: Long,
                 val version: Long,
                 val lastStep: Long,
-                val contents: Root) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
+                val contents: Root,
+                val dataAllocator: ObjectAllocatorId,
+                val segmentSize: Int) extends Inode(typeUUID, inodeNumber, mode, uid, gid, links,
   ctime, mtime, atime, oxattrs) with Logging {
 
   //logger.info(s"Created FileInode with ocontents ${ocontents.map(dp => dp.uuid)}")
@@ -223,7 +236,7 @@ class FileInode(typeUUID: UUID,
   /** Not a change of the file itself, so the version stays */
   def setContentTree(newContents: Root): FileInode =
     new FileInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime, mtime, atime, oxattrs, size, version, lastStep,
-      newContents)
+      newContents, dataAllocator, segmentSize)
 
   /** Applies a content change (write, truncate), or the next part of one that is not `complete` with it. It updates both
     * the mtime and the ctime. It may be applied after a later change of the attributes, whose ctime stays. Applied again,
@@ -233,7 +246,7 @@ class FileInode(typeUUID: UUID,
     val step = if complete then change.step else change.partStep
     val newVersion = if step == lastStep then version else version + step
     new FileInode(typeUUID, inodeNumber, mode, uid, gid, links, ctime.max(change.time), change.time, atime, oxattrs,
-      newSize, newVersion, step, contents)
+      newSize, newVersion, step, contents, dataAllocator, segmentSize)
 
   override def update(mode: Option[Int] = None, uid: Option[Int] = None, gid: Option[Int] = None,
                       links: Option[Int] = None, ctime: Option[Timespec] = None, mtime: Option[Timespec] = None,
@@ -243,11 +256,12 @@ class FileInode(typeUUID: UUID,
       gid.getOrElse(this.gid),
       links.getOrElse(this.links), ctime.getOrElse(this.ctime), mtime.getOrElse(this.mtime),
       atime.getOrElse(this.atime), oxattrs.getOrElse(this.oxattrs), size,
-      version + FileInode.newStep(), lastStep, contents)
+      version + FileInode.newStep(), lastStep, contents, dataAllocator, segmentSize)
   }
 
   override protected def encodedContent: codec.Inode.Content =
-    codec.Inode.Content.File(codec.FileContent(size, version, lastStep, ByteString.copyFrom(contents.encode())))
+    codec.Inode.Content.File(codec.FileContent(size, version, lastStep, ByteString.copyFrom(contents.encode()),
+      ByteString.copyFrom(dataAllocator.toArray), segmentSize))
 }
 
 object SymlinkInode {

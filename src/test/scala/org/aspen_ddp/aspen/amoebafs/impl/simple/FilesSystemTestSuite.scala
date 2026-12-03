@@ -4,10 +4,16 @@ import org.aspen_ddp.aspen.IntegrationTestSuite
 import org.aspen_ddp.aspen.client.RegisteredTypeFactory
 import org.aspen_ddp.aspen.amoebafs.impl.StaticTypeRegistry
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import org.aspen_ddp.aspen.client.TestTransactions
+import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import org.aspen_ddp.aspen.common.DataBuffer
-import org.aspen_ddp.aspen.common.objects.ObjectRevision
-import org.aspen_ddp.aspen.amoebafs.{ContentChange, FileInode, FilePointer, FileSystem, Inode, InodePointer}
+import org.aspen_ddp.aspen.common.ida.IDA
+import org.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
+import org.aspen_ddp.aspen.common.network.{TxFinalized, TxMessage, TxResolved}
+import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.common.pool.PoolId
+import org.aspen_ddp.aspen.common.store.StoreId
+import org.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import org.aspen_ddp.aspen.amoebafs.{ContentChange, Directory, FileInode, FilePointer, FileSystem, Inode, InodePointer}
 
 import scala.concurrent.{Future, Promise}
 import scala.language.implicitConversions
@@ -67,6 +73,53 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
       _ <- h.flush()
     yield
       ()
+
+  /** A new pool on the bootstrap device set, with its stores served. The host of a TestNetwork does not load a new
+    * pool's stores by itself, so they are loaded into it here, as in-memory ones
+    */
+  def servedPool(name: String, ida: IDA = net.ida, maxSliceSize: Option[Int] = None): Future[PoolId] =
+    for
+      poolId <- client.createNewStoragePool(name, ida, maxSliceSize, RocksDBConfig(),
+        StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      loads = (0 until ida.width).toList.map: i =>
+        net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), maxSliceSize.map(_.toLong),
+          Some(ida))
+      _ = handleEvents()
+      _ <- Future.sequence(loads)
+      _ <- waitForTransactionsToComplete()
+    yield
+      poolId
+
+  /** Adds `inode` to `dir` as it is, whatever the filesystem would have created */
+  def insertInode(dir: Directory, name: String, inode: Inode): Future[InodePointer] =
+    client.transact: tx =>
+      dir.prepareCreateInode(name, inode)(using tx)
+
+  /** The segments of the file, by offset */
+  def segments(f: FileSystem, ptr: FilePointer): Future[List[DataObjectPointer]] =
+    val found = List.newBuilder[DataObjectPointer]
+    val tree = new TieredKeyValueList(client, new SimpleFileRootManager(client, ptr.pointer))
+    f.readInode(ptr).flatMap: (inode, _, _) =>
+      if inode.asInstanceOf[FileInode].contents.orootObject.isEmpty then
+        Future.successful(Nil)
+      else
+        tree.foreach((_, _, vs) => Future.successful(found += DataObjectPointer(vs.value.bytes)).map(_ => ()))
+          .map(_ => found.result())
+
+  /** Runs `change`, another server's, to its acknowledgement, with the stores of `to` yet to hear its outcome: they
+    * hold its locks and, but for its leader, have not applied it. Yields a release that delivers the outcome
+    */
+  def acknowledgedOnly(change: => Future[Unit], to: StoreId => Boolean = _ => true): Future[() => Unit] =
+    var held = List[TxMessage]()
+    net.dropTxMessage =
+      case m @ (_: TxResolved | _: TxFinalized) if to(m.to) =>
+        held = held :+ m
+        true
+      case _ => false
+    change.map: _ =>
+      () =>
+        net.dropTxMessage = _ => false
+        held.foreach(net.deliverTransactionMessage)
 
   def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
     fs <- bootstrap()

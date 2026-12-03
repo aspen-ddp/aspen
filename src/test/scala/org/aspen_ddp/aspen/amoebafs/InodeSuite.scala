@@ -1,9 +1,10 @@
 package org.aspen_ddp.aspen.amoebafs
 
 import com.google.protobuf.ByteString
-import org.aspen_ddp.aspen.client.PoolObjectAllocatorId
+import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, PoolObjectAllocatorId}
 import org.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root}
 import org.aspen_ddp.aspen.common.DataBuffer
+import org.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, IntegerKeyOrdering, KeyValueObjectPointer, ObjectId}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.scalatest.funsuite.AnyFunSuite
@@ -20,6 +21,7 @@ class InodeSuite extends AnyFunSuite with Matchers:
   private val parent = new DirectoryPointer(Long.MinValue, DataObjectPointer(ObjectId(new UUID(7, -8)), poolId))
   private val allocator = new NodeAllocator(null, Seq((PoolObjectAllocatorId(poolId), 4096)))
   private val emptyRoot = Root(0, IntegerKeyOrdering, None, allocator)
+  private val dataAllocator = GroupObjectAllocatorId(AllocationGroupId(new UUID(11, -12)))
   private val fullRoot = Root(3, IntegerKeyOrdering, Some(kvPointer), allocator)
 
   private val ctime = Timespec(-1, 999_999_999)
@@ -29,7 +31,7 @@ class InodeSuite extends AnyFunSuite with Matchers:
   // uid -2 is nobody, 4294967294 unsigned
   private def file(root: Root = fullRoot, xattrs: Option[KeyValueObjectPointer] = Some(kvPointer)): FileInode =
     new FileInode(typeUUID, Long.MinValue, FileMode.S_IFREG | 0xfff, -2, Int.MinValue, Int.MaxValue, ctime, mtime,
-      atime, xattrs, Long.MaxValue, Long.MinValue, -1, root)
+      atime, xattrs, Long.MaxValue, Long.MinValue, -1, root, dataAllocator, 12345)
 
   private def directory(oparent: Option[DirectoryPointer], root: Root): DirectoryInode =
     new DirectoryInode(typeUUID, -1, FileMode.S_IFDIR | 0x1ed, 0, 0, 1, ctime, mtime, atime, None, oparent, root)
@@ -47,7 +49,7 @@ class InodeSuite extends AnyFunSuite with Matchers:
     BlockDeviceInode.init(typeUUID, 0x1b6, 1, 2, 0x801))
 
   private def typeFields(inode: Inode): Any = inode match
-    case f: FileInode => (f.size, f.version, f.lastStep, f.contents.encode().toSeq)
+    case f: FileInode => (f.size, f.version, f.lastStep, f.contents.encode().toSeq, f.dataAllocator, f.segmentSize)
     case d: DirectoryInode => (d.oparent.map(_.toArray.toSeq), d.contents.encode().toSeq)
     case s: SymlinkInode => s.content.toSeq
     case c: CharacterDeviceInode => c.rdev
@@ -101,6 +103,25 @@ class InodeSuite extends AnyFunSuite with Matchers:
     an [Exception] should be thrownBy decode(f.withContent(codec.Inode.Content.Empty))
     an [Exception] should be thrownBy decode(f.withFile(f.getFile.withRoot(ByteString.EMPTY)))
     an [Exception] should be thrownBy decode(d.withDirectory(d.getDirectory.withRoot(ByteString.EMPTY)))
+
+  test("a file without a valid data allocator and segment size is rejected"):
+    def broken(f: codec.FileContent => codec.FileContent) =
+      val m = codec.Inode.parseFrom(file().toArray)
+      m.copy(content = codec.Inode.Content.File(f(m.content.file.get)))
+    an [Exception] should be thrownBy decode(broken(_.copy(dataAllocator = ByteString.EMPTY)))
+    an [Exception] should be thrownBy decode(broken(_.copy(dataAllocator = ByteString.copyFrom(new Array[Byte](16)))))
+    an [Exception] should be thrownBy decode(broken(_.copy(segmentSize = 0)))
+    an [Exception] should be thrownBy decode(broken(_.copy(segmentSize = -1)))
+
+  test("every update of a file keeps its data allocator and segment size"):
+    val updated = Seq(
+      file().setContentTree(emptyRoot),
+      file().updateContent(9, ContentChange(), complete = true),
+      file().updateContent(9, ContentChange(), complete = false),
+      file().update(mode = Some(0x1ff | FileMode.S_IFREG), links = Some(2), inodeNumber = Some(5)))
+    for case inode: FileInode <- updated do
+      inode.dataAllocator should be (dataAllocator)
+      inode.segmentSize should be (12345)
 
   test("content that does not match the mode's file type is rejected"):
     val messages = inodes.map(i => codec.Inode.parseFrom(i.toArray))

@@ -95,16 +95,22 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     * read began, even one no store of the object has applied yet, where an ordinary read can return the state such a
     * transaction replaces when this client cannot tell it committed (it learned the commit only through another
     * object). A settled read waits for the transactions holding write locks in each store's first reply to resolve,
-    * so it is slower on a busy object; for a reader that needs a transaction it saw applied on one object to show on
-    * every object it reads next (the system event log reader, `client/internal/CLAUDE.md`). Untimed: a settled read
-    * waits as long as a first-reply lock holder stays undecided, which lasts while a store of that transaction is
-    * silent
+    * so it is slower on a busy object.
+    *
+    * Use it where nothing else would reveal a stale result:
+    *  - a read whose result no later transaction checks. An update that requires the revision it read needs none of
+    *    this: a stale read makes it abort
+    *  - a reader that needs a transaction it saw applied on one object to show on every object it reads next
+    *
+    * Untimed: a settled read waits as long as a first-reply lock holder stays undecided, which lasts while a store of
+    * that transaction is silent. Use `settledReaderBy` to bound it
     */
-  private[aspen] def settledReader: ObjectReader
+  def settledReader: ObjectReader
 
-  /** A settledReader whose every read gives up at `deadline`, failing with ReadTimeout; a read begun past the
-    * deadline fails at once. One deadline for a sequence of reads, such as the system event log reader's */
-  private[aspen] def settledReaderBy(deadline: scala.concurrent.duration.Deadline): ObjectReader
+  /** A `settledReader` whose every read gives up at `deadline`, failing with ReadTimeout; a read begun past the
+    * deadline fails at once. One deadline thus bounds a whole sequence of reads
+    */
+  def settledReaderBy(deadline: scala.concurrent.duration.Deadline): ObjectReader
 
   def read(pointer: DataObjectPointer, comment: String): Future[DataObjectState]
 
@@ -959,7 +965,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
 
   private[aspen] def receiveClientResponse(msg: ClientResponse): Unit
 
-  private[aspen] def receiveClientGossip(msg: ClientGossip): Unit
+  /** Delivers a gossip message to this client's listeners, as if it had arrived from the network. The network's
+    * `MessageHandler` calls it (`cmdline.NetworkBridge`); applications call it only to inject a message in a test.
+    * To send one, use `sendGossip`
+    */
+  def receiveClientGossip(msg: ClientGossip): Unit
 
   /** The allocations `stores` hold unfinalized, once `needed` of them have answered (`CurrentAllocationsRequest`,
    *  rebuild-process 5.3). Resends until then; fails with `CurrentAllocationsQuery.Abandoned` once `stopWhen` holds */

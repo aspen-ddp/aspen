@@ -15,8 +15,17 @@ object Radicle:
 
   private[aspen] val SystemIdKey = Key(Array[Byte](0))
   private[aspen] val BootstrapConfigKey = Key(Array[Byte](1))
-  private[aspen] val ObjectRegistryKey = Key(Array[Byte](2))
-  private[aspen] val NamespacedRegistryKey = Key(Array[Byte](3))
+
+  /** Holds the root of the object registry's tree (`client.registries.UUIDObjectRegistry`). Use the registry to look
+    * objects up and to register them. The key is for a transaction that must change the tree itself, such as one that
+    * removes an entry together with other updates
+    */
+  val ObjectRegistryKey: Key = Key(Array[Byte](2))
+
+  /** Holds the root of the tree of names (`client.registries.NamespacedUUIDRegistry`). As for `ObjectRegistryKey`, use
+    * the registry unless a transaction must change the tree itself
+    */
+  val NamespacedRegistryKey: Key = Key(Array[Byte](3))
 
   private[aspen] val StoragePoolsTreeKey = Key(Array[Byte](4))
   private[aspen] val AllocationGroupsTreeKey = Key(Array[Byte](5))

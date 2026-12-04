@@ -33,6 +33,6 @@ trait StoragePool:
   private[aspen] def unackedCommitsTree: TieredKeyValueList
   
   /** Supplies ObjectPointers for objects allocated in this pool and is told of their deletion.
-    * Created on first use and cached.
+    * Created on first use and cached. Applications allocate through `allocator`, which uses it.
     */
-  private[aspen] def allocationStrategy: StoragePoolAllocationStrategy = StoragePoolAllocationStrategy.Default
+  def allocationStrategy: StoragePoolAllocationStrategy = StoragePoolAllocationStrategy.Default

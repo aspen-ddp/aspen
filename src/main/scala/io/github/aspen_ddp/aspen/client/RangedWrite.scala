@@ -72,9 +72,12 @@ object RangedWriteState:
     new RangedWriteState(state.pointer, state.revision, data.length, Vector((0, data)))
 
   /** Builds a state from byte ranges read at a single revision of an object of `length` bytes.
-    * Each piece is (offset, bytes read) and must lie within the object. They may be in any order and overlap
+    * Each piece is (offset, bytes read) and must lie within the object. They may be in any order and overlap.
+    *
+    * For an application that already holds the bytes, from a cache or its own ranged reads, and so need not read them
+    * again. They must be the object's bytes at `revision`: the update requires that revision but cannot check them
     */
-  private[aspen] def fromRanges(
+  def fromRanges(
     pointer: DataObjectPointer,
     revision: ObjectRevision,
     length: Int,
@@ -90,9 +93,9 @@ object RangedWriteState:
     fromSortedRanges(pointer, revision, length, rising.result())
 
   /** As `fromRanges`, for pieces already sorted by offset, each ending after the one before it. They are used as given,
-    * without a sort or copy
+    * without a sort or copy, so the caller must not change them afterwards
     */
-  private[aspen] def fromSortedRanges(
+  def fromSortedRanges(
     pointer: DataObjectPointer,
     revision: ObjectRevision,
     length: Int,

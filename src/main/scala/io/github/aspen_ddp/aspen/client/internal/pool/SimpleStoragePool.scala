@@ -45,7 +45,7 @@ class SimpleStoragePool(val client: AspenClient,
     
   private val allocStrategyConfig: Option[Array[Byte]] = kvos.contents.get(StoragePoolState.AllocationStrategyConfigKey).map(_.value.bytes)
 
-  override private[aspen] lazy val allocationStrategy: StoragePoolAllocationStrategy = allocStrategy match
+  override lazy val allocationStrategy: StoragePoolAllocationStrategy = allocStrategy match
     case None => StoragePoolAllocationStrategy.Default
     case Some(uuid) =>
       val factory = client.typeRegistry.getType[StoragePoolAllocationStrategy.Factory](uuid).get

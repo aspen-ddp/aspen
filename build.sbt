@@ -5,7 +5,7 @@ lazy val root = (project in file(".")).
   settings(
 
     name         := "aspen",
-    version      := "0.1",
+    version      := "0.1-SNAPSHOT",
     scalaVersion := "3.7.3",
     organization := "io.github.aspen-ddp",
     homepage     := Some(url("https://github.com/aspen-ddp/aspen")),
@@ -50,6 +50,12 @@ lazy val root = (project in file(".")).
 
     // Include the Backblaze Java source files during compilation
     Compile / unmanagedSourceDirectories += baseDirectory.value / "submodules" / "JavaReedSolomon" / "src" / "main" / "java",
+
+    // Applications built on Aspen use its test fixtures (TestNetwork, IntegrationTestSuite and others): "test->test"
+    Test / publishArtifact := true,
+    // publishLocal is rerun after every change those applications should see, so it skips the slow documentation jars
+    Compile / packageDoc / publishArtifact := false,
+    Test / packageDoc / publishArtifact := false,
 
     // Keep Markdown (CLAUDE.md guides, DESIGN.md) out of the jar. sbt never copies them, but IDE builds that share
     // the classes directory copy non-source files from source roots, and packageBin ships whatever is there

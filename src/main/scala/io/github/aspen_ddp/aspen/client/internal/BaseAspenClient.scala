@@ -108,10 +108,10 @@ abstract class BaseAspenClient(
   // (untimed); a ClientObjectReader (withReadTimeout, settledReader, settledReaderBy) passes its own. Each also takes
   // `settled` (ReadManager.read), which only the settled ClientObjectReaders set
 
-  override private[aspen] lazy val settledReader: ObjectReader =
+  override lazy val settledReader: ObjectReader =
     new ClientObjectReader(this, ClientObjectReader.Limit.Untimed, settled = true)
 
-  override private[aspen] def settledReaderBy(deadline: Deadline): ObjectReader =
+  override def settledReaderBy(deadline: Deadline): ObjectReader =
     new ClientObjectReader(this, ClientObjectReader.Limit.By(deadline), settled = true)
 
   override def withReadTimeout(timeout: Duration): ObjectReader = timeout match
@@ -768,7 +768,7 @@ abstract class BaseAspenClient(
     gossipDispatcher.recordSent(msg.messageId)
     messenger.sendClientGossip(msg)
 
-  private[aspen] def receiveClientGossip(msg: ClientGossip): Unit = gossipDispatcher.receive(msg)
+  def receiveClientGossip(msg: ClientGossip): Unit = gossipDispatcher.receive(msg)
 
   private[aspen] def sendHostMessage(msg: HostMessage): Unit =
     messenger.sendHostMessage(msg)

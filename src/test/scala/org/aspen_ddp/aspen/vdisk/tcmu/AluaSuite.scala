@@ -256,6 +256,8 @@ class AluaSuite extends BoundedTests with Matchers:
       same(r, ScsiResult.Good)
       same(r2, ScsiResult.Good)
       f.dev.names should be (List("release", "release"))
+      // A crash-only close would not mark the fence
+      f.dev.closes should be (0)
 
   boundedTest("a release that does not end in time is answered, and goes on"):
     val f = Fixture()
@@ -343,6 +345,7 @@ class AluaSuite extends BoundedTests with Matchers:
     f.stpg(1 -> 0).map: r =>
       same(r, Sense.StpgFailed)
       f.dev.names should be (List("acquire", "release"))
+      f.dev.closes should be (0)
       f.failures.counts.values.sum should be (1L)
 
   // ---- Timeouts ----
@@ -356,6 +359,8 @@ class AluaSuite extends BoundedTests with Matchers:
     yield
       same(r, Sense.StpgFailed)
       f.dev.names should be (List("acquire", "release"))
+      // Cancels the takeover
+      f.dev.closes should be (1)
 
   boundedTest("an STPG after a timed-out one makes its own acquire call"):
     val f = Fixture()
@@ -484,6 +489,8 @@ class AluaSuite extends BoundedTests with Matchers:
       same(r2, Sense.StpgFailed)
       same(r3, ScsiResult.Good)
       f.dev.names should be (List("acquire", "release", "acquire"))
+      // Only the first takeover was there to cancel
+      f.dev.closes should be (1)
 
   boundedTest("an STPG to standby fails the STPG whose takeover it ends"):
     val f = Fixture()
@@ -501,6 +508,7 @@ class AluaSuite extends BoundedTests with Matchers:
       same(r1, Sense.StpgFailed)
       same(r2, ScsiResult.Good)
       f.dev.names should be (List("acquire", "release"))
+      f.dev.closes should be (1)
 
   // ---- VPD 0x83 ----
 

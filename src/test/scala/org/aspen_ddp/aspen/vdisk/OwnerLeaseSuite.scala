@@ -72,6 +72,15 @@ class OwnerLeaseSuite extends AnyFunSuite with Matchers:
     lease.valid should be (false)
     lease.whenValid.value should be (Some(Failure(VDiskError.Fenced)))
 
+  test("a stopped lease still records its renewals"):
+    val fx = Fx()
+    import fx.*
+    lease.stop(VDiskError.DiskFailed("x"))
+    now += 10
+    lease.renewed(now)
+    lease.lastRenewal should be (now)
+    lease.valid should be (false)
+
   test("stop ends a lease that is still valid"):
     val fx = Fx()
     import fx.*

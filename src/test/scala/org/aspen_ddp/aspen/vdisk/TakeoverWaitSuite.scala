@@ -4,6 +4,8 @@ import org.aspen_ddp.aspen.IntegrationTestSuite
 import org.aspen_ddp.aspen.client.DataObjectState
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
+import org.aspen_ddp.aspen.vdisk.tcmu.{FailureLog, PortGroup, PortGroups, TargetPort}
+import org.aspen_ddp.aspen.vdisk.tcmu.scsi.{Alua, ScsiResult, Sense}
 
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
@@ -352,6 +354,56 @@ class TakeoverWaitSuite extends IntegrationTestSuite:
       readBefore should be (Some(Some(VDiskError.Fenced)))
       before.released should be (false)
       after should be (before.copy(released = true))
+
+  // ---- Abandoned by an STPG ----
+
+  atest("a takeover whose STPG timed out cannot fence the host activated since"):
+    val groups = PortGroups(List(
+      PortGroup("a", 1, false, 15, List(TargetPort(1, 5, true))),
+      PortGroup("b", 2, false, 15, List(TargetPort(2, 5, false)))))
+    val reached = Promise[Unit]()
+    val gate = Promise[Unit]()
+    val timeout = Promise[Unit]()
+    for
+      _ <- createDisk()
+      (a, _) <- open()
+      (b, _) <- open()
+      // The abandoned takeover would not be held up if it took the disk
+      _ = a.takeoverWait = _ => Future.unit
+      alua = Alua(a, () => groups, () => DiskSize.toLong, FailureLog("a", log = (_, _) => ()))
+      // MAINTENANCE OUT, SET TARGET PORT GROUPS: group 1 to active
+      activate = () =>
+        alua.set(Array[Byte](0xA4.toByte, 0x0A, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0), Array[Byte](0, 0, 0, 0, 0, 0, 0, 1))
+          .map(_._1)
+      _ = a.takeoverGate = () =>
+        reached.trySuccess(())
+        gate.future
+      _ = alua.after = _ => timeout.future
+      first = activate()
+      _ <- soon("A's read of the fence")(reached.future)
+      _ = timeout.success(())
+      r1 <- soon("the answer to the first STPG")(first)
+      _ <- soon("B's takeover")(b.acquire(2))
+      taken <- fence(b)
+      _ = gate.success(())
+      // Joins the release that the timeout began, which ends after the takeover
+      _ <- soon("the end of A's takeover")(a.release())
+      _ <- b.ownedDisk.get.renewLease()
+      after <- fence(b)
+      _ = b.lockState should be (LockState.Locked)
+      _ = after should be (taken)
+      _ = a.lockState should be (LockState.Unlocked)
+      _ = alua.after = _ => Promise[Unit]().future
+      aWaits = Waits(a)
+      second = activate()
+      _ <- soon("the start of A's wait")(aWaits.started.future)
+      _ = aWaits.end.success(())
+      r2 <- soon("the answer to the second STPG")(second)
+    yield
+      r1 should be (Sense.StpgFailed)
+      taken.portGroup should be (2)
+      r2 should be (ScsiResult.Good)
+      a.lockState should be (LockState.Locked)
 
   // ---- Grow ----
 

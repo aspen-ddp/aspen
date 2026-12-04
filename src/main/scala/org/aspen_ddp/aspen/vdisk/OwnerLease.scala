@@ -21,7 +21,9 @@ final class OwnerLease(duration: FiniteDuration, start: Long, clock: () => Long)
   /** Lock-free, as every read calls it */
   def valid: Boolean = expiry - clock() > 0
 
-  /** When the read of the last successful renewal began, or `start` if there has been none */
+  /** When the read of the last successful renewal began, or `start` if there has been none. Kept up to date after the
+    * lease has been stopped
+    */
   def lastRenewal: Long = synchronized(renewal)
 
   /** A settled read of the fence that began at `readBegan` showed that this owner held it. The lease runs from then,
@@ -29,9 +31,10 @@ final class OwnerLease(duration: FiniteDuration, start: Long, clock: () => Long)
     */
   def renewed(readBegan: Long): Unit =
     val ready = synchronized:
-      if stopped.isEmpty && readBegan - renewal > 0 then
+      if readBegan - renewal > 0 then
         renewal = readBegan
-        expiry = readBegan + duration.toNanos
+        if stopped.isEmpty then
+          expiry = readBegan + duration.toNanos
       if valid then takeWaiters() else Nil
     ready.foreach(_.success(()))
 

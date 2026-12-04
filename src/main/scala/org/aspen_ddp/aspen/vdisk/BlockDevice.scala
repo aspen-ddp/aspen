@@ -59,8 +59,13 @@ trait LockableBlockDevice extends BlockDevice:
     */
   def acquire(portGroup: Int = 0): Future[Unit]
 
-  /** Waits for an `acquire` in progress. Then Locked: flush, close, and spare the next owner the wait. Any other state:
-    * close. Ends Unlocked
+  /** Also cancels an `acquire` in progress, which fails and cannot fence an owner that takes the disk after this
+    * returns. The device can be acquired again
+    */
+  def close(): Unit
+
+  /** Waits for an `acquire` in progress, without cancelling it. Then Locked: flush, close, and spare the next owner the
+    * wait. Any other state: close. Ends Unlocked
     */
   def release(): Future[Unit]
 

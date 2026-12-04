@@ -16,9 +16,9 @@ import scribe.Level
   * This host's group is active while it owns the disk. The state is never written to configfs.
   *
   * Concurrent STPGs share one takeover. One that nobody waits for any more, because every STPG that did has timed out,
-  * is released: a takeover that completes late must not leave this host serving when every initiator was told that it
-  * failed. While a release runs, this host counts as standby, whatever the device says, and a new STPG waits for it to
-  * end and then makes a takeover of its own.
+  * is cancelled and released: it must not fence a host activated since, nor leave this host serving when every
+  * initiator was told that it failed. While a release runs, this host counts as standby, whatever the device says, and
+  * a new STPG waits for it to end and then makes a takeover of its own.
   *
   * @param groups the device's port groups. It may block: it is called on a virtual thread
   * @param requiredSize the size the kernel serves. A takeover that finds a smaller disk fails
@@ -35,16 +35,18 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
   private final class Takeover(val group: Int):
     val result: Promise[ScsiResult] = Promise()
     var waiting = 0
+    /** The device's `acquire`, once it has been called */
+    var acquiring: Option[Future[Unit]] = None
 
-  // `takeover` and `leaving` change under this object's monitor. `acquire` and `release` are called under it too, so
-  // that they reach the device in the order decided here. The device never calls back into this object.
+  // `takeover` and `leaving` change under this object's monitor. `acquire`, `close` and `release` are called under it
+  // too, so that they reach the device in the order decided here. The device never calls back into this object.
 
   private var takeover: Option[Takeover] = None
   /** The release in progress. The current takeover starts only once it has ended */
   @volatile private var leaving: Option[Future[Unit]] = None
 
   /** Completes after the given time. Tests replace it to end a timeout themselves */
-  @volatile private[tcmu] var after: FiniteDuration => Future[Unit] = delay =>
+  @volatile private[vdisk] var after: FiniteDuration => Future[Unit] = delay =>
     val p = Promise[Unit]()
     CompletableFuture.delayedExecutor(delay.toNanos, TimeUnit.NANOSECONDS).execute(() => p.success(()))
     p.future
@@ -152,7 +154,9 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
 
   /** Under the monitor, with `t` the current takeover and no release in progress */
   private def start(t: Takeover): Unit =
-    attempt(device.acquire(t.group)).onComplete(acquired(t, _))
+    val acquiring = attempt(device.acquire(t.group))
+    t.acquiring = Some(acquiring)
+    acquiring.onComplete(acquired(t, _))
 
   private def acquired(t: Takeover, r: Try[Unit]): Unit = synchronized:
     // Otherwise it was given up, and the release in progress waits for it
@@ -185,7 +189,10 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
       left.map(_ => ScsiResult.Good),
       after(takeoverTimeout).map(_ => Sense.StpgFailed)))
 
-  /** Gives up the current takeover, if any, and releases the disk. Under the monitor. The result never fails */
+  /** Gives up the current takeover, if any, and releases the disk. A takeover still in progress is cancelled first, as
+    * it could otherwise go on for as long as Aspen is unreachable and then fence the host activated instead. A disk
+    * already held is released cleanly. Under the monitor. The result never fails
+    */
   private def leave(): Future[Unit] =
     val abandoned = takeover
     takeover = None
@@ -194,7 +201,11 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
     leaving.getOrElse:
       val left = Promise[Unit]()
       leaving = Some(left.future)
-      attempt(device.release()).onComplete: r =>
+      val released = attempt:
+        if abandoned.flatMap(_.acquiring).exists(!_.isCompleted) then
+          device.close()
+        device.release()
+      released.onComplete: r =>
         r.failed.foreach: e =>
           failures.report("release-failed", s"releasing the disk failed: $e", "", Some(e), Level.Warn)
         synchronized:

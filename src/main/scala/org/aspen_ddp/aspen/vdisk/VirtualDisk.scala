@@ -60,6 +60,9 @@ import scala.util.{Failure, Success}
   * for a renewal. `renewLease` runs every `leaseRenewInterval`, so it is also how an idle owner learns that it was
   * fenced. An owner of an alua disk that has not renewed it for `stepDownAfter` gives the disk up, so that its
   * initiators turn to another host. Writes need no lease: their commits lock the fence.
+  *
+  * A disk that has failed goes on reading its fence, as it may still be the owner. It becomes `Fenced` as a serving one
+  * would, but never serves again.
   */
 final class VirtualDisk private (val client: AspenClient,
                                  val info: DiskInfo,
@@ -302,11 +305,18 @@ final class VirtualDisk private (val client: AspenClient,
 
   private def block(index: Long): BlockState = blocks.getOrElseUpdate(index, BlockState())
 
+  /** Whether the disk may still own its fence, as far as it knows: it serves, or has failed. Under the monitor */
+  private def mayOwnFence: Boolean = !stopped.contains(Fenced)
+
+  /** A disk that has failed can still become `Fenced`, but nothing else changes then: it has no requests left */
   private def stop(err: VDiskError)(using Deferred): Unit =
-    if stopped.isEmpty then
+    val first = stopped.isEmpty
+    if first || err == Fenced then
       stopped = Some(err)
+    if !mayOwnFence then
       renewalTimer.foreach(_.cancel())
       renewalTimer = None
+    if first then
       later(lease.stop(err))
       blocks.values.foreach: st =>
         st.timer.foreach(_.cancel())
@@ -605,12 +615,13 @@ final class VirtualDisk private (val client: AspenClient,
   // ---- Lease ----
 
   /** Renews the lease with a settled read of the fence, or joins the renewal in progress. Never fails. If the fence has
-    * moved or is gone, the disk stops with `Fenced`. A read that fails leaves the lease as it was
+    * moved or is gone, the disk stops with `Fenced`. A read that fails leaves the lease as it was. Does nothing
+    * once the disk is `Fenced`
     */
   private[vdisk] def renewLease(): Future[Unit] =
     val done = Promise[Unit]()
     val running = locked:
-      if stopped.nonEmpty then
+      if !mayOwnFence then
         Some(Future.unit)
       else
         val current = renewing
@@ -636,14 +647,14 @@ final class VirtualDisk private (val client: AspenClient,
   /** Under the monitor */
   private def stepDownIfDue(cause: Throwable)(using Deferred): Unit =
     val since = config.nanoTime() - lease.lastRenewal
-    if stopped.isEmpty && info.settings.access == DiskAccess.Alua && since > config.stepDownAfter.toNanos then
+    if mayOwnFence && info.settings.access == DiskAccess.Alua && since > config.stepDownAfter.toNanos then
       scribe.warn(s"virtual disk ${info.name}: giving the disk up, as its lease was last renewed " +
         s"${since.nanos.toSeconds} s ago. The last attempt failed: $cause")
       stop(Fenced)
 
   /** Schedules the renewal that follows one begun at `began`, at once if it is already due. Under the monitor */
   private def scheduleRenewal(began: Long): Unit =
-    if stopped.isEmpty then
+    if mayOwnFence then
       val delay = math.max(0L, config.leaseRenewInterval.toNanos - (config.nanoTime() - began))
       renewalTimer = Some(client.backgroundTaskManager.schedule(delay.nanos)(renewLease()))
 
@@ -970,7 +981,9 @@ final class VirtualDisk private (val client: AspenClient,
               case Right(true) => Future.failed(StaleFetch)
               case Right(false) => Future.successful(assemble(seg, clean, fetched, overlay))
 
-/** Whether a disk is served. Once it is not, it never is again: a new owner has to acquire the disk */
+/** Whether a disk is served. Once it is not, it never is again: a new owner has to acquire the disk. A failed disk
+  * becomes `Fenced` when it finds that its fence has moved, when it steps down, or when it is closed
+  */
 enum DiskState:
   case Serving
   /** Another owner has taken the disk, or it was closed */

@@ -203,6 +203,23 @@ class DiskHandleSuite extends IntegrationTestSuite:
       h1.lockState should be (LockState.Unlocked)
       h2.lockState should be (LockState.Locked)
 
+  atest("a failed handle's lock state becomes Fenced once another handle has the disk"):
+    for
+      _ <- createDisk()
+      h1 <- open()
+      h2 <- open()
+      _ <- h1.acquire()
+      d1 = h1.ownedDisk.get
+      _ = d1.commitGate = () => throw new RuntimeException("injected")
+      _ <- h1.write(0, pattern(4096, 11), fua = true).failed
+      _ <- h2.acquire()
+      failed = h1.lockState
+      _ <- d1.renewLease()
+    yield
+      failed shouldBe a [LockState.Failed]
+      h1.lockState should be (LockState.Fenced)
+      h2.lockState should be (LockState.Locked)
+
   atest("close does not flush"):
     val a = pattern(4096, 6)
     val b = pattern(4096, 7)

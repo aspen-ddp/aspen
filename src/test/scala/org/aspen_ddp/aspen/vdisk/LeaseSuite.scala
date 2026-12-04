@@ -285,6 +285,82 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
     yield
       a.state should be (DiskState.Serving)
 
+  // ---- A failed disk ----
+
+  private def failDisk(d: VirtualDisk): Future[Unit] =
+    d.commitGate = () => throw new RuntimeException("injected")
+    soon("the failing write")(d.write(0, pattern(Sector, 7), fua = true).failed).map: e =>
+      e shouldBe a [VDiskError.DiskFailed]
+      d.state shouldBe a [DiskState.Failed]
+
+  atest("a failed disk whose fence moves becomes fenced on the next renewal"):
+    for
+      _ <- createDisk()
+      d <- acquire()
+      _ <- failDisk(d)
+      b <- acquire()
+      before = d.state
+      _ <- d.renewLease()
+    yield
+      before shouldBe a [DiskState.Failed]
+      d.state should be (DiskState.Fenced)
+      b.state should be (DiskState.Serving)
+
+  atest("a failed disk that still owns its fence stays failed, and a renewal does not revive it"):
+    for
+      _ <- createDisk()
+      d <- acquire()
+      _ <- failDisk(d)
+      _ = advance(1.minute)
+      _ <- d.renewLease()
+      readErr <- soon("the read")(d.read(0, Sector).failed)
+      writeErr <- soon("the write")(d.write(0, pattern(Sector, 8), fua = false).failed)
+    yield
+      d.state shouldBe a [DiskState.Failed]
+      readErr shouldBe a [VDiskError.DiskFailed]
+      writeErr shouldBe a [VDiskError.DiskFailed]
+
+  atest("a failed alua disk steps down after 15 s without a renewal"):
+    for
+      _ <- createDisk(DiskSettings(access = DiskAccess.Alua))
+      d <- acquire()
+      _ <- failDisk(d)
+      // A renewal counts although the disk has failed
+      _ = advance(2.hours)
+      _ <- d.renewLease()
+      _ = failRenewals(d)
+      _ = advance(3.hours)
+      _ <- d.renewLease()
+      before = d.state
+      _ = advance(1.nano)
+      _ <- d.renewLease()
+    yield
+      before shouldBe a [DiskState.Failed]
+      d.state should be (DiskState.Fenced)
+
+  atest("a failed disk's renewals run by themselves until it is closed"):
+    val calls = new AtomicInteger(0)
+    val third = Promise[Unit]()
+    val later = Promise[Unit]()
+    for
+      _ <- createDisk()
+      d <- acquire(NoRenewals.copy(leaseRenewInterval = 5.millis))
+      _ <- failDisk(d)
+      read = d.fenceReader
+      _ = d.fenceReader = reader =>
+        if calls.incrementAndGet() == 3 then
+          third.success(())
+        read(reader)
+      _ <- soon("the third automatic renewal")(third.future)
+      failed = d.state
+      _ = d.close()
+      atClose = calls.get
+      _ = client.backgroundTaskManager.schedule(25.millis)(later.success(()))
+      _ <- later.future
+    yield
+      failed shouldBe a [DiskState.Failed]
+      calls.get should be (atClose)
+
   // ---- The timer ----
 
   atest("only one renewal runs at a time"):

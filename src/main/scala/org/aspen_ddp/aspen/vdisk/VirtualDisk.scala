@@ -2,7 +2,7 @@ package org.aspen_ddp.aspen.vdisk
 
 import java.util.{Arrays, UUID}
 
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, ObjectAllocator, StopRetrying}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, ObjectAllocator, ObjectReader, StopRetrying}
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, LruTierCache, TierCache}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.vdisk.BlockCommitter.{DataCommit, DataInput, MapEntry, MapResult, PendingDelete}
@@ -28,6 +28,9 @@ import scala.util.{Failure, Success}
   * Committed bytes are held in a bounded `CleanCache`, always at the block's known revision. Reads fetch only what
   * neither cache holds. A read that `SequentialDetector` finds continuing a stream adds readahead, within the same
   * block object, to the same fetch.
+  *
+  * A block's revision is learned with a settled read, since an ordinary one can miss what the previous owner flushed
+  * just before the takeover (see `acquire`). Fetches after that are ordinary and checked against the known revision.
   *
   * A failed commit is resolved before the block's next transaction is built. If the fence has moved, another owner
   * has taken the disk and it is `Fenced`. Otherwise the block's current revision shows whether the transaction
@@ -99,8 +102,8 @@ final class VirtualDisk private (val client: AspenClient,
   private[vdisk] def fetchCount: Long = synchronized(fetches)
   private[vdisk] def cleanBytes(index: Long): Long = synchronized(cleanCache.get(index).map(_.bytes).getOrElse(0L))
   private[vdisk] def dropClean(index: Long): Unit = synchronized(cleanCache.invalidate(index))
-  /** Performs every read fetch. Tests replace it to simulate a store serving an older revision */
-  @volatile private[vdisk] var rangeReader: RangeReader = (ptr, ranges) => client.readRanges(ptr, ranges)
+  /** Performs every read fetch, with the given reader. Tests replace it to simulate a store serving an older revision */
+  @volatile private[vdisk] var rangeReader: RangeReader = (reader, ptr, ranges) => reader.readRanges(ptr, ranges)
   /** Called as each map or data transaction starts, which proceeds once the result completes. Tests use it to
     * hold commits in flight and to see them start
     */
@@ -813,7 +816,9 @@ final class VirtualDisk private (val client: AspenClient,
           val ranges = needed(fetchEnd)
           synchronized:
             fetches += 1
-          rangeReader(ptr, ranges.map((a, e) => (a, e - a))).flatMap: states =>
+          // A known revision exposes a stale fetch. Without one only a settled read is sure to show everything flushed
+          val reader = if revision.isEmpty then client.settledReader else client
+          rangeReader(reader, ptr, ranges.map((a, e) => (a, e - a))).flatMap: states =>
             val fetchRevision = states.head.revision
             val fetched = states.map(s => (s.offset, s.data.getByteArray)).filter(_._2.nonEmpty)
             val outcome: Either[VDiskError, Boolean] = synchronized:
@@ -836,7 +841,7 @@ final class VirtualDisk private (val client: AspenClient,
                       st.length = states.flatMap(_.objectLength).headOption
                     fetched.foreach((o, bytes) => cleanCache.merge(b, o, bytes))
                   else if current.exists(_ != fetchRevision) && st.revisionLearned && st.inFlight.isEmpty then
-                    // The learned revision may have come from a lagging store. Only this owner's commits are
+                    // Not expected, as settled reads learn the current revision. Still, only this owner's commits are
                     // authoritative, so forget it and what was cached at it, and learn the block again
                     forgetRevision(b, st)
                   // A commit completed during the fetch is covered by the overlay or newer than the read
@@ -867,7 +872,8 @@ object VirtualDisk:
                                         adoptedBlocks: Long,
                                         deletedObjects: Long)
 
-  private[vdisk] type RangeReader = (DataObjectPointer, List[(Int, Int)]) => Future[List[DataObjectRangeState]]
+  private[vdisk] type RangeReader =
+    (ObjectReader, DataObjectPointer, List[(Int, Int)]) => Future[List[DataObjectRangeState]]
 
   /** Most deletions a single map transaction makes */
   private val MaxMapTxDeletes = 256
@@ -877,18 +883,24 @@ object VirtualDisk:
     override def fillInStackTrace(): Throwable = this
 
   /** Loads the disk and takes ownership of it, fencing any previous owner. `beforeOverwrite` can stop the takeover
-    * (see `DiskCatalog.takeOwnership`)
+    * (see `DiskCatalog.takeOwnership`).
+    *
+    * A flush is acknowledged once the stores have voted for its commits, before they apply them, and an ordinary read by
+    * another client can return what such a commit replaces. So the size, the map and each block's first fetch are read
+    * with settled reads, which show every transaction committed before they began. That covers all of the previous
+    * owner's: each has a shared lock on the fence, so none can commit once the takeover has. Settled reads wait for the
+    * transactions holding write locks, since any of them may have been flushed.
     */
   def acquire(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig(),
               beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[VirtualDisk] =
     given ExecutionContext = client.clientContext
 
     for
-      info <- DiskCatalog.load(client, name)
+      info <- DiskCatalog.load(client, name, settled = true)
       (_, fenceRevision) <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), beforeOverwrite)
       // The owner is the map's only writer and BlockMap remembers its changes, so any root can be cached
       tree <- KVObjectRootManager(client, DiskConfig.MapRootKey, info.configPointer,
-        LruTierCache(TierCache.DefaultNodesPerTier, anyRoot = true)).getDataObjectTree()
+        LruTierCache(TierCache.DefaultNodesPerTier, anyRoot = true), Some(client.settledReader)).getDataObjectTree()
       allocator <- client.getAllocator(info.allocatorId)
     yield
       new VirtualDisk(client, info, fenceRevision, BlockMap(tree), allocator, config)

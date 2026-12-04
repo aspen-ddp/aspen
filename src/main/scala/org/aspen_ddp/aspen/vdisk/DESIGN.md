@@ -172,7 +172,17 @@ Each step can be re-run, so a crash midway leaves a disk that `vdisk delete` can
 - **Detecting fencing:** a failed commit first checks the fence (`VirtualDisk.fenceHeld`). If the fence revision
   moved, the disk stops with `Fenced`, and every pending and future request fails with that error.
 
-A stale owner can therefore never overwrite a newer owner's data. It learns it was fenced only when a commit or a
+**What a new owner sees.** A FLUSH is acknowledged once the stores have voted for its commits, possibly before any
+store of the block has applied them. An ordinary read by another client, `readRanges` included, can then still return
+what the commit replaces. A new owner therefore uses settled reads (`AspenClient.settledReader`) wherever it has nothing
+to check the answer against: the disk's config (its size), the block map, and the fetch or adoption from which a block
+learns its revision. A settled read shows every transaction that committed before it began. That includes all of the
+old owner's: a transaction and the takeover both need a write threshold of the fence's stores, so they share one, which
+cannot vote for the takeover while it holds the transaction's shared lock, nor for the transaction afterwards. The price
+is that such a read waits for the holders of write locks on the object, for as long as they stay undecided. Any of them
+may be flushed data. `TakeoverReadSuite` covers this.
+
+A stale owner can never overwrite a newer owner's data. It learns it was fenced only when a commit or a
 stale read fails, though. An idle fenced owner still reports `Locked`; see the limitations section.
 
 ## 5. VirtualDisk internals
@@ -198,7 +208,7 @@ add a Host method; don't reach into `VirtualDisk`.
 | Field | Meaning |
 |-------|---------|
 | `lookedUp`, `pointer` | Whether the map entry is known, and the object pointer (`None` = unallocated, reads as zeros). |
-| `revision`, `length`, `revisionLearned` | The object's current revision and length. "Learned" means it came from a read rather than from one of this owner's commits, so it may be stale. |
+| `revision`, `length`, `revisionLearned` | The object's current revision and length. "Learned" means it came from a read rather than from one of this owner's commits, so it is not proof against another writer. |
 | `dirty: SegmentMap` | **Every** uncommitted write, including the pieces an in-flight commit is writing. A read's overlay is therefore just `dirty.snapshot`. |
 | `inFlight` | Snapshot being committed. At most one commit is in flight per block. |
 | `committedSeq`, waiters | Every write has a disk-wide `seq`. FUA and FLUSH wait for `committedSeq >= seq`. |
@@ -275,11 +285,11 @@ span several FSIF pools of the disk's allocation group; FSIF enrolls one release
 3. Work out the gaps that neither the clean cache nor the overlay covers, clipped to the object's length. If the
    `SequentialDetector` says this read continues a stream, extend the fetch with readahead within the same block
    object; the window starts at 4 logical blocks and doubles up to `maxReadahead`. Fetch everything in **one**
-   `client.readRanges` call.
+   `readRanges` call: a settled one while the block's revision is unknown (section 4), an ordinary one after that.
 4. Cache the result only if the fetched revision matches the known one (or no revision is known and no commit is
    in flight), and the block's generation hasn't changed. Bytes from another revision are never returned: the read
    retries with backoff (`StaleFetch`), after checking the fence. A mismatch against a *learned* revision makes the
-   block forget it, since a lagging store may have supplied that revision.
+   block forget it and learn it again. Settled reads should never learn a wrong one.
 
 `rangeReader` is the single point through which every fetch passes. Tests replace it to simulate stale stores.
 
@@ -575,7 +585,7 @@ reply status. A D-Bus `CheckConfig` failure is logged at info.
 | `vdisk serve` crashes or restarts | Unflushed writes are lost, as on power loss; flushed data is safe. The kernel keeps the devices; the initiator stalls. The restarted server's startup scan resets each ring, takes ownership again and serves. Commands not completed within the kernel's `cmd_time_out` (30 s default) fail. |
 | A second server takes the disk | The new owner bumps the fence. The old owner's next commit aborts, its disk stops with `Fenced`, and its I/O returns NOT READY 0x040B. |
 | A commit reports failure but did commit | Resolved by revision (data) or by finding the map change (map); counted in `Stats`. |
-| A store serves an old revision | Bytes from the wrong revision are never returned or cached; the read retries. |
+| A store serves an old revision | Bytes from the wrong revision are never returned or cached; the read retries. While no revision is known, the read is settled and waits for the stores to catch up. |
 | An invariant breaks (a block at an unexpected revision, or its object gone) | The disk stops with `DiskFailed`, and I/O returns medium errors. Removing and re-adding the backstore (a new `acquire`) starts over. |
 | One bad ring entry | That command fails with sense; the ring state is logged; the device keeps serving. |
 | The ring is inconsistent | Logged, ring reset through configfs, resync; the kernel retries. |
@@ -590,6 +600,7 @@ reply status. A D-Bus `CheckConfig` failure is logged at info.
 | `DiskGeometrySuite`, `SegmentMapSuite`, `CleanCacheSuite`, `SequentialDetectorSuite` | Pure data structures. |
 | `DiskCatalogSuite` | Create/load/list/grow/delete, name validation, idempotent grow and delete. |
 | `VirtualDiskSuite` | Read-your-writes, coalescing, FLUSH/FUA durability, map batching, ranged vs. overwrite commits, readahead, UNMAP races, grow. |
+| `TakeoverReadSuite` | A new owner sees flushed data, map entries and a grow that the stores have not applied yet. |
 | `VirtualDiskFailureSuite` | Takeover and fencing, crash-only close, unknown-outcome commits, adoption, stale stores. |
 | `DiskHandleSuite` | acquire/release/close interleavings and lock states. |
 | `tcmu/LibcSuite` | Real FFM downcalls: open (errno capture), pipe, poll, mmapShared and the closed arena, geteuid. |

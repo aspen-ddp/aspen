@@ -77,7 +77,10 @@ object DiskCatalog:
         }.recoverWith:
           case _: KeyAlreadyExists => Future.failed(DiskAlreadyExists(name))
 
-  def load(client: AspenClient, name: String): Future[DiskInfo] =
+  /** With `settled`, the size reflects every grow committed before the call, which then waits for transactions holding
+    * write locks on the config (`AspenClient.settledReader`)
+    */
+  def load(client: AspenClient, name: String, settled: Boolean = false): Future[DiskInfo] =
     given ExecutionContext = client.clientContext
 
     for
@@ -85,17 +88,19 @@ object DiskCatalog:
         case _: NoSuchElementException => Future.failed(DiskNotFound(name))
       config <- client.getRegisteredKeyValueObject(diskId).recoverWith:
         case _: NoSuchElementException => Future.failed(DiskNotFound(name))
-      info <- loadConfig(client, name, diskId, config)
+      info <- loadConfig(client, name, diskId, config, settled)
     yield
       info
 
   private def loadConfig(client: AspenClient,
                          name: String,
                          diskId: UUID,
-                         config: KeyValueObjectPointer): Future[DiskInfo] =
+                         config: KeyValueObjectPointer,
+                         settled: Boolean = false): Future[DiskInfo] =
     given ExecutionContext = client.clientContext
 
-    client.read(config, s"Config of virtual disk $name").map { state =>
+    val reader = if settled then client.settledReader else client
+    reader.read(config, s"Config of virtual disk $name").map { state =>
       def bytes(key: Key): Array[Byte] = state.contents(key).value.bytes
       DiskInfo(name, diskId, config,
         ObjectPointer(bytes(DiskConfig.FenceKey)).asInstanceOf[DataObjectPointer],

@@ -179,7 +179,8 @@ private[vdisk] final class BlockCommitter(client: AspenClient,
       val adopted = found match
         case None => Future.failed(StopRetrying(DiskFailed(s"block $index was found in the map, then not")))
         case Some(ptr) =>
-          client.readRange(ptr, 0, Some(0)).transform:
+          // Settled, as whenever a block learns its revision from a read
+          client.settledReader.readRange(ptr, 0, Some(0)).transform:
             case Failure(e: InvalidObject) => Failure(StopRetrying(DiskFailed(s"block $index's object is gone: $e")))
             case r => r.map(s => (ptr, s))
       retryOn(adopted).map: (ptr, s) =>

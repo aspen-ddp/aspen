@@ -423,7 +423,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
       _ = d2.rangeReader = staleOnce(pattern(BlockSize, 98))
       _ <- d2.read(4096, 4096)
       during = d2.cleanBytes(0)
-      _ = d2.rangeReader = (ptr, ranges) => client.readRanges(ptr, ranges)
+      _ = d2.rangeReader = (reader, ptr, ranges) => reader.readRanges(ptr, ranges)
       _ = gate.success(())
       _ <- flushed
       after = d2.cleanBytes(0)
@@ -445,9 +445,9 @@ class VirtualDiskSuite extends IntegrationTestSuite:
       _ <- d1.flush()
       d2 <- acquire(Held)
       _ <- d2.write(0, v2, fua = false)
-      _ = d2.rangeReader = (ptr, ranges) =>
+      _ = d2.rangeReader = (reader, ptr, ranges) =>
         entered.trySuccess(())
-        release.future.flatMap(_ => client.readRanges(ptr, ranges))
+        release.future.flatMap(_ => reader.readRanges(ptr, ranges))
       read = d2.read(4096, 4096)
       _ <- entered.future
       // The commit completes while the fetch is outstanding
@@ -458,6 +458,26 @@ class VirtualDiskSuite extends IntegrationTestSuite:
       r should be (v1.slice(4096, 8192))
       d2.fetchCount should be (1L)
       d2.cleanBytes(0) should be (4096L)
+
+  atest("only fetches of a block of unknown revision are settled"):
+    val v = pattern(BlockSize, 29)
+    val settled = ListBuffer[Boolean]()
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.write(0, v, fua = false)
+      _ <- d1.flush()
+      d2 <- acquire(Held)
+      _ = d2.rangeReader = (reader, ptr, ranges) =>
+        settled.synchronized(settled += (reader eq client.settledReader))
+        reader.readRanges(ptr, ranges)
+      r1 <- d2.read(8192, 4096)
+      _ = d2.dropClean(0)
+      r2 <- d2.read(8192, 4096)
+    yield
+      settled.toList should be (List(true, false))
+      r1 should be (v.slice(8192, 12288))
+      r2 should be (r1)
 
   atest("a wrongly learned revision is corrected by a later fetch"):
     val v1 = pattern(BlockSize, 27)
@@ -882,8 +902,8 @@ class VirtualDiskSuite extends IntegrationTestSuite:
   /** A reader whose first call returns `old`'s bytes at an unknown revision, as a lagging store would */
   private def staleOnce(old: Array[Byte]): RangeReader =
     val first = new java.util.concurrent.atomic.AtomicBoolean(true)
-    (ptr, ranges) =>
-      client.readRanges(ptr, ranges).map: states =>
+    (reader, ptr, ranges) =>
+      reader.readRanges(ptr, ranges).map: states =>
         if first.getAndSet(false) then
           val oldRevision = ObjectRevision(TransactionId(UUID.randomUUID()))
           states.map: s =>

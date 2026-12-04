@@ -4,6 +4,9 @@
 - Per disk: a KV config object (geometry plus a `DataObjectTKVL` block map) and a DataObject fence. The owner takes
   ownership by overwriting the fence and every commit carries a `SharedRevisionLock` on it, so a newer owner fences
   out older ones
+- An ordinary read can miss a commit the old owner was acknowledged, so a read whose result nothing checks must be
+  settled (`client.settledReader`): the config in `acquire`, the block map, and whatever a block learns its revision
+  from. Once the revision is known, fetches are ordinary and compared with it (`DESIGN.md` section 4)
 - Write-back: WRITE completes from memory; durable at FLUSH/FUA. Block objects are the largest multiple of the
   logical block size <= the allocator's `maxObjectSize`
 - A block's clean (`CleanBlock`) and dirty (`SegmentSnapshot`) pieces are kept sorted and non-overlapping, and are

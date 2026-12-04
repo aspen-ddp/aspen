@@ -93,3 +93,4 @@
   (`Tx.doCommit` releases and applies in one executor step), T committed means `writeThreshold` voters per object,
   and the stores that neither applied T nor held its lock number at most `width - writeThreshold`, below the read
   threshold. Cost is on the settled reader only; used by the system event log reader (`common/eventlog/DESIGN.md` 6.1)
+  and by a new vdisk owner (`vdisk/DESIGN.md` section 4), among others

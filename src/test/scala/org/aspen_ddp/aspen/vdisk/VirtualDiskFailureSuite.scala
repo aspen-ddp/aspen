@@ -504,9 +504,9 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
       _ <- da.write(0, pattern(BlockSize, 23), fua = false)
       _ <- da.flush()
       _ = da.dropClean(0)
-      _ = da.rangeReader = (ptr, ranges) =>
+      _ = da.rangeReader = (reader, ptr, ranges) =>
         entered.trySuccess(())
-        release.future.flatMap(_ => client.readRanges(ptr, ranges))
+        release.future.flatMap(_ => reader.readRanges(ptr, ranges))
       read = da.read(0, Sector)
       _ <- entered.future
       _ = da.close()
@@ -522,7 +522,7 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
       _ <- da.write(0, pattern(BlockSize, 24), fua = false)
       _ <- da.flush()
       _ = da.dropClean(0)
-      _ = da.rangeReader = (_, _) => Future.failed(new RuntimeException("injected"))
+      _ = da.rangeReader = (_, _, _) => Future.failed(new RuntimeException("injected"))
       err <- da.read(0, Sector).failed
     yield
       err shouldBe a [VDiskError.DiskFailed]
@@ -542,8 +542,8 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
       _ = da.dropClean(0)
       _ <- da.write(0, v2, fua = false)
       // The fetch reads the pre-commit revision, then is held while the commit completes
-      _ = da.rangeReader = (ptr, ranges) =>
-        client.readRanges(ptr, ranges).flatMap: states =>
+      _ = da.rangeReader = (reader, ptr, ranges) =>
+        reader.readRanges(ptr, ranges).flatMap: states =>
           entered.trySuccess(())
           release.future.map(_ => states)
       read = da.read(0, 2 * Sector)
@@ -594,8 +594,8 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
   /** A reader whose first call returns `old`'s bytes at an unknown revision, as a lagging store would */
   private def staleOnce(old: Array[Byte]): RangeReader =
     val first = new java.util.concurrent.atomic.AtomicBoolean(true)
-    (ptr, ranges) =>
-      client.readRanges(ptr, ranges).map: states =>
+    (reader, ptr, ranges) =>
+      reader.readRanges(ptr, ranges).map: states =>
         if first.getAndSet(false) then
           val oldRevision = ObjectRevision(TransactionId(UUID.randomUUID()))
           states.map: s =>

@@ -1,18 +1,13 @@
 package org.aspen_ddp.aspen.amoebafs.impl.simple
 
-import org.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
+import org.aspen_ddp.aspen.{IntegrationTestSuite, LaggingStores, TestNetwork}
 import org.aspen_ddp.aspen.client.RegisteredTypeFactory
 import org.aspen_ddp.aspen.amoebafs.impl.StaticTypeRegistry
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import org.aspen_ddp.aspen.common.DataBuffer
 import org.aspen_ddp.aspen.common.ida.IDA
-import org.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
-import org.aspen_ddp.aspen.common.network.{TxAcceptResponse, TxFinalized, TxMessage, TxResolved}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
-import org.aspen_ddp.aspen.common.pool.PoolId
-import org.aspen_ddp.aspen.common.store.StoreId
-import org.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
 import org.aspen_ddp.aspen.amoebafs.{BaseFile, ContentChange, Directory, FileInode, FilePointer, FileSystem, Inode, InodePointer}
 
 import scala.concurrent.{Future, Promise}
@@ -26,7 +21,7 @@ object FilesSystemTestSuite:
     override def write(offset: Long, buffers: List[DataBuffer], change: ContentChange): Future[(Long, List[DataBuffer])] =
       gate.future.flatMap(_ => super.write(offset, buffers, change))(using fs.executionContext)
 
-class FilesSystemTestSuite  extends IntegrationTestSuite {
+class FilesSystemTestSuite  extends IntegrationTestSuite with LaggingStores {
   import FilesSystemTestSuite.GatedFile
 
   var fs: FileSystem = scala.compiletime.uninitialized
@@ -79,22 +74,6 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
     yield
       ()
 
-  /** A new pool on the bootstrap device set, with its stores served. The host of a TestNetwork does not load a new
-    * pool's stores by itself, so they are loaded into it here, as in-memory ones
-    */
-  def servedPool(name: String, ida: IDA = net.ida, maxSliceSize: Option[Int] = None): Future[PoolId] =
-    for
-      poolId <- client.createNewStoragePool(name, ida, maxSliceSize, RocksDBConfig(),
-        StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
-      loads = (0 until ida.width).toList.map: i =>
-        net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), maxSliceSize.map(_.toLong),
-          Some(ida))
-      _ = handleEvents()
-      _ <- Future.sequence(loads)
-      _ <- waitForTransactionsToComplete()
-    yield
-      poolId
-
   /** Adds `inode` to `dir` as it is, whatever the filesystem would have created */
   def insertInode(dir: Directory, name: String, inode: Inode): Future[InodePointer] =
     client.transact: tx =>
@@ -110,36 +89,6 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
       else
         tree.foreach((_, _, vs) => Future.successful(found += DataObjectPointer(vs.value.bytes)).map(_ => ()))
           .map(_ => found.result())
-
-  /** Runs `change`, another server's, to its acknowledgement, with the stores of `to` yet to hear its outcome: they
-    * hold its locks and, but for its leader, have not applied it. Yields a release that delivers the outcome
-    */
-  def acknowledgedOnly(change: => Future[Unit], to: StoreId => Boolean = _ => true): Future[() => Unit] =
-    holding(change):
-      case m @ (_: TxResolved | _: TxFinalized) => to(m.to)
-      case _ => false
-
-  /** Runs `change`, another server's, to its acknowledgement, with no store able to decide it, not even its leader. All
-    * hold its locks until the release that this yields
-    */
-  def undecided(change: => Future[Unit]): Future[() => Unit] =
-    holding(change):
-      case _: TxAcceptResponse | _: TxResolved | _: TxFinalized => true
-      case _ => false
-
-  /** All servers of a test share the client. It forgets that it committed `change`, as this server's would not know */
-  private def holding(change: => Future[Unit])(holds: TxMessage => Boolean): Future[() => Unit] =
-    var held = List[TxMessage]()
-    net.dropTxMessage = m =>
-      val hold = holds(m)
-      if hold then
-        held = held :+ m
-      hold
-    change.map: _ =>
-      client.txStatusCache.forgetForTest()
-      () =>
-        net.dropTxMessage = _ => false
-        held.foreach(net.deliverTransactionMessage)
 
   /** Refreshes `file` until `seen`: its inode's stores can be a moment behind the acknowledgement of a change */
   def refreshUntil(file: BaseFile)(seen: => Boolean): Future[Unit] =

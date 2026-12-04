@@ -185,6 +185,17 @@ class TransactionRangedWriteSuite extends AnyFunSuite with Matchers {
       AppendDelta.decode(td.localUpdates.head.data) should be (expected(i))
   }
 
+  test("old bytes are found among overlapping, nested and unsorted pieces") {
+    def piece(from: Int, to: Int) = (from, content.slice(from, to))
+    val state = RangedWriteState.fromRanges(p1, rev1, L,
+      List(piece(20, 25), piece(2, 12), piece(4, 6), piece(10, 15), piece(2, 5)))
+    state.oldBytes(2, 13).toList should be (content.slice(2, 15).toList)
+    state.oldBytes(7, 4).toList should be (content.slice(7, 11).toList)
+    state.oldBytes(20, 5).toList should be (content.slice(20, 25).toList)
+    intercept[IllegalArgumentException]:
+      state.oldBytes(14, 7)
+  }
+
   test("state missing old bytes for a written range throws") {
     // Holds [4, 10) and [10, 12) of a 30 byte object
     val state = RangedWriteState.fromRanges(p1, rev1, L, List((4, content.slice(4, 10)), (10, content.slice(10, 12))))

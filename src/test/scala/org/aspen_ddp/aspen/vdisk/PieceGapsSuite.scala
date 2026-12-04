@@ -1,5 +1,6 @@
 package org.aspen_ddp.aspen.vdisk
 
+import org.aspen_ddp.aspen.client.RangedWrite
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -69,3 +70,15 @@ class PieceGapsSuite extends AnyFunSuite with Matchers:
     VirtualDisk.gaps(20, 40, ps) should be(List((20, 30)))
     VirtualDisk.gaps(35, 40, ps) should be(Nil)
     VirtualDisk.gaps(20, 45, ps) should be(List((20, 30), (40, 45)))
+
+  test("overlapping finds each piece under any write once, in one pass"):
+    val ps = pieces((0, 10), (10, 10), (30, 10), (50, 10))
+    def writes(ranges: (Int, Int)*) = ranges.map((o, len) => RangedWrite(o, new Array[Byte](len)))
+    VirtualDisk.overlapping(ps, writes((2, 2), (6, 2), (9, 2))).map(_._1) should be(Vector(0, 10))
+    VirtualDisk.overlapping(ps, writes((20, 10), (40, 10))) should be(Vector.empty)
+    VirtualDisk.overlapping(ps, writes((5, 50))).map(_._1) should be(Vector(0, 10, 30, 50))
+    VirtualDisk.overlapping(ps, Nil) should be(Vector.empty)
+    val n = 1280
+    val many = Counting(pieces((0 until n).map(i => (i * 4096, 4096))*))
+    VirtualDisk.overlapping(many, writes((0 until n by 2).map(i => (i * 4096, 4096))*)).size should be(n / 2)
+    many.touched should be < 4 * n

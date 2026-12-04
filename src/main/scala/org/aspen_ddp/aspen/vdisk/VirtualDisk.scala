@@ -2,7 +2,8 @@ package org.aspen_ddp.aspen.vdisk
 
 import java.util.{Arrays, UUID}
 
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, ObjectAllocator, ObjectReader, StopRetrying}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, ObjectAllocator, ObjectReader, RangedWrite,
+  StopRetrying}
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, LruTierCache, TierCache}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.vdisk.BlockCommitter.{DataCommit, DataInput, MapEntry, MapResult, PendingDelete}
@@ -567,7 +568,7 @@ final class VirtualDisk private (val client: AspenClient,
         st.revision = Some(c.revision)
         st.length = Some(c.length)
         st.revisionLearned = false
-        input.snap.pieces.foreach((o, bytes) => cleanCache.merge(b, o, bytes))
+        cleanCache.mergeAll(b, input.snap.pieces)
       else
         // Unmapped during the commit: the object's deletion was waiting for it
         mapKickRequested = true
@@ -840,7 +841,8 @@ final class VirtualDisk private (val client: AspenClient,
                       st.revisionLearned = true
                     if st.length.isEmpty then
                       st.length = states.flatMap(_.objectLength).headOption
-                    fetched.foreach((o, bytes) => cleanCache.merge(b, o, bytes))
+                    // In the order of the gaps, so sorted and non-overlapping
+                    cleanCache.mergeAll(b, fetched.toVector)
                   else if current.exists(_ != fetchRevision) && st.revisionLearned && st.inFlight.isEmpty then
                     // Not expected, as settled reads learn the current revision. Still, only this owner's commits are
                     // authoritative, so forget it and what was cached at it, and learn the block again
@@ -947,6 +949,26 @@ object VirtualDisk:
   private[vdisk] def gaps(from: Int, to: Int, a: IndexedSeq[(Int, Array[Byte])],
                           b: IndexedSeq[(Int, Array[Byte])]): List[(Int, Int)] =
     gaps(from, to, a).flatMap((s, e) => gaps(s, e, b))
+
+  /** The pieces that overlap any of the writes, each once. Both are sorted and non-overlapping, so one walk over the two
+    * finds them
+    */
+  private[vdisk] def overlapping(pieces: IndexedSeq[(Int, Array[Byte])],
+                                 writes: Seq[RangedWrite]): Vector[(Int, Array[Byte])] =
+    val result = Vector.newBuilder[(Int, Array[Byte])]
+    var remaining = writes.toList
+    var i = remaining.headOption.map(w => firstEndingAfter(pieces, w.offset)).getOrElse(pieces.length)
+    while i < pieces.length && remaining.nonEmpty do
+      val piece = pieces(i)
+      val (o, bytes) = piece
+      val w = remaining.head
+      if w.end <= o then
+        remaining = remaining.tail
+      else
+        if w.offset < o + bytes.length then
+          result += piece
+        i += 1
+    result.result()
 
   private[vdisk] def covers(pieces: IndexedSeq[(Int, Array[Byte])], from: Int, to: Int): Boolean = gaps(from, to, pieces).isEmpty
 

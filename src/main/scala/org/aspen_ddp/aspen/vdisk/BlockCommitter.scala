@@ -22,7 +22,7 @@ private[vdisk] final class BlockCommitter(client: AspenClient,
                                           allocator: ObjectAllocator,
                                           host: BlockCommitter.Host):
   import BlockCommitter.*
-  import VirtualDisk.covers
+  import VirtualDisk.{covers, overlapping}
 
   private given ExecutionContext = client.clientContext
 
@@ -135,8 +135,7 @@ private[vdisk] final class BlockCommitter(client: AspenClient,
           val writes = snap.writes
           val fstate = (revision, length) match
             case (Some(r), Some(len)) if writes.forall(w => covers(clean, w.offset, math.min(w.end, len).toInt)) =>
-              val needed = clean.filter: (o, bytes) =>
-                o + bytes.length <= len && writes.exists(w => o < w.end && w.offset < o + bytes.length)
+              val needed = overlapping(clean, writes).filter((o, bytes) => o + bytes.length <= len)
               Future.successful(RangedWriteState.fromRanges(ptr, r, len, needed.toList))
             case _ =>
               host.preImageRead()

@@ -12,18 +12,16 @@ import org.aspen_ddp.aspen.vdisk.tcmu.DeviceSettings
   *
   * Intentional differences from tcmu-runner: the caching page has WCE set only when the disk is write-back, and
   * the mode parameter header always has DPOFUA set; logical block provisioning is always enabled with an unmap
-  * granularity of one block object; INQUIRY reports SPC-4 and no 3PC (EXTENDED COPY is not implemented); VPD 0xB1 is
-  * not offered.
+  * granularity of one block object, and UNMAP and WRITE SAME are limited to 1024 of them; INQUIRY reports SPC-4 and
+  * no 3PC (EXTENDED COPY is not implemented); VPD 0xB1 is not offered.
   *
   * MAINTENANCE IN and OUT are not owned here: [[Alua]] answers REPORT and SET TARGET PORT GROUPS, and as in
   * tcmu-runner there are no others, so REPORT SUPPORTED OPERATION CODES is not emulated.
   */
 object Emulation:
   // scsi.h
-  private val MaxUnmapLbaCount = 32 * 1024 * 1024    // VPD_MAX_UNMAP_LBA_COUNT
   private val MaxUnmapBlockDescCount = 4            // VPD_MAX_UNMAP_BLOCK_DESC_COUNT
   private val MaxCawLength = 1                      // MAX_CAW_LENGTH
-  private val MaxWriteSameLength = 0xFFFFFFFFL      // VPD_MAX_WRITE_SAME_LENGTH
 
   private val ReadCapacity16 = 0x10                 // SERVICE ACTION IN 16 service action
 
@@ -181,9 +179,10 @@ object Emulation:
     System.arraycopy(ports, 0, buf, 4 + t10.length + naa.length, ports.length)
     buf
 
-  /** Unmap granularity and its alignment are one block object (tcmu-runner: hw_max_sectors and 0) */
+  /** Unmap granularity and its alignment are one block object (tcmu-runner: hw_max_sectors and 0). WRITE SAME has the
+    * limit of UNMAP, as it may be served as one (tcmu-runner: no limit)
+    */
   private def blockLimits(settings: DeviceSettings): Array[Byte] =
-    val granularity = settings.blockObjectSize / settings.blockSize
     val bb = ByteBuffer.allocate(64)
     bb.put(1, 0xB0.toByte)
     bb.putShort(2, 0x3c)
@@ -191,11 +190,11 @@ object Emulation:
     bb.put(5, MaxCawLength.toByte)
     bb.putInt(8, settings.maxSectors)  // maximum transfer length
     bb.putInt(12, settings.maxSectors) // optimal transfer length
-    bb.putInt(20, MaxUnmapLbaCount)
+    bb.putInt(20, settings.maxUnmapBlocks)
     bb.putInt(24, MaxUnmapBlockDescCount)
-    bb.putInt(28, granularity)
-    bb.putInt(32, granularity | 0x80000000) // UGAVALID
-    bb.putLong(36, MaxWriteSameLength)
+    bb.putInt(28, settings.unmapGranularity)
+    bb.putInt(32, settings.unmapGranularity | 0x80000000) // UGAVALID
+    bb.putLong(36, settings.maxUnmapBlocks)
     bb.array()
 
   /** LBPU, LBPWS, LBPWS10 and LBPRZ: unmapped blocks read as zero */

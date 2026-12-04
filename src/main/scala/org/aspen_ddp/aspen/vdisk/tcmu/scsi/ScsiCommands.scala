@@ -24,11 +24,12 @@ trait ScsiHandler:
   *
   * Differences from tcmu-runner: a payload whose length does not match the transfer length is INVALID FIELD IN CDB
   * (tcmu-runner: HARDWARE ERROR); an UNMAP whose descriptor data length runs past the parameter list is PARAMETER
-  * LIST LENGTH ERROR and nothing is unmapped (tcmu-runner reads past the list); WRITE AND VERIFY makes the
-  * write durable (with a flush, on a write-back disk) instead of reading back; WRITE SAME with the UNMAP bit unmaps
-  * only an aligned range whose block is all zero (tcmu-runner also unmaps a non-zero block); COMPARE AND WRITE honors
-  * FUA; FORMAT UNIT unmaps the device, which reads back as zeros as tcmu-runner's zero-fill does, without the FORMAT
-  * IN PROGRESS state.
+  * LIST LENGTH ERROR and nothing is unmapped (tcmu-runner reads past the list); the limit on the blocks of an UNMAP is
+  * lower, holds for the sum of its descriptors and also applies to WRITE SAME (`DeviceSettings.maxUnmapBlocks`);
+  * WRITE AND VERIFY makes the write durable (with a flush, on a write-back disk) instead of reading back; WRITE SAME
+  * with the UNMAP bit unmaps only an aligned range whose block is all zero (tcmu-runner also unmaps a non-zero block);
+  * COMPARE AND WRITE honors FUA; FORMAT UNIT unmaps the device, which reads back as zeros as tcmu-runner's zero-fill
+  * does, without the FORMAT IN PROGRESS state.
   *
   * A [[VDiskError]] maps to sense through [[ErrorMap]]; any other failure, synchronous or not, fails the returned
   * Future. Repeated per-command problems (disk errors, payload lengths that disagree with the CDB) go to `failures`,
@@ -47,7 +48,6 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
   private type Response = (ScsiResult, Array[Byte])
 
   // scsi.h
-  private val MaxUnmapLbaCount = 32L * 1024 * 1024  // VPD_MAX_UNMAP_LBA_COUNT
   private val MaxUnmapBlockDescCount = 4            // VPD_MAX_UNMAP_BLOCK_DESC_COUNT
   private val MaxCawLength = 1                      // MAX_CAW_LENGTH
   private val ReportLuns = 0xA0
@@ -146,12 +146,16 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
     else
       a.set(cdb, dataOut())
 
-  /** Only VPD page 0x83 needs the port's designators, which come from configfs */
+  /** Only VPD page 0x83 needs the port's designators, which come from configfs. While that cannot be read the page is
+    * BUSY: without them an initiator would not attach its ALUA handler until it scans again
+    */
   private def aluaInquiry(a: Alua, cdb: Array[Byte], dataOut: () => Array[Byte], dataInCapacity: Long)
       : Future[Response] =
     val identification = cdb.length > 2 && (cdb(1) & 0x01) != 0 && (cdb(2) & 0xff) == 0x83
-    val ports = if identification then a.designators() else Future.successful(Array.emptyByteArray)
-    ports.map(p => fit(Emulation.handle(cdb, current, dataOut, Some(p)).get, dataInCapacity))
+    val ports = if identification then a.designators() else Future.successful(Some(Array.emptyByteArray))
+    ports.map:
+      case Some(p) => fit(Emulation.handle(cdb, current, dataOut, Some(p)).get, dataInCapacity)
+      case None => (ScsiResult.Busy, Array.emptyByteArray)
 
   private def isDataCommand(op: Int): Boolean =
     op match
@@ -272,7 +276,8 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
       done(Sense.InvalidFieldInParamList)
     else
       val descs = List.tabulate(bddl / 16)(i => (be(par, 8 + 16 * i, 8), be(par, 16 + 16 * i, 4)))
-      if descs.exists(_._2 > MaxUnmapLbaCount) then
+      // SBC-4: the limit is for all descriptors together
+      if descs.map(_._2).sum > s.maxUnmapBlocks then
         done(Sense.InvalidFieldInParamList)
       else if descs.exists((lba, n) => !inRange(s, lba, n)) then
         done(Sense.LbaOutOfRange)
@@ -295,12 +300,14 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
       done(Sense.InvalidFieldInCdb)
     else if blocks == 0 then
       done(Sense.InvalidFieldInCdb) // WSNZ is set
+    else if blocks > s.maxUnmapBlocks then
+      done(Sense.InvalidFieldInCdb) // the advertised MAXIMUM WRITE SAME LENGTH, with or without the UNMAP bit
     else if !inRange(s, lba, blocks) then
       done(Sense.LbaOutOfRange)
     else
       val bs = s.blockSize.toLong
       val range = (lba * bs, blocks * bs)
-      val granularity = math.max(1, s.blockObjectSize / s.blockSize)
+      val granularity = s.unmapGranularity
       val unmapIt = (cdb(1) & 0x08) != 0 && lba % granularity == 0 && blocks % granularity == 0 &&
         block.forall(_ == 0)
       locked(List(range), caw = false):
@@ -382,6 +389,7 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
 
   // ---- FORMAT UNIT ----
 
+  /** One unmap of the whole device, whatever its size. The command has no length that could be limited */
   private def format(s: DeviceSettings): Future[Response] =
     val range = (0L, s.lbaCount * s.blockSize)
     locked(List(range), caw = false)(device.unmap(List(range))).map(_ => (ScsiResult.Good, Array.emptyByteArray))

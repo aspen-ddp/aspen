@@ -7,10 +7,12 @@ import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
 import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ListBuffer
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
+import scala.util.Try
 
 class DiskHandleSuite extends IntegrationTestSuite:
 
@@ -86,6 +88,35 @@ class DiskHandleSuite extends IntegrationTestSuite:
     yield
       r should be (data)
       e should be (1L)
+
+  /** Runs `f` on a thread of its own while another one holds both monitors */
+  private def whileHeld[A](a: AnyRef, b: AnyRef)(f: => A): Future[A] =
+    val result = Promise[A]()
+    val done = new CountDownLatch(1)
+    Thread.ofPlatform().daemon().start: () =>
+      a.synchronized:
+        b.synchronized:
+          Thread.ofPlatform().daemon().start(() => result.complete(Try(f)))
+          done.await(20, TimeUnit.SECONDS)
+    within(10.seconds, "a call that should need neither monitor")(result.future).transform: r =>
+      done.countDown()
+      r
+
+  atest("lockState and the disk's state need no monitor"):
+    for
+      _ <- createDisk()
+      h <- open()
+      _ <- h.acquire()
+      d = h.ownedDisk.get
+      serving <- whileHeld(h, d)((d.state, h.lockState))
+      _ = d.close()
+      fenced <- whileHeld(h, d)((d.state, h.lockState))
+      _ = h.close()
+      unlocked <- whileHeld(h, d)(h.lockState)
+    yield
+      serving should be ((DiskState.Serving, LockState.Locked))
+      fenced should be ((DiskState.Fenced, LockState.Fenced))
+      unlocked should be (LockState.Unlocked)
 
   atest("concurrent acquires share one takeover"):
     for

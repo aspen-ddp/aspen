@@ -178,7 +178,8 @@ the first ext4 mount (lazy-init zeroout).
 * **UNMAP and WRITE SAME.** The device reports thin provisioning (LBPME, LBPRZ: unmapped blocks read as zero) with an
   unmap granularity of one block object. UNMAP releases whole block objects and zeroes partial ranges. Linux issues
   WRITE ZEROES as WRITE SAME(16) with the UNMAP bit; when its start and length are aligned to one block object it is
-  served as an UNMAP, otherwise as ordinary writes of zeros. FORMAT UNIT unmaps the whole device. COMPARE AND WRITE
+  served as an UNMAP, otherwise as ordinary writes of zeros. Each command covers at most 1024 block objects, which the
+  device reports, so the initiator splits longer ranges. FORMAT UNIT unmaps the whole device. COMPARE AND WRITE
   is supported.
 * **Growing.** Disks only grow; a smaller size fails. Any of these works:
   * Set the backstore's size: `sudo targetcli /backstores/user:aspen/vd1 set attribute dev_size=<bytes>` (if
@@ -207,10 +208,13 @@ the first ext4 mount (lazy-init zeroout).
   errors rather than a hang. Raise it if Aspen may stall or restart for longer. Set it before the LUN is created,
   since the kernel refuses the change while the device is exported (*verify on first run*), and consider the
   initiator's own SCSI command timeout (`/sys/block/sdX/device/timeout`, 30 s by default) too.
-  Reads stall with Aspen as well, also cached ones, once it has been unreachable for 5 s.
-* **Large discards.** On a write-through disk a large UNMAP or a FORMAT UNIT waits for all its deletions. It may take
-  longer than `cmd_time_out` and then fail. This has not been measured. If `fstrim` or `mkfs` fails that way, raise
-  `cmd_time_out`, or skip the discard (`mkfs.ext4 -E nodiscard`).
+  Reads stall with Aspen as well, also cached ones, once it has been unreachable for 5 s. vdisk serve then logs `its
+  lease has lapsed, so reads wait until it is renewed`, and `its lease is renewed` once they go on.
+* **Large discards.** On a write-through disk an UNMAP waits for its deletions and for those still outstanding from
+  earlier ones. One command covers at most 1024 block objects, but many may be queued. A FORMAT UNIT (`sg_format`) has
+  no such limit and waits for the deletion of the whole disk. Either may take longer than `cmd_time_out` and then fail.
+  This has not been measured. If `fstrim` or `mkfs` fails that way, raise `cmd_time_out`, make the initiator's discards
+  smaller (`/sys/block/sdX/queue/discard_max_bytes`), or skip the discard (`mkfs.ext4 -E nodiscard`).
 
 ## Two hosts
 Two hosts can serve one disk, so that an initiator with multipath moves to the other when one fails. One host is active

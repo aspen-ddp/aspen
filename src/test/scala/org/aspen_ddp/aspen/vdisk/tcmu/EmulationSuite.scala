@@ -71,21 +71,21 @@ class EmulationSuite extends AnyFunSuite with Matchers:
     hex("01 03 00 10 60 01 40 5a 5d 1e 2f 34 a5 b4 6c 78 d9 e0 f1 a2"))
 
   // scsi.c:tcmu_emulate_evpd_inquiry, case 0xb0, with unmap enabled and main.c's defaults: WSNZ = 1,
-  // MAX_CAW_LENGTH = 1, max and optimal transfer = hw_max_sectors (1024), MAXIMUM UNMAP LBA COUNT =
-  // VPD_MAX_UNMAP_LBA_COUNT (32 Mi), MAXIMUM UNMAP BLOCK DESCRIPTOR COUNT = VPD_MAX_UNMAP_BLOCK_DESC_COUNT (4),
-  // MAXIMUM WRITE SAME LENGTH = VPD_MAX_WRITE_SAME_LENGTH. Difference, by design: OPTIMAL UNMAP GRANULARITY and
-  // UNMAP GRANULARITY ALIGNMENT are one block object (16384 / 4096 = 4 blocks), where main.c uses
-  // hw_max_sectors and 0. An alignment equal to the granularity is the same as 0 modulo the granularity.
-  private val GoldenVpdB0 = Array.concat(
+  // MAX_CAW_LENGTH = 1, max and optimal transfer = hw_max_sectors (1024), MAXIMUM UNMAP BLOCK DESCRIPTOR COUNT =
+  // VPD_MAX_UNMAP_BLOCK_DESC_COUNT (4). Differences, by design: MAXIMUM UNMAP LBA COUNT and MAXIMUM WRITE SAME LENGTH
+  // are 1024 block objects, where tcmu-runner has 32 Mi blocks and no limit. OPTIMAL UNMAP GRANULARITY and UNMAP
+  // GRANULARITY ALIGNMENT are one block object, where main.c uses hw_max_sectors and 0. An alignment equal to the
+  // granularity is the same as 0 modulo the granularity.
+  private def goldenVpdB0(maxUnmap: String, granularity: String, alignment: String) = Array.concat(
     hex("00 b0 00 3c 01 01 00 00"),
     hex("00 00 04 00"),
     hex("00 00 04 00"),
     hex("00 00 00 00"),
-    hex("02 00 00 00"),
+    hex(maxUnmap),
     hex("00 00 00 04"),
-    hex("00 00 00 04"),
-    hex("80 00 00 04"),
-    hex("00 00 00 00 ff ff ff ff"),
+    hex(granularity),
+    hex(alignment),
+    hex("00 00 00 00 " + maxUnmap),
     zeros(20))
 
   // scsi.c:tcmu_emulate_mode_sense over modesense_handlers (handle_rwrecovery_page, handle_cache_page,
@@ -162,7 +162,18 @@ class EmulationSuite extends AnyFunSuite with Matchers:
     u32(d, 28) should be (4L)
     (d(32) & 0x80) should be (0x80)
     (u32(d, 32) & 0x7fffffffL) should be (4L)
-    d.toSeq should be (GoldenVpdB0.toSeq)
+
+  // 1024 block objects of 4 blocks, of 4096 blocks, and of 3 blocks. With objects of 49152 blocks 1024 would be more
+  // than 32 Mi blocks, and the 682 that fit are 1ff8000h blocks
+  List(
+    (4096, 16384, "00 00 10 00", "00 00 00 04", "80 00 00 04"),
+    (4096, 16 * 1024 * 1024, "00 40 00 00", "00 00 10 00", "80 00 10 00"),
+    (4096, 12288, "00 00 0c 00", "00 00 00 03", "80 00 00 03"),
+    (512, 24 * 1024 * 1024, "01 ff 80 00", "00 00 c0 00", "80 00 c0 00")
+  ).foreach: (blockSize, objectSize, maxUnmap, granularity, alignment) =>
+    test(s"VPD 0xB0 with $blockSize byte blocks and $objectSize byte block objects"):
+      val d = ok(inquiry(evpd = true, 0xB0), settings.copy(blockSize = blockSize, blockObjectSize = objectSize))
+      d.toSeq should be (goldenVpdB0(maxUnmap, granularity, alignment).toSeq)
 
   test("VPD 0xB2 advertises UNMAP and WRITE SAME provisioning"):
     val d = ok(inquiry(evpd = true, 0xB2))

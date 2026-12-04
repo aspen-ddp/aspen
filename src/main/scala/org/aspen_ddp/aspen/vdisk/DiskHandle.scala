@@ -19,12 +19,15 @@ import scala.util.control.NonFatal
   * disk (`Takeover.mayBeLeased`). Only an owner that finished this wait marks the fence released: the mark says that
   * the leases of all the owners before it have ended too.
   *
-  * State changes are serialized on this object's monitor, which is never held across a Future.
+  * State changes are serialized on this object's monitor, which is never held across a Future. `lockState` is read
+  * without it.
   */
 final class DiskHandle private (client: AspenClient,
                                 name: String,
                                 config: VDiskConfig,
                                 loaded: DiskInfo) extends LockableBlockDevice:
+
+  import DiskHandle.Held
 
   private given ExecutionContext = client.clientContext
 
@@ -32,10 +35,14 @@ final class DiskHandle private (client: AspenClient,
 
   def diskId: UUID = loaded.diskId
 
-  private var disk: Option[VirtualDisk] = None
+  /** The disk and the takeover in progress. They change together, so one value holds both. Written under the monitor,
+    * and volatile for `lockState`, which each command of an alua disk reads on its ring's thread
+    */
+  @volatile private var held = Held(None, None)
+  private def disk: Option[VirtualDisk] = held.disk
+  private def takeover: Option[Future[Unit]] = held.takeover
   /** Geometry to report while there is no owned disk */
   private var lastGeometry: DiskGeometry = loaded.geometry
-  private var takeover: Option[Future[Unit]] = None
   /** The disk of the takeover that is waiting out the previous owner's lease, and a promise whose failure ends it */
   private var waiting: Option[(VirtualDisk, Promise[Unit])] = None
   /** Set for the whole of a `release`, so an `acquire` arriving meanwhile waits for it instead of seeing a disk
@@ -59,12 +66,13 @@ final class DiskHandle private (client: AspenClient,
 
   def geometry: DiskGeometry = synchronized(disk.map(_.geometry).getOrElse(lastGeometry))
 
+  /** Lock-free */
   def lockState: LockState =
-    val (acquiring, d) = synchronized((takeover.nonEmpty, disk))
-    if acquiring then
+    val now = held
+    if now.takeover.nonEmpty then
       LockState.Acquiring
     else
-      d.map(_.state) match
+      now.disk.map(_.state) match
         case None => LockState.Unlocked
         case Some(DiskState.Serving) => LockState.Locked
         case Some(DiskState.Fenced) => LockState.Fenced
@@ -111,7 +119,7 @@ final class DiskHandle private (client: AspenClient,
                 Right((Future.unit, None))
               else
                 val p = Promise[Unit]()
-                takeover = Some(p.future)
+                held = held.copy(takeover = Some(p.future))
                 Right((p.future, Some((p, disk, generation))))
     decision match
       case Left(r) => r.recover { case _ => () }.flatMap(_ => acquire(portGroup))
@@ -126,17 +134,20 @@ final class DiskHandle private (client: AspenClient,
               case NonFatal(e) => Future.failed(e)
           acquired.onComplete: r =>
             val discarded = synchronized:
-              takeover = None
               waiting = None
               r match
                 case Success(d) if gen == generation =>
                   // A grow may have committed since the takeover loaded the size. The name may be another disk's by now
                   if d.info.diskId == diskId then
                     d.adoptSize(lastGeometry.size)
-                  disk = Some(d)
+                  held = Held(Some(d), None)
                   None
-                case Success(d) => Some(d)
-                case Failure(_) => None
+                case Success(d) =>
+                  held = held.copy(takeover = None)
+                  Some(d)
+                case Failure(_) =>
+                  held = held.copy(takeover = None)
+                  None
             discarded.foreach(_.close())
             r match
               case Success(_) if discarded.isDefined => p.failure(Fenced)
@@ -241,9 +252,11 @@ final class DiskHandle private (client: AspenClient,
     synchronized:
       if disk.exists(_ eq d) then
         lastGeometry = d.geometry
-        disk = None
+        held = held.copy(disk = None)
 
 object DiskHandle:
+
+  private final case class Held(disk: Option[VirtualDisk], takeover: Option[Future[Unit]])
 
   /** Loads the disk without taking ownership of it. The handle serves it with the settings loaded here */
   def open(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig()): Future[DiskHandle] =

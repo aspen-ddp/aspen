@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.vdisk
 
-import org.aspen_ddp.aspen.{IntegrationTestSuite, LaggingStores, TestNetwork}
+import org.aspen_ddp.aspen.{IntegrationTestSuite, LaggingStores, LogCapture, TestNetwork}
 import org.aspen_ddp.aspen.client.{DataObjectState, ReadTimeout}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
@@ -8,10 +8,12 @@ import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 /** An owner completes no read unless a recent settled read of the fence shows that nobody had taken the disk. The lease
   * runs on a clock that only the tests move, and renewals on a timer that does not fire during one, so each test
@@ -40,13 +42,15 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
     opened.foreach(_.close())
     opened.clear()
 
-  private def createDisk(settings: DiskSettings = DiskSettings(), poolId: PoolId = Radicle.poolId): Future[DiskInfo] =
+  private def createDisk(settings: DiskSettings = DiskSettings(), poolId: PoolId = Radicle.poolId,
+                         name: String = "d"): Future[DiskInfo] =
     client.getStoragePool(poolId).flatMap: pool =>
-      DiskCatalog.create(client, "d", new PoolObjectAllocator(client, pool), DiskSize, settings = settings)
+      DiskCatalog.create(client, name, new PoolObjectAllocator(client, pool), DiskSize, settings = settings)
 
   private def acquire(config: VDiskConfig = Config,
-                      beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[VirtualDisk] =
-    VirtualDisk.acquire(client, "d", config, beforeOverwrite = beforeOverwrite).map: d =>
+                      beforeOverwrite: () => Future[Unit] = () => Future.unit,
+                      name: String = "d"): Future[VirtualDisk] =
+    VirtualDisk.acquire(client, name, config, beforeOverwrite = beforeOverwrite).map: d =>
       opened += d
       d
 
@@ -248,6 +252,64 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       during should be (false)
       r1 should be (data)
       r2 should be (data)
+
+  /** The levels of the lines `VirtualDisk` logs at info or above about the disk `name` while `f` runs. Other suites log
+    * through it in parallel, so the name must be used by one test only
+    */
+  private def logLevels(name: String)(f: => Future[Unit]): Future[List[scribe.Level]] =
+    val levels = new ConcurrentLinkedQueue[scribe.Level]()
+    val handler = scribe.handler.LogHandler(scribe.Level.Info): r =>
+      if r.logOutput.plainText.contains(s"virtual disk $name:") then levels.add(r.level)
+    val logger = VirtualDisk.getClass.getName.stripSuffix("$")
+    LogCapture.add(logger, handler)
+    Future.delegate(f).transform: r =>
+      LogCapture.remove(logger, handler)
+      r.map(_ => levels.asScala.toList)
+
+  atest("a lapsed lease is logged once, and so is its renewal"):
+    val name = "lapsed-lease"
+    for
+      _ <- createDisk(name = name)
+      a <- acquire(name = name)
+      read = a.fenceReader
+      unexpired <- logLevels(name):
+        failRenewals(a)
+        advance(59.minutes)
+        a.renewLease()
+      lapsed <- logLevels(name):
+        advance(1.minute)
+        a.renewLease()
+      again <- logLevels(name):
+        a.renewLease().flatMap(_ => a.renewLease())
+      renewed <- logLevels(name):
+        a.fenceReader = read
+        a.renewLease()
+      steady <- logLevels(name)(a.renewLease())
+      second <- logLevels(name):
+        failRenewals(a)
+        advance(1.hour)
+        a.renewLease()
+    yield
+      unexpired shouldBe empty
+      lapsed should be (List(scribe.Level.Warn))
+      again shouldBe empty
+      renewed should be (List(scribe.Level.Info))
+      steady shouldBe empty
+      second should be (List(scribe.Level.Warn))
+
+  atest("a failed disk's lease is not logged as lapsed"):
+    val name = "failed-disk-lease"
+    for
+      _ <- createDisk(name = name)
+      d <- acquire(name = name)
+      _ <- failDisk(d)
+      lines <- logLevels(name):
+        failRenewals(d)
+        advance(2.hours)
+        d.renewLease()
+    yield
+      d.state shouldBe a [DiskState.Failed]
+      lines shouldBe empty
 
   atest("an alua owner steps down after 15 s without a renewal"):
     val data = pattern(Sector, 6)

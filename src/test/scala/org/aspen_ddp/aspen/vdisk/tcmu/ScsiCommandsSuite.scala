@@ -159,22 +159,51 @@ class ScsiCommandsSuite extends BoundedTests with Matchers:
       expectSense(r2, Sense.LbaOutOfRange)
       dev.calls should be (empty)
 
+  /** A 1 GiB disk, whose limit is 4096 blocks (1024 block objects of 4) */
+  private def limitFixture(): (FakeBlockDevice, ScsiCommands) =
+    val dev = new FakeBlockDevice(DiskGeometry(1024 * Mi, Bs, 16384))
+    (dev, new ScsiCommands(dev, settings.copy(size = 1024 * Mi)))
+
   test("UNMAP enforces the advertised block limits"):
-    val (dev, cmds) = fixture(DiskGeometry(1L << 40, Bs, 16384))
-    val big = new ScsiCommands(dev, settings.copy(size = 1L << 40))
-    val five = unmapList(List.tabulate(5)(i => (i * 8L, 4)))
-    val tooLong = unmapList(List((0L, 32 * 1024 * 1024 + 1)))
-    val maxLong = unmapList(List((0L, 32 * 1024 * 1024)))
+    val (dev, cmds) = limitFixture()
+    val refused = List(
+      List.tabulate(5)(i => (i * 8L, 4)),
+      List((0L, 4097)),
+      // The limit is for the sum of the descriptors
+      List((0L, 4096), (8192L, 1)),
+      List.tabulate(4)(i => (i * 8192L, 1025)),
+      List.fill(4)((0L, -1)))
+    val atLimit = List(
+      List((4L, 4096)),
+      List.tabulate(4)(i => (i * 8192L, 1024)))
+    def unmapAll(lists: List[List[(Long, Int)]]): Future[List[ScsiResult]] =
+      Future.sequence(lists.map(unmapList(_)).map(l => run(cmds, unmapCdb(l.length), l).map(_._1)))
     for
-      (r1, _) <- run(big, unmapCdb(five.length), five)
-      (r2, _) <- run(big, unmapCdb(tooLong.length), tooLong)
+      bad <- unmapAll(refused)
       _ = dev.calls should be (empty)
-      (r3, _) <- run(big, unmapCdb(maxLong.length), maxLong)
+      ok <- unmapAll(atLimit)
     yield
-      expectSense(r1, Sense.InvalidFieldInParamList)
-      expectSense(r2, Sense.InvalidFieldInParamList)
-      good(r3)
-      dev.logged should be (List(("unmap", List(List((0L, 32L * 1024 * 1024 * Bs))))))
+      bad.foreach(expectSense(_, Sense.InvalidFieldInParamList))
+      ok.foreach(good)
+      dev.logged should be (atLimit.map(l => ("unmap", List(l.map((lba, n) => (lba * Bs, n.toLong * Bs))))))
+
+  test("WRITE SAME enforces the advertised maximum length"):
+    val (dev, cmds) = limitFixture()
+    val zeros = new Array[Byte](Bs)
+    for
+      (unmap, _) <- run(cmds, writeSame16(0, 4100, unmap = true), zeros)
+      (write, _) <- run(cmds, writeSame16(0, 4097, unmap = false), zeros)
+      (huge, _) <- run(cmds, writeSame16(0, 0xffffffffL, unmap = true), zeros)
+      _ = dev.calls should be (empty)
+      (atLimit, _) <- run(cmds, writeSame16(4, 4096, unmap = true), zeros)
+      unmapped = dev.logged
+      (written, _) <- run(cmds, writeSame16(4, 4096, unmap = false), zeros)
+    yield
+      List(unmap, write, huge).foreach(expectSense(_, Sense.InvalidFieldInCdb))
+      good(atLimit)
+      unmapped should be (List(("unmap", List(List((4L * Bs, 4096L * Bs))))))
+      good(written)
+      dev.names.drop(1) should be (List.fill(16)("write"))
 
   test("WRITE SAME with UNMAP bit unmaps"):
     val (dev, cmds) = fixture()
@@ -223,8 +252,8 @@ class ScsiCommandsSuite extends BoundedTests with Matchers:
     * first chunks are issued together, so all of them have been once `dev.call(0)` continues
     */
   private def longWriteSame(): (FakeBlockDevice, ScsiCommands, Future[(ScsiResult, Array[Byte])]) =
-    val dev = new FakeBlockDevice(DiskGeometry(128 * Mi, Bs, 16384), auto = false)
-    val cmds = new ScsiCommands(dev, settings.copy(size = 128 * Mi))
+    val dev = new FakeBlockDevice(DiskGeometry(128 * Mi, Bs, Mi.toInt), auto = false)
+    val cmds = new ScsiCommands(dev, settings.copy(size = 128 * Mi, blockObjectSize = Mi.toInt))
     (dev, cmds, run(cmds, writeSame16(1, 64 * Mi / Bs, unmap = true), new Array[Byte](Bs)))
 
   test("a chunked WRITE SAME has several chunks in flight"):
@@ -507,6 +536,12 @@ class ScsiCommandsSuite extends BoundedTests with Matchers:
       r.readLen should be (Some(8))
       d.length should be (8)
 
+  test("FORMAT UNIT has no limit"):
+    val (dev, cmds) = limitFixture()
+    run(cmds, cdb(Op.FormatUnit, 0, 0, 0, 0, 0)).map: (r, _) =>
+      good(r)
+      dev.logged should be (List(("unmap", List(List((0L, 1024 * Mi))))))
+
   test("FORMAT UNIT unmaps the whole device"):
     val (dev, cmds) = fixture(DiskGeometry(16 * Mi, Bs, 16384))
     run(cmds, cdb(Op.FormatUnit, 0, 0, 0, 0, 0)).map: (r, _) =>
@@ -540,14 +575,16 @@ class ScsiCommandsSuite extends BoundedTests with Matchers:
   private def returned(r: ScsiResult, bytes: Int): Assertion =
     (r.status, r.readLen) should be ((ScsiStatus.Good, Some(bytes)))
 
-  private def aluaFixture(state: LockState): (FakeBlockDevice, ScsiCommands) =
+  private val portGroups = PortGroups(List(
+    PortGroup("a", 1, false, 15, List(TargetPort(1, 5, true))),
+    PortGroup("b", 2, false, 15, List(TargetPort(2, 5, false)))))
+
+  private def aluaFixture(state: LockState, groups: () => PortGroups = () => portGroups)
+      : (FakeBlockDevice, ScsiCommands) =
     val dev = new FakeBlockDevice()
     dev.state = state
     val failures = FailureLog("vd1", log = (_, _) => ())
-    val groups = PortGroups(List(
-      PortGroup("a", 1, false, 15, List(TargetPort(1, 5, true))),
-      PortGroup("b", 2, false, 15, List(TargetPort(2, 5, false)))))
-    (dev, new ScsiCommands(dev, settings, failures, Some(new Alua(dev, () => groups, () => settings.size, failures))))
+    (dev, new ScsiCommands(dev, settings, failures, Some(new Alua(dev, groups, () => settings.size, failures))))
 
   boundedTest("a standby path refuses data commands and TEST UNIT READY without touching the disk"):
     val (dev, cmds) = aluaFixture(LockState.Unlocked)
@@ -664,3 +701,21 @@ class ScsiCommandsSuite extends BoundedTests with Matchers:
         cdb(0x51, 0x94, 0, 4, 0, 0, 0, 1, 0x51, 0x95, 0, 4, 0, 0, 0, 1).toList)
       returned(cut, 8)
       few.toList should be (ids.take(8).toList)
+
+  boundedTest("VPD 0x83 is BUSY while the port groups cannot be read, and names no port if none is local"):
+    @volatile var groups: () => PortGroups = () => throw new java.io.IOException("gone")
+    val (_, cmds) = aluaFixture(LockState.Unlocked, () => groups())
+    val (_, single) = fixture()
+    val vpd83 = cdb(Op.Inquiry, 1, 0x83, 0, 255, 0)
+    for
+      (failed, none) <- run(cmds, vpd83)
+      (other, _) <- run(cmds, inquiry)
+      _ = groups = () => PortGroups(Nil)
+      (noPort, ids) <- run(cmds, vpd83)
+      (_, plainIds) <- run(single, vpd83)
+    yield
+      (failed.status, failed.readLen) should be ((ScsiStatus.Busy, None))
+      none shouldBe empty
+      good(other)
+      good(noPort)
+      ids.toList should be (plainIds.toList)

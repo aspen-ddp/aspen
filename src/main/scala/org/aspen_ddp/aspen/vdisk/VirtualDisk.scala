@@ -29,9 +29,9 @@ import scala.util.{Failure, Success}
   * transactions, one at a time per disk, each batching every such block waiting at the time. Every commit shared-locks
   * the fence at the revision this owner took ownership at.
   *
-  * All state is guarded by this object's monitor. Aspen calls and promise completions are collected while holding
-  * it (see `locked`) and run after it is released. In-flight commit data stays in `BlockState.dirty` until the
-  * commit succeeds, so a read's overlay is just the dirty pieces in its range.
+  * All state is guarded by this object's monitor, except that `state` is read without it. Aspen calls and promise
+  * completions are collected while holding it (see `locked`) and run after it is released. In-flight commit data stays
+  * in `BlockState.dirty` until the commit succeeds, so a read's overlay is just the dirty pieces in its range.
   *
   * Committed bytes are held in a bounded `CleanCache`, always at the block's known revision. Reads fetch only what
   * neither cache holds. A read that `SequentialDetector` finds continuing a stream adds readahead, within the same
@@ -88,7 +88,8 @@ final class VirtualDisk private (val client: AspenClient,
   private var dirtyTotal = 0L
   /** Sum of the dirty bytes of the blocks whose timer is set, kept by `countWaiting` */
   private var waitingTotal = 0L
-  private var stopped: Option[VDiskError] = None
+  /** Written under the monitor. Volatile for `state`, which each command of an alua disk reads on its ring's thread */
+  @volatile private var stopped: Option[VDiskError] = None
   private var mapTxRunning = false
   /** Set under the monitor to start a map transaction once the current monitor section is done, so that every
     * block it makes ready joins one batch
@@ -119,6 +120,8 @@ final class VirtualDisk private (val client: AspenClient,
   private var renewalTimer: Option[ScheduledTask] = None
   /** The renewal in progress */
   private var renewing: Option[Future[Unit]] = None
+  /** The lease was logged as lapsed, and no renewal has succeeded since. Under the monitor */
+  private var lapseLogged = false
 
   private[vdisk] def dirtyBytes: Long = synchronized(dirtyTotal)
   private[vdisk] def waitingBytes: Long = synchronized(waitingTotal)
@@ -150,7 +153,8 @@ final class VirtualDisk private (val client: AspenClient,
   /** The block's map entry, as this owner's map knows it */
   private[vdisk] def lookupBlock(index: Long): Future[Option[DataObjectPointer]] = blockMap.lookup(index)
 
-  def state: DiskState = synchronized:
+  /** Lock-free */
+  def state: DiskState =
     stopped match
       case None => DiskState.Serving
       case Some(Fenced) => DiskState.Fenced
@@ -637,9 +641,13 @@ final class VirtualDisk private (val client: AspenClient,
         locked:
           renewing = None
           r match
-            case Success(fence) if fence.revision == fenceRevision => later(lease.renewed(began))
+            case Success(fence) if fence.revision == fenceRevision =>
+              logRenewed(began)
+              later(lease.renewed(began))
             case Success(_) | Failure(_: InvalidObject) => stop(Fenced)
-            case Failure(e) => stepDownIfDue(e)
+            case Failure(e) =>
+              stepDownIfDue(e)
+              logIfLapsed(e)
           scheduleRenewal(began)
           later(done.success(()))
       done.future
@@ -651,6 +659,21 @@ final class VirtualDisk private (val client: AspenClient,
       scribe.warn(s"virtual disk ${info.name}: giving the disk up, as its lease was last renewed " +
         s"${since.nanos.toSeconds} s ago. The last attempt failed: $cause")
       stop(Fenced)
+
+  /** A renewal failed. Says once why the disk's reads are held. Under the monitor */
+  private def logIfLapsed(cause: Throwable): Unit =
+    if stopped.isEmpty && !lapseLogged && !lease.valid then
+      lapseLogged = true
+      scribe.warn(s"virtual disk ${info.name}: its lease has lapsed, so reads wait until it is renewed. The last " +
+        s"attempt failed: $cause")
+
+  /** The renewal begun at `began` succeeded. Called before the lease knows of it. Under the monitor */
+  private def logRenewed(began: Long): Unit =
+    if lapseLogged then
+      lapseLogged = false
+      if stopped.isEmpty then
+        scribe.info(s"virtual disk ${info.name}: its lease is renewed, " +
+          s"${(began - lease.lastRenewal).nanos.toSeconds} s after the renewal before")
 
   /** Schedules the renewal that follows one begun at `began`, at once if it is already due. Under the monitor */
   private def scheduleRenewal(began: Long): Unit =

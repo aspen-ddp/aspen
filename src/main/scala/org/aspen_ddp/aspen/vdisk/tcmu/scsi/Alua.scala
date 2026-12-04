@@ -231,13 +231,13 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
 
   // ---- INQUIRY ----
 
-  /** The relative target port and target port group designators of VPD page 0x83, or nothing without a local port, as
-    * while the target is being set up
+  /** The relative target port and target port group designators of VPD page 0x83. Empty without a local port, as while
+    * the target is being set up. None if the port groups cannot be read
     */
-  def designators(): Future[Array[Byte]] =
-    readGroups().map(_.flatMap(_.local.toOption)).map:
-      case Some((group, port)) => designator(port, 0x4, port.relativeId) ++ designator(port, 0x5, group.id)
-      case None => Array.emptyByteArray
+  def designators(): Future[Option[Array[Byte]]] =
+    readGroups().map(_.map(_.local match
+      case Right((group, port)) => designator(port, 0x4, port.relativeId) ++ designator(port, 0x5, group.id)
+      case Left(_) => Array.emptyByteArray))
 
   /** Binary, with the port's protocol, and associated with the target port */
   private def designator(port: TargetPort, kind: Int, id: Int): Array[Byte] =

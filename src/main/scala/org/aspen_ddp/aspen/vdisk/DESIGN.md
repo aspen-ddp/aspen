@@ -226,7 +226,8 @@ durations are in `VDiskConfig`:
 - A new owner's lease runs from before its takeover's transaction began.
 - A read checks the lease once it has all its bytes (`leased`), wherever they came from: the cache, a fetch, or the
   zeros of an unallocated block. If the lease has lapsed, the read waits for a renewal. So if Aspen is unreachable for
-  more than 5 s, cached reads wait for it too.
+  more than 5 s, cached reads wait for it too. The first renewal that fails with the lease lapsed logs a warning, and
+  the next one that succeeds an info line.
 - The read inside a COMPARE AND WRITE is covered as well. Its MISCOMPARE answer is not checked by any commit.
 - Writes need no lease, since their commits lock the fence.
 - **Stepping down:** when a renewal fails and the last successful one began more than `stepDownAfter` ago, the owner of
@@ -272,7 +273,8 @@ acknowledged. It learns that it was fenced at its next renewal, within about a s
 
 ### Concurrency model
 
-All state lives under the `VirtualDisk` monitor, which is **never held across a Future or an Aspen call**. The
+All state lives under the `VirtualDisk` monitor, which is **never held across a Future or an Aspen call**. Only `state`
+is read without it, from a volatile field, because `Alua` checks it for each command on the ring's thread. The
 `locked { ... }` helper runs a block under the monitor with a `Deferred` collector:
 - Promise completions, `launch`ed Aspen work and map-transaction kicks are queued with `later`/`launch`.
 - They run after the monitor is released.
@@ -470,7 +472,9 @@ geometry before fencing anybody. The operations:
 
 - **I/O without ownership:** fails with `NotOwner`.
 
-Every decision is made inside one `synchronized` block; Futures run outside it.
+Every decision is made inside one `synchronized` block; Futures run outside it. `lockState` takes no monitor: the disk
+and the takeover in progress are one immutable value (`Held`) in a volatile field, so it never sees one without the
+other.
 
 ## 7. The command ring (`ring/`, `TcmuDevice`)
 
@@ -629,16 +633,23 @@ and `scsi.c`, with the differences listed in the two files' scaladoc.
 | WRITE 6/10/12/16 | `write`, with FUA from `cdb[1] & 0x08` (`Cdb.fua`). |
 | WRITE AND VERIFY 10/16 | Write, then, on a write-back disk, flush. |
 | SYNCHRONIZE CACHE 10/16 | `flush`. |
-| UNMAP | `unmap` of up to 4 descriptors (no ANCHOR). A descriptor data length past the parameter list is PARAMETER LIST LENGTH ERROR and nothing is unmapped. |
-| WRITE SAME 10/16 | With the UNMAP bit, an all-zero block and a range aligned to one block object: `unmap`. Otherwise chunked writes of the repeated block (at most 1 MiB and `hw_max_sectors` per write, at most 16 at once). |
+| UNMAP | `unmap` of up to 4 descriptors (no ANCHOR) and, over all of them, `DeviceSettings.maxUnmapBlocks` blocks; more is INVALID FIELD IN PARAMETER LIST. A descriptor data length past the parameter list is PARAMETER LIST LENGTH ERROR and nothing is unmapped. |
+| WRITE SAME 10/16 | With the UNMAP bit, an all-zero block and a range aligned to one block object: `unmap`. Otherwise chunked writes of the repeated block (at most 1 MiB and `hw_max_sectors` per write, at most 16 at once). More than `maxUnmapBlocks` blocks is INVALID FIELD IN CDB, with or without the UNMAP bit. |
 | COMPARE AND WRITE | One block: read, compare, write (honoring FUA). A mismatch is MISCOMPARE with the byte offset in the INFORMATION field. |
-| FORMAT UNIT | Unmaps the whole device, which then reads back as zeros. |
-| INQUIRY | Standard (SPC-4, CmdQue; TPGS = explicit only on an `alua` disk, else 0) and VPD 0x00, 0x80 (unit serial), 0x83 (device identification; on an `alua` disk also the local port's relative target port and target port group), 0xB0 (block limits: max transfer from `hw_max_sectors`, unmap granularity and alignment of one block object), 0xB2 (logical block provisioning: LBPU, LBPWS, LBPWS10, LBPRZ). |
+| FORMAT UNIT | Unmaps the whole device, which then reads back as zeros. Unlike UNMAP it has no limit (section 14). |
+| INQUIRY | Standard (SPC-4, CmdQue; TPGS = explicit only on an `alua` disk, else 0) and VPD 0x00, 0x80 (unit serial), 0x83 (device identification; on an `alua` disk also the local port's relative target port and target port group), 0xB0 (block limits: max transfer from `hw_max_sectors`, unmap granularity and alignment of one block object, at most `maxUnmapBlocks` per UNMAP and WRITE SAME), 0xB2 (logical block provisioning: LBPU, LBPWS, LBPWS10, LBPRZ). |
 | READ CAPACITY 10, SERVICE ACTION IN 16 / READ CAPACITY 16 | The kernel's size; READ CAPACITY 16 sets LBPME and LBPRZ. |
 | MODE SENSE / MODE SELECT 6/10 | Read-write error recovery, caching (WCE=1 on a write-back disk, else 0) and control pages. The mode parameter header sets DPOFUA, so Linux sends real FUA writes. MODE SELECT accepts only the current values. |
 | TEST UNIT READY, REQUEST SENSE, START STOP UNIT | Emulated. |
 | MAINTENANCE IN 0x0A (REPORT TARGET PORT GROUPS), MAINTENANCE OUT 0x0A (SET TARGET PORT GROUPS) | `alua` disks only: see below. |
 | anything else | ILLEGAL REQUEST, INVALID COMMAND OPERATION CODE. |
+
+**The limit of a discard** (`DeviceSettings.maxUnmapBlocks`) is 1024 block objects, or as many whole ones as fit in
+tcmu-runner's 32 Mi blocks. On a write-through disk an UNMAP completes only after its deletions, of which a map
+transaction makes at most 256 (`MaxMapTxDeletes`), one transaction at a time. A command at the limit therefore needs
+about four. MAXIMUM WRITE SAME LENGTH is the same number, because a WRITE SAME with the UNMAP bit takes the same path.
+There is only one such field, so it also limits a WRITE SAME that is written out. The limit is a multiple of the
+granularity, so an initiator that splits a long aligned range at it gets aligned pieces.
 
 **Unit attention.** After a size reconfig, the next command other than INQUIRY, REQUEST SENSE or REPORT LUNS gets
 UNIT ATTENTION, CAPACITY DATA HAS CHANGED (`Sense.CapacityChanged`), once.
@@ -651,7 +662,9 @@ the directories in the device's `alua/`, without `default_tg_pt_gp`. Each `membe
 TCMU does not say which port a command came in on, so exactly one group is local: the one with a port whose TPG is
 enabled. Every host has all the groups, with the same ids, and enables only its own TPG. They are read for RTPG, STPG
 and VPD page 0x83, never for a data command. With no local group, or several, RTPG and STPG are INVALID COMMAND
-OPERATION CODE, so the host cannot be activated. If configfs cannot be read they are BUSY.
+OPERATION CODE, so the host cannot be activated, and page 0x83 has no port designators, as while the target is being
+set up. If configfs cannot be read all three are BUSY: an initiator that got page 0x83 without the designators would not
+attach its ALUA handler until it scans again.
 
 *States.* The server keeps the state itself and never writes it to configfs. The kernel's own group states stay at
 active/optimized, its default, so that it does not reject I/O.
@@ -663,7 +676,8 @@ active/optimized, its default, so that it does not reject I/O.
 | `Acquiring` | transitioning | NOT READY, 0x040A |
 | `Unlocked`, `Fenced`, or a release in progress | standby | NOT READY, 0x040B |
 
-A failed disk is not a path failure, and moving would not repair a broken invariant. INQUIRY, REQUEST SENSE, MODE SENSE,
+A failed disk is not a path failure, and moving would not repair a broken invariant. `Alua.refusal` runs for each of
+these commands on the ring's thread and takes no monitor. INQUIRY, REQUEST SENSE, MODE SENSE,
 READ CAPACITY, RTPG and STPG are answered in every state. A pending unit attention comes first for all but INQUIRY and
 REQUEST SENSE.
 
@@ -749,7 +763,8 @@ line "N more <kind> since <first>" and starts a new window. The kinds `TcmuDevic
 | Kind | Meaning | What the initiator gets |
 |------|---------|-------------------------|
 | `no-local-port-group` | No port group, or more than one, has an enabled port. | INVALID COMMAND OPERATION CODE |
-| `port-groups` | configfs could not be read. | BUSY; VPD page 0x83 without the port's designators |
+| `port-groups` | configfs could not be read. | BUSY, for RTPG, STPG and VPD page 0x83 |
+| `bad-request` | An STPG names an invalid group or state. | INVALID FIELD IN PARAMETER LIST |
 | `fence-read` | RTPG could not read the fence within 3 s. | BUSY |
 | `takeover-failed`, `takeover-timeout` | An activation failed, or took longer than 25 s. | 4/0x670A |
 | `release-failed` | Releasing the disk failed. It is closed all the same. | GOOD |
@@ -831,7 +846,7 @@ Use these to make a race deterministic rather than relying on timing. Flaky test
 | A command returns the wrong sense | `ErrorMap.result`, `Sense`; `Alua.refusal` on an `alua` disk. |
 | A path never becomes active, or multipath does not join the paths | The `Alua` kinds in section 11; `PortGroups.local`; `Emulation.deviceIdentification`; on the initiator `multipath -ll` and `dmesg`. |
 | The access state or a failover is wrong | `Alua` (`state`, `activate`, `leave`), then `DiskHandle.acquire`/`release`. |
-| Reads hang while commits work | The lease: `VirtualDisk.renewLease`, `OwnerLease`. |
+| Reads hang while commits work | The lease, and a "its lease has lapsed" line: `VirtualDisk.renewLease`, `OwnerLease`. |
 | Change lease timing | `VDiskConfig`. Every host must use the same values. |
 | A ring entry is rejected or the ring resets | The `malformed-entry`/`ring-corrupt` log line and its dump; `Ring.nextItems`/`decodeCmd`; `RingLayout`. |
 | I/O hangs at the initiator | `TcmuDevice.completed`/`finish` (dropped completions are logged), `Ring.complete`, the `tcmu-<device>` thread's state; a `stale-completion` or `channel-error` line. |
@@ -861,9 +876,10 @@ Use these to make a race deterministic rather than relying on timing. Flaky test
   commit forgets an `alua` owner it was still waiting out: its own fence names group 0, so the next `single` owner
   serves at once, although the old `alua` server's lease may have up to 5 s left. Accepted: it needs the old `alua`
   server to be still running, against the rule to stop the other hosts before `set-access single`.
-- **A large UNMAP or FORMAT UNIT may be too slow on a write-through disk.** It waits for all its deletions, which may
-  take longer than the kernel's `cmd_time_out` (30 s), and the kernel would then fail the command. This has not been
-  measured.
+- **Discards may be too slow on a write-through disk.** FORMAT UNIT is one unmap of the whole device, without a limit.
+  It waits for all its deletions, which may take longer than the kernel's `cmd_time_out` (30 s), and the kernel would
+  then fail the command. An UNMAP is limited to 1024 block objects, but it also waits for every deletion outstanding
+  when it arrives, so for those of the UNMAPs queued before it. None of this has been measured.
 - **Task management does nothing.** `TcmuDevice` logs TMR entries and does not abort anything. Failover needs no more: a
   command already taken off the ring is either completed here, in order with later ones, or fenced, and after a takeover
   an old host's late write cannot commit.

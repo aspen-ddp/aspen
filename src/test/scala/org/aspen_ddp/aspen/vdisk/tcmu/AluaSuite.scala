@@ -209,7 +209,7 @@ class AluaSuite extends BoundedTests with Matchers:
     yield
       same(report, ScsiResult.Busy)
       same(set, ScsiResult.Busy)
-      designators shouldBe empty
+      designators should be (None)
       threads should be (List(true, true, true))
       f.failures.counts.values.sum should be (3L)
       f.dev.calls shouldBe empty
@@ -621,9 +621,9 @@ class AluaSuite extends BoundedTests with Matchers:
       _ = f.groups = () => PortGroups(List(remote))
       none <- f.alua.designators()
     yield
-      both.toList should be (hex("51 94 00 04 00 00 00 01  51 95 00 04 00 00 00 01"))
-      wide.toList should be (hex("61 94 00 04 00 00 03 04  61 95 00 04 00 00 01 02"))
-      none shouldBe empty
+      both.map(_.toList) should be (Some(hex("51 94 00 04 00 00 00 01  51 95 00 04 00 00 00 01")))
+      wide.map(_.toList) should be (Some(hex("61 94 00 04 00 00 03 04  61 95 00 04 00 00 01 02")))
+      none.map(_.toList) should be (Some(Nil))
       f.dev.calls shouldBe empty
       // Normal while the target is being set up
       f.failures.counts shouldBe empty

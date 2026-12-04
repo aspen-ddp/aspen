@@ -17,9 +17,12 @@ final case class DiskInfo(name: String,
                           configPointer: KeyValueObjectPointer,
                           fencePointer: DataObjectPointer,
                           geometry: DiskGeometry,
-                          allocatorId: ObjectAllocatorId)
+                          allocatorId: ObjectAllocatorId,
+                          settings: DiskSettings)
 
-/** Keys and value encodings of a disk's config object. Everything but `SizeKey` is fixed at creation. */
+/** Keys and value encodings of a disk's config object. Everything but `SizeKey` and `SettingsKey` is fixed at
+  * creation.
+  */
 object DiskConfig:
   /** Registry namespace for disk names */
   val RegistryNamespace: String = "vdisk"
@@ -29,6 +32,8 @@ object DiskConfig:
   val BlockObjectSizeKey: Key = Key("block-object-size")
   val AllocatorKey: Key = Key("allocator")
   val FenceKey: Key = Key("fence")
+  /** The disk's [[DiskSettings]]; changed by `DiskCatalog.changeSettings` */
+  val SettingsKey: Key = Key("settings")
   /** Hosts the Root of the block map, a DataObjects tree keyed by block index */
   val MapRootKey: Key = Key("map")
 

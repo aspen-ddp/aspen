@@ -26,12 +26,15 @@ object DiskCatalog:
              name: String,
              allocator: ObjectAllocator,
              size: Long,
-             logicalBlockSize: Int = 4096): Future[DiskInfo] =
+             logicalBlockSize: Int = 4096,
+             settings: DiskSettings = DiskSettings()): Future[DiskInfo] =
     given ExecutionContext = client.clientContext
 
     val validation: Either[VDiskError, DiskGeometry] =
       if name.isEmpty || name.contains('@') then
         Left(InvalidRequest(s"invalid disk name '$name': must be non-empty and contain no '@'"))
+      else if settings.invalid.isDefined then
+        Left(InvalidRequest(settings.invalid.get))
       else if logicalBlockSize != 512 && logicalBlockSize != 4096 then
         Left(InvalidGeometry(s"logical block size $logicalBlockSize is not 512 or 4096"))
       else if !isAligned(size, logicalBlockSize) then
@@ -69,11 +72,12 @@ object DiskCatalog:
               DiskConfig.BlockObjectSizeKey -> Value(DiskConfig.encodeInt(geometry.blockObjectSize)),
               DiskConfig.AllocatorKey -> Value(allocator.allocatorId.toArray),
               DiskConfig.FenceKey -> Value(fence.toArray),
+              DiskConfig.SettingsKey -> Value(settings.toArray),
               DiskConfig.MapRootKey -> Value(root.encode()))
             config <- allocator.allocateKeyValueObject(content)
             _ <- client.prepareRegisterObject(diskId, config)
           yield
-            DiskInfo(name, diskId, config, fence, geometry, allocator.allocatorId)
+            DiskInfo(name, diskId, config, fence, geometry, allocator.allocatorId, settings)
         }.recoverWith:
           case _: KeyAlreadyExists => Future.failed(DiskAlreadyExists(name))
 
@@ -107,7 +111,8 @@ object DiskCatalog:
         DiskGeometry(DiskConfig.decodeLong(bytes(DiskConfig.SizeKey)),
           DiskConfig.decodeInt(bytes(DiskConfig.LogicalBlockSizeKey)),
           DiskConfig.decodeInt(bytes(DiskConfig.BlockObjectSizeKey))),
-        ObjectAllocatorId(bytes(DiskConfig.AllocatorKey)))
+        ObjectAllocatorId(bytes(DiskConfig.AllocatorKey)),
+        DiskSettings.fromArray(bytes(DiskConfig.SettingsKey)))
     }.recoverWith:
       case _: InvalidObject => Future.failed(DiskNotFound(name))
 
@@ -149,6 +154,38 @@ object DiskCatalog:
           grown
       }.recover:
         case AlreadyAtSize => grown
+
+  /** Applies `change` to the disk's settings. The settings are re-read on every attempt, so `change` sees the latest
+    * value and an attempt that committed despite reporting a failure is recognized by the retry (the retry finds
+    * nothing to change). A change that leaves the settings as they are commits nothing. A result that is invalid
+    * fails with `InvalidRequest`. The one requirement on the settings' revision means two concurrent changes cannot
+    * each pass validation against a value the other replaced.
+    */
+  def changeSettings(client: AspenClient, name: String, change: DiskSettings => DiskSettings): Future[DiskInfo] =
+    given ExecutionContext = client.clientContext
+
+    load(client, name).flatMap: info =>
+      client.transactUntilSuccessful { tx =>
+        stopOnMissing(name, client.read(info.configPointer, s"Changing settings of virtual disk $name")).map: state =>
+          val settingsState = state.contents.getOrElse(DiskConfig.SettingsKey,
+            throw StopRetrying(DiskFailed(s"config of $name has no settings")))
+          val current =
+            try DiskSettings.fromArray(settingsState.value.bytes)
+            catch case e: IllegalArgumentException => throw StopRetrying(DiskFailed(e.getMessage))
+          val next = change(current)
+          next.invalid.foreach(reason => throw StopRetrying(InvalidRequest(reason)))
+          if next == current then
+            throw StopRetrying(SettingsUnchanged(current))
+          tx.update(info.configPointer, None, None,
+            KeyValueUpdate.KeyRevision(DiskConfig.SettingsKey, settingsState.revision) :: Nil,
+            Insert(DiskConfig.SettingsKey, next.toArray) :: Nil)
+          info.copy(settings = next)
+      }.recover:
+        case SettingsUnchanged(current) => info.copy(settings = current)
+
+  /** Ends a change attempt that finds nothing to change; never escapes `changeSettings` */
+  private final case class SettingsUnchanged(settings: DiskSettings) extends Exception("settings already as requested"):
+    override def fillInStackTrace(): Throwable = this
 
   /** Ends a grow attempt that finds the size already committed; never escapes `grow` */
   private object AlreadyAtSize extends Exception("disk already has the requested size"):

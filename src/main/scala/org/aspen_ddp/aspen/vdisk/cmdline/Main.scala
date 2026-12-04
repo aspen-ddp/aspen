@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator}
 import org.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram, GroupNotFound}
 import org.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
 import org.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging, formatBytes, parseByteSize}
-import org.aspen_ddp.aspen.vdisk.{DiskCatalog, DiskHandle, DiskInfo, VDiskError}
+import org.aspen_ddp.aspen.vdisk.{DiskAccess, DiskCatalog, DiskHandle, DiskInfo, DiskSettings, VDiskError, WriteCache}
 import org.aspen_ddp.aspen.vdisk.tcmu.{LinuxTcmuKernel, TcmuEvent, TcmuNetlink, TcmuService}
 import org.aspen_ddp.aspen.vdisk.tcmu.dbus.{HandlerLogic, TcmuDbusService}
 import org.aspen_ddp.aspen.vdisk.tcmu.sys.{Libc, Linux}
@@ -56,6 +56,51 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
       opt[Int]("block-size").text("Logical block size, 512 or 4096 (default 4096)").
         validate(x => if x == 512 || x == 4096 then success else failure("Block size must be 512 or 4096")).
         action((x, c) => c.copy(diskBlockSize = x)),
+      writeCacheOpt(p),
+      accessOpt(p),
+      checkConfig(c => DiskSettings(c.writeCache, c.access).invalid.fold(success)(failure)),
+    )
+
+  private val writeCacheLabels = WriteCache.values.map(_.label).mkString(", ")
+  private val accessLabels = DiskAccess.values.map(_.label).mkString(", ")
+
+  private def oneOf(parsed: Option[?], what: String, labels: String): Either[String, Unit] =
+    if parsed.isDefined then Right(()) else Left(s"$what must be one of: $labels")
+
+  private def writeCacheOpt(p: ArgParser): OptionDef[?, VdiskArgs] =
+    import p.*
+    opt[String]("write-cache").valueName("<mode>").
+      text(s"When a write completes: $writeCacheLabels (default write-through)").
+      validate(x => oneOf(WriteCache.parse(x), "Write cache", writeCacheLabels)).
+      action((x, c) => c.copy(writeCache = WriteCache.parse(x).get))
+
+  private def accessOpt(p: ArgParser): OptionDef[?, VdiskArgs] =
+    import p.*
+    opt[String]("access").valueName("<mode>").
+      text(s"How hosts share the disk: $accessLabels (default single)").
+      validate(x => oneOf(DiskAccess.parse(x), "Access", accessLabels)).
+      action((x, c) => c.copy(access = DiskAccess.parse(x).get))
+
+  private def setWriteCacheArgs(p: ArgParser): List[OptionDef[?, VdiskArgs]] =
+    import p.*
+    List(
+      clientConfigArg(p),
+      bootstrapHostOption(p),
+      diskNameArg(p, "Name of the virtual disk"),
+      arg[String]("<mode>").text(s"One of: $writeCacheLabels").
+        validate(x => oneOf(WriteCache.parse(x), "Write cache", writeCacheLabels)).
+        action((x, c) => c.copy(writeCache = WriteCache.parse(x).get)),
+    )
+
+  private def setAccessArgs(p: ArgParser): List[OptionDef[?, VdiskArgs]] =
+    import p.*
+    List(
+      clientConfigArg(p),
+      bootstrapHostOption(p),
+      diskNameArg(p, "Name of the virtual disk"),
+      arg[String]("<mode>").text(s"One of: $accessLabels").
+        validate(x => oneOf(DiskAccess.parse(x), "Access", accessLabels)).
+        action((x, c) => c.copy(access = DiskAccess.parse(x).get)),
     )
 
   private def growArgs(p: ArgParser): List[OptionDef[?, VdiskArgs]] =
@@ -79,13 +124,18 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
     Command("serve", "Serves virtual disks to the Linux kernel's TCMU target (requires root)", serveArgs,
       c => run_vdisk_server(c.session, c.client.networkCacheDir)),
     Command("create", "Creates a new virtual disk", createArgs,
-      c => create_disk(c.session, c.diskName, c.diskGroupName, c.diskSize, c.diskBlockSize)),
+      c => create_disk(c.session, c.diskName, c.diskGroupName, c.diskSize, c.diskBlockSize,
+        DiskSettings(c.writeCache, c.access))),
     Command("list", "Lists all virtual disks", configOnlyArgs,
       c => list_disks(c.session)),
     Command("grow", "Grows a virtual disk", growArgs,
       c => grow_disk(c.session, c.diskName, c.diskSize)),
     Command("delete", "Deletes a virtual disk and all of its data", deleteArgs,
       c => delete_disk(c.session, c.diskName)),
+    Command("set-write-cache", "Sets when a virtual disk's writes complete: write-through or write-back",
+      setWriteCacheArgs, c => set_write_cache(c.session, c.diskName, c.writeCache)),
+    Command("set-access", "Sets whether a virtual disk is served by one host or several: single or alua",
+      setAccessArgs, c => set_access(c.session, c.diskName, c.access)),
   )
 
   /** Translates the known disk failures into messages; None for anything else */
@@ -93,6 +143,7 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
     case VDiskError.DiskAlreadyExists(n) => Some(s"a disk named '$n' already exists")
     case VDiskError.DiskNotFound(n) => Some(s"disk '$n' not found")
     case VDiskError.InvalidGeometry(reason) => Some(reason)
+    case VDiskError.InvalidRequest(reason) => Some(reason)
     case _ => None
 
   /** Allocates the disk's objects, block map included, in the named allocation group */
@@ -100,7 +151,8 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
                   diskName: String,
                   groupName: String,
                   size: Long,
-                  blockSize: Int): Int =
+                  blockSize: Int,
+                  settings: DiskSettings = DiskSettings()): Int =
     configureLogging()
     val (client, network, _) = createAspenClient(session)
     network.startIoThread(client)
@@ -113,7 +165,7 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
 
     val f = for
       alloc <- allocator
-      info <- DiskCatalog.create(client, diskName, alloc, size, blockSize)
+      info <- DiskCatalog.create(client, diskName, alloc, size, blockSize, settings)
     yield info
 
     awaitAndReport(f):
@@ -144,6 +196,35 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
       case Success(info) => println(s"Grew disk ${formatDiskInfo(info)}")
       case Failure(err) =>
         println(s"Error: ${diskErrorMessage(err).getOrElse(s"growing disk failed: ${err.getMessage}")}")
+
+  private val TakesEffect = "Takes effect once each server of this disk is restarted, or its backstore re-added. " +
+    "Then log in again or rescan on the initiator."
+
+  def set_write_cache(session: ClientSession, diskName: String, mode: WriteCache): Int =
+    change_settings(session, diskName, _.copy(writeCache = mode), Nil)
+
+  def set_access(session: ClientSession, diskName: String, mode: DiskAccess): Int =
+    val advice = mode match
+      case DiskAccess.Alua =>
+        "Restart the server already serving this disk before adding it on a second host: until then it may " +
+          "acknowledge writes from memory."
+      case DiskAccess.Single =>
+        "Stop every other host's server of this disk first: one still in alua mode can take the disk back."
+    change_settings(session, diskName, _.copy(access = mode), List(advice))
+
+  private def change_settings(session: ClientSession, diskName: String, change: DiskSettings => DiskSettings,
+                              advice: List[String]): Int =
+    configureLogging()
+    val (client, network, _) = createAspenClient(session)
+    network.startIoThread(client)
+    given ExecutionContext = client.clientContext
+
+    awaitAndReport(DiskCatalog.changeSettings(client, diskName, change)):
+      case Success(info) =>
+        println(s"Changed disk ${formatDiskInfo(info)}")
+        (TakesEffect :: advice).foreach(println)
+      case Failure(err) =>
+        println(s"Error: ${diskErrorMessage(err).getOrElse(s"changing disk settings failed: ${err.getMessage}")}")
 
   def delete_disk(session: ClientSession, diskName: String): Int =
     configureLogging()
@@ -260,4 +341,5 @@ object Main extends CommandLineProgram[VdiskArgs]("vdisk"):
   /** One line describing a disk */
   private[cmdline] def formatDiskInfo(d: DiskInfo): String =
     val g = d.geometry
-    s"${d.name}  ${formatBytes(g.size)}  block ${g.logicalBlockSize}  object ${g.blockObjectSize}  ${d.diskId}"
+    s"${d.name}  ${formatBytes(g.size)}  block ${g.logicalBlockSize}  object ${g.blockObjectSize}  " +
+      s"${d.settings.writeCache.label}  ${d.settings.access.label}  ${d.diskId}"

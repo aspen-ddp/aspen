@@ -146,6 +146,94 @@ class DiskCatalogSuite extends IntegrationTestSuite:
       unaligned shouldBe a [VDiskError.InvalidGeometry]
       after.geometry.size should be (131072L)
 
+  atest("create defaults to write-through and single"):
+    for
+      alloc <- allocator()
+      _ <- DiskCatalog.create(client, "d1", alloc, 65536)
+      loaded <- DiskCatalog.load(client, "d1")
+    yield
+      loaded.settings should be (DiskSettings())
+
+  atest("create keeps the given settings"):
+    val back = DiskSettings(WriteCache.WriteBack, DiskAccess.Single)
+    val alua = DiskSettings(WriteCache.WriteThrough, DiskAccess.Alua)
+    for
+      alloc <- allocator()
+      _ <- DiskCatalog.create(client, "d1", alloc, 65536, settings = back)
+      _ <- DiskCatalog.create(client, "d2", alloc, 65536, settings = alua)
+      d1 <- DiskCatalog.load(client, "d1")
+      d2 <- DiskCatalog.load(client, "d2")
+    yield
+      d1.settings should be (back)
+      d2.settings should be (alua)
+
+  atest("create refuses an alua write-back disk"):
+    for
+      alloc <- allocator()
+      err <- DiskCatalog.create(client, "d1", alloc, 65536,
+        settings = DiskSettings(WriteCache.WriteBack, DiskAccess.Alua)).failed
+      missing <- DiskCatalog.load(client, "d1").failed
+    yield
+      err shouldBe a [VDiskError.InvalidRequest]
+      missing shouldBe a [VDiskError.DiskNotFound]
+
+  atest("changeSettings changes one setting and keeps the other"):
+    for
+      alloc <- allocator()
+      _ <- DiskCatalog.create(client, "d1", alloc, 65536)
+      a <- DiskCatalog.changeSettings(client, "d1", _.copy(writeCache = WriteCache.WriteBack))
+      b <- DiskCatalog.changeSettings(client, "d1", _.copy(writeCache = WriteCache.WriteThrough))
+      c <- DiskCatalog.changeSettings(client, "d1", _.copy(access = DiskAccess.Alua))
+      loaded <- DiskCatalog.load(client, "d1")
+    yield
+      a.settings should be (DiskSettings(WriteCache.WriteBack, DiskAccess.Single))
+      b.settings should be (DiskSettings())
+      c.settings should be (DiskSettings(WriteCache.WriteThrough, DiskAccess.Alua))
+      loaded.settings should be (c.settings)
+
+  atest("changeSettings to the current value commits nothing"):
+    for
+      alloc <- allocator()
+      info <- DiskCatalog.create(client, "d1", alloc, 65536)
+      before <- client.read(info.configPointer)
+      same <- DiskCatalog.changeSettings(client, "d1", _.copy(writeCache = WriteCache.WriteThrough))
+      after <- client.read(info.configPointer)
+    yield
+      same.settings should be (DiskSettings())
+      after.contents(DiskConfig.SettingsKey).revision should be (before.contents(DiskConfig.SettingsKey).revision)
+
+  atest("changeSettings refuses the pair"):
+    for
+      alloc <- allocator()
+      _ <- DiskCatalog.create(client, "back", alloc, 65536, settings = DiskSettings(WriteCache.WriteBack))
+      _ <- DiskCatalog.create(client, "alua", alloc, 65536, settings = DiskSettings(access = DiskAccess.Alua))
+      e1 <- DiskCatalog.changeSettings(client, "back", _.copy(access = DiskAccess.Alua)).failed
+      e2 <- DiskCatalog.changeSettings(client, "alua", _.copy(writeCache = WriteCache.WriteBack)).failed
+      back <- DiskCatalog.load(client, "back")
+      alua <- DiskCatalog.load(client, "alua")
+    yield
+      e1 shouldBe a [VDiskError.InvalidRequest]
+      e2 shouldBe a [VDiskError.InvalidRequest]
+      back.settings should be (DiskSettings(WriteCache.WriteBack))
+      alua.settings should be (DiskSettings(access = DiskAccess.Alua))
+
+  atest("concurrent changes cannot make an alua write-back disk"):
+    for
+      alloc <- allocator()
+      _ <- DiskCatalog.create(client, "d1", alloc, 65536)
+      f1 = DiskCatalog.changeSettings(client, "d1", _.copy(writeCache = WriteCache.WriteBack))
+      f2 = DiskCatalog.changeSettings(client, "d1", _.copy(access = DiskAccess.Alua))
+      r1 <- f1.transform(scala.util.Success(_))
+      r2 <- f2.transform(scala.util.Success(_))
+      loaded <- DiskCatalog.load(client, "d1")
+    yield
+      List(r1, r2).count(_.isSuccess) should be (1)
+      List(r1, r2).flatMap(_.failed.toOption).foreach(_ shouldBe a [VDiskError.InvalidRequest])
+      loaded.settings.invalid should be (None)
+
+  atest("changeSettings of an unknown disk"):
+    DiskCatalog.changeSettings(client, "nope", identity).failed.map(_ shouldBe a [VDiskError.DiskNotFound])
+
   atest("takeOwnership increments the epoch"):
     val o1 = UUID.randomUUID()
     val o2 = UUID.randomUUID()

@@ -4,7 +4,7 @@ import org.aspen_ddp.aspen.client.PoolObjectAllocatorId
 import org.aspen_ddp.aspen.cmdline.CommandLineProgramTests
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import org.aspen_ddp.aspen.common.pool.PoolId
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, DiskInfo}
+import org.aspen_ddp.aspen.vdisk.{DiskAccess, DiskGeometry, DiskInfo, DiskSettings, WriteCache}
 import org.aspen_ddp.aspen.vdisk.tcmu.TcmuEvent
 import org.aspen_ddp.aspen.vdisk.tcmu.sys.{Linux, SysError}
 
@@ -16,8 +16,9 @@ class MainSuite extends CommandLineProgramTests:
 
   programTests(Main)
 
-  test("the commands are serve, create, list, grow and delete"):
-    Main.Commands.map(_.name) shouldBe List("serve", "create", "list", "grow", "delete")
+  test("the commands are serve, create, list, grow, delete, set-write-cache and set-access"):
+    Main.Commands.map(_.name) shouldBe List("serve", "create", "list", "grow", "delete", "set-write-cache",
+      "set-access")
 
   test("formatDiskInfo renders one line for a disk"):
     val id = UUID.fromString("3f1ca5f7-74be-405d-aa48-739fc23651a4")
@@ -26,8 +27,11 @@ class MainSuite extends CommandLineProgramTests:
       new KeyValueObjectPointer(ObjectId(new UUID(1, 1)), pool, new Array[Byte](40)),
       new DataObjectPointer(ObjectId(new UUID(1, 2)), pool, new Array[Byte](40)),
       DiskGeometry(107374182400L, 4096, 65536),
-      PoolObjectAllocatorId(pool))
-    Main.formatDiskInfo(info) shouldBe s"disk1  100.0 GiB  block 4096  object 65536  $id"
+      PoolObjectAllocatorId(pool),
+      DiskSettings())
+    Main.formatDiskInfo(info) shouldBe s"disk1  100.0 GiB  block 4096  object 65536  write-through  single  $id"
+    Main.formatDiskInfo(info.copy(settings = DiskSettings(WriteCache.WriteBack, DiskAccess.Single))) should
+      include ("write-back  single")
 
   test("create requires --group and no longer takes --pool"):
     val group = parseClientCommand(Main, "create", "d", "1G", "--group", "g").getOrElse(fail("--group did not parse"))
@@ -37,6 +41,35 @@ class MainSuite extends CommandLineProgramTests:
     parseClientCommand(Main, "create", "d", "1G", "--pool", "p") shouldBe None
     parseClientCommand(Main, "create", "d", "1G", "--pool", "p", "--group", "g") shouldBe None
     parseClientCommand(Main, "create", "d", "1G") shouldBe None
+
+  test("create takes --write-cache and --access, defaulting to write-through and single"):
+    val dflt = parseClientCommand(Main, "create", "d", "1G", "--group", "g").getOrElse(fail("create did not parse"))
+    dflt.writeCache shouldBe WriteCache.WriteThrough
+    dflt.access shouldBe DiskAccess.Single
+    val both = parseClientCommand(Main, "create", "d", "1G", "--group", "g", "--write-cache", "write-back",
+      "--access", "single").getOrElse(fail("create did not parse"))
+    both.writeCache shouldBe WriteCache.WriteBack
+    both.access shouldBe DiskAccess.Single
+    parseClientCommand(Main, "create", "d", "1G", "--group", "g", "--access", "alua")
+      .getOrElse(fail("create did not parse")).access shouldBe DiskAccess.Alua
+    parseClientCommand(Main, "create", "d", "1G", "--group", "g", "--write-cache", "fast") shouldBe None
+    parseClientCommand(Main, "create", "d", "1G", "--group", "g", "--access", "many") shouldBe None
+
+  test("create rejects an alua write-back disk while parsing"):
+    parseClientCommand(Main, "create", "d", "1G", "--group", "g", "--write-cache", "write-back",
+      "--access", "alua") shouldBe None
+
+  test("set-write-cache and set-access take a disk and a value"):
+    val wc = parseClientCommand(Main, "set-write-cache", "d", "write-back").getOrElse(fail("did not parse"))
+    wc.mode shouldBe "set-write-cache"
+    wc.diskName shouldBe "d"
+    wc.writeCache shouldBe WriteCache.WriteBack
+    val ac = parseClientCommand(Main, "set-access", "d", "alua").getOrElse(fail("did not parse"))
+    ac.diskName shouldBe "d"
+    ac.access shouldBe DiskAccess.Alua
+    parseClientCommand(Main, "set-write-cache", "d", "alua") shouldBe None
+    parseClientCommand(Main, "set-access", "d", "write-back") shouldBe None
+    parseClientCommand(Main, "set-access", "d") shouldBe None
 
   test("serve parses --network-cache-dir and no longer takes --socket"):
     val parsed = parseClientCommand(Main, "serve", "--network-cache-dir", "/tmp/nc")

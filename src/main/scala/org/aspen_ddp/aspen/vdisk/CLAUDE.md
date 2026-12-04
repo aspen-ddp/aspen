@@ -9,6 +9,9 @@
   from. Once the revision is known, fetches are ordinary and compared with it (`DESIGN.md` section 4)
 - Write-back: WRITE completes from memory; durable at FLUSH/FUA. Block objects are the largest multiple of the
   logical block size <= the allocator's `maxObjectSize`
+- Per-disk `DiskSettings` (write cache, access mode) live under one config key `settings`, so one `KeyRevision`
+  covers both and `DiskCatalog.changeSettings` cannot let two changes make an alua write-back pair. CLI: `create
+  --write-cache/--access`, `set-write-cache`, `set-access`
 - A block's clean (`CleanBlock`) and dirty (`SegmentSnapshot`) pieces are kept sorted and non-overlapping, and are
   never coalesced: random 4 KiB writes or fetches leave a block as ~1000 pieces. A scan or sort of all of them cost
   60-70 us per cache-hit read, so a read looks only at the pieces in its range: `VirtualDisk.gaps`, `covers` and

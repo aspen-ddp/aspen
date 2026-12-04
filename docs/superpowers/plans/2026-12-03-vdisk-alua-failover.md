@@ -71,8 +71,9 @@ Tasks 7 to 9 depend on its result. Tasks 2 to 6 do not, so go on with them while
      `/sys/kernel/config/target/iscsi/$IQN/tpgt_1/lun/lun_0/alua_tg_pt_gp`;
   3. records the line count of `$LOG`, then sends RTPG `a3 0a 00 00 00 00 00 00 00 80 00 00` (128 bytes in) and STPG
      `a4 0a 00 00 00 00 00 00 00 08 00 00` with the 8 bytes `00 00 00 00 00 00 00 01`;
-  4. passes when new log lines contain `op=0xa3` and `op=0xa4`. Today's server rejects both with INVALID COMMAND OPERATION
-     CODE, so `sg_raw`'s exit status is ignored;
+  4. passes when new log lines contain `op=0xa3` and `op=0xa4` (changed since: `vdisk serve` never writes those lines, so
+     the script counts the device's uio events). Today's server rejects both with INVALID COMMAND OPERATION CODE, so
+     `sg_raw`'s exit status is ignored;
   5. reads one block with `dd iflag=direct`, to show the kernel does not reject I/O in a group at its default state;
   6. on exit (trap) writes `default_tg_pt_gp` back to `alua_tg_pt_gp` and removes the group;
   7. prints `PASS` or `FAIL: <which>`, plus the device's `attrib/alua_support` if that file exists.

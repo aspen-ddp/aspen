@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Configures this machine as host 1 or host 2 of a disk that two hosts serve, with explicit ALUA failover between them.
+# Run as root, once on each host: alua-host.sh 1 on one, alua-host.sh 2 on the other. Idempotent: it does only the steps
+# not yet done, so run it again with the same settings to restart a killed vdisk serve or after a reboot. It does not
+# save the targetcli configuration, which has no place for the relative target port ids.
+#
+# The Aspen disk must exist, with access mode alua: vdisk create ... --access alua. Nothing here changes its settings.
+#
+# Both hosts get the same target name and, in the same order, portal groups 1 and 2, a LUN in each, and the disk's port
+# groups host1 (id 1, with portal group 1's LUN) and host2 (id 2, with portal group 2's). Host N enables only portal
+# group N, on its own address: that is how vdisk serve knows which port group is its own.
+#
+# Variables. Required: CLIENT_CONFIG; HOST_IP, this host's IPv4 address on the initiator's network; INITIATOR_IQN, the
+# InitiatorName in the initiator's /etc/iscsi/initiatorname.iscsi. The same on both hosts (see common.sh for defaults):
+# DISK, SIZE (the disk's Aspen size), BLOCK_SIZE, CONTROL, IQN. Also: VDISK, NETWORK_CACHE_DIR, LOG, START_TIMEOUT.
+set -euo pipefail
+
+# shellcheck source=common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+HOST="${1:-}"
+[[ $# == 1 && ($HOST == 1 || $HOST == 2) ]] || die "usage: alua-host.sh 1|2"
+OTHER=$((3 - HOST))
+HOST_IP="${HOST_IP:-}"
+INITIATOR_IQN="${INITIATOR_IQN:-}"
+TARGET=/sys/kernel/config/target
+
+require_root
+[[ -n $CLIENT_CONFIG ]] || die "set CLIENT_CONFIG to the aspen-client-config.yaml to use"
+[[ -f $CLIENT_CONFIG ]] || die "client config $CLIENT_CONFIG not found"
+[[ -n $HOST_IP ]] || die "set HOST_IP to this host's address on the initiator's network"
+[[ -n $INITIATOR_IQN ]] ||
+  die "set INITIATOR_IQN to the InitiatorName in the initiator's /etc/iscsi/initiatorname.iscsi"
+[[ -n "$(ip -4 -o addr show to "$HOST_IP/32")" ]] || die "HOST_IP $HOST_IP is not an address of this machine"
+refuse_tcmu_runner
+
+tpg_dir() {
+  echo "$TARGET/iscsi/$IQN/tpgt_$1"
+}
+
+tpg_enabled() {
+  [[ "$(<"$(tpg_dir "$1")/enable")" != 0 ]]
+}
+
+# configfs names portals <ip>:<port>, with IPv6 addresses in brackets
+delete_portals() {
+  local np portal ip
+  for np in "$(tpg_dir "$1")/np/"*; do
+    [[ -e $np ]] || continue
+    portal="$(basename "$np")"
+    ip="${portal%:*}"
+    ip="${ip#[}"
+    targetcli "/iscsi/$IQN/tpg$1/portals" delete "${ip%]}" "${portal##*:}"
+  done
+}
+
+# The other host's portal group must never be served from here
+if [[ -d "$(tpg_dir "$OTHER")/lun/lun_0" ]] && tpg_enabled "$OTHER"; then
+  die "portal group $OTHER of $IQN is enabled here, so this machine is host $OTHER or was set up by setup.sh;" \
+    "run teardown.sh first"
+fi
+
+disks="$("$VDISK" list "$CLIENT_CONFIG")" || die "vdisk list failed:"$'\n'"$disks"
+access="$(awk -v d="$DISK" '$1 == d { print $(NF - 1) }' <<<"$disks")"
+[[ -n $access ]] ||
+  die "no disk $DISK; create it with: vdisk create $CLIENT_CONFIG $DISK $SIZE --group <group> --access alua"
+[[ $access == alua ]] || die "disk $DISK has access mode $access, not alua; create one with --access alua"
+
+modprobe target_core_user
+modprobe iscsi_target_mod
+
+# The bus policy that lets root own org.kernel.TCMUService1 and targetcli call it
+install -m 0644 "$REPO/deploy/dbus/org.kernel.TCMUService1.conf" /etc/dbus-1/system.d/
+busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+
+start_server
+check_dbus
+create_backstore "$SIZE"
+bs="$(backstore_dir)" || die "no backstore $DISK under $TARGET/core/user_*"
+
+# Both portal groups, before either has a LUN. targetcli enables each new one and may give it a portal on every address
+[[ -d $TARGET/iscsi/$IQN ]] || targetcli /iscsi create "$IQN"
+for n in 1 2; do
+  [[ -d "$(tpg_dir "$n")" ]] || targetcli "/iscsi/$IQN" create "$n"
+  if [[ ! -d "$(tpg_dir "$n")/lun/lun_0" ]]; then
+    if tpg_enabled "$n"; then
+      targetcli "/iscsi/$IQN/tpg$n" disable
+    fi
+    delete_portals "$n"
+  fi
+done
+
+# Relative target port ids must be the same on both hosts, and different for the two portal groups. A kernel with this
+# attribute otherwise picks one when a portal group is enabled, which would be the same one on both hosts. An older one
+# numbers a device's LUNs as they are created, which the order below makes 1 and 2.
+for n in 1 2; do
+  rtpi="$(tpg_dir "$n")/rtpi"
+  if [[ -e $rtpi ]] && ! tpg_enabled "$n"; then
+    echo "$n" >"$rtpi"
+  fi
+done
+
+for n in 1 2; do
+  tpg="/iscsi/$IQN/tpg$n"
+  if [[ ! -d "$(tpg_dir "$n")/lun/lun_0" ]]; then
+    targetcli "$tpg/luns" create "/backstores/user:aspen/$DISK"
+  fi
+  if ! targetcli "$tpg/acls/$INITIATOR_IQN" ls >/dev/null 2>&1; then
+    targetcli "$tpg/acls" create "$INITIATOR_IQN" add_mapped_luns=true
+  fi
+done
+
+# The groups' ALUA states are left as the kernel sets them, active/optimized: vdisk serve keeps the real state, and the
+# kernel would reject I/O in a group it believes to be in standby
+for n in 1 2; do
+  group="$bs/alua/host$n"
+  [[ -d $group ]] || mkdir "$group"
+  if [[ "$(<"$group/tg_pt_gp_id")" != "$n" ]]; then
+    echo "$n" >"$group/tg_pt_gp_id"
+  fi
+done
+for n in 1 2; do
+  lun_group="$(tpg_dir "$n")/lun/lun_0/alua_tg_pt_gp"
+  if [[ "$(sed -n 's/^TG Port Alias: *//p' "$lun_group")" != "host$n" ]]; then
+    echo "host$n" >"$lun_group"
+  fi
+done
+
+if [[ ! -d "$(tpg_dir "$HOST")/np/$HOST_IP:3260" ]]; then
+  delete_portals "$HOST"
+  targetcli "/iscsi/$IQN/tpg$HOST/portals" create "$HOST_IP"
+fi
+if ! tpg_enabled "$HOST"; then
+  targetcli "/iscsi/$IQN/tpg$HOST" enable
+fi
+
+# Prints "<group> <id> <relative target port id> <enabled>" for each LUN in a port group of the backstore, read as vdisk
+# serve does (Configfs.portGroups). Its own group is the one with an enabled port. The kernel ends each line of
+# `members` with a NUL too.
+port_groups() {
+  local group line fabric tpg lun
+  for group in "$bs"/alua/*; do
+    [[ -d $group && ${group##*/} != default_tg_pt_gp ]] || continue
+    while IFS= read -r line; do
+      [[ -n $line ]] || continue
+      [[ $line =~ ^([^/]+)/([^/]+)/tpgt_([0-9]+)/lun_([0-9]+)$ ]] || die "cannot parse $group/members: $line"
+      fabric="${BASH_REMATCH[1]}"
+      [[ $fabric != iSCSI ]] || fabric=iscsi
+      tpg="$TARGET/$fabric/${BASH_REMATCH[2]}/tpgt_${BASH_REMATCH[3]}"
+      lun="$tpg/lun/lun_${BASH_REMATCH[4]}"
+      echo "${group##*/} $(<"$group/tg_pt_gp_id") $(<"$lun/statistics/scsi_port/indx") $(<"$tpg/enable")"
+    done < <(tr -d '\0' <"$group/members")
+  done
+}
+
+found="$(port_groups | sort)"
+expected="host1 1 1 $((HOST == 1))"$'\n'"host2 2 2 $((HOST == 2))"
+if [[ $found != "$expected" ]]; then
+  printf '%s\n' "port groups (group, id, relative target port id, enabled):" "$found" "expected:" "$expected" >&2
+  die "wrong port groups; dmesg may say why. To start over, run teardown.sh and then this script again"
+fi
+
+cat <<INFO
+
+This machine is host $HOST of $DISK: $IQN, portal group $HOST, on $HOST_IP:3260. It is in standby until the initiator
+activates it, also after a restart of vdisk serve.
+
+Next:
+  1. Run alua-host.sh $OTHER on the other host, with the same DISK, SIZE, BLOCK_SIZE, CONTROL, IQN and
+     INITIATOR_IQN, and its own HOST_IP.
+  2. On the initiator, with multipath.conf as in docs/vdisk-tcmu-setup.md, for the address of each host:
+       iscsiadm -m discovery -t st -p <address>
+     then log in to both, and look for one multipath device with two paths:
+       iscsiadm -m node -T $IQN --login
+       multipath -ll
+  3. On the initiator: MPATH_DEV=/dev/mapper/<name> alua-failover.sh. It destroys the disk's content.
+INFO

@@ -1,11 +1,7 @@
 TODO
 ====
 
-vdisk: Add ALUA failover support
-- Needs an active fence check: a fenced owner learns of it only when a commit fails or a fetch finds a newer revision.
-  Until then it reports Locked and can serve stale reads from its clean cache.
-- TMR ring entries are logged and otherwise ignored (no abort of in-flight commands). Decide whether failover needs
-  more.
+vdisk: run scripts/vdisk-e2e/alua-failover.sh on two VMs
 
 vdisk: Rename "vdisk" to "amoeba-disk"
 

@@ -1,14 +1,22 @@
 ### VDisks
 - A virtual block device on Aspen. `DiskCatalog` names disks in registry namespace `vdisk`; CLI `vdisk create`,
-  `vdisk list`, `vdisk grow`, `vdisk delete`. Full design: `DESIGN.md` here; setup: `docs/vdisk-tcmu-setup.md`
+  `list`, `grow`, `delete`, `set-write-cache`, `set-access`. Full design: `DESIGN.md` here; setup:
+  `docs/vdisk-tcmu-setup.md`
 - Per disk: a KV config object (geometry plus a `DataObjectTKVL` block map) and a DataObject fence. The owner takes
   ownership by overwriting the fence and every commit carries a `SharedRevisionLock` on it, so a newer owner fences
   out older ones
 - An ordinary read can miss a commit the old owner was acknowledged, so a read whose result nothing checks must be
   settled (`client.settledReader`): the config in `acquire`, the block map, and whatever a block learns its revision
   from. Once the revision is known, fetches are ordinary and compared with it (`DESIGN.md` section 4)
-- Write-back: WRITE completes from memory; durable at FLUSH/FUA. Block objects are the largest multiple of the
-  logical block size <= the allocator's `maxObjectSize`
+- Write-through by default: a write or unmap completes once committed. Write-back is opt-in: WRITE completes from
+  memory, durable at FLUSH/FUA, and a server restart under a live initiator can silently corrupt its filesystem. Block
+  objects are the largest multiple of the logical block size <= the allocator's `maxObjectSize`
+- Lease: an owner serves reads only under a 5 s lease that it renews every second with a settled read of the fence
+  (`OwnerLease`, `VirtualDisk.renewLease`). Taking an `alua` disk waits it out unless the fence is marked `released`
+  (`DiskHandle`). The durations are in `VDiskConfig` and must be the same on every host (`DESIGN.md` section 4)
+- Explicit ALUA: an `alua` disk is served in standby on every host until an initiator activates one with SET TARGET PORT
+  GROUPS (`tcmu.scsi.Alua`). The port groups come from configfs; the access state is never written there. A takeover
+  that is given up must be cancelled before the initiator is answered (`DESIGN.md` section 9)
 - Per-disk `DiskSettings` (write cache, access mode) live under one config key `settings`, so one `KeyRevision`
   covers both and `DiskCatalog.changeSettings` cannot let two changes make an alua write-back pair. CLI: `create
   --write-cache/--access`, `set-write-cache`, `set-access`

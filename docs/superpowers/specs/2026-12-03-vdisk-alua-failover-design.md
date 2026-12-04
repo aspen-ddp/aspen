@@ -151,7 +151,9 @@ to another host normally tells only the new host, so a planned path switch usual
 The fence names group 0 when a `single` owner or `vdisk delete` takes it. Taking a `single` disk waits only if the fence it
 replaces names a non-zero group and is not `released`, which happens just after a change from `alua` **[call]**. Otherwise it
 serves at once, as now: only one path exists in that mode, so no initiator can read through the old server. `delete` never
-waits, since it serves nothing.
+waits, since it serves nothing. A `single` takeover that is interrupted after its fence commit forgets an `alua` owner it
+was still waiting out, so the next `single` owner serves at once: accepted, as it needs the old `alua` server to be still
+running against the rule to stop the other hosts first.
 
 An owner that takes its own disk again (after `DiskFailed`, say) waits like any other. That is rare, and not worth a special
 case.
@@ -276,6 +278,7 @@ targetcli groups and a `multipath.conf`; correct "as on power loss"; unmount bef
 
 Not left open: **check the kernel before building section 6 [call].** Section 6 rests on the kernel passing MAINTENANCE IN and
 OUT to user space. That can be tested with today's server on one machine: export a disk with a port group configured, send
-`sg_rtpg` and `sg_stpg`, and see whether opcodes 0xA3 and 0xA4 appear in the server's debug trace. It needs root, so the user
-runs it from a small script. If they do not arrive, stop and revise section 6 (the device's `alua_support` attribute, or
-writing group states to configfs) rather than build on it. Sections 1 to 4 do not depend on the result.
+RTPG and STPG, and see whether the device's uio event counter rises with each (`vdisk serve` never writes its debug trace,
+so its log cannot show it). It needs root, so the user runs it from a small script. If they do not arrive, stop and revise
+section 6 (the device's `alua_support` attribute, or writing group states to configfs) rather than build on it. Sections 1
+to 4 do not depend on the result.

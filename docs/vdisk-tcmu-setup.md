@@ -8,11 +8,14 @@ is:
 There is no tcmu-runner. `vdisk serve` drives TCMU directly and provides the `org.kernel.TCMUService1` D-Bus
 service that targetcli uses to find the `user:aspen` backstore type. It runs as root.
 
-`scripts/vdisk-e2e/setup.sh` does steps 2 to 6 and `teardown.sh` undoes them; see `scripts/vdisk-e2e/README.md`.
+`scripts/vdisk-e2e/setup.sh` does steps 2 to 6 and `teardown.sh` undoes them; see `scripts/vdisk-e2e/README.md`. To go
+from nothing to a mounted disk on one machine, follow "Walk-through" below. The numbered steps after it explain each
+part. "Two hosts" covers failover.
 
-**Status: the root end-to-end run (steps 2 to 6, the e2e scripts, growing and daemon restart) has not been
-performed yet.** Everything below is checked only against the kernel's `target_core_user.h`, the tcmu-runner and
-targetcli-fb sources, and the non-root tests. Items marked *verify on first run* could not be checked without root.
+**Status.** On a real kernel (7.3), `setup.sh` without its fio job (`SMOKE=0`: steps 2 to 5) and `alua-check.sh` have
+been run. The other scripts have not: fio, growing, restart under I/O, and failover between two hosts. Those parts are
+checked only against the kernel's headers, the tcmu-runner and targetcli-fb sources, and the non-root tests. Items
+marked *verify on first run* could not be checked without root.
 
 ## Prerequisites
 * Linux with the kernel modules `target_core_user` and `iscsi_target_mod`
@@ -38,11 +41,44 @@ targetcli-fb sources, and the non-root tests. Items marked *verify on first run*
   argument of every command that talks to a running system. `create-pool` also requires `--segment-count`, the
   objects each store can hold.)
 
+## Walk-through: one machine, from nothing
+This makes a test system in `local/`, which git ignores, and mounts a disk from it on `/mnt/vd1`. The prerequisites
+above are needed, except for the Aspen system and its group, which it creates. Build first, as yourself, so that the
+launchers' classpath cache exists and root does not invoke sbt:
+
+    sbt compile
+    ./vdisk --help
+    mkdir -p local && cd local
+
+Create the system and start its host. Leave the host running, and use a second terminal, also in `local/`, for the rest:
+
+    ../aspen bootstrap bootstrap-host bootstrap-host 127.0.0.1 replication 2 3 3
+    ../aspen host bootstrap-host
+
+`bootstrap` wrote `aspen-client-config.yaml`, which every later command needs. Create an allocation group, a pool in it,
+and the disk:
+
+    ../aspen create-allocation-group aspen-client-config.yaml agroup 0 random-access-reed-solomon 16 10 12 \
+        --max-slice-size 524288
+    ../aspen create-pool aspen-client-config.yaml fsifpool random-access-reed-solomon 16 10 12 bootstrap \
+        --backend fsif --max-object-size 5242880 --segment-count 10240
+    ../aspen add-pool-to-group aspen-client-config.yaml fsifpool agroup
+    ../vdisk create aspen-client-config.yaml vd1 10G --group agroup
+
+Serve it over iSCSI on 127.0.0.1, log in, format, mount, and run a short fio job (`SMOKE=0` skips fio):
+
+    cd .. && sudo CLIENT_CONFIG=$PWD/local/aspen-client-config.yaml scripts/vdisk-e2e/setup.sh
+
+`sudo scripts/vdisk-e2e/teardown.sh` undoes that last step. Run it before you make a new Aspen system: a `vdisk serve`
+that is still running goes on using the old one. Then stop the host and delete `local/`.
+
 ## 1. Create the disk
-    vdisk create <client-config> vd1 10G --group vdisk-group
+    vdisk create <client-config> vd1 10G --group vdisk-group [--write-cache write-through|write-back] \
+        [--access single|alua]
 
 The size must be a multiple of the logical block size (4096 by default; `--block-size 512` is available).
-`vdisk list <client-config>` shows it. The kernel's TCMU device must use the same block size, which step 4 sets
+`vdisk list <client-config>` shows it, with its settings. "Write cache" and "Two hosts" below explain the two options;
+the defaults are `write-through` and `single`. The kernel's TCMU device must use the same block size, which step 4 sets
 with `hw_block_size`.
 
 ## 2. Install the D-Bus policy
@@ -114,9 +150,30 @@ Expected: individual writes well under 100 ms, a FLUSH within a couple of second
 the first ext4 mount (lazy-init zeroout).
 
 ## Behavior to know about
-* **Write cache and FUA.** The device reports a volatile write cache (WCE=1) and advertises FUA (DPOFUA in MODE
-  SENSE), so Linux initiators send real FUA writes instead of WRITE + SYNCHRONIZE CACHE. A WRITE completes from
-  memory; data is durable at SYNCHRONIZE CACHE or a FUA write. Unflushed data is lost if the daemon crashes.
+* **Write cache.** A disk has one of two modes:
+
+  | Mode | A WRITE completes | If `vdisk serve` dies |
+  |------|-------------------|-----------------------|
+  | `write-through` (default) | once it is committed in Aspen | nothing acknowledged is lost |
+  | `write-back` | from memory; durable at SYNCHRONIZE CACHE or a FUA write | acknowledged, unflushed writes are lost |
+
+  The device reports which it is (WCE in MODE SENSE). Both advertise FUA (DPOFUA).
+
+  **Write-back and restarts.** A filesystem survives the loss of a disk's write cache if its own machine went down too,
+  as in a power loss: it then recovers from its journal. An initiator that keeps running while `vdisk serve` restarts
+  does not. It has marked the lost pages clean and never resends them, and its next flush succeeds, so the filesystem
+  can be corrupted silently. **Unmount a write-back disk before a planned restart of `vdisk serve`**, and expect to
+  check or restore the filesystem after a crash.
+* **Changing the settings.**
+
+      vdisk set-write-cache <client-config> vd1 write-through|write-back
+      vdisk set-access <client-config> vd1 single|alua
+
+  A change takes effect once each server of the disk has been restarted or its backstore re-added. Then log in again or
+  rescan on the initiator. Unmount first if the disk is still write-back. `alua` with `write-back` is refused. Change
+  the access mode in the order given under "Two hosts".
+* **Older disks.** Disks created before these settings existed cannot be loaded. `vdisk delete` fails on such a disk and
+  `vdisk list` fails while one exists. Delete them with the version that made them, or make a new Aspen system.
 * **UNMAP and WRITE SAME.** The device reports thin provisioning (LBPME, LBPRZ: unmapped blocks read as zero) with an
   unmap granularity of one block object. UNMAP releases whole block objects and zeroes partial ranges. Linux issues
   WRITE ZEROES as WRITE SAME(16) with the UNMAP bit; when its start and length are aligned to one block object it is
@@ -136,19 +193,144 @@ the first ext4 mount (lazy-init zeroout).
   Then rescan on the initiator (`sudo iscsiadm -m session --rescan`) and run `sudo resize2fs /dev/sdX`. Run
   `sudo targetcli saveconfig` so a restored configuration has the new size. `scripts/vdisk-e2e/grow.sh` does all
   three (`MODE=resize`, `ASPEN_FIRST=1`, `MODE=readd`).
-* **Locking.** The device takes the disk's ownership (fence) when it is added, which fences out any other server of the
-  same disk (single path). ALUA/multipath failover is a later part.
-* **Daemon restart.** vdisk serve is crash-only: stop it with `kill -9`; there is no clean shutdown. While it is
-  down the kernel keeps the devices and queues commands, and the initiator stalls. On restart it finds the existing
-  `aspen` UIO devices, resets each ring (the kernel fails the queued commands back for retry), takes ownership again
-  and serves. Writes that were not yet flushed are lost, as on power loss. The restart must finish within the
-  device's `cmd_time_out` (below), or the kernel fails the outstanding commands and the filesystem sees I/O errors.
-  `scripts/vdisk-e2e/restart-under-io.sh` tests this.
+* **Ownership.** A `single` disk is taken by the server that adds its device, which fences out any other server of it.
+  An `alua` disk is taken by the host that the initiator activates ("Two hosts").
+* **Daemon restart.** vdisk serve is crash-only: stop it with `kill -9`; there is no clean shutdown. While it is down
+  the kernel keeps the devices and queues commands, and the initiator stalls. On restart it finds the existing `aspen`
+  UIO devices, resets each ring (the kernel fails the queued commands back for retry), takes ownership of `single` disks
+  again and serves. Nothing acknowledged is lost on a write-through disk. For a write-back one see "Write cache" above.
+  The restart must finish within the device's `cmd_time_out` (below), or the kernel fails the outstanding commands and
+  the filesystem sees I/O errors. `scripts/vdisk-e2e/restart-under-io.sh` tests this.
 * **Aspen stalls.** The kernel fails a command vdisk serve has not completed within the TCMU `cmd_time_out` (default
   30 s, in `/sys/kernel/config/target/core/user_<N>/vd1/attrib/cmd_time_out`), so a long Aspen stall turns into I/O
   errors rather than a hang. Raise it if Aspen may stall or restart for longer. Set it before the LUN is created,
   since the kernel refuses the change while the device is exported (*verify on first run*), and consider the
   initiator's own SCSI command timeout (`/sys/block/sdX/device/timeout`, 30 s by default) too.
+  Reads stall with Aspen as well, also cached ones, once it has been unreachable for 5 s.
+* **Large discards.** On a write-through disk a large UNMAP or a FORMAT UNIT waits for all its deletions. It may take
+  longer than `cmd_time_out` and then fail. This has not been measured. If `fstrim` or `mkfs` fails that way, raise
+  `cmd_time_out`, or skip the discard (`mkfs.ext4 -E nodiscard`).
+
+## Two hosts
+Two hosts can serve one disk, so that an initiator with multipath moves to the other when one fails. One host is active
+and the other in standby. The initiator chooses with explicit ALUA: it sends SET TARGET PORT GROUPS to the host it
+wants, which then takes the disk. **Failover has not been run between two machines yet**:
+`scripts/vdisk-e2e/alua-failover.sh` does that (see `scripts/vdisk-e2e/README.md`).
+
+**Requirements**
+* The initiator uses ALUA-aware multipath. Never mount a path device (`/dev/sdX`) directly.
+* Both hosts run the same version of `vdisk serve`. The lease durations are built in and must be the same.
+* **Hosts must not be suspended, nor VMs paused,** while they serve the disk. For up to 5 s after it resumes such a host
+  can return stale data from its cache. That includes snapshots and migrations that pause a VM.
+* Nothing on the disk may rely on persistent reservations, so no clustered filesystem. They stay on the host that got
+  them.
+* Aspen runs somewhere else, at an address that both hosts reach. A system bootstrapped on 127.0.0.1 will not do.
+
+**Create the disk**, always write-through:
+
+    vdisk create <client-config> vd1 10G --group vdisk-group --access alua
+
+**Configure both hosts.** `scripts/vdisk-e2e/alua-host.sh 1` on one and `alua-host.sh 2` on the other do all of this:
+
+    sudo CLIENT_CONFIG=<client-config> HOST_IP=<this host's address> INITIATOR_IQN=<initiator-iqn> \
+        scripts/vdisk-e2e/alua-host.sh 1
+
+By hand, after steps 2 and 3, each host gets the same configuration, made in the same order:
+
+| | Host 1 | Host 2 |
+|---|---|---|
+| Backstore | `vd1`, same size and `control=` | the same |
+| Target | `iqn.2026-10.org.aspen-ddp:vd1` | the same IQN |
+| TPGs | 1 and 2, each with LUN 0 (`vd1`) and the initiator's ACL | the same |
+| Relative target port ids | 1 for TPG 1, 2 for TPG 2 | the same |
+| Port groups of the backstore | `host1` (id 1) with TPG 1's LUN, `host2` (id 2) with TPG 2's LUN | the same |
+| Enabled TPG | only 1 | only 2 |
+| Portal | in TPG 1, on host 1's address | in TPG 2, on host 2's address |
+
+* The enabled TPG is how vdisk serve knows which port group is its own, so the other one must stay disabled. targetcli
+  enables every TPG it creates: `sudo targetcli /iscsi/<iqn>/tpg2 disable`.
+* targetcli also gives a new target a portal on every address. Delete it.
+* Relative target port ids. Newer kernels have a file `rtpi` in each TPG's configfs directory,
+  `/sys/kernel/config/target/iscsi/<iqn>/tpgt_<n>/`. They otherwise pick an id when a TPG is enabled, which would be the
+  same one on both hosts. Write `<n>` to it while the TPG is disabled. Ids must be unique among all TPGs enabled on a
+  host, so other targets there need others. Older kernels number a device's LUNs in the order they are created, so
+  create TPG 1's first on both hosts (*verify on first run*).
+* Port groups are made in the backstore's configfs directory, and the LUN is then put in its group:
+
+      cd /sys/kernel/config/target/core/user_<N>/vd1/alua
+      mkdir host1 && echo 1 > host1/tg_pt_gp_id
+      echo host1 > /sys/kernel/config/target/iscsi/<iqn>/tpgt_1/lun/lun_0/alua_tg_pt_gp
+
+  and the same with `host2`, 2 and `tpgt_2`.
+* **Leave the groups' `alua_access_state` alone**, at active/optimized. vdisk serve keeps the real state itself. If the
+  kernel believed a group to be in standby, it would reject I/O.
+* `targetcli saveconfig` does not store `rtpi`, so after a reboot set it again before enabling the TPG, or run
+  `alua-host.sh` again.
+
+**Configure the initiator.** Install `multipath-tools` and put this in the `devices` section of `/etc/multipath.conf`
+(*verify on first run*):
+
+```
+device {
+    vendor "LIO-ORG"
+    product "TCMU device"
+    hardware_handler "1 alua"
+    path_grouping_policy "failover"
+    prio "alua"
+    path_checker "tur"
+    failback "manual"
+    no_path_retry 12
+}
+```
+
+Then discover each host and log in to both:
+
+    sudo iscsiadm -m discovery -t st -p <host 1's address>
+    sudo iscsiadm -m discovery -t st -p <host 2's address>
+    sudo iscsiadm -m node -T iqn.2026-10.org.aspen-ddp:vd1 --login
+    sudo multipath -ll          # one device with two paths, each in its own group
+
+Use `/dev/mapper/<name>`. Both paths are in standby until the initiator activates one, normally at the first I/O.
+
+**What to expect**
+* **A failover** takes the initiator's own time to notice, then about 5.5 s, and the time to load the disk. The 5.5 s
+  let the old host's right to serve cached reads run out. They are skipped only after a clean release, which a switch to
+  another path normally is not.
+* How long the initiator takes depends on the failure. A host whose `vdisk serve` was killed still accepts commands, so
+  the initiator notices only when they time out, after 30 s by default and perhaps longer (not measured).
+* **A host that loses Aspen** but not its initiator gives the disk up after 15 s, and the initiator moves.
+* **A restarted host** is in standby. It does not take the disk back, and with `failback "manual"` the initiator does
+  not return to it until the other path fails.
+* An activation that takes longer than 25 s fails, and the host stays in standby.
+
+**Growing** must be done on every host, to the same size, before the initiator rescans:
+1. On each host: `sudo targetcli /backstores/user:aspen/vd1 set attribute dev_size=<bytes>` (or configfs, as under
+   "Growing" above). The first one grows the Aspen disk, whether that host is active or in standby. The others find it
+   grown already.
+2. On the initiator: `sudo iscsiadm -m session --rescan`, then `sudo multipathd resize map <name>` (*verify on first
+   run*), then grow the filesystem.
+
+A host with the old size rejects I/O past it, so do not skip one. A host in standby may know only the size that the disk
+had when it last opened or served it. There a `dev_size` between that and the disk's present size is refused (`EINVAL`),
+while exactly the present size works.
+
+**Changing the access mode**
+
+From `single` to `alua`:
+1. If the disk is write-back, unmount it and run `vdisk set-write-cache <client-config> vd1 write-through`.
+2. `vdisk set-access <client-config> vd1 alua`.
+3. Unmount the disk and restart the server that serves it now. **Do this before the second host is added.** Until then
+   that server may still acknowledge writes from memory, and it still works as the only owner.
+4. Configure both hosts and the initiator as above. If `setup.sh` configured the first one, run `teardown.sh` there
+   before `alua-host.sh`.
+
+From `alua` to `single`:
+1. Unmount the disk and log out of both hosts.
+2. **Stop `vdisk serve` on every other host**, or delete its backstore of the disk. A server still in `alua` mode could
+   take the disk back.
+3. `vdisk set-access <client-config> vd1 single`.
+4. Restart the remaining server and log in to it alone. It takes the disk when it starts, and first waits
+   about 5.5 s if the last owner did not release it.
 
 ## Teardown
     sudo umount /mnt/vd1
@@ -168,6 +350,11 @@ delete the Aspen disk (`vdisk delete <client-config> vd1`) or the D-Bus policy.
   installed (vdisk serve then fails to start with the D-Bus error).
 * **vdisk serve will not start.** "already owned on the system bus": tcmu-runner (or another vdisk serve) is
   running. "resolve TCM-USER family": `target_core_user` is not loaded. "must run as root": run it with sudo.
+* **The log has no line for each command.** vdisk serve logs at info and above, and its per-command trace is at debug.
+* **An `alua` path stays in standby, or multipath sees no port groups.** Look for these in the vdisk serve log:
+  `no-local-port-group` (no group, or more than one, has an enabled TPG: see the table under "Two hosts"),
+  `takeover-failed` and `takeover-timeout` (an activation failed, with the reason), `fence-read` (Aspen did not answer).
+  On the initiator, `multipath -ll` and `dmesg | grep alua`.
 * **`dmesg`** shows kernel iSCSI/SCSI errors, ext4 errors, and TCMU timeouts.
 * **A command fails with sense data and the log shows a ring dump** (`malformed-entry`, `ring-corrupt`,
   `command-error` and so on). That command failed and the device kept serving. Repeats of the same kind within a minute

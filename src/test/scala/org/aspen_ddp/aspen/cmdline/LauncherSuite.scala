@@ -10,7 +10,7 @@ class LauncherSuite extends AnyFunSuite with Matchers:
 
   private val aspenMain = "org.aspen_ddp.aspen.cmdline.Main"
   private val amoebafsMain = "org.aspen_ddp.aspen.amoebafs.cmdline.Main"
-  private val vdiskMain = "org.aspen_ddp.aspen.vdisk.cmdline.Main"
+  private val amoebaDiskMain = "org.aspen_ddp.aspen.amoebadisk.cmdline.Main"
 
   private case class Launch(exitCode: Int, cwd: String, mainClass: String, args: List[String])
 
@@ -22,7 +22,7 @@ class LauncherSuite extends AnyFunSuite with Matchers:
     os.makeDir.all(bin)
     os.makeDir.all(repo / "classes")
     os.symlink(repo / "amoebafs", os.rel / "aspen")
-    os.symlink(repo / "vdisk", os.rel / "aspen")
+    os.symlink(repo / "amoeba-disk", os.rel / "aspen")
     os.write(repo / "target" / "aspen-classpath", (repo / "classes").toString, createFolders = true)
     os.makeDir.all(jdk / "bin")
 
@@ -53,24 +53,24 @@ class LauncherSuite extends AnyFunSuite with Matchers:
     withSandbox: s =>
       s.launch(s.repo / "aspen").mainClass shouldBe aspenMain
       s.launch(s.repo / "amoebafs").mainClass shouldBe amoebafsMain
-      s.launch(s.repo / "vdisk").mainClass shouldBe vdiskMain
+      s.launch(s.repo / "amoeba-disk").mainClass shouldBe amoebaDiskMain
 
   test("a link of another name runs the program it points to"):
     withSandbox: s =>
-      os.symlink(s.bin / "vd", s.repo / "vdisk")
+      os.symlink(s.bin / "vd", s.repo / "amoeba-disk")
       os.symlink(s.bin / "other", s.repo / "aspen")
-      os.symlink(s.bin / "vdisk", s.repo / "aspen")
-      s.launch(s.bin / "vd").mainClass shouldBe vdiskMain
+      os.symlink(s.bin / "amoeba-disk", s.repo / "aspen")
+      s.launch(s.bin / "vd").mainClass shouldBe amoebaDiskMain
       s.launch(s.bin / "other").mainClass shouldBe aspenMain
-      s.launch(s.bin / "vdisk").mainClass shouldBe vdiskMain
+      s.launch(s.bin / "amoeba-disk").mainClass shouldBe amoebaDiskMain
 
   test("arguments, the working directory and the exit status pass through"):
     withSandbox: s =>
-      val r = s.launch(s.repo / "vdisk", Seq("a b", "rel/path"), cwd = s.bin, rc = 7)
+      val r = s.launch(s.repo / "amoeba-disk", Seq("a b", "rel/path"), cwd = s.bin, rc = 7)
       r.exitCode shouldBe 7
       r.cwd shouldBe s.bin.toString
       r.args shouldBe List("a b", "rel/path")
 
-  test("the repository's amoebafs and vdisk are links to aspen"):
+  test("the repository's amoebafs and amoeba-disk are links to aspen"):
     os.readLink(os.pwd / "amoebafs") shouldBe os.rel / "aspen"
-    os.readLink(os.pwd / "vdisk") shouldBe os.rel / "aspen"
+    os.readLink(os.pwd / "amoeba-disk") shouldBe os.rel / "aspen"

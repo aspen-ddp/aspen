@@ -907,31 +907,31 @@ A virtual disk is a block device stored in Aspen. Disks are managed with the CLI
 config and `--bootstrap-host` options):
 
 ```
-vdisk create <disk-name> <size> --group <group-name> [--block-size 512|4096]
-vdisk list
-vdisk grow <disk-name> <new-size>
-vdisk delete <disk-name>
+amoeba-disk create <disk-name> <size> --group <group-name> [--block-size 512|4096]
+amoeba-disk list
+amoeba-disk grow <disk-name> <new-size>
+amoeba-disk delete <disk-name>
 ```
 
 Sizes are byte counts with an optional `K`, `M`, `G` or `T` binary suffix (`100G`). The size must be a multiple of
 the logical block size (4096 by default). The disk's objects, its block map included, are allocated from the given
 allocation group, which must have a maximum slice size; a disk can then grow beyond any one pool by adding pools to
-the group. Disks can only grow. `vdisk delete` removes the disk and
+the group. Disks can only grow. `amoeba-disk delete` removes the disk and
 all of its data.
 
 ### Serving virtual disks
-`vdisk serve` is a daemon that serves disks to the Linux kernel's TCMU target (LIO's `user:aspen` backstore), so
+`amoeba-disk serve` is a daemon that serves disks to the Linux kernel's TCMU target (LIO's `user:aspen` backstore), so
 they can be exported as iSCSI LUNs. It replaces tcmu-runner, which must be stopped, and must run as root:
 
 ```
-sudo vdisk serve <client-config> [--network-cache-dir <dir>] [--bootstrap-host ...]
+sudo amoeba-disk serve <client-config> [--network-cache-dir <dir>] [--bootstrap-host ...]
 ```
 
 It owns the `org.kernel.TCMUService1` D-Bus name (install `deploy/dbus/org.kernel.TCMUService1.conf` in
 `/etc/dbus-1/system.d/`), so targetcli can create backstores with
 `targetcli /backstores/user:aspen create name=<name> size=<size> cfgstring=<disk>`. `--network-cache-dir` persists
-network lookups across restarts and must not be shared with another process. See `docs/vdisk-tcmu-setup.md` for the
-full setup.
+network lookups across restarts and must not be shared with another process. See `docs/amoeba-disk-tcmu-setup.md` for
+the full setup.
 
 ## Where To Go From Here
 The AmoebaFS implementation is a good source for examples of how to use Aspen as are portions of the

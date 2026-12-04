@@ -17,7 +17,7 @@
   tier >= 1; `NoCache` for tests and finalization actions). Stale entries cost only reads, except that `splitTree`
   through another instance can make warm instances return moved entries. `LruTierCache(anyRoot = true)` also
   keeps tier-0 and empty roots and shares one read among concurrent root misses; writes then read the root fresh.
-  Only for a single writer that remembers its own changes (a vdisk's `BlockMap`, whose `refresh` clears it)
+  Only for a single writer that remembers its own changes (an amoeba-disk's `BlockMap`, whose `refresh` clears it)
 - Root managers read the root through `RootManager.readRootState`. A tree reads as empty (not cached) only when its
   root node read fails with `InvalidObject.provesDeletion` and a fresh host read still names that node: the state a
   `deleteTree` leaves before it clears the root. A host naming a different root (a root reduction ran between the two

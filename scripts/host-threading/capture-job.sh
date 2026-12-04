@@ -7,7 +7,7 @@
 #   results-dir    where captures go; each run gets <results-dir>/<build-label>/<section>/
 #   build-label    "before" or "after" (any label works; analyze.py compares "before" with "after")
 #   section        smoke.fio section: randrw-verify or seqwrite
-#   fio-directory  the mounted vdisk (default /mnt/vd1)
+#   fio-directory  the mounted amoeba-disk (default /mnt/vd1)
 #
 # The meta file records the host's --store-threads setting ("default" when it has none), which analyze.py reports.
 # Use one label per setting, such as after-2t and after-4t.
@@ -32,10 +32,10 @@ case $section in
 esac
 
 [[ $EUID -ne 0 ]] || die "run as your own user; fio is run through sudo"
-[[ -d $fio_dir ]] || die "no directory $fio_dir; is the vdisk mounted?"
+[[ -d $fio_dir ]] || die "no directory $fio_dir; is the amoeba-disk mounted?"
 
 here="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fio_file="$here/../vdisk-e2e/smoke.fio"
+fio_file="$here/../amoeba-disk-e2e/smoke.fio"
 [[ -f $fio_file ]] || die "missing $fio_file"
 
 #--- The host JVM ------------------------------------------------------------------------

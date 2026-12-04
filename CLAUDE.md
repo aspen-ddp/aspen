@@ -28,10 +28,10 @@ or spans modules, Read the relevant guides below explicitly.**
 | `server/crl/CLAUDE.md` | Crash Recovery Log format, sizing, admission limit, applied stubs |
 | `server/repair/CLAUDE.md` | ErrorTree/UnackedCommits repair scans, RepairProofs |
 | `server/rebuild/CLAUDE.md` | Store rebuilds, acceptor-since |
-| `vdisk/CLAUDE.md` | Virtual block devices and the TCMU frontend |
+| `amoebadisk/CLAUDE.md` | Virtual block devices and the TCMU frontend |
 
 Further design docs: `docs/superpowers/specs/` (dated designs), `docs/safety`, `Architecture.md`,
-`vdisk/DESIGN.md`, `server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
+`amoebadisk/DESIGN.md`, `server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
 
 ## Key Architectural Components
 - **Objects**: all data lives in objects, identified by UUID, carrying a Revision (UUID of the last transaction to
@@ -69,7 +69,7 @@ Further design docs: `docs/superpowers/specs/` (dated designs), `docs/safety`, `
   that does the work and records the step done; after a crash the next unfinished step restarts. Exactly-once
 - **Hosts** (`server.Host`): a thin shell over `DeviceControl` (device management on one control thread) and
   `StoreRouter` (stores on their own executors)
-- **VDisks** (`vdisk`): virtual block devices on Aspen, served to the kernel via TCMU
+- **Amoeba disks** (`amoebadisk`): virtual block devices on Aspen, served to the kernel via TCMU
 
 ## Cross-cutting invariants
 - **Pin rule**: every client transaction must contain a pin, a write that invalidates its own requirement once
@@ -113,6 +113,6 @@ Further design docs: `docs/superpowers/specs/` (dated designs), `docs/safety`, `
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability
 - Prefer indented if/then/else syntax. Avoid single lines e.g. "if a == 1 then value" unless it enhances readability
-- `cmdline` is a work-in-progress; treat its interfaces as unstable. `aspen`, `amoebafs` and `vdisk` are separate
+- `cmdline` is a work-in-progress; treat its interfaces as unstable. `aspen`, `amoebafs` and `amoeba-disk` are separate
   programs on the `cmdline` toolkit (`CommandLineProgram`); `ProgramBoundarySuite` enforces what each may import
 - When changing a subsystem's behavior, update its module CLAUDE.md, not this file, unless an invariant above changes

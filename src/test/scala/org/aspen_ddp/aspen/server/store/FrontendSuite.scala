@@ -2785,7 +2785,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
 
   test("a live commit voter whose lock-only object a later commit changed first does not fail-stop") {
     val (frontend, backend, net, stops) = failStopFixture()
-    // txid1 only locks the fence (a vdisk block commit's SharedRevisionLock, say)
+    // txid1 only locks the fence (an amoeba-disk block commit's SharedRevisionLock, say)
     prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
       TransactionDisposition.VoteCommit
     // txid2 bumps the fence at the same revision (a takeover): it collides here but the other stores commit it

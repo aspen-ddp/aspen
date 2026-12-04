@@ -217,7 +217,7 @@ class MainSuite extends CommandLineProgramTests:
     Main.Commands.map(_.name).toSet.intersect(Set("amoebafs", "create-filesystem", "list-filesystems")) shouldBe empty
     parseCmd("list-filesystems") shouldBe None
 
-  test("aspen no longer takes the vdisk commands"):
+  test("aspen no longer takes the amoeba-disk commands"):
     Main.Commands.map(_.name).toSet.intersect(
       Set("vdisk-server", "create-disk", "list-disks", "grow-disk", "delete-disk")) shouldBe empty
     parseCmd("list-disks") shouldBe None

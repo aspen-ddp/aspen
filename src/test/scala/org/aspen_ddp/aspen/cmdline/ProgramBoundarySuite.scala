@@ -5,8 +5,9 @@ import org.scalatest.matchers.should.Matchers
 
 import scala.util.matching.Regex
 
-/** Keeps `aspen`, `amoebafs` and `vdisk` separable. AmoebaFS and vdisk will move to their own repositories, so they may
-  * use only the toolkit in `cmdline`, `client` and `common`, and nothing in Aspen may use them. Comments are skipped.
+/** Keeps `aspen`, `amoebafs` and `amoeba-disk` separable. AmoebaFS and amoeba-disk will move to their own repositories,
+  * so they may use only the toolkit in `cmdline`, `client` and `common`, and nothing in Aspen may use them. Comments
+  * are skipped.
   */
 class ProgramBoundarySuite extends AnyFunSuite with Matchers:
   private val root = os.pwd / "src" / "main" / "scala" / "org" / "aspen_ddp" / "aspen"
@@ -54,16 +55,16 @@ class ProgramBoundarySuite extends AnyFunSuite with Matchers:
 
     usesIn("val p = Main.DefaultDataPort", aspenProgramName).map(_._1) shouldBe Seq(1)
 
-  test("the command line toolkit uses no server, AmoebaFS or vdisk code, nor the aspen program"):
-    uses(sources(root / "cmdline").filterNot(aspenProgram), packages("server", "amoebafs", "vdisk"),
+  test("the command line toolkit uses no server, AmoebaFS or amoeba-disk code, nor the aspen program"):
+    uses(sources(root / "cmdline").filterNot(aspenProgram), packages("server", "amoebafs", "amoebadisk"),
       aspenProgramName) shouldBe empty
 
-  test("AmoebaFS uses no server or vdisk code, nor the aspen program"):
-    uses(sources(root / "amoebafs"), packages("server", "vdisk"), aspenProgramUse) shouldBe empty
+  test("AmoebaFS uses no server or amoeba-disk code, nor the aspen program"):
+    uses(sources(root / "amoebafs"), packages("server", "amoebadisk"), aspenProgramUse) shouldBe empty
 
-  test("vdisk uses no server or AmoebaFS code, nor the aspen program"):
-    uses(sources(root / "vdisk"), packages("server", "amoebafs"), aspenProgramUse) shouldBe empty
+  test("amoeba-disk uses no server or AmoebaFS code, nor the aspen program"):
+    uses(sources(root / "amoebadisk"), packages("server", "amoebafs"), aspenProgramUse) shouldBe empty
 
-  test("nothing else in Aspen uses AmoebaFS or vdisk code"):
-    val others = sources(root).filterNot(f => f.startsWith(root / "amoebafs") || f.startsWith(root / "vdisk"))
-    uses(others, packages("amoebafs", "vdisk")) shouldBe empty
+  test("nothing else in Aspen uses AmoebaFS or amoeba-disk code"):
+    val others = sources(root).filterNot(f => f.startsWith(root / "amoebafs") || f.startsWith(root / "amoebadisk"))
+    uses(others, packages("amoebafs", "amoebadisk")) shouldBe empty

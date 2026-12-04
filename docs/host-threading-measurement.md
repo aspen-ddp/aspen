@@ -16,11 +16,11 @@ The runs need root and the TCMU setup, so nothing here runs automatically. Steps
 
 Use the same hardware and Aspen system as the runs behind the "Store commit delay" entry in `Todo.txt`:
 - one host, with a 16-store RS 16/10/12 FSIF pool, all 16 stores on one disk;
-- one vdisk in that pool, served by `vdisk serve` and mounted through `scripts/vdisk-e2e/setup.sh`.
+- one amoeba-disk in that pool, served by `amoeba-disk serve` and mounted through `scripts/amoeba-disk-e2e/setup.sh`.
 
-The prerequisites are in `scripts/vdisk-e2e/README.md` and `docs/vdisk-tcmu-setup.md`. Keep everything except the
-host build the same between the two runs: the system, pool, disk, mount, vdisk build and fio jobs. Leave the
-machine otherwise idle.
+The prerequisites are in `scripts/amoeba-disk-e2e/README.md` and `docs/amoeba-disk-tcmu-setup.md`. Keep everything
+except the host build the same between the two runs: the system, pool, disk, mount, amoeba-disk build and fio jobs.
+Leave the machine otherwise idle.
 
 ## 1. Build both versions
 
@@ -38,9 +38,9 @@ Build each in its own checkout so that switching is only a matter of which host 
 Pick a results directory (`results` below) and use it for both builds. For each build, `before` first, then `after`:
 
 1. Stop any running host. Start the host from that build's checkout: `./aspen host <host-directory>`.
-2. If the vdisk is not set up and mounted yet, run `scripts/vdisk-e2e/setup.sh` as its README shows. It also runs
-   `smoke.fio` once, which warms the disk; that run is not measured.
-3. Run the two jobs of `scripts/vdisk-e2e/smoke.fio`, the ones used for the `Todo.txt` numbers, one at a time.
+2. If the amoeba-disk is not set up and mounted yet, run `scripts/amoeba-disk-e2e/setup.sh` as its README shows. It also
+   runs `smoke.fio` once, which warms the disk; that run is not measured.
+3. Run the two jobs of `scripts/amoeba-disk-e2e/smoke.fio`, the ones used for the `Todo.txt` numbers, one at a time.
    Each is time based and runs for 60 s. Run the script as your own user, not under sudo (it asks for your password
    once, for fio):
 
@@ -122,8 +122,8 @@ this section, the follow-up supersedes them.
 ### What was run
 
 Same hardware as the runs above (24 CPUs, NVMe, every store directory on one filesystem) and the same jobs
-(`scripts/vdisk-e2e/smoke.fio`: the `randrw-verify` and `seqwrite` jobs, 60 s each, time based), through the real path:
-`aspen vdisk-server` (always the `device-threads` build) -> TCMU -> iSCSI loopback -> ext4 -> fio. Not run: the
+(`scripts/amoeba-disk-e2e/smoke.fio`: the `randrw-verify` and `seqwrite` jobs, 60 s each, time based), through the real
+path: `aspen vdisk-server` (always the `device-threads` build) -> TCMU -> iSCSI loopback -> ext4 -> fio. Not run: the
 `capture-job.sh` thread dumps and `analyze.py` (a fio-only comparison needed neither); the numbers are fio's own JSON
 (`--output-format=json`, `--section=<job>`). For each configuration and each tree:
 
@@ -139,8 +139,8 @@ Same hardware as the runs above (24 CPUs, NVMe, every store directory on one fil
    `create-storage-device`, same filesystem), a second 16-store pool `pool2` on `set2`, both pools in `agroup`, so the
    disk's objects spread over both devices. (Putting `dev2` in the `bootstrap` set makes the host rebalance bootstrap
    stores onto it, which wedges the bootstrap pool, a write threshold 3 of 3, on both trees);
-4. `scripts/vdisk-e2e/setup.sh` (tcmu-runner stopped, `MKFS=1 SMOKE=0`), one unmeasured full `smoke.fio` pass, then
-   `randrw-verify` and `seqwrite` three times each (six fio runs, alternating). Values below are the mean of the
+4. `scripts/amoeba-disk-e2e/setup.sh` (tcmu-runner stopped, `MKFS=1 SMOKE=0`), one unmeasured full `smoke.fio` pass,
+   then `randrw-verify` and `seqwrite` three times each (six fio runs, alternating). Values below are the mean of the
    three runs, then the range (min-max). fsync is fio's FLUSH latency.
 
 Warning: a TCMU SYNCHRONIZE CACHE that takes over 30 s makes the initiator time out and ext4 go read-only. This is

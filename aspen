@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Launcher for the command line programs: aspen, amoebafs and vdisk. The latter two are symlinks
+# Launcher for the command line programs: aspen, amoebafs and amoeba-disk. The latter two are symlinks
 # to this script, which runs the program named by the link it was invoked through.
 #
 # The runtime classpath is exported from sbt and cached under target/ rather than being
@@ -28,11 +28,11 @@ invocation_dir="$PWD"
 src="${BASH_SOURCE[0]}"
 
 # The first name in the chain that is a program's decides which one runs, so a link of any name to
-# vdisk runs vdisk. A chain that names neither amoebafs nor vdisk runs aspen.
+# amoeba-disk runs amoeba-disk. A chain that names neither amoebafs nor amoeba-disk runs aspen.
 program=""
 note_program() {
   case "${1##*/}" in
-    amoebafs|vdisk) program="${program:-${1##*/}}" ;;
+    amoebafs|amoeba-disk) program="${program:-${1##*/}}" ;;
   esac
 }
 note_program "$src"
@@ -51,6 +51,7 @@ program="${program:-aspen}"
 
 case "$program" in
   aspen) main_class=org.aspen_ddp.aspen.cmdline.Main ;;
+  amoeba-disk) main_class=org.aspen_ddp.aspen.amoebadisk.cmdline.Main ;;
   *) main_class="org.aspen_ddp.aspen.$program.cmdline.Main" ;;
 esac
 

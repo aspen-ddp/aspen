@@ -88,8 +88,8 @@ object NoCache extends TierCache:
 /** Keeps the most recently used `nodesPerTier` nodes of each tier >= 1, plus the root.
   *
   * With `anyRoot` it keeps any root, tier 0 and an empty tree included, and concurrent misses within a generation
-  * share one read. That suits only a tree whose single writer remembers its own changes, such as a vdisk's block map:
-  * the cached root lags that writer's commits and is refreshed only by `clear()` or a fresh read.
+  * share one read. That suits only a tree whose single writer remembers its own changes, such as an amoeba-disk's block
+  * map: the cached root lags that writer's commits and is refreshed only by `clear()` or a fresh read.
   */
 final class LruTierCache(nodesPerTier: Int, override val anyRoot: Boolean = false) extends TierCache:
   private val tiers = TrieMap.empty[Int, Cache[ObjectId, ListNode]]

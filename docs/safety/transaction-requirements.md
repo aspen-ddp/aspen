@@ -645,7 +645,7 @@ the re-check after the wait only costs time.
   applies (R13). Proofs never use this rule: a store that never voted on T has no such bound, and proofs see only
   `appliedBy`. A recovered vote whose object is not found (`ObjectNotFound`) applies nothing and reports it;
 * a skipped lock-only object has no update to lose: it is skipped, logged and reported, never fail-stopped. The usual
-  cause is a later commit applied first over the lock: a fence takeover after a vdisk block
+  cause is a later commit applied first over the lock: a fence takeover after an amoeba-disk block
   commit's `SharedRevisionLock`, an allocator's follow-up write after an `AllocationFinalizationAction`'s
   `SharedRevisionLock`. Repair's object-level and key proofs change the object (the object-level proof's
   `RefcountUpdate` beside its `SharedRevisionLock`), so they wait for a vote holding it in lock order like any

@@ -150,13 +150,18 @@ object DiskCatalog:
     override def fillInStackTrace(): Throwable = this
 
   /** Makes `owner` the disk's owner, fencing the previous one. Returns the new state and the revision at which it
-    * committed.
+    * committed. `beforeOverwrite` runs on every attempt, between the fence's read and its overwrite; failing it with
+    * `StopRetrying` ends the takeover.
     */
-  def takeOwnership(client: AspenClient, info: DiskInfo, owner: UUID): Future[(FenceState, ObjectRevision)] =
+  def takeOwnership(client: AspenClient, info: DiskInfo, owner: UUID,
+                    beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[(FenceState, ObjectRevision)] =
     given ExecutionContext = client.clientContext
 
     client.transactUntilSuccessful { tx =>
-      stopOnMissing(info.name, client.read(info.fencePointer, s"Fence of virtual disk ${info.name}")).map: state =>
+      for
+        state <- stopOnMissing(info.name, client.read(info.fencePointer, s"Fence of virtual disk ${info.name}"))
+        _ <- beforeOverwrite()
+      yield
         val current =
           try FenceState.fromArray(state.data.getByteArray)
           catch case e: IllegalArgumentException => throw StopRetrying(DiskFailed(s"malformed fence: ${e.getMessage}"))

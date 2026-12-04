@@ -333,8 +333,11 @@ geometry before fencing anybody. The operations:
   `Serving` is a no-op.
 - **`release`:** if the disk is `Serving`, flush, then close; otherwise just close. An `acquire` that arrives during
   a release waits for it.
-- **`close`:** crash-only. It bumps `generation`, so a takeover still in flight discards its disk and fails with
-  `Fenced`.
+- **`close`:** crash-only. It bumps `generation`, so a takeover still in flight fails with `Fenced`. Each takeover
+  attempt checks `generation` after it reads the fence and before it overwrites it, so a closed handle (a timed-out
+  add, say) cannot fence an owner that takes the disk later: an attempt that passed the check requires a fence
+  revision from before the close and aborts, and its retry stops. If the takeover had already committed, its disk is
+  discarded.
 - **`lockState`:**
 
   | Disk state | `lockState` |
@@ -637,9 +640,9 @@ The authoritative list is the vdisk entry in `Todo.txt`. The main items:
 - **The root end-to-end run hasn't happened yet.** The scripts in `scripts/vdisk-e2e/` need root and were checked
   only with `bash -n`.
 - **TMR entries are acknowledged by consumption only.** `TcmuDevice` logs them and takes no action (no abort of
-  in-flight commands).
-- **Fencing is detected lazily.** An idle fenced owner reports `Locked`. Part 3 (ALUA failover) needs an active
-  fence check.
+  in-flight commands). Part 3 (ALUA failover) decides whether more is needed.
+- **Fencing is detected lazily.** An idle fenced owner reports `Locked` and can serve stale reads from its clean
+  cache. Part 3 needs an active fence check.
 - **Readahead stays within one block object.** It never crosses a block boundary.
 - **Part 3:** ALUA multi-path failover, built on `acquire`/`release`/`lockState`.
 - **Part 4:** measurements across cell sizes.

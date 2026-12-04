@@ -876,13 +876,16 @@ object VirtualDisk:
   private object StaleFetch extends Exception("fetch returned a revision other than the known one"):
     override def fillInStackTrace(): Throwable = this
 
-  /** Loads the disk and takes ownership of it, fencing any previous owner */
-  def acquire(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig()): Future[VirtualDisk] =
+  /** Loads the disk and takes ownership of it, fencing any previous owner. `beforeOverwrite` can stop the takeover
+    * (see `DiskCatalog.takeOwnership`)
+    */
+  def acquire(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig(),
+              beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[VirtualDisk] =
     given ExecutionContext = client.clientContext
 
     for
       info <- DiskCatalog.load(client, name)
-      (_, fenceRevision) <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID())
+      (_, fenceRevision) <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), beforeOverwrite)
       // The owner is the map's only writer and BlockMap remembers its changes, so any root can be cached
       tree <- KVObjectRootManager(client, DiskConfig.MapRootKey, info.configPointer,
         LruTierCache(TierCache.DefaultNodesPerTier, anyRoot = true)).getDataObjectTree()

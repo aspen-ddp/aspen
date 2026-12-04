@@ -6,6 +6,7 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
 
+import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.Future
 import scala.concurrent.duration.*
@@ -173,6 +174,32 @@ class DiskHandleSuite extends IntegrationTestSuite:
     yield
       r should be (VDiskError.DiskNotFound("d"))
       h.lockState should be (LockState.Locked)
+
+  atest("a closed handle's takeover does not fence a later owner"):
+    val attempts = AtomicInteger()
+    // h2 takes the disk once h1's first attempt has read the fence, so that attempt aborts. h1 is closed during its
+    // second attempt, which has read h2's fence and would commit
+    def race(h1: DiskHandle, h2: DiskHandle): Unit =
+      h1.takeoverGate = () =>
+        if attempts.incrementAndGet() == 1 then
+          h2.acquire()
+        else
+          h1.close()
+          Future.unit
+    for
+      info <- createDisk()
+      h1 <- open()
+      h2 <- open()
+      _ = race(h1, h2)
+      r <- h1.acquire().failed
+      e <- epoch(info)
+      _ = e should be (1L)
+      _ <- h2.write(0, pattern(4096, 10), fua = true)
+    yield
+      r should be (VDiskError.Fenced)
+      attempts.get should be (2)
+      h1.lockState should be (LockState.Unlocked)
+      h2.lockState should be (LockState.Locked)
 
   atest("close does not flush"):
     val a = pattern(4096, 6)

@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.vdisk
 
-import org.aspen_ddp.aspen.client.AspenClient
+import org.aspen_ddp.aspen.client.{AspenClient, StopRetrying}
 import org.aspen_ddp.aspen.vdisk.VDiskError.*
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -28,8 +28,12 @@ final class DiskHandle private (client: AspenClient,
     * that is about to be closed
     */
   private var releasing: Option[Future[Unit]] = None
-  /** Bumped by `close()` so that a takeover in flight when it ran discards its disk */
+  /** Bumped by `close()` so that a takeover in flight when it ran stops, or discards its disk if it has already
+    * committed
+    */
   private var generation = 0L
+  /** Called by each takeover attempt once it has read the fence. Tests use it to race a takeover */
+  @volatile private[vdisk] var takeoverGate: () => Future[Unit] = () => Future.unit
 
   def geometry: DiskGeometry = synchronized(disk.map(_.geometry).getOrElse(lastGeometry))
 
@@ -84,7 +88,7 @@ final class DiskHandle private (client: AspenClient,
           val acquired =
             try
               old.foreach(_.close())
-              VirtualDisk.acquire(client, name, config)
+              VirtualDisk.acquire(client, name, config, () => takeoverGate().flatMap(_ => stillWanted(gen)))
             catch
               case NonFatal(e) => Future.failed(e)
           acquired.onComplete: r =>
@@ -102,6 +106,16 @@ final class DiskHandle private (client: AspenClient,
               case Success(_) => p.success(())
               case Failure(e) => p.failure(e)
         result
+
+  /** Ends a takeover whose handle was closed after it began, so that its retries cannot fence a later owner. Must run
+    * after the attempt's read of the fence: an attempt that passes then requires a fence revision from before the
+    * close, and aborts if anyone has taken the disk since
+    */
+  private def stillWanted(gen: Long): Future[Unit] =
+    if synchronized(generation) == gen then
+      Future.unit
+    else
+      Future.failed(StopRetrying(Fenced))
 
   def release(): Future[Unit] =
     val (result, start) = synchronized:
@@ -130,7 +144,9 @@ final class DiskHandle private (client: AspenClient,
           r
     result
 
-  /** Crash-only: closes the owned disk without flushing */
+  /** Crash-only: closes the owned disk without flushing. A takeover in flight fails with `Fenced` and cannot fence an
+    * owner that takes the disk after this returns
+    */
   def close(): Unit =
     val old = synchronized:
       generation += 1

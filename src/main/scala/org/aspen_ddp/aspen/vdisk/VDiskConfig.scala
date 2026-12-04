@@ -5,7 +5,8 @@ import scala.concurrent.duration.*
 /** Tuning of a served virtual disk.
   *
   * @param dirtyHardLimit bytes of uncommitted write data at which writers are throttled
-  * @param dirtySoftLimit bytes of uncommitted write data above which writeback skips the coalescing window
+  * @param dirtySoftLimit bytes of write data waiting out the coalescing window above which the blocks with the most
+  *                       are written back at once
   * @param coalesceWindow how long a block's dirty data waits for more writes before it is written back, from its first
   *                       write. A transaction costs the hosts about the same however little it carries. FLUSH, FUA
   *                       and a block dirty from end to end bypass it

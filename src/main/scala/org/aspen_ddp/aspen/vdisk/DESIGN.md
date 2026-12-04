@@ -209,12 +209,13 @@ add a Host method; don't reach into `VirtualDisk`.
 |-------|---------|
 | `lookedUp`, `pointer` | Whether the map entry is known, and the object pointer (`None` = unallocated, reads as zeros). |
 | `revision`, `length`, `revisionLearned` | The object's current revision and length. "Learned" means it came from a read rather than from one of this owner's commits, so it is not proof against another writer. |
-| `dirty: SegmentMap` | **Every** uncommitted write, including the pieces an in-flight commit is writing. A read's overlay is therefore just `dirty.snapshot`. |
+| `dirty: SegmentMap` | **Every** uncommitted write, including the pieces an in-flight commit is writing. A read's overlay is therefore just the dirty pieces in its range (`dirty.slice`). |
 | `inFlight` | Snapshot being committed. At most one commit is in flight per block. |
 | `committedSeq`, waiters | Every write has a disk-wide `seq`. FUA and FLUSH wait for `committedSeq >= seq`. |
 | `generation` | Bumped by each commit or unmap. A read caches what it fetched only if the generation hasn't changed. |
 | `unmaps` | Bumped by each whole-block UNMAP. A commit or map entry carries the count it started at (its *epoch*); a mismatch means it is superseded. |
 | `timer`, `timerSeq` | The coalescing-window timer. |
+| `waiting` | The block's share of `waitingTotal`: its dirty bytes while the timer is set, else 0. |
 
 ### Write path
 
@@ -222,11 +223,16 @@ add a Host method; don't reach into `VirtualDisk`.
 `putDirty` adds the piece to `dirty`, updates `dirtyTotal` and calls `dirtied`:
 
 - **Map entry unknown:** start a lookup (`startLookup`). The lookup overlaps the coalescing window.
-- **Urgent:** call `kick`, which starts a commit now. A block is urgent when FUA is set, a FLUSH is pending, the
-  block has waiters, the dirty total is above `dirtySoftLimit` or at `dirtyHardLimit`, or the coalescing window is
-  0.
-- **Otherwise:** `armTimer` waits `coalesceWindow` (20 ms by default) so that neighboring writes merge into one
-  commit.
+- **Urgent:** call `kick`, which starts a commit now. A block is urgent when FUA is set, the block has waiters (a FUA
+  write or a FLUSH), it is dirty from end to end, the dirty total is at `dirtyHardLimit`, or the coalescing window is
+  0. A FLUSH hurries only the blocks it waits for: those written after it began keep their window.
+- **Otherwise:** `armTimer` waits `coalesceWindow` (1 s by default), from the block's first write, so that more writes
+  join the commit. A transaction costs the hosts about the same however few writes it carries. Writes made during a
+  commit start a new window once it ends.
+
+`waitingTotal` is the dirty data of the blocks whose timer is set. Every change to a timer, or to the dirty data of a
+block that may have one, is followed by `countWaiting`. When a write takes the total above `dirtySoftLimit`,
+`relieveWaiting` kicks the fullest of those blocks until the rest hold at most 3/4 of the limit.
 
 `kick` routes the block to the right commit:
 - **Has an object:** a data transaction (`startDataTx`), limited to `maxInFlightDataTx` at once; extra blocks wait
@@ -278,7 +284,8 @@ span several FSIF pools of the disk's allocation group; FSIF enrolls one release
 
 ### Read path (`read` → `readSegment` → `fetchSegment` / `fetchOnce`)
 
-1. Take the dirty overlay **before** any I/O, so every write that completed before the read is reflected. If the
+1. Take the dirty overlay **before** any I/O, so every write that completed before the read is reflected. It holds
+   only the dirty pieces from the segment's start to the end of a possible fetch, readahead included. If the
    overlay alone covers the segment, return at once.
 2. Make sure the map entry is known (`BlockMap.lookup`, memoized and deduplicated). If the block has no object,
    return zeros plus the overlay.

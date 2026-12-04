@@ -1066,6 +1066,46 @@ class VirtualDiskSuite extends IntegrationTestSuite:
   atest("the default coalescing window is one second"):
     Future.successful(VDiskConfig().coalesceWindow should be (1.second))
 
+  atest("above the soft limit the fullest blocks are written back and the others wait"):
+    val gate = Promise[Unit]()
+    for
+      _ <- createDisk()
+      d1 <- acquire(VDiskConfig(dirtySoftLimit = 16384, coalesceWindow = 10.seconds))
+      _ <- d1.read(0, DiskSize)
+      _ = d1.commitGate = () => gate.future
+      _ <- d1.write(0, pattern(4096, 92), fua = false)
+      _ <- d1.write(BlockSize, pattern(12288, 93), fua = false)
+      atLimit = d1.waitingBytes
+      _ <- d1.write(2 * BlockSize, pattern(4096, 94), fua = false)
+      above = d1.waitingBytes
+      // Block 1 is being committed. Its bytes no longer count, so block 3 waits too
+      _ <- d1.write(3 * BlockSize, pattern(4096, 95), fua = false)
+      later = d1.waitingBytes
+      _ = gate.success(())
+      _ <- d1.flush()
+    yield
+      atLimit should be (16384L)
+      above should be (8192L)
+      later should be (12288L)
+      d1.dirtyBytes should be (0L)
+      d1.waitingBytes should be (0L)
+
+  atest("above the soft limit equally full blocks are written back until enough are"):
+    val gate = Promise[Unit]()
+    for
+      _ <- createDisk()
+      d1 <- acquire(VDiskConfig(dirtySoftLimit = 12288, coalesceWindow = 10.seconds))
+      _ <- d1.read(0, DiskSize)
+      _ = d1.commitGate = () => gate.future
+      _ <- Future.sequence((0 until 4).map(i => d1.write(i * BlockSize, pattern(4096, 96 + i), fua = false)))
+      waiting = d1.waitingBytes
+      _ = gate.success(())
+      _ <- d1.flush()
+    yield
+      // 16384 is above the limit, and two blocks have to go to reach 3/4 of it, 9216
+      waiting should be (8192L)
+      d1.dirtyBytes should be (0L)
+
   /** A reader whose first call returns `old`'s bytes at an unknown revision, as a lagging store would */
   private def staleOnce(old: Array[Byte]): RangeReader =
     val first = new java.util.concurrent.atomic.AtomicBoolean(true)

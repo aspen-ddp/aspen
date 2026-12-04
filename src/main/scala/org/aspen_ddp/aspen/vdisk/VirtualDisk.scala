@@ -17,10 +17,11 @@ import scala.util.{Failure, Success}
 /** A virtual disk served by its single owner, with write-back caching.
   *
   * Writes complete once they are in `BlockState.dirty`. Background writeback commits each block's dirty data after
-  * `coalesceWindow`, or at once for FLUSH, FUA, a block dirty from end to end and dirty data above `dirtySoftLimit`. A
-  * FLUSH hurries only the blocks it waits for. Each block has at most one commit in flight and blocks commit in
-  * parallel. Blocks without an object are created by map transactions, one at a time per disk, each batching every
-  * such block waiting at the time. Every commit shared-locks the fence at the revision this owner took ownership at.
+  * `coalesceWindow`, or at once for FLUSH, FUA and a block dirty from end to end. When the waiting blocks hold more
+  * than `dirtySoftLimit`, the fullest are written back early. A FLUSH hurries only the blocks it waits for. Each block
+  * has at most one commit in flight and blocks commit in parallel. Blocks without an object are created by map
+  * transactions, one at a time per disk, each batching every such block waiting at the time. Every commit shared-locks
+  * the fence at the revision this owner took ownership at.
   *
   * All state is guarded by this object's monitor. Aspen calls and promise completions are collected while holding
   * it (see `locked`) and run after it is released. In-flight commit data stays in `BlockState.dirty` until the
@@ -299,8 +300,7 @@ final class VirtualDisk private (val client: AspenClient,
   private def urgent(st: BlockState): Boolean =
     // Dirty pieces do not overlap, so this many bytes cover the whole block
     val full = st.dirty.bytes >= currentGeometry.blockObjectSize
-    config.coalesceWindow.length == 0 || st.hasWaiters || full || dirtyTotal > config.dirtySoftLimit ||
-      dirtyTotal >= config.dirtyHardLimit
+    config.coalesceWindow.length == 0 || st.hasWaiters || full || dirtyTotal >= config.dirtyHardLimit
 
   /** The block has new dirty data. Its map lookup, if still needed, runs during the coalescing window */
   private def dirtied(b: Long, st: BlockState, urgent: Boolean)(using Deferred): Unit =
@@ -310,6 +310,16 @@ final class VirtualDisk private (val client: AspenClient,
       kick(b, st)
     else
       armTimer(b, st)
+      if waitingTotal > config.dirtySoftLimit then
+        relieveWaiting()
+
+  /** Writes back the waiting blocks with the most dirty data, whose transactions carry the most, until the rest hold
+    * at most 3/4 of the soft limit. Stopping at the limit itself would scan the blocks again a write or two later
+    */
+  private def relieveWaiting()(using Deferred): Unit =
+    val target = config.dirtySoftLimit / 4 * 3
+    val fullestFirst = blocks.toVector.filter((_, st) => st.timer.nonEmpty).sortBy((_, st) => -st.dirty.bytes)
+    fullestFirst.iterator.takeWhile(_ => waitingTotal > target).foreach((b, st) => kick(b, st))
 
   /** Looks the block up, then treats its dirty data as new. FUA and flush waiters keep it urgent meanwhile */
   private def startLookup(b: Long, st: BlockState)(using Deferred): Unit =

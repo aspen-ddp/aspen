@@ -4,6 +4,7 @@ import org.aspen_ddp.aspen.IntegrationTestSuite
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
+import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicInteger
@@ -25,7 +26,7 @@ class WriteThroughSuite extends IntegrationTestSuite:
   private val Sector = 4096
 
   /** A window so long that anything waiting for background writeback times out */
-  private val Held = VDiskConfig(coalesceWindow = 10.seconds)
+  private val Held = NoRenewals.copy(coalesceWindow = 10.seconds)
 
   private val opened = ListBuffer[VirtualDisk]()
   private val handles = ListBuffer[DiskHandle]()

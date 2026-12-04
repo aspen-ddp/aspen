@@ -5,6 +5,7 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
 import org.aspen_ddp.aspen.vdisk.*
+import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 import org.aspen_ddp.aspen.vdisk.tcmu.FakeKernel.{read10, write10}
 import org.aspen_ddp.aspen.vdisk.tcmu.scsi.ScsiStatus
 import org.scalatest.Assertion
@@ -37,7 +38,7 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
   private val Minor = 3
 
   /** A window long enough that writeback never runs before the test flushes */
-  private val Held = VDiskConfig(coalesceWindow = 10.seconds)
+  private val Held = NoRenewals.copy(coalesceWindow = 10.seconds)
 
   private val handles = ListBuffer[DiskHandle]()
   private var kernel: Option[FakeTcmuKernel] = None

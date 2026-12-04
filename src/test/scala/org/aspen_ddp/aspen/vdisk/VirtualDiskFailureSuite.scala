@@ -7,6 +7,7 @@ import org.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import org.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.aspen_ddp.aspen.common.transaction.TransactionId
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
+import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
 import java.util.UUID
 import scala.collection.mutable.ListBuffer
@@ -26,8 +27,8 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
   private val Sector = 4096
 
   /** A window long enough that writeback never runs before the test flushes */
-  private val Held = VDiskConfig(coalesceWindow = 10.seconds)
-  private val Eager = VDiskConfig(coalesceWindow = 0.millis)
+  private val Held = NoRenewals.copy(coalesceWindow = 10.seconds)
+  private val Eager = NoRenewals.copy(coalesceWindow = 0.millis)
 
   private val opened = ListBuffer[VirtualDisk]()
 
@@ -42,7 +43,7 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
     allocator().flatMap(alloc => DiskCatalog.create(client, name, alloc, DiskSize,
       settings = DiskSettings(WriteCache.WriteBack)))
 
-  private def acquire(config: VDiskConfig = VDiskConfig(), name: String = "d"): Future[VirtualDisk] =
+  private def acquire(config: VDiskConfig = NoRenewals, name: String = "d"): Future[VirtualDisk] =
     VirtualDisk.acquire(client, name, config).map: d =>
       opened += d
       d

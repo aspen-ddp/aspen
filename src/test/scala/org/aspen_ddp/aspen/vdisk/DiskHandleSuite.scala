@@ -5,6 +5,7 @@ import org.aspen_ddp.aspen.client.ObjectAllocator
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
+import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ListBuffer
@@ -20,7 +21,7 @@ class DiskHandleSuite extends IntegrationTestSuite:
   private val DiskSize = 65536
 
   /** A window long enough that writeback never runs before the test flushes */
-  private val Held = VDiskConfig(coalesceWindow = 10.seconds)
+  private val Held = NoRenewals.copy(coalesceWindow = 10.seconds)
 
   private val handles = ListBuffer[DiskHandle]()
   private val disks = ListBuffer[VirtualDisk]()
@@ -36,7 +37,7 @@ class DiskHandleSuite extends IntegrationTestSuite:
       DiskCatalog.create(client, name, new PoolObjectAllocator(client, pool), DiskSize,
         settings = DiskSettings(WriteCache.WriteBack))
 
-  private def open(config: VDiskConfig = VDiskConfig()): Future[DiskHandle] =
+  private def open(config: VDiskConfig = NoRenewals): Future[DiskHandle] =
     DiskHandle.open(client, "d", config).map: h =>
       handles += h
       h
@@ -50,7 +51,7 @@ class DiskHandleSuite extends IntegrationTestSuite:
   atest("open does not take ownership"):
     for
       _ <- createDisk()
-      d <- VirtualDisk.acquire(client, "d")
+      d <- VirtualDisk.acquire(client, "d", NoRenewals)
       _ = disks += d
       h <- open()
       _ <- d.write(0, pattern(4096, 1), fua = false)
@@ -253,6 +254,6 @@ class DiskHandleSuite extends IntegrationTestSuite:
 
   atest("open of a missing disk fails DiskNotFound"):
     for
-      r <- DiskHandle.open(client, "nope").failed
+      r <- DiskHandle.open(client, "nope", NoRenewals).failed
     yield
       r should be (VDiskError.DiskNotFound("nope"))

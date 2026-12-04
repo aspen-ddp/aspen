@@ -7,6 +7,7 @@ import org.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 import org.aspen_ddp.aspen.common.transaction.TransactionId
 import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
+import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
 import java.util.{Arrays, UUID}
 import scala.collection.mutable.ListBuffer
@@ -25,8 +26,8 @@ class VirtualDiskSuite extends IntegrationTestSuite:
   private val BlockSize = 16384
 
   /** A window long enough that writeback never runs before the test flushes */
-  private val Held = VDiskConfig(coalesceWindow = 10.seconds)
-  private val Eager = VDiskConfig(coalesceWindow = 0.millis)
+  private val Held = NoRenewals.copy(coalesceWindow = 10.seconds)
+  private val Eager = NoRenewals.copy(coalesceWindow = 0.millis)
 
   private val opened = ListBuffer[VirtualDisk]()
 
@@ -41,7 +42,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
     allocator().flatMap(alloc => DiskCatalog.create(client, name, alloc, size,
       settings = DiskSettings(WriteCache.WriteBack)))
 
-  private def acquire(config: VDiskConfig = VDiskConfig(), name: String = "d"): Future[VirtualDisk] =
+  private def acquire(config: VDiskConfig = NoRenewals, name: String = "d"): Future[VirtualDisk] =
     VirtualDisk.acquire(client, name, config).map: d =>
       opened += d
       d
@@ -354,7 +355,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
       _ <- d1.write(0, data, fua = false)
       _ <- d1.write(BlockSize, data, fua = false)
       _ <- d1.flush()
-      d2 <- acquire(VDiskConfig(cleanCacheBytes = 16384))
+      d2 <- acquire(NoRenewals.copy(cleanCacheBytes = 16384))
       b0 <- d2.read(0, BlockSize)
       b1 <- d2.read(BlockSize, BlockSize)
       // Which entry goes is the cache policy's choice; only the bound is asserted
@@ -882,7 +883,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
 
   // ---- Dirty limit ----
 
-  private val Throttled = VDiskConfig(dirtyHardLimit = 32768, dirtySoftLimit = 16384, coalesceWindow = 10.seconds)
+  private val Throttled = NoRenewals.copy(dirtyHardLimit = 32768, dirtySoftLimit = 16384, coalesceWindow = 10.seconds)
 
   atest("writers wait at the hard dirty limit"):
     val model = new Array[Byte](DiskSize)
@@ -1059,7 +1060,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
           p.future.flatMap(_ => writeUntilCommitted(d, i + 1))
     for
       _ <- createDisk()
-      d1 <- acquire(VDiskConfig(coalesceWindow = 50.millis))
+      d1 <- acquire(NoRenewals.copy(coalesceWindow = 50.millis))
       _ <- writeUntilCommitted(d1, 0)
     yield
       d1.stats.mapTxCount should be > 0L
@@ -1071,7 +1072,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
     val gate = Promise[Unit]()
     for
       _ <- createDisk()
-      d1 <- acquire(VDiskConfig(dirtySoftLimit = 16384, coalesceWindow = 10.seconds))
+      d1 <- acquire(NoRenewals.copy(dirtySoftLimit = 16384, coalesceWindow = 10.seconds))
       _ <- d1.read(0, DiskSize)
       _ = d1.commitGate = () => gate.future
       _ <- d1.write(0, pattern(4096, 92), fua = false)
@@ -1095,7 +1096,7 @@ class VirtualDiskSuite extends IntegrationTestSuite:
     val gate = Promise[Unit]()
     for
       _ <- createDisk()
-      d1 <- acquire(VDiskConfig(dirtySoftLimit = 12288, coalesceWindow = 10.seconds))
+      d1 <- acquire(NoRenewals.copy(dirtySoftLimit = 12288, coalesceWindow = 10.seconds))
       _ <- d1.read(0, DiskSize)
       _ = d1.commitGate = () => gate.future
       _ <- Future.sequence((0 until 4).map(i => d1.write(i * BlockSize, pattern(4096, 96 + i), fua = false)))

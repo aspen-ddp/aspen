@@ -2,16 +2,18 @@ package org.aspen_ddp.aspen.vdisk
 
 import java.util.{Arrays, UUID}
 
-import org.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, ObjectAllocator, ObjectReader, RangedWrite,
-  StopRetrying}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, DataObjectState, InvalidObject, ObjectAllocator,
+  ObjectReader, RangedWrite, StopRetrying}
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, LruTierCache, TierCache}
 import org.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import org.aspen_ddp.aspen.common.util.BackgroundTaskManager.ScheduledTask
 import org.aspen_ddp.aspen.vdisk.BlockCommitter.{DataCommit, DataInput, MapEntry, MapResult, PendingDelete}
 import org.aspen_ddp.aspen.vdisk.VDiskError.*
 
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 
 /** A virtual disk served by its single owner, write-through or write-back (`DiskSettings.writeCache`).
@@ -53,13 +55,19 @@ import scala.util.{Failure, Success}
   * that UNMAP covers only in part is zeroed by an ordinary dirty write, unless the block already reads as zeros.
   *
   * Writes wait only while the dirty total is at `dirtyHardLimit`, until writeback brings it below.
+  *
+  * Reads complete only under the `OwnerLease`, checked once all their bytes are there. One that finds it expired waits
+  * for a renewal. `renewLease` runs every `leaseRenewInterval`, so it is also how an idle owner learns that it was
+  * fenced. An owner of an alua disk that has not renewed it for `stepDownAfter` gives the disk up, so that its
+  * initiators turn to another host. Writes need no lease: their commits lock the fence.
   */
 final class VirtualDisk private (val client: AspenClient,
                                  val info: DiskInfo,
                                  fenceRevision: ObjectRevision,
                                  blockMap: BlockMap,
                                  allocator: ObjectAllocator,
-                                 config: VDiskConfig) extends BlockDevice:
+                                 config: VDiskConfig,
+                                 leaseStart: Long) extends BlockDevice:
   import VirtualDisk.*
 
   private given ExecutionContext = client.clientContext
@@ -103,6 +111,10 @@ final class VirtualDisk private (val client: AspenClient,
   private val deleteWaiters = ListBuffer[(Long, Promise[Unit])]()
   /** Writes waiting for the dirty total to drop below `dirtyHardLimit` */
   private val throttled = ListBuffer[Promise[Unit]]()
+  private val lease = OwnerLease(config.leaseDuration, leaseStart, config.nanoTime)
+  private var renewalTimer: Option[ScheduledTask] = None
+  /** The renewal in progress */
+  private var renewing: Option[Future[Unit]] = None
 
   private[vdisk] def dirtyBytes: Long = synchronized(dirtyTotal)
   private[vdisk] def waitingBytes: Long = synchronized(waitingTotal)
@@ -114,6 +126,9 @@ final class VirtualDisk private (val client: AspenClient,
   private[vdisk] def dropClean(index: Long): Unit = synchronized(cleanCache.invalidate(index))
   /** Performs every read fetch, with the given reader. Tests replace it to simulate a store serving an older revision */
   @volatile private[vdisk] var rangeReader: RangeReader = (reader, ptr, ranges) => reader.readRanges(ptr, ranges)
+  /** Performs each lease renewal's read of the fence, with the given reader. Tests replace it to fail or hold one */
+  @volatile private[vdisk] var fenceReader: ObjectReader => Future[DataObjectState] =
+    _.read(info.fencePointer, s"Lease of virtual disk ${info.name}")
   /** Called as each map or data transaction starts, which proceeds once the result completes. Tests use it to
     * hold commits in flight and to see them start
     */
@@ -154,7 +169,7 @@ final class VirtualDisk private (val client: AspenClient,
           else
             val blockEnd = math.min(geom.blockObjectSize.toLong, geom.size - seg.blockIndex * geom.blockObjectSize)
             math.min(end.toLong + readahead, blockEnd).toInt
-        geom.segments(offset, length) match
+        val bytes = geom.segments(offset, length) match
           case Nil => Future.successful(Array.emptyByteArray)
           case seg :: Nil => readSegment(seg, fetchEnd(seg))
           case segs =>
@@ -163,6 +178,16 @@ final class VirtualDisk private (val client: AspenClient,
               readSegment(seg, fetchEnd(seg)).map: bytes =>
                 System.arraycopy(bytes, 0, result, seg.offsetInRequest, seg.length)
             ).map(_ => result)
+        leased(bytes)
+
+  /** Completes with the read's bytes once the lease is valid, which is checked only when they are all there */
+  private def leased(bytes: Future[Array[Byte]]): Future[Array[Byte]] =
+    if bytes.isCompleted && lease.valid then
+      bytes
+    else
+      // The check runs on the thread that completes the read
+      bytes.flatMap(_ => if lease.valid then bytes else lease.whenValid.flatMap(_ => bytes))(
+        using ExecutionContext.parasitic)
 
   def write(offset: Long, data: Array[Byte], fua: Boolean): Future[Unit] =
     val geom = currentGeometry
@@ -277,6 +302,9 @@ final class VirtualDisk private (val client: AspenClient,
   private def stop(err: VDiskError)(using Deferred): Unit =
     if stopped.isEmpty then
       stopped = Some(err)
+      renewalTimer.foreach(_.cancel())
+      renewalTimer = None
+      later(lease.stop(err))
       blocks.values.foreach: st =>
         st.timer.foreach(_.cancel())
         st.timer = None
@@ -570,6 +598,51 @@ final class VirtualDisk private (val client: AspenClient,
     st.length = None
     st.revisionLearned = false
     cleanCache.invalidate(b)
+
+  // ---- Lease ----
+
+  /** Renews the lease with a settled read of the fence, or joins the renewal in progress. Never fails. If the fence has
+    * moved or is gone, the disk stops with `Fenced`. A read that fails leaves the lease as it was
+    */
+  private[vdisk] def renewLease(): Future[Unit] =
+    val done = Promise[Unit]()
+    val running = locked:
+      if stopped.nonEmpty then
+        Some(Future.unit)
+      else
+        val current = renewing
+        if current.isEmpty then
+          renewing = Some(done.future)
+          renewalTimer.foreach(_.cancel())
+          renewalTimer = None
+        current
+    running.getOrElse:
+      // Read before the fence is: another owner may take the disk at any time after that
+      val began = config.nanoTime()
+      Future.delegate(fenceReader(client.settledReaderBy(RenewalTimeout.fromNow))).onComplete: r =>
+        locked:
+          renewing = None
+          r match
+            case Success(fence) if fence.revision == fenceRevision => later(lease.renewed(began))
+            case Success(_) | Failure(_: InvalidObject) => stop(Fenced)
+            case Failure(e) => stepDownIfDue(e)
+          scheduleRenewal(began)
+          later(done.success(()))
+      done.future
+
+  /** Under the monitor */
+  private def stepDownIfDue(cause: Throwable)(using Deferred): Unit =
+    val since = config.nanoTime() - lease.lastRenewal
+    if stopped.isEmpty && info.settings.access == DiskAccess.Alua && since > config.stepDownAfter.toNanos then
+      scribe.warn(s"virtual disk ${info.name}: giving the disk up, as its lease was last renewed " +
+        s"${since.nanos.toSeconds} s ago. The last attempt failed: $cause")
+      stop(Fenced)
+
+  /** Schedules the renewal that follows one begun at `began`, at once if it is already due. Under the monitor */
+  private def scheduleRenewal(began: Long): Unit =
+    if stopped.isEmpty then
+      val delay = math.max(0L, config.leaseRenewInterval.toNanos - (config.nanoTime() - began))
+      renewalTimer = Some(client.backgroundTaskManager.schedule(delay.nanos)(renewLease()))
 
   // ---- Data transactions ----
 
@@ -921,6 +994,9 @@ object VirtualDisk:
   /** Most deletions a single map transaction makes */
   private val MaxMapTxDeletes = 256
 
+  /** Bound on a lease renewal's read of the fence */
+  private val RenewalTimeout = 2.seconds
+
   /** A fetch returned another revision than the block's known one */
   private object StaleFetch extends Exception("fetch returned a revision other than the known one"):
     override def fillInStackTrace(): Throwable = this
@@ -941,6 +1017,8 @@ object VirtualDisk:
 
     for
       info <- DiskCatalog.load(client, name, settled = true)
+      // The lease runs from before the takeover: another owner may take the disk as soon as it has committed
+      leaseStart = config.nanoTime()
       (_, fenceRevision) <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), beforeOverwrite)
       // The owner is the map's only writer and BlockMap remembers its changes, so any root can be cached
       tree <- KVObjectRootManager(client, DiskConfig.MapRootKey, info.configPointer,
@@ -948,7 +1026,9 @@ object VirtualDisk:
       allocator <- client.getAllocator(info.allocatorId)
     yield
       val served = info.copy(settings = settings.getOrElse(info.settings))
-      new VirtualDisk(client, served, fenceRevision, BlockMap(tree), allocator, config)
+      val disk = new VirtualDisk(client, served, fenceRevision, BlockMap(tree), allocator, config, leaseStart)
+      disk.synchronized(disk.scheduleRenewal(leaseStart))
+      disk
 
   /** Sub-ranges of [from, to) that no piece covers. `pieces` are sorted by offset and do not overlap, as a
     * CleanBlock's and a SegmentSnapshot's are. Only the pieces overlapping the range are looked at, the first found by

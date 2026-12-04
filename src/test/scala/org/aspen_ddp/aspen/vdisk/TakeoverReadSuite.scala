@@ -6,6 +6,7 @@ import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.common.Radicle
 import org.aspen_ddp.aspen.common.objects.DataObjectPointer
 import org.aspen_ddp.aspen.common.pool.PoolId
+import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable.ListBuffer
@@ -23,7 +24,7 @@ class TakeoverReadSuite extends IntegrationTestSuite with LaggingStores:
   private val Sector = 4096
 
   /** A window long enough that writeback never runs before the test flushes */
-  private val Held = VDiskConfig(coalesceWindow = 10.seconds)
+  private val Held = NoRenewals.copy(coalesceWindow = 10.seconds)
 
   private val opened = ListBuffer[VirtualDisk]()
 

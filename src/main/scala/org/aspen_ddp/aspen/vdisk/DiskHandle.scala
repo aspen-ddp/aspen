@@ -51,6 +51,9 @@ final class DiskHandle private (client: AspenClient,
   /** Waits out the previous owner's lease. Tests replace it to see the wait and to end it */
   @volatile private[vdisk] var takeoverWait: FiniteDuration => Future[Unit] = client.after
 
+  /** Called by a release before it marks the fence. Tests use it to hold the mark */
+  @volatile private[vdisk] var markGate: () => Future[Unit] = () => Future.unit
+
   /** The disk this handle has taken, even while it waits to serve it */
   private[vdisk] def ownedDisk: Option[VirtualDisk] = synchronized(disk.orElse(waiting.map(_._1)))
 
@@ -217,7 +220,7 @@ final class DiskHandle private (client: AspenClient,
 
   /** Spares the next owner the wait. Never fails: without the mark, that owner just waits */
   private def markReleased(d: VirtualDisk): Future[Unit] =
-    DiskCatalog.markReleased(client, d.info, d.takeover.state, d.takeover.revision).recover:
+    markGate().flatMap(_ => DiskCatalog.markReleased(client, d.info, d.takeover.state, d.takeover.revision)).recover:
       case NonFatal(e) =>
         scribe.info(s"virtual disk $name: its release was not recorded, so the next takeover may have to wait: $e")
 

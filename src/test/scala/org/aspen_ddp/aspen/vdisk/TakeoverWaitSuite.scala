@@ -325,20 +325,33 @@ class TakeoverWaitSuite extends IntegrationTestSuite:
       after.released should be (false)
 
   atest("a read in progress at a release fails before the fence is marked"):
-    val gate = Promise[Unit]()
+    val readGate = Promise[Unit]()
+    val marking = Promise[Unit]()
+    val mark = Promise[Unit]()
     for
       _ <- createDisk()
       (a, _) <- open()
       _ <- soon("the takeover")(a.acquire(1))
-      _ = a.ownedDisk.get.readGate = () => gate.future
+      disk = a.ownedDisk.get
+      _ = disk.readGate = () => readGate.future
+      _ = a.markGate = () =>
+        marking.success(())
+        mark.future
       held = a.read(0, Sector)
-      _ <- soon("the release")(a.release())
-      after <- fence(a)
-      before = held.value.map(_.failed.get)
-      _ = gate.success(())
+      released = a.release()
+      _ <- soon("the start of the mark")(marking.future)
+      stateBefore = disk.state
+      readBefore = held.value.map(_.failed.toOption)
+      before <- soon("the fence before the mark")(fence(a))
+      _ = mark.success(())
+      _ <- soon("the release")(released)
+      after <- soon("the fence after the mark")(fence(a))
+      _ = readGate.success(())
     yield
-      after.released should be (true)
-      before should be (Some(VDiskError.Fenced))
+      stateBefore should be (DiskState.Fenced)
+      readBefore should be (Some(Some(VDiskError.Fenced)))
+      before.released should be (false)
+      after should be (before.copy(released = true))
 
   // ---- Grow ----
 

@@ -61,7 +61,7 @@
   the client's status cache. Nothing committed, but the client cannot tell this from an unknown outcome: retry
   helpers treat it as transient (`StopRetrying.unlessCollision`, `CollisionRetry.mayHaveCommitted` turns true), so an
   oversized transaction retried as is fails the same way on every attempt. Stores only warn, rate-limited, naming the
-  transaction and its bytes. Keep each object's slice on any one store at or below 10 MiB (Architecture.md)
+  transaction and its bytes. Keep each object's slice on any one store at or below 10 MiB (docs/Architecture.md)
 - `BaseReadDriver` re-reads a store whose reply holds a lock of a known-committed transaction at once; that `Read`
   carries `awaitCommit` (the known-committed txids among the locks) so the store can park the reply until it applies
   them (`Frontend.parkRead`, `server/store/CLAUDE.md`), so the re-read is answered once with the applied commit

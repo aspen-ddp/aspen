@@ -13,13 +13,13 @@
   deadline over IDA resolution (an uncached pool's load) and the object read; only the caller's wait on the pool
   load is bounded, since `getStoragePool` shares that load with untimed callers and must never fail it with a
   timeout (`BaseAspenClient.resolveIdaWithin`). For callers that must not wait forever (repair scans, rebuild walks); the
-  usage example is `UsageGuide.md` "Timed reads", kept compiling by `examples/TimedReadsSuite`
+  usage example is `docs/UsageGuide.md` "Timed reads", kept compiling by `examples/TimedReadsSuite`
 
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to
   every other client, clients inside hosts included. They can be lost, repeated, late or reordered, so they may only
   make things faster; a cache invalidated by gossip also needs an expiry time. Every message reaches every host and
-  client, so use it for rare events only. User rules: `UsageGuide.md` "Gossip", kept compiling by `examples/GossipSuite`
+  client, so use it for rare events only. User rules: `docs/UsageGuide.md` "Gossip", kept compiling by `examples/GossipSuite`
 
 ### System event log
 - `logSystemEvent`, `prepareSystemEventLogEntry(ies)` (inside the caller's transaction), `readSystemEvents(from, to,

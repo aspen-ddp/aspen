@@ -208,20 +208,20 @@ def deleteNode(ptr: KeyValueListPointer,
 ```
 
 # System Architecture
-The [Architecture](Architecture.md) document contains a full description of how Aspen works and its design 
+The [Architecture](docs/Architecture.md) document contains a full description of how Aspen works and its design 
 tradeoffs. Unlike SQL databases which are more or less interchangeable black boxes you can
 "just use", a solid understanding of how Aspen works is required to use it effectively. Its 
 design and implementation are the foundational structure supporting everything built on top 
 of it.
 
 # Usage Guide
-The [Usage Guide](UsageGuide.md) provides an overview of how to develop applications on top of Aspen.
+The [Usage Guide](docs/UsageGuide.md) provides an overview of how to develop applications on top of Aspen.
 It describes the most important classes and provides a few fundamental examples of how objects are
 allocated, combined, and updated over time. Followed by a few choice snippets from the AmoebaFS and 
 Aspen codebases that demonstrate the use of Aspen's API.
 
 # Operating an Aspen Deployment
-The [Operation](Operation.md) document describes how to bootstrap and operate an Aspen
+The [Operation](docs/Operation.md) document describes how to bootstrap and operate an Aspen
 system. At least, to some degree. Given the early-development stage Aspen is currently in, much
 of the practical knowledge and experience to effectively operate the system has yet to be developed.
 

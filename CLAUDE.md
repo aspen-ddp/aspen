@@ -29,7 +29,7 @@ or spans modules, Read the relevant guides below explicitly.**
 | `server/repair/CLAUDE.md` | ErrorTree/UnackedCommits repair scans, RepairProofs |
 | `server/rebuild/CLAUDE.md` | Store rebuilds, acceptor-since |
 
-Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/safety`, `Architecture.md`,
+Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/safety`, `docs/Architecture.md`,
 `server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
 
 ## Key Architectural Components

@@ -264,12 +264,12 @@ microbenchmark only; the fio runs (sections 1-5, which need root and TCMU) are s
 
 ### What was run
 
-- `src/test/scala/org/aspen_ddp/aspen/bench/FsifDeviceBench.scala`: 16 FSIF stores (64 KiB slices, 2000 objects
+- `src/test/scala/io/github/aspen_ddp/aspen/bench/FsifDeviceBench.scala`: 16 FSIF stores (64 KiB slices, 2000 objects
   each) on one `ThreadedDeviceIo`, one serial thread, driven like the vdisk randrw job: depth 8, each op a 50/50 mix of
   a 512-byte ranged write committed on all 16 stores and a read on 10 of them; 10 s per run. The new tree creates the
   journal with the production sizing (4 x 256 MiB) through `FsifJournalDisk.ensure`, as a device's first FSIF create
   does.
-- `java -cp "$(sbt -batch 'export Test/fullClasspath' | tail -1)" org.aspen_ddp.aspen.bench.FsifDeviceBench
+- `java -cp "$(sbt -batch 'export Test/fullClasspath' | tail -1)" io.github.aspen_ddp.aspen.bench.FsifDeviceBench
   $PWD/target/fsifbench <threads> 1 16 8 10`, on NVMe/ext4 (`target/`, not tmpfs), 24 CPUs.
 - Baseline: the same benchmark (its pre-journal version) built from `7f75c2fd` in a separate worktree, run
   alternating with the new tree, thread count by thread count, three rounds. The new tree also ran three rounds just

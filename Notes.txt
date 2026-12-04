@@ -11,7 +11,7 @@
         /opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home
 
 # Run only a single test suite
-sbt 'testOnly org.aspen_ddp.aspen.common.DataBufferSuite'
+sbt 'testOnly io.github.aspen_ddp.aspen.common.DataBufferSuite'
 
 # Run single test. Where "min/max" identifies a test containing this substring
 sbt 'testOnly *KeyValueObjectReaderSuite -- -z min/max'
@@ -78,4 +78,4 @@ Pre sbt-pack demo launch script:
 #
 export CLASSPATH="<sbt content>"
 
-exec java -cp $CLASSPATH org.aspen_ddp.aspen.cmdline.Main "$@"
+exec java -cp $CLASSPATH io.github.aspen_ddp.aspen.cmdline.Main "$@"

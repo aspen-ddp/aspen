@@ -47,12 +47,12 @@ else
   # pgrep's match also catches shells whose command line merely contains the text, so keep only processes with
   # the main class and "host" as separate arguments.
   pids=()
-  for p in $(pgrep -f 'org\.aspen_ddp\.aspen\.cmdline\.Main host' || true)
+  for p in $(pgrep -f 'io\.github\.aspen_ddp\.aspen\.cmdline\.Main host' || true)
   do
     mapfile -d '' a < "/proc/$p/cmdline" 2> /dev/null || continue
     for ((i = 0; i + 1 < ${#a[@]}; i++))
     do
-      if [[ ${a[i]} == org.aspen_ddp.aspen.cmdline.Main && ${a[i+1]} == host ]]
+      if [[ ${a[i]} == io.github.aspen_ddp.aspen.cmdline.Main && ${a[i+1]} == host ]]
       then
         pids+=("$p")
         break

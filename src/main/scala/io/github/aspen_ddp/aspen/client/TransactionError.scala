@@ -1,0 +1,114 @@
+package io.github.aspen_ddp.aspen.client
+
+import io.github.aspen_ddp.aspen.AspenError
+import io.github.aspen_ddp.aspen.common.ida.IDA
+import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ObjectRefcount}
+import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
+
+sealed abstract class TransactionError extends AspenError
+
+abstract class TransactionCreationError extends TransactionError
+
+/** Used if multiple data modifications are attempted on the same object within a single transaction */
+final case class MultipleDataUpdatesToObject(objectPointer:ObjectPointer) extends TransactionCreationError
+
+/** Used if revision modifications and revision-locks are applied to the same object */
+final case class ConflictingRequirements(objectPointer:ObjectPointer) extends TransactionCreationError
+
+/** Used if an append is attempted on an object whose pool IDA does not support appends (e.g. classic ReedSolomon) */
+final case class AppendNotSupported(objectPointer:ObjectPointer, ida: IDA) extends TransactionCreationError
+
+/** Used if a ranged write is attempted on an object whose pool IDA does not support them (e.g. classic ReedSolomon) */
+final case class RangeWriteNotSupported(objectPointer:ObjectPointer, ida: IDA) extends TransactionCreationError
+
+/** Used if a ranged write starts beyond the current end of the object and zero fill was not requested */
+final case class RangeWriteBeyondEnd(objectPointer:ObjectPointer, currentLength: Int, offset: Int) extends TransactionCreationError
+
+/** Used if an overwrite, append, ranged write or allocation's initial content would make an object larger than
+  * the pool's derived `maxObjectSize` (its `maxSliceSize` converted through the pool's IDA), or larger than the
+  * largest length the pool's IDA can represent when the pool has no limit. `maxObjectSize` is the limit that applied.
+  *
+  * For the initial content of a key-value object allocation the check is made on slices instead: `newLength` is
+  * the slice each store would hold (`KVObjectState.allocationSliceSize`) and `maxObjectSize` is the pool's
+  * effective slice limit (`StoragePool.maxSliceSize`), since that is what the stores enforce for key-value objects.
+  */
+final case class ObjectSizeLimitExceeded(objectPointer:ObjectPointer, newLength: Long, maxObjectSize: Long) extends TransactionCreationError
+
+/** Thrown when a transaction has no pin (see `Pins`: an update at a required revision, a version bump, a key update
+  * that requires the key's revision while writing that key, or a refcount change) and was not marked with
+  * `Transaction.replaySafe`. Replaying such a transaction after it committed would succeed a second time, so the
+  * builder refuses it. `found` says, per requirement, why it is not a pin (`Pins.whyUnpinned`); the exception's message
+  * carries it with the ways to add a pin.
+  */
+final case class UnpinnedTransaction(transactionId: TransactionId, found: List[String] = Nil)
+  extends TransactionCreationError:
+  override def getMessage: String =
+    val held =
+      if found.isEmpty then "It has no requirement on any object."
+      else found.mkString("It has:\n  ", "\n  ", "")
+    s"Transaction $transactionId has no pin and is not marked replay-safe: a delayed replay of it after it commits " +
+      "could commit again. Add a pin: a data overwrite or version bump at the object's revision as read, a KeyValue " +
+      "update with a required revision, a KeyRevision on a key the same update inserts or deletes, or a refcount " +
+      "change; or, if a replay is provably harmless, mark it with Transaction.replaySafe(reason). " + held
+
+/** Thrown, outside an allocated object's initial content, for a KeyValue update that deletes a key with neither a
+  * `KeyRevision` on it nor a content lock, changes min, max, left or right without a required revision, or Inserts a
+  * key with no requirement that checks it (`KeyValueUpdate.checkedKeys`), no required revision and no content lock.
+  * Stores keep no tombstone or object-level timestamp to order such writes by, so two of them applied in opposite
+  * orders at two stores would leave one permanently diverged (transaction-requirements 2.5, R15). A programming error:
+  * the retry helpers do not retry it. `reason` names the operation, its key, what it lacks and what would satisfy the
+  * rule; the exception's message carries it.
+  */
+final case class BlindKeyValueWrite(objectPointer: ObjectPointer, reason: String) extends TransactionCreationError:
+  override def getMessage: String =
+    s"Refused KeyValue update of object ${objectPointer.id} (transaction-requirements 2.5): $reason"
+
+/** Thrown for a refcount update whose new refcount does not advance `ObjectRefcount.updateSerial` past the required
+  * one (e.g. (5, 2) -> (5, 1)), outside an allocation of the object and an update that keeps the required refcount.
+  * A later change could then return the refcount to a committed transaction's required value, and a recovered commit
+  * vote would re-apply the old count over it (`RefcountUpdate.advancesSerial`). Derive the new refcount with
+  * `ObjectRefcount.update`, `increment`, `decrement` or `setCount`. A programming error.
+  */
+final case class RefcountSerialNotAdvanced(objectPointer: ObjectPointer,
+                                           requiredRefcount: ObjectRefcount,
+                                           newRefcount: ObjectRefcount) extends TransactionCreationError:
+  override def getMessage: String =
+    s"Refused refcount update of object ${objectPointer.id} from $requiredRefcount to $newRefcount: the new refcount " +
+      "must advance the update serial (use ObjectRefcount.update, increment, decrement or setCount)"
+
+/** Used if multiple refcount modifications are attempted on the same object within a single transaction */
+final case class MultipleRefcountUpdatesToObject(objectPointer:ObjectPointer) extends TransactionCreationError
+
+/** Thrown if attempts are made to add content to a transaction that has already had commit() called */
+final case class PostCommitTransactionModification() extends TransactionCreationError
+
+/** Thrown if abort() or abortAndThrow() is called on a transaction that has already had commit() called.
+  * Once the commit process has begun the outcome is decided by the stores, so the abort cannot take effect.
+  * `reason` is the abort reason that was rejected.
+  */
+final case class AbortAfterCommit(reason: Throwable) extends TransactionCreationError
+
+/** Used when procedure adding content to a transaction detects a logical flaw that causes the overall
+  * Transaction to become invalid.
+  *
+  * For example, while attempting to insert key/value pairs into a BTree node it could be discovered that one or more
+  * of the keys is outside the valid key range owned by the node. In this case, the transaction cannot be allowed to
+  * succeed so the transaction will be failed and the "reason" attribute will be set to an instance of KeyOutOfRange.
+  *
+  */
+final case class InvalidTransaction(reason: Throwable) extends TransactionCreationError
+
+
+abstract class TransactionProcessingError extends TransactionError {
+  def txd: TransactionDescription
+}
+
+final case class TransactionAborted(txd: TransactionDescription) extends TransactionProcessingError
+
+/** The transaction may have committed or aborted and the client can no longer find out: it was not resolved within the
+  * transaction horizon, so no store will join it again. A new instance of the transaction can never change the
+  * outcome, but an instance already in progress at stores may still resolve it. Not a subtype of `TransactionAborted`,
+  * which is final; retry helpers retry both.
+  */
+final case class TransactionOutcomeUnknown(txd: TransactionDescription) extends TransactionProcessingError
+

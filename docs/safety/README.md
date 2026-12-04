@@ -6,7 +6,7 @@ invariants they establish, the safety arguments that rest on them, the failure s
 the accepted limitations. Each ends with `## Open weaknesses`, the flaws found in it that are not yet fixed. History
 (earlier findings and how they were fixed) lives in git, not here.
 
-Paths in the documents are relative to `src/main/scala/org/aspen_ddp/aspen/` unless they start with `docs/`. Code is
+Paths in the documents are relative to `src/main/scala/io/github/aspen_ddp/aspen/` unless they start with `docs/`. Code is
 cited as file plus symbol, never by line number. Thresholds follow `CLAUDE.md`: `w` width, `t` write threshold, `r`
 read threshold (`IDA.consistentRestoreThreshold`, a majority), with `majority <= r <= t <= w`.
 

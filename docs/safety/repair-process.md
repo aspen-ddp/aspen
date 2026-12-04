@@ -1,6 +1,6 @@
 # Missed-Update Repair: ErrorTree, UnackedCommits, Reconcile
 
-Paths are relative to `src/main/scala/org/aspen_ddp/aspen/` unless they start with `docs/`. Code is cited as
+Paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/` unless they start with `docs/`. Code is cited as
 `File.scala` plus the symbol. Thresholds follow [README.md](README.md): `w` width, `t` write threshold, `r` read
 threshold. Related documents: [paxos-transactions.md](paxos-transactions.md),
 [crash-recovery-log.md](crash-recovery-log.md), [transaction-requirements.md](transaction-requirements.md),

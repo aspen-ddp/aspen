@@ -1,6 +1,6 @@
 # Crash Recovery Log (CRL): interface contract, SimpleCRL, and failure analysis
 
-Derived from the code. Path shorthand: `S` = `src/main/scala/org/aspen_ddp/aspen/server`; `S/crl` is the CRL package.
+Derived from the code. Path shorthand: `S` = `src/main/scala/io/github/aspen_ddp/aspen/server`; `S/crl` is the CRL package.
 Code is cited as file plus symbol.
 
 Sibling documents (not duplicated here): [paxos-transactions.md](paxos-transactions.md),

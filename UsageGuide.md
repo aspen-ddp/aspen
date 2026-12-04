@@ -109,7 +109,7 @@ def readIfAvailable(ptr: KeyValueObjectPointer): Future[Option[KeyValueObjectSta
     case _: ReadTimeout => None // no answer in time; the object may well exist
 ```
 
-This example runs as a test (`src/test/scala/org/aspen_ddp/aspen/examples/TimedReadsSuite.scala`), which shows
+This example runs as a test (`src/test/scala/io/github/aspen_ddp/aspen/examples/TimedReadsSuite.scala`), which shows
 it returning the object while the stores are reachable and `None` while every store is silent.
 
 ### DataObject & KeyValueObject
@@ -388,7 +388,7 @@ Listeners run on the client's ExecutionContext, possibly several at once and in 
 block for long, since the client's own reads and transactions run on the same few threads. An exception thrown by one is logged and affects no other. A listener stays registered for the life of the
 client.
 
-This example runs as a test (`src/test/scala/org/aspen_ddp/aspen/examples/GossipSuite.scala`).
+This example runs as a test (`src/test/scala/io/github/aspen_ddp/aspen/examples/GossipSuite.scala`).
 
 ### System Event Log
 Every Aspen system contains an event log that applications can write to and read from. An event consists of a timestamp,
@@ -439,7 +439,7 @@ its values. That's the whole trick behind distributed data structures in Aspen: 
 bytes, so any object can hold pointers to other objects, and following them is how you walk the
 structure.
 
-The code below lives in `src/test/scala/org/aspen_ddp/aspen/examples/GuidedTourSuite.scala` and runs
+The code below lives in `src/test/scala/io/github/aspen_ddp/aspen/examples/GuidedTourSuite.scala` and runs
 as part of the test suite, so it can't drift away from a working API. Run it with:
 
 ```
@@ -953,7 +953,7 @@ factories it returns can be objects, as they usually are:
 ```scala
 package com.example.myapp
 
-import org.aspen_ddp.aspen.client.{AspenTypeProvider, RegisteredTypeFactory}
+import io.github.aspen_ddp.aspen.client.{AspenTypeProvider, RegisteredTypeFactory}
 
 class MyAppTypes extends AspenTypeProvider:
   def factories: List[RegisteredTypeFactory] = List(UnlinkFileTask, MyFinalizationAction)
@@ -969,7 +969,7 @@ Aspen finds providers with Java's standard
 mechanism, the same one JDBC drivers and logging backends use. Create this file in your project:
 
 ```
-src/main/resources/META-INF/services/org.aspen_ddp.aspen.client.AspenTypeProvider
+src/main/resources/META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider
 ```
 
 containing the fully qualified name of your provider class, one per line:
@@ -991,7 +991,7 @@ published to a public repository, so run `sbt publishLocal` in the Aspen checkou
 
 ```scala
 // build.sbt
-libraryDependencies += "org.aspen_ddp" %% "aspen" % "0.1" % Provided
+libraryDependencies += "io.github.aspen-ddp" %% "aspen" % "0.1" % Provided
 ```
 
 Then choose how to ship your own third-party dependencies:
@@ -1021,7 +1021,7 @@ Shadow plugin's `mergeServiceFiles()`.
 To check the result, print the service file from the finished jar:
 
 ```
-unzip -p target/scala-3.7.3/myapp-assembly-1.2.0.jar META-INF/services/org.aspen_ddp.aspen.client.AspenTypeProvider
+unzip -p target/scala-3.7.3/myapp-assembly-1.2.0.jar META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider
 ```
 
 One caveat: because Aspen's own copy of a shared library always wins, your code cannot use a

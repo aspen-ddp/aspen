@@ -2,7 +2,7 @@ syntax = "proto3";
 
 // AmoebaFS's own persisted formats. Imports nothing from Aspen's codec.proto: AmoebaFS will move to its own repository.
 // Aspen values (object pointers, TKVL roots) are bytes in the encodings Aspen defines for them.
-package org.aspen_ddp.aspen.amoebafs.codec;
+package io.github.aspen_ddp.aspen.amoebafs.codec;
 
 option java_multiple_files = true;
 

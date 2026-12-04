@@ -2,7 +2,7 @@
 
 This document specifies how a store checks a transaction's requirements, which locks a commit vote takes and how
 long it holds them, how votes are tallied against each pool's thresholds, and how commits of one object are ordered
-at a store. Code paths are relative to `src/main/scala/org/aspen_ddp/aspen/` and cite the class and symbol.
+at a store. Code paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/` and cite the class and symbol.
 
 Sibling specifications (not repeated here): [paxos-transactions.md](paxos-transactions.md) (Paxos roles, proofs,
 late commits, the transaction horizon), [crash-recovery-log.md](crash-recovery-log.md),

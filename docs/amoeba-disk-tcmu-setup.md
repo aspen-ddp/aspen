@@ -126,10 +126,10 @@ before it is enabled. Larger transfers need `hw_max_sectors`: the default of 128
 with 4 KiB blocks. For example `control=hw_block_size=4096,hw_max_sectors=2048` allows 8 MiB (*verify on first run*;
 the kernel may also cap it). The other commands are:
 
-    sudo targetcli /iscsi create iqn.2026-10.org.aspen-ddp:vd1
-    sudo targetcli /iscsi/iqn.2026-10.org.aspen-ddp:vd1/tpg1/luns create /backstores/user:aspen/vd1
-    sudo targetcli /iscsi/iqn.2026-10.org.aspen-ddp:vd1/tpg1/acls create <initiator-iqn>
-    sudo targetcli /iscsi/iqn.2026-10.org.aspen-ddp:vd1/tpg1/portals create 127.0.0.1
+    sudo targetcli /iscsi create iqn.2026-10.io.github.aspen-ddp:vd1
+    sudo targetcli /iscsi/iqn.2026-10.io.github.aspen-ddp:vd1/tpg1/luns create /backstores/user:aspen/vd1
+    sudo targetcli /iscsi/iqn.2026-10.io.github.aspen-ddp:vd1/tpg1/acls create <initiator-iqn>
+    sudo targetcli /iscsi/iqn.2026-10.io.github.aspen-ddp:vd1/tpg1/portals create 127.0.0.1
     sudo targetcli saveconfig
 
 On a loopback test the ACL is the initiator's name in `/etc/iscsi/initiatorname.iscsi`. Older targetcli versions may
@@ -138,7 +138,7 @@ log in.
 
 ## 5. Log in, format, mount
     sudo iscsiadm -m discovery -t st -p 127.0.0.1
-    sudo iscsiadm -m node -T iqn.2026-10.org.aspen-ddp:vd1 -p 127.0.0.1 --login
+    sudo iscsiadm -m node -T iqn.2026-10.io.github.aspen-ddp:vd1 -p 127.0.0.1 --login
     lsblk                      # find the new disk, e.g. /dev/sdX
     sudo mkfs.ext4 /dev/sdX
     sudo mkdir -p /mnt/vd1
@@ -250,7 +250,7 @@ By hand, after steps 2 and 3, each host gets the same configuration, made in the
 | | Host 1 | Host 2 |
 |---|---|---|
 | Backstore | `vd1`, same size and `control=` | the same |
-| Target | `iqn.2026-10.org.aspen-ddp:vd1` | the same IQN |
+| Target | `iqn.2026-10.io.github.aspen-ddp:vd1` | the same IQN |
 | TPGs | 1 and 2, each with LUN 0 (`vd1`) and the initiator's ACL | the same |
 | Relative target port ids | 1 for TPG 1, 2 for TPG 2 | the same |
 | Port groups of the backstore | `host1` (id 1) with TPG 1's LUN, `host2` (id 2) with TPG 2's LUN | the same |
@@ -297,7 +297,7 @@ Then discover each host and log in to both:
 
     sudo iscsiadm -m discovery -t st -p <host 1's address>
     sudo iscsiadm -m discovery -t st -p <host 2's address>
-    sudo iscsiadm -m node -T iqn.2026-10.org.aspen-ddp:vd1 --login
+    sudo iscsiadm -m node -T iqn.2026-10.io.github.aspen-ddp:vd1 --login
     sudo multipath -ll          # one device with two paths, each in its own group
 
 Use `/dev/mapper/<name>`. Both paths are in standby until the initiator activates one, normally at the first I/O.

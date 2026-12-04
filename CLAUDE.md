@@ -6,7 +6,7 @@ one or more objects at a time with Atomic, Consistent, and Durable transaction g
 
 ## Module guides (read before working in a subsystem)
 
-Package root: `src/main/scala/org/aspen_ddp/aspen/` (tests mirror it under `src/test/scala/...`). A module's
+Package root: `src/main/scala/io/github/aspen_ddp/aspen/` (tests mirror it under `src/test/scala/...`). A module's
 CLAUDE.md loads automatically only when a file under that main-tree directory is read. **When the work is test-only,
 or spans modules, Read the relevant guides below explicitly.**
 

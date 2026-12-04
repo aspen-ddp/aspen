@@ -1,0 +1,316 @@
+package io.github.aspen_ddp.aspen.server.repair
+
+import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.metadata.HostId
+import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, runBoundedParallel}
+import scribe.Logging
+
+import scala.concurrent.duration.{Duration, FiniteDuration, HOURS, SECONDS}
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.Random
+
+case class ScanTimedOut(storeId: StoreId, after: Duration)
+  extends Exception(s"Repair scan of $storeId did not complete within $after")
+
+case class SweepTimedOut(storeId: StoreId, after: Duration)
+  extends Exception(s"Repair sweep of $storeId did not complete within $after")
+
+case class MetadataReadTimedOut(what: String, after: Duration)
+  extends Exception(s"Repair metadata read for $what did not complete within $after")
+
+/** Drives continual repair of every store a host owns.
+  *
+  * A single host-wide tick decides which stores are due, then scans the due set through a
+  * bounded-parallelism gate. Each store paces itself: quiet stores back off toward the cap,
+  * stores with entries snap back to the floor. That keeps the steady-state cost of a host with
+  * thousands of quiet stores proportional to the cap rather than to the store count, while a
+  * store that is actually behind is revisited promptly. A store of the bootstrap pool also sweeps its copies of the
+  * bootstrap pool's own tree nodes on a schedule of its own (RepairPolicy.bootstrapSweepInterval), so the scan
+  * back-off never stretches the window in which a missed untracked write to them stays unhealed.
+  *
+  * @param clock monotonic milliseconds; injectable so pacing is testable without sleeping
+  */
+class RepairService(client: AspenClient,
+                    hostId: HostId,
+                    target: RepairTarget,
+                    private val backgroundTasks: BackgroundTaskManager,
+                    clock: () => Long = () => System.nanoTime() / 1000000L)
+                   (using ec: ExecutionContext) extends Logging:
+
+  import RepairService.*
+
+  private val repairer = StoreRepairer(client, target, Some(hostId))
+  private val rand = Random()
+
+  private var scanStates: Map[StoreId, ScanState] = Map()
+  /** Each bootstrap store's next bootstrap tree sweep, monotonic-clock milliseconds */
+  private var sweepDue: Map[StoreId, Long] = Map()
+  /** Each store's lock deferrals, kept across its scans and dropped with its ScanState when it leaves */
+  private var deferrals: Map[StoreId, DeferralState] = Map()
+  private var policyCache: Map[PoolId, RepairPolicy] = Map()
+  private var limits: HostRepairLimits = HostRepairLimits.Default
+
+  private val sweepTask = backgroundTasks.scheduleNonConcurrentPollingTask(
+    "repair-sweep", TickPeriod, callNow = false, stallAfter = StallAfter)(sweep())
+
+  def cancel(): Unit = sweepTask.cancel()
+
+  /** Overridable so tests can count concurrency without doing I/O. `control` is cancelled when the scan's deadline
+    * passes
+    */
+  protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
+    repairer.scan(storeId, policy, deferralOf(storeId), control)
+
+  /** Overridable like scanStore. Sweeps the bootstrap pool's tree nodes. A sweep that skipped nodes because the store
+    * stopped being repairable here reports needsAnotherPass = true: the store may be repairable again at the next tick.
+    */
+  protected def sweepStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[SweepResult] =
+    repairer.sweepBootstrapTrees(storeId, policy, deferralOf(storeId), control)
+
+  /** Overridable so the sweep deadline can be tested without waiting for it. */
+  protected def sweepDeadline: FiniteDuration = SweepDeadline
+
+  /** The store's DeferralState, created on first use */
+  protected def deferralOf(storeId: StoreId): DeferralState = synchronized {
+    deferrals.get(storeId) match
+      case Some(d) => d
+      case None =>
+        val d = DeferralState()
+        deferrals += storeId -> d
+        d
+  }
+
+  private[repair] def testingOnlyDeferrals: Map[StoreId, DeferralState] = synchronized { deferrals }
+
+  /** Overridable so the deadline can be tested without waiting for it. */
+  protected def scanDeadline: FiniteDuration = ScanDeadline
+
+  /** Overridable so the metadata deadline can be tested without waiting for it. */
+  protected def metadataDeadline: FiniteDuration = MetadataDeadline
+
+  /** Overridable so tests can hang a policy read. */
+  protected def readPolicy(poolId: PoolId): Future[RepairPolicy] =
+    RepairPolicy.read(client, poolId)
+
+  /** Overridable so tests can hang a limits read. */
+  protected def readLimits(): Future[HostRepairLimits] =
+    HostRepairLimits.read(client, hostId)
+
+  /** Bounds a future that would otherwise never settle.
+    *
+    * Aspen reads of an unavailable object retry indefinitely rather than failing, so any read on
+    * the sweep's critical path can stay outstanding forever. Unbounded, that wedges the sweep,
+    * and the single-flight guard then suppresses every later tick -- one sick pool would stop
+    * repair for every healthy store on the host. The abandoned read continues in the background;
+    * the timeout is reported through the caller's normal recovery path.
+    */
+  private def withDeadline[T](deadline: FiniteDuration, timeoutError: => Throwable)
+                             (f: Future[T]): Future[T] =
+    val p = Promise[T]()
+
+    val timer = backgroundTasks.schedule(deadline):
+      p.tryFailure(timeoutError)
+
+    f.onComplete: t =>
+      timer.cancel()
+      p.tryComplete(t)
+
+    p.future
+
+  private[repair] def testingOnlyScanStates: Map[StoreId, ScanState] = synchronized { scanStates }
+
+  private[repair] def testingOnlySweepDue: Map[StoreId, Long] = synchronized { sweepDue }
+
+  /** Policies are refreshed for the due set rather than for every repairable store, so per-tick
+    * metadata cost tracks the work actually being done rather than the host's pool inventory. A
+    * store admitted on this tick is therefore placed by ScanState.admit using whatever policy is
+    * already cached -- the default floor for a pool never seen before. That is corrected on the
+    * store's next tick, and admission places it at a random offset inside the first interval
+    * anyway.
+    */
+  private[repair] def sweep(): Future[Unit] =
+    val now = clock()
+    val repairable = target.repairableStoreIds
+
+    for
+      _ <- refreshLimits()
+      due = selectDue(repairable, now)
+      _ <- refreshPolicies(due.map(_.storeId.poolId).distinct)
+      _ <- runBoundedParallel(due, limitOf.maxConcurrentStoreScans)(scanOne)
+    yield ()
+
+  private def limitOf: HostRepairLimits = synchronized { limits }
+
+  private def policyOf(poolId: PoolId): RepairPolicy =
+    synchronized { policyCache.getOrElse(poolId, RepairPolicy.Default) }
+
+  /** Policy reads are advisory and must never gate repair -- this is the service that has to
+    * keep working while the system is unhealthy. A pool whose metadata cannot be read keeps its
+    * last-known-good policy, or the default if it never had one.
+    */
+  private def refreshPolicies(pools: List[PoolId]): Future[Unit] =
+    val f = runBoundedParallel(pools, limitOf.maxConcurrentStoreScans): poolId =>
+      val fp = Future.unit.flatMap(_ =>
+        withDeadline(metadataDeadline,
+                     MetadataReadTimedOut(s"policy of pool $poolId", metadataDeadline)):
+          readPolicy(poolId)
+      ).map: policy =>
+        synchronized:
+          policyCache = policyCache + (poolId -> policy)
+      fp.recover:
+        case t: Throwable =>
+          logger.debug(s"Repair policy read failed for pool $poolId; keeping " +
+                       s"${policyOf(poolId)}: $t")
+    f.map(_ => ())
+
+  private def refreshLimits(): Future[Unit] =
+    val fl = Future.unit.flatMap(_ =>
+      withDeadline(metadataDeadline,
+                   MetadataReadTimedOut(s"limits of host $hostId", metadataDeadline)):
+        readLimits()
+    ).map: l =>
+      synchronized:
+        limits = l
+    fl.recover:
+      case t: Throwable =>
+        logger.debug(s"Repair limits read failed for host $hostId; keeping ${limitOf}: $t")
+
+  /** Drops states for departed stores, admits new ones, and returns the stores with a scan or a bootstrap tree sweep
+    * due.
+    *
+    * A newly admitted store is deliberately not due on the tick that admits it: admit() places
+    * it at a random point inside the first floor interval so a host restart does not scan every
+    * store at once. A bootstrap store's first sweep is placed the same way (ScanState.admitSweep).
+    */
+  private def selectDue(repairable: List[StoreId], now: Long): List[Due] = synchronized {
+    val live = repairable.toSet
+    scanStates = scanStates.filter((storeId, _) => live.contains(storeId))
+    sweepDue = sweepDue.filter((storeId, _) => live.contains(storeId))
+    deferrals = deferrals.filter((storeId, _) => live.contains(storeId))
+
+    repairable.flatMap: storeId =>
+      val scan = scanStates.get(storeId) match
+        case Some(state) => state.nextDue <= now
+        case None =>
+          scanStates = scanStates + (storeId -> ScanState.admit(now, policyOf(storeId.poolId), rand))
+          false
+      val sweep = storeId.poolId == PoolId.BootstrapPoolId && (sweepDue.get(storeId) match
+        case Some(due) => due <= now
+        case None =>
+          sweepDue = sweepDue + (storeId -> ScanState.admitSweep(now, policyOf(storeId.poolId), rand))
+          false)
+      if scan || sweep then Some(Due(storeId, scan, sweep)) else None
+  }
+
+  /** runBoundedParallel fails fast, so every store's scan and sweep is recovered here: one bad store must not abort
+    * the tick for the rest. When both are due the sweep runs after the entry scan settles (success or failure).
+    */
+  private def scanOne(due: Due): Future[Unit] =
+    for
+      _ <- if due.scan then scanEntries(due.storeId) else Future.unit
+      _ <- if due.sweep then sweepTrees(due.storeId) else Future.unit
+    yield ()
+
+  private def scanEntries(storeId: StoreId): Future[Unit] =
+    val policy = policyOf(storeId.poolId)
+    val scanControl = ScanControl()
+
+    val fFound = Future.unit
+      .flatMap(_ => withDeadline(scanDeadline, ScanTimedOut(storeId, scanDeadline)):
+        scanStore(storeId, policy, scanControl))
+      .map: result =>
+        if result.foundEntries then
+          logger.info(s"Repair scan of $storeId: ${result.seen} seen, ${result.unackedSeen} UnackedCommits " +
+                      s"seen, ${result.repaired} repaired, ${result.deferred} deferred")
+        result.foundEntries
+
+    val recovered = fFound.recover:
+      case t: ScanTimedOut =>
+        // The cut-off scan stops at its next entry and prunes nothing, so the store keeps its DeferralState: lock
+        // deferral counts carry over to the next scan, which a proof needs when scans keep timing out. A scan cut off
+        // while working through entries found some, and the store stays at the floor: its backlog is what made it slow.
+        // One that had reached none (its pool's trees unreadable) backs off like a failed scan (repair-process 4.2)
+        scanControl.cancel()
+        logger.warn(s"Repair scan of $storeId failed: $t")
+        scanControl.sawEntries
+      case t: Throwable =>
+        logger.warn(s"Repair scan of $storeId failed: $t")
+        false
+
+    recovered.map: foundEntries =>
+      synchronized:
+        scanStates.get(storeId).foreach: prev =>
+          scanStates = scanStates +
+            (storeId -> ScanState.advance(prev, clock(), foundEntries, policy, rand))
+
+  /** The bootstrap pool's trees are also written by untracked marker and deletion writes, so a store of it sweeps every
+    * node on its own schedule. A sweep that failed or timed out counts as needing another pass.
+    */
+  private def sweepTrees(storeId: StoreId): Future[Unit] =
+    val policy = policyOf(storeId.poolId)
+    val sweepControl = ScanControl()
+
+    val needsAnotherPass = Future.unit
+      .flatMap(_ => withDeadline(sweepDeadline, SweepTimedOut(storeId, sweepDeadline)):
+        sweepStore(storeId, policy, sweepControl))
+      .map(_.needsAnotherPass)
+      .recover:
+        case t: SweepTimedOut =>
+          // As for a cut-off scan: it stops at its next node and the DeferralState is kept
+          sweepControl.cancel()
+          logger.warn(s"Repair sweep of $storeId failed: $t")
+          true
+        case t: Throwable =>
+          logger.warn(s"Repair sweep of $storeId failed: $t")
+          true
+
+    needsAnotherPass.map: again =>
+      synchronized:
+        if sweepDue.contains(storeId) then
+          sweepDue = sweepDue + (storeId -> ScanState.nextSweep(clock(), again, policy, rand))
+
+object RepairService:
+
+  /** A store with an entry scan, a bootstrap tree sweep, or both due on this tick */
+  private case class Due(storeId: StoreId, scan: Boolean, sweep: Boolean)
+
+  /** schedulePeriodic fixes its period at construction and pool policies differ, so the tick is
+    * a constant rather than a per-pool value. A pool whose floor is set below this is rounded up
+    * to it; floors above it work exactly as configured, which is the direction that matters,
+    * since the knob exists to slow repair down.
+    */
+  val TickPeriod: Duration = Duration(30, SECONDS)
+
+  /** A sweep of a thousand stores through a concurrency cap of four is legitimately slow. A
+    * stall report is an operator's cue that something is wrong, so it must not fire for merely
+    * slow work.
+    */
+  val StallAfter: FiniteDuration = FiniteDuration(6, HOURS)
+
+  /** Generous relative to a healthy scan -- which is milliseconds -- but bounded well under the
+    * scanIntervalCap, so a store that times out repeatedly does not spend most of its cycle hung
+    * holding one of the few concurrent scan slots. A deadline close to the cap would let a
+    * handful of stores in an unreachable pool collapse host-wide scan throughput and eventually
+    * trip StallAfter under exactly the conditions this service exists to tolerate. An interrupted
+    * scan loses no completed work: every repaired entry is deleted as it goes, the store keeps its
+    * DeferralState, and the next scan resumes from the tree head. The interrupted scan is cancelled
+    * (ScanControl) and starts no further entry.
+    */
+  val ScanDeadline: FiniteDuration = FiniteDuration(90, SECONDS)
+
+  /** The sweep of a bootstrap store's tree nodes runs as its own step so the entry scan cannot starve it. A cut-off
+    * sweep counts as needing another pass and the next one starts from the beginning. While the bootstrap pool is
+    * unreadable each sweep runs to this deadline, so a bootstrap store holds a scan slot for most of each retry
+    * interval; there are only IDA-width bootstrap stores.
+    */
+  val SweepDeadline: FiniteDuration = FiniteDuration(90, SECONDS)
+
+  /** Metadata reads are advisory -- the fallback is a cached or default policy, which is cheap
+    * and correct -- so they get a far tighter bound than a scan. Long enough to ride out ordinary
+    * latency, short enough that an unreadable pool costs the sweep seconds rather than stopping it.
+    */
+  val MetadataDeadline: FiniteDuration = FiniteDuration(15, SECONDS)

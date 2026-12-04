@@ -1,0 +1,50 @@
+package io.github.aspen_ddp.aspen.client
+
+import io.github.aspen_ddp.aspen.common.objects.ObjectId
+import io.github.aspen_ddp.aspen.common.store.{StoreId, StoreIncarnation}
+import scribe.Logging
+
+import scala.concurrent.Future
+
+trait FinalizationAction extends Logging {
+
+  def complete: Future[Unit]
+
+  def execute(): Unit
+
+  /** Called each time an TxCommitted message is received from a new peer. The provided map contains the
+    * aggregated content from all previously-received TxCommitted messages. The list of UUIDs contains the
+    * object UUIDs that could not be updated as part of the transaction due to transaction requirement
+    * mismatches. Mostly likely, the object copy/slices on those stores will need to be repaired.
+    *
+    * Finalizers are created immediately upon reaching the threshold commit requirement. Finalizers
+    * that depend on knowing which peers have successfully processed the transaction (as indicated by
+    * them sending Accepted messages) may delay action for some time to receive additional notifications
+    * via this callback.
+    *
+    * `keptForReplay` holds every store whose TxCommitted said it keeps the transaction's CRL state for a reload to
+    * replay (a failed backend commit): it reported, but it still owes the transaction its replay
+    */
+  def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
+
+  /** Called once, right after creation, with the stores whose commit votes the driver counted towards a write
+    * threshold of every object, or None when it learned the outcome without counting them (another driver's
+    * resolution, or a recovered accepted value). `incarnations` holds the incarnation of every store the driver heard
+    * from in any prepare reply, whatever `voters` is; a store absent from it never answered this driver
+    */
+  def commitVoters(voters: Option[Set[StoreId]], incarnations: Map[StoreId, StoreIncarnation]): Unit = ()
+
+  /** The stores this action has handed UnackedCommits entries for to be written (the planned set), whatever the write's
+    * outcome. Empty until it hands them off, and for good if `cancel` came first: from then on nothing is written. So a
+    * caller that cancels and then reads this has every store that may get an entry. Once `complete` has succeeded,
+    * the entries are durable
+    */
+  def handedOffStores: Set[StoreId] = Set()
+
+  def debugStatus: (String, Boolean) = synchronized {
+    (this.getClass.toString, complete.isCompleted)
+  }
+
+  /** Called when a TxFinalized message is received. */
+  def cancel(): Unit = ()
+}

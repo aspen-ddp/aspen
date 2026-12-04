@@ -1,6 +1,6 @@
 # Systemic Loss Protection (problem statement only)
 
-Paths are relative to `src/main/scala/org/aspen_ddp/aspen/` unless they start with `docs/`.
+Paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/` unless they start with `docs/`.
 
 > **No solution to the problem described here has been designed.** The work is tracked in `Backlog.txt`, "System-level
 > protection against correlated 'lost store' declarations" (it carries the requirements S11-S15 below). This

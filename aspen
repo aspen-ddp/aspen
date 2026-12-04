@@ -50,9 +50,9 @@ done
 program="${program:-aspen}"
 
 case "$program" in
-  aspen) main_class=org.aspen_ddp.aspen.cmdline.Main ;;
-  amoeba-disk) main_class=org.aspen_ddp.aspen.amoebadisk.cmdline.Main ;;
-  *) main_class="org.aspen_ddp.aspen.$program.cmdline.Main" ;;
+  aspen) main_class=io.github.aspen_ddp.aspen.cmdline.Main ;;
+  amoeba-disk) main_class=io.github.aspen_ddp.aspen.amoebadisk.cmdline.Main ;;
+  *) main_class="io.github.aspen_ddp.aspen.$program.cmdline.Main" ;;
 esac
 
 repo_root="$(cd -P "$(dirname "$src")" && pwd)" || exit 1

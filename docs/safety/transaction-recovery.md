@@ -1,7 +1,7 @@
 # Transaction Recovery
 
 How a transaction reaches its outcome, gets finalized, and is applied everywhere it is owed when drivers,
-participants, clients or messages fail. Paths are relative to `src/main/scala/org/aspen_ddp/aspen/` unless they start
+participants, clients or messages fail. Paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/` unless they start
 with `docs/`.
 
 Sibling documents (not duplicated here): [paxos-transactions.md](paxos-transactions.md) (the Paxos layer, proofs,

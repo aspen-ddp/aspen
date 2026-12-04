@@ -5,7 +5,7 @@ contradictions between the documents (and between a document and the code), and 
 interaction of subsystems. Per-subsystem mechanisms and their own weaknesses are in the seven subsystem documents
 (see [README.md](README.md)); they are referred to here by file name and section topic.
 
-Paths are relative to `src/main/scala/org/aspen_ddp/aspen/`. Code is cited as file plus symbol. `w`, `t`, `r` are a
+Paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/`. Code is cited as file plus symbol. `w`, `t`, `r` are a
 pool's width, write threshold and read threshold (`IDA.consistentRestoreThreshold`), `majority <= r <= t <= w`, so
 `t + r > w`. A pool's **data tolerance** for a committed T is `t - r` of T's commit voters losing their copy before
 the others apply it: beyond it, T's update is held by fewer than `r` stores and is lost whatever any subsystem does.

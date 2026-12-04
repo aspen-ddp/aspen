@@ -1,0 +1,2291 @@
+package io.github.aspen_ddp.aspen.server.repair
+
+import io.github.aspen_ddp.aspen.client.TestTransactions
+
+import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
+import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadLocks, Transaction}
+import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, UnackedCommitEntry}
+import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.{MissedUnackedCommit, MissedUpdate}
+import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer, ObjectId,
+                                           ObjectPointer, ObjectRefcount, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
+import io.github.aspen_ddp.aspen.common.network.{TxPrepare, TxResolved}
+import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
+import io.github.aspen_ddp.aspen.server.store.backend.RepairSlotOccupied
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.store.StoreId
+
+import java.nio.{ByteBuffer, ByteOrder}
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS, SECONDS}
+import scala.concurrent.{Future, Promise}
+
+class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExecution:
+
+  private val storeId = StoreId(PoolId.BootstrapPoolId, 0.toByte)
+
+  /** Duplicated rather than shared with MissedUpdateFinalizationAction on purpose: a bug in the
+    * key layout must not cancel itself out between the writer and the reader.
+    */
+  private def buildErrorKey(poolIndex: Byte, objectId: ObjectId): Key =
+    val bb = ByteBuffer.allocate(17)
+    bb.order(ByteOrder.BIG_ENDIAN)
+    bb.put(poolIndex)
+    bb.putLong(objectId.uuid.getMostSignificantBits)
+    bb.putLong(objectId.uuid.getLeastSignificantBits)
+    Key(bb.array())
+
+  /** Duplicated rather than shared with MissedUpdateFinalizationAction for the same reason as
+    * buildErrorKey: [missedTimestamp:8][objectType:1][storePointer...], big-endian. Type codes: 0 Data, 1 KeyValue,
+    * 2 unknown. The objects these tests allocate are KeyValue objects
+    */
+  private def buildErrorValue(missedTimestamp: HLCTimestamp, storePointer: Array[Byte],
+                              objectType: Byte = 1): Value =
+    val bb = ByteBuffer.allocate(8 + 1 + storePointer.length)
+    bb.order(ByteOrder.BIG_ENDIAN)
+    bb.putLong(missedTimestamp.asLong)
+    bb.put(objectType)
+    bb.put(storePointer)
+    Value(bb.array())
+
+  /** Records what the service asked the host to do, and lets the test make the store depart.
+    * `duringRepair` runs before a repair completes, standing in for live traffic that lands
+    * while the repair is underway.
+    */
+  private class RecordingTarget(hosted: List[StoreId],
+                                duringRepair: ObjectId => Future[Unit] = _ => Future.unit)
+      extends RepairTarget:
+    val departed = new AtomicBoolean(false)
+    @volatile var repairs: List[ObjectId] = Nil
+    @volatile var deletions: List[(ObjectId, Seq[Byte])] = Nil
+    /** The device each hosted store is on here: by default the one the bootstrap pool's entries name */
+    @volatile var device: Option[StorageDeviceId] = Some(StorageDeviceId.BootstrapStorageDeviceId)
+
+    override def localDevice(sid: StoreId): Option[StorageDeviceId] = if hosted.contains(sid) then device else None
+
+    def repairableStoreIds: List[StoreId] = if departed.get then Nil else hosted
+
+    def isRepairable(storeId: StoreId): Boolean = repairableStoreIds.contains(storeId)
+
+    def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = false
+
+    def snapshot(sid: StoreId, pointer: ObjectPointer, p: Promise[RepairSnapshot]): Unit =
+      p.success(RepairSnapshot.missing(pointer.id))
+
+    def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                  p: Promise[ReconcileResult]): Unit =
+      synchronized { repairs = repairs :+ os.pointer.id }
+      p.completeWith(duringRepair(os.pointer.id).map(_ => ReconcileResult(Set(), false, false)))
+
+    def repairDelete(sid: StoreId, objectId: ObjectId,
+                     storePointer: Array[Byte], completion: Promise[Unit]): Unit =
+      synchronized { deletions = deletions :+ (objectId, storePointer.toSeq) }
+      completion.success(())
+
+  private def errorTree: Future[TieredKeyValueList] =
+    client.getStoragePool(PoolId.BootstrapPoolId).map(_.errorTree)
+
+  /** Seeds an errorTree entry directly. Provoking a real missed update is not deterministic in
+    * TestNetwork, and the entry's shape is all StoreRepairer cares about.
+    */
+  private def seedErrorEntry(objectId: ObjectId, storePointer: Array[Byte],
+                             missedTimestamp: HLCTimestamp = HLCTimestamp.Zero, objectType: Byte = 1): Future[Unit] =
+    errorTree.flatMap: tree =>
+      val tx: Transaction = TestTransactions.replaySafe(client.newRepairTransaction())
+      given Transaction = tx
+      tx.replaySafe("test")
+      tree.set(buildErrorKey(0.toByte, objectId), buildErrorValue(missedTimestamp, storePointer, objectType))
+        .flatMap: _ =>
+          tx.commit().map(_ => ())
+
+  /** Removes the object's allocationTree entry, standing in for an AllocationFinalizationAction that has yet to run
+    * (repair-process 8.3): the object is live, and only its record is missing
+    */
+  private def forgetAllocation(objectId: ObjectId): Future[Unit] =
+    val key = Key(objectId.toBytes)
+    for
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      held <- pool.allocationTree.get(key)
+      tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      _ <- pool.allocationTree.delete(key, None, List(KeyValueUpdate.KeyRevision(key, held.get.revision)))(using tx)
+      _ <- tx.commit()
+      gone <- pool.allocationTree.get(key)
+    yield
+      gone shouldBe None
+
+  private def errorEntryExists(objectId: ObjectId): Future[Boolean] =
+    errorTree.flatMap(_.get(buildErrorKey(0.toByte, objectId))).map(_.isDefined)
+
+  /** Allocates a real object. AllocationFinalizationAction writes the allocationTree entry, so
+    * nothing here has to fake one -- waiting for the transaction to settle is enough.
+    */
+  private def allocateObject(): Future[ObjectId] = allocateObjectPointer().map(_.id)
+
+  private def allocateObjectPointer(): Future[KeyValueObjectPointer] =
+    val f = client.transactUntilSuccessful: tx =>
+      given Transaction = tx
+      tx.replaySafe("test")
+      for
+        pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+        allocator = new PoolObjectAllocator(client, pool)
+        ptr <- allocator.allocateKeyValueObject(Map(Key(Array[Byte](9)) -> Value(Array[Byte](9))))
+      yield ptr
+    for
+      ptr <- f
+      _ <- net.waitForTransactionsToComplete()
+    yield ptr
+
+  /** Commits a fresh update to the object and returns its new timestamp. No required revision,
+    * as with TKVL inserts: the object's timestamp must advance anyway.
+    */
+  private def updateObject(ptr: KeyValueObjectPointer): Future[HLCTimestamp] =
+    for
+      _ <- client.transactUntilSuccessful: tx =>
+             tx.replaySafe("test")
+             val key = Key(Array[Byte](9))
+             client.read(ptr).map: kvos =>
+               tx.update(ptr, None, None, List(io.github.aspen_ddp.aspen.client.TestTransactions.keyCheck(kvos, key)), List(Insert(key, Array[Byte](10))))
+      _ <- net.waitForTransactionsToComplete()
+      os <- client.read(ptr)
+    yield os.timestamp
+
+  private def entryDeletionTracking(entryPool: PoolId): Future[(Boolean, Boolean)] =
+    val oid = ObjectId(UUID.randomUUID())
+    @volatile var tracked = false
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)),
+                                 testingOnlyBeforeEntryDelete = (_, tx) => tracked = tx.missedUpdateTrackingEnabled)
+    for
+      _ <- seedErrorEntry(oid, Array[Byte](1))
+      tree <- errorTree
+      value <- tree.get(buildErrorKey(0.toByte, oid))
+      _ <- repairer.deleteEntryIfUnchanged(entryPool, tree, value.get.revision, buildErrorKey(0.toByte, oid))
+      exists <- errorEntryExists(oid)
+    yield (tracked, exists)
+
+  test("an entry deletion about another pool keeps missed-update tracking"):
+    entryDeletionTracking(PoolId(UUID.randomUUID())).map: (tracked, exists) =>
+      tracked should be (true)
+      exists should be (false)
+
+  test("an entry deletion in the bootstrap pool's own trees runs untracked"):
+    entryDeletionTracking(PoolId.BootstrapPoolId).map: (tracked, exists) =>
+      tracked should be (false)
+      exists should be (false)
+
+  test("an entry whose object is in the allocation tree is repaired and the entry removed"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    for
+      ptr <- allocateObjectPointer()
+      os <- client.read(ptr)
+      _ <- seedErrorEntry(ptr.id, Array[Byte](1, 2, 3), os.timestamp)
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      target.repairs should contain (ptr.id)
+      result.repaired shouldBe 1
+      result.deferred shouldBe 0
+      stillThere shouldBe false
+
+  test("an entry whose object read never completes is deferred, and the scan goes on to later entries"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target, objectReadTimeout = FiniteDuration(200, MILLISECONDS))
+    for
+      stuck <- allocateObjectPointer()
+      healthy <- allocateObjectPointer()
+      stuckState <- client.read(stuck)
+      healthyState <- client.read(healthy)
+      _ <- seedErrorEntry(stuck.id, Array[Byte](1), stuckState.timestamp)
+      _ <- seedErrorEntry(healthy.id, Array[Byte](2), healthyState.timestamp)
+      first <- net.withObjectReadsSilenced(Set(stuck.id)):
+                 within(FiniteDuration(10, SECONDS), "the scan")(repairer.scan(storeId, RepairPolicy.Default))
+      stuckKept <- errorEntryExists(stuck.id)
+      healthyKept <- errorEntryExists(healthy.id)
+      second <- repairer.scan(storeId, RepairPolicy.Default)
+      stuckKeptAfter <- errorEntryExists(stuck.id)
+    yield
+      first.repaired shouldBe 1
+      first.deferred shouldBe 1
+      withClue("the stuck object's entry stays for a later pass: ")(stuckKept shouldBe true)
+      healthyKept shouldBe false
+      withClue("once its object reads again, a later scan repairs it: "):
+        second.repaired shouldBe 1
+        stuckKeptAfter shouldBe false
+
+  test("a store whose pool records it on another host is not scanned, so its entries stay for that host"):
+    val target = RecordingTarget(List(storeId))
+    for
+      ptr <- allocateObjectPointer()
+      os <- client.read(ptr)
+      _ <- seedErrorEntry(ptr.id, Array[Byte](1, 2, 3), os.timestamp)
+      elsewhere <- StoreRepairer(client, target, Some(HostId(new UUID(5, 5)))).scan(storeId, RepairPolicy.Default)
+      keptForOwner <- errorEntryExists(ptr.id)
+      repairsElsewhere = target.repairs
+      owned <- StoreRepairer(client, target, Some(HostId.BootstrapHostId)).scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      elsewhere.seen shouldBe 0
+      repairsElsewhere shouldBe Nil
+      keptForOwner shouldBe true
+      owned.repaired shouldBe 1
+      stillThere shouldBe false
+
+  /** Rewrites the pool's entry for the store to name `hostId` and `deviceId`, as a transfer would */
+  private def movePoolEntry(sid: StoreId, hostId: HostId, deviceId: StorageDeviceId): Future[Unit] =
+    client.transactUntilSuccessful: tx =>
+      for
+        ptr <- client.getStoragePoolPointer(sid.poolId)
+        kvos <- client.read(ptr)
+      yield
+        val cfg = StoragePoolState(kvos)
+        cfg.stores(sid.poolIndex) = StoragePoolState.StoreEntry(hostId, deviceId)
+        tx.update(ptr, None, None,
+          List(KeyValueUpdate.KeyRevision(StoragePoolState.ConfigKey, kvos.contents(StoragePoolState.ConfigKey).revision)),
+          List(Insert(StoragePoolState.ConfigKey, cfg.encode())))
+
+  test("a store whose pool records it on this host but another device is not scanned"):
+    val target = RecordingTarget(List(storeId))
+    target.device = Some(StorageDeviceId(new UUID(6, 6)))
+    for
+      ptr <- allocateObjectPointer()
+      os <- client.read(ptr)
+      _ <- seedErrorEntry(ptr.id, Array[Byte](1, 2, 3), os.timestamp)
+      result <- StoreRepairer(client, target, Some(HostId.BootstrapHostId)).scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      result.seen shouldBe 0
+      target.repairs shouldBe Nil
+      stillThere shouldBe true
+
+  test("a store with no device in the host's view is not scanned"):
+    val target = RecordingTarget(List(storeId))
+    target.device = None
+    for
+      ptr <- allocateObjectPointer()
+      os <- client.read(ptr)
+      _ <- seedErrorEntry(ptr.id, Array[Byte](1, 2, 3), os.timestamp)
+      result <- StoreRepairer(client, target, Some(HostId.BootstrapHostId)).scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      result.seen shouldBe 0
+      target.repairs shouldBe Nil
+      stillThere shouldBe true
+
+  test("a scan stops deleting entries once the pool moves the store elsewhere"):
+    val target = RecordingTarget(List(storeId))
+    // The objects in the order the walk reaches them: the pool moves the store before the second's install
+    @volatile var reconciled = List[ObjectId]()
+    val repairer = StoreRepairer(client, target, Some(HostId.BootstrapHostId), ownershipRecheck = Duration.Zero,
+      testingOnlyBeforeReconcile = (_, ptr) =>
+        reconciled = reconciled :+ ptr.id
+        if reconciled.size == 2 then
+          movePoolEntry(storeId, HostId(new UUID(5, 5)), StorageDeviceId.BootstrapStorageDeviceId)
+        else
+          Future.unit)
+    for
+      a <- allocateObjectPointer()
+      b <- allocateObjectPointer()
+      osA <- client.read(a)
+      osB <- client.read(b)
+      _ <- seedErrorEntry(a.id, Array[Byte](1), osA.timestamp)
+      _ <- seedErrorEntry(b.id, Array[Byte](1), osB.timestamp)
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      firstThere <- errorEntryExists(reconciled.head)
+      secondThere <- errorEntryExists(reconciled(1))
+    yield
+      reconciled.toSet shouldBe Set(a.id, b.id)
+      result.repaired shouldBe 1
+      firstThere shouldBe false
+      secondThere shouldBe true
+
+  test("an entry is removed when its object was updated again after the miss"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    for
+      ptr <- allocateObjectPointer()
+      missed <- client.read(ptr).map(_.timestamp)
+      _ <- seedErrorEntry(ptr.id, Array[Byte](1), missed)
+      // The update lands after the entry was written, so the entry's key timestamp predates it
+      updated <- updateObject(ptr)
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      updated should be > missed
+      result.repaired shouldBe 1
+      result.deferred shouldBe 0
+      stillThere shouldBe false
+
+  test("an entry whose missed update is newer than the repaired state is left in place"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    for
+      ptr <- allocateObjectPointer()
+      os <- client.read(ptr)
+      _ <- seedErrorEntry(ptr.id, Array[Byte](1), HLCTimestamp.happensAfter(os.timestamp))
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      target.repairs should contain (ptr.id)
+      result.repaired shouldBe 0
+      result.deferred shouldBe 1
+      stillThere shouldBe true
+
+  test("an update missed while the repair is underway leaves the entry in place"):
+    // The repair reads the object, then the store misses an update and the entry is rewritten
+    // with that update's timestamp before the repair completes.
+    @volatile var ptr: Option[KeyValueObjectPointer] = None
+    val target = RecordingTarget(List(storeId), duringRepair = objectId =>
+      for
+        missed <- updateObject(ptr.get)
+        _ <- seedErrorEntry(objectId, Array[Byte](1), missed)
+      yield ())
+    val repairer = StoreRepairer(client, target)
+    for
+      p <- allocateObjectPointer()
+      _ = ptr = Some(p)
+      os <- client.read(p)
+      _ <- seedErrorEntry(p.id, Array[Byte](1), os.timestamp)
+      _ <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(p.id)
+    yield
+      target.repairs should contain (p.id)
+      stillThere shouldBe true
+
+  test("an aged entry with no allocation is deleted from the store and the tree"):
+    val objectId = ObjectId(new UUID(7, 7))
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    // minErrorEntryAgeForDeletion of zero makes a freshly seeded entry immediately eligible.
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](4, 5))
+      result <- repairer.scan(storeId, policy)
+      stillThere <- errorEntryExists(objectId)
+    yield
+      target.deletions shouldBe List((objectId, Seq[Byte](4, 5)))
+      result.repaired shouldBe 1
+      stillThere shouldBe false
+
+  test("an empty store pointer reaches repairDelete as empty bytes"):
+    val objectId = ObjectId(new UUID(8, 8))
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte]())
+      _ <- repairer.scan(storeId, policy)
+    yield
+      target.deletions shouldBe List((objectId, Seq.empty[Byte]))
+
+  test("a fresh entry with no allocation is deferred, not deleted"):
+    val objectId = ObjectId(new UUID(9, 9))
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](1))
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(objectId)
+    yield
+      target.deletions shouldBe Nil
+      result.seen shouldBe 1
+      result.deferred shouldBe 1
+      result.repaired shouldBe 0
+      stillThere shouldBe true
+
+  // repair-process 13, clock skew: the age gate compares the repairing host's HLC with the marker transaction's, so a
+  // repairer whose clock runs ahead opens it early. It only paces: the read decides, and a committed allocation its
+  // stores have not applied yet reads as AllocationPending, never as a deletion: the read waits for the allocation to
+  // apply (the stores park it) and then finds the object live. An age of zero is the gate a fast enough repairing clock
+  // sees
+  test("an entry past the age gate whose allocation has committed but not yet applied is kept, not deleted (G8)"):
+    @volatile var allocating: Option[TransactionId] = None
+    @volatile var held: List[TxResolved] = Nil
+    net.recordTxMessage =
+      case p: TxPrepare if allocating.isEmpty && p.txd.allocatingObjects.nonEmpty =>
+        allocating = Some(p.transactionId)
+        false
+      case _ => false
+    // No store learns the outcome, so every commit voter holds the allocation unapplied
+    net.dropTxMessage =
+      case r: TxResolved if allocating.contains(r.transactionId) =>
+        synchronized { held = r :: held }
+        true
+      case _ => false
+    def pumpFor(millis: Long): Future[Unit] =
+      val until = System.nanoTime() + millis * 1000000
+      def loop(): Future[Unit] =
+        if System.nanoTime() > until then Future.unit
+        else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => loop())
+      loop()
+    val target = RecordingTarget(List(storeId))
+    for
+      ptr <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test")
+        client.getStoragePool(PoolId.BootstrapPoolId).flatMap: pool =>
+          new PoolObjectAllocator(client, pool).allocateKeyValueObject(Map(Key(Array[Byte](9)) -> Value(Array[Byte](9))))
+      listed <- client.getStoragePool(PoolId.BootstrapPoolId).flatMap(_.allocationTree.get(Key(ptr.id.toBytes)))
+      _ <- seedErrorEntry(ptr.id, ptr.storePointer)
+      scan = StoreRepairer(client, target).scan(storeId, noDeletionAge)
+      _ <- pumpFor(300)
+      scanDoneEarly = scan.isCompleted
+      deletionsEarly = target.deletions
+      _ = net.dropTxMessage = _ => false
+      _ = net.recordTxMessage = _ => false
+      _ = synchronized(held).foreach(net.deliverTransactionMessage)
+      result <- scan
+      _ <- net.waitForTransactionsToComplete()
+      after <- client.read(ptr)
+    yield
+      listed shouldBe None
+      held should not be empty
+      withClue("the scan's read waited for the allocation to apply: "):
+        scanDoneEarly shouldBe false
+        deletionsEarly shouldBe Nil
+      target.deletions shouldBe Nil
+      result.seen shouldBe 1
+      after.pointer.id shouldBe ptr.id
+
+  /** A RecordingTarget whose repair writes fail as an FSIF store's do over a foreign occupant of the slot */
+  private def occupiedTarget(occupant: ObjectId): RecordingTarget = new RecordingTarget(List(storeId)):
+    override def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                           p: Promise[ReconcileResult]): Unit =
+      synchronized { repairs = repairs :+ os.pointer.id }
+      p.failure(new RepairSlotOccupied(os.pointer.id, occupant))
+
+  test("a repair over a foreign occupant the allocation tree does not list drops the occupant and keeps the entry"):
+    // repair-process 6.5: a missed delete of the occupant left it in the slot the repaired object now has
+    val occupant = ObjectId(new UUID(21, 21))
+    val target = occupiedTarget(occupant)
+    val repairer = StoreRepairer(client, target)
+    for
+      ptr <- allocateObjectPointer()
+      _ <- seedErrorEntry(ptr.id, ptr.storePointer)
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      target.repairs shouldBe List(ptr.id)
+      target.deletions shouldBe List((occupant, ptr.storePointer.toSeq))
+      result.deferred shouldBe 1
+      stillThere shouldBe true
+
+  test("a repair over a foreign occupant leaves it when the repaired object was deleted after its read"):
+    // repair-process 6.5: the slot freed by that deletion may hold a live object the allocation tree does not list yet
+    val occupant = ObjectId(new UUID(23, 23))
+    val target = occupiedTarget(occupant)
+    val repairer = StoreRepairer(client, target, testingOnlyBeforeReconcile = (_, ptr) =>
+      client.read(ptr.asInstanceOf[KeyValueObjectPointer]).flatMap: os =>
+        client.transactUntilSuccessful: tx =>
+          tx.setRefcount(ptr, os.refcount, ObjectRefcount(os.refcount.updateSerial + 1, 0))
+          Future.unit
+      .flatMap(_ => net.waitForTransactionsToComplete()))
+    for
+      ptr <- allocateObjectPointer()
+      _ <- seedErrorEntry(ptr.id, ptr.storePointer)
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      target.repairs shouldBe List(ptr.id)
+      target.deletions shouldBe Nil
+      result.deferred shouldBe 1
+      stillThere shouldBe true
+
+  test("a repair over a foreign occupant the allocation tree still lists leaves the occupant"):
+    for
+      occupant <- allocateObjectPointer()
+      ptr <- allocateObjectPointer()
+      target = occupiedTarget(occupant.id)
+      _ <- seedErrorEntry(ptr.id, ptr.storePointer)
+      result <- StoreRepairer(client, target).scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(ptr.id)
+    yield
+      target.deletions shouldBe Nil
+      result.deferred shouldBe 1
+      stillThere shouldBe true
+
+  test("an aged entry of unknown type is deleted only on a proof, and a live one is left"):
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    val gone = ObjectId(new UUID(22, 22))
+    for
+      live <- allocateObjectPointer()
+      _ <- forgetAllocation(live.id)
+      _ <- seedErrorEntry(gone, Array[Byte](1), objectType = 2)
+      _ <- seedErrorEntry(live.id, live.storePointer, objectType = 2)
+      target = RecordingTarget(List(storeId))
+      _ <- StoreRepairer(client, target).scan(storeId, policy)
+      goneEntry <- errorEntryExists(gone)
+      liveEntry <- errorEntryExists(live.id)
+    yield
+      target.deletions shouldBe List((gone, Seq[Byte](1)))
+      target.repairs shouldBe Nil
+      goneEntry shouldBe false
+      liveEntry shouldBe true
+
+  test("a store that departs mid-scan stops receiving repair calls"):
+    val objectId = ObjectId(new UUID(10, 10))
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](1))
+      _ = target.departed.set(true)
+      result <- repairer.scan(storeId, policy)
+      stillThere <- errorEntryExists(objectId)
+    yield
+      target.deletions shouldBe Nil
+      result.seen shouldBe 0
+      stillThere shouldBe true
+
+  test("a failed deletion leaves the error tree entry in place"):
+    val objectId = ObjectId(new UUID(11, 11))
+    val failing = new RepairTarget:
+      def repairableStoreIds: List[StoreId] = List(storeId)
+      def isRepairable(storeId: StoreId): Boolean = repairableStoreIds.contains(storeId)
+      def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = false
+      def snapshot(sid: StoreId, pointer: ObjectPointer, p: Promise[RepairSnapshot]): Unit =
+        p.failure(StoreNotHosted(sid))
+      def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                    p: Promise[ReconcileResult]): Unit =
+        p.failure(StoreNotHosted(sid))
+      def repairDelete(sid: StoreId, oid: ObjectId,
+                       sp: Array[Byte], completion: Promise[Unit]): Unit =
+        completion.failure(StoreNotHosted(sid))
+    val repairer = StoreRepairer(client, failing)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](1))
+      _ <- repairer.scan(storeId, policy)
+      stillThere <- errorEntryExists(objectId)
+    yield
+      stillThere shouldBe true
+
+  test("a deletion the store defers while the object is in use keeps the entry for a later pass"):
+    // repair-process 7: Frontend.deleteObjectForRepair refuses while a read, commit or transaction is on the object
+    val objectId = ObjectId(new UUID(11, 12))
+    var refuse = true
+    var deletes = 0
+    val busy = new RepairTarget:
+      def repairableStoreIds: List[StoreId] = List(storeId)
+      def isRepairable(storeId: StoreId): Boolean = repairableStoreIds.contains(storeId)
+      def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = false
+      def snapshot(sid: StoreId, pointer: ObjectPointer, p: Promise[RepairSnapshot]): Unit =
+        p.failure(StoreNotHosted(sid))
+      def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                    p: Promise[ReconcileResult]): Unit =
+        p.failure(StoreNotHosted(sid))
+      def repairDelete(sid: StoreId, oid: ObjectId,
+                       sp: Array[Byte], completion: Promise[Unit]): Unit =
+        if refuse then completion.failure(new io.github.aspen_ddp.aspen.server.store.Frontend.RepairDeleteDeferred("busy"))
+        else
+          deletes += 1
+          completion.success(())
+    val repairer = StoreRepairer(client, busy)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](1))
+      _ <- repairer.scan(storeId, policy)
+      deferred <- errorEntryExists(objectId)
+      _ = refuse = false
+      _ <- repairer.scan(storeId, policy)
+      gone <- errorEntryExists(objectId)
+    yield
+      deferred shouldBe true
+      deletes shouldBe 1
+      gone shouldBe false
+
+  test("a failed update leaves the error tree entry in place"):
+    val failing = new RepairTarget:
+      def repairableStoreIds: List[StoreId] = List(storeId)
+      def isRepairable(storeId: StoreId): Boolean = repairableStoreIds.contains(storeId)
+      def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = false
+      def snapshot(sid: StoreId, pointer: ObjectPointer, p: Promise[RepairSnapshot]): Unit =
+        p.failure(StoreNotHosted(sid))
+      def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                    p: Promise[ReconcileResult]): Unit =
+        p.failure(StoreNotHosted(sid))
+      def repairDelete(sid: StoreId, oid: ObjectId,
+                       sp: Array[Byte], completion: Promise[Unit]): Unit =
+        completion.failure(StoreNotHosted(sid))
+    val repairer = StoreRepairer(client, failing)
+    for
+      objectId <- allocateObject()
+      _ <- seedErrorEntry(objectId, Array[Byte](2))
+      _ <- repairer.scan(storeId, RepairPolicy.Default)
+      stillThere <- errorEntryExists(objectId)
+    yield
+      stillThere shouldBe true
+
+  // Idempotence only. This does NOT prove the recursion fix: in TestNetwork the store that
+  // misses updates is index 2, so a re-tracking regression would write its entry outside the
+  // [0,1) range this scan covers. Task 1's missedUpdateTrackingEnabled test is the direct proof
+  // that repair transactions disable tracking; this one checks a drained range stays drained.
+  test("a second scan after a drained tree finds nothing"):
+    val objectId = ObjectId(new UUID(12, 12))
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](1))
+      first <- repairer.scan(storeId, policy)
+      _ <- net.waitForTransactionsToComplete()
+      second <- repairer.scan(storeId, policy)
+    yield
+      first.seen shouldBe 1
+      second.seen shouldBe 0
+
+  test("a malformed errorTree entry does not hang the scan"):
+    val objectId = ObjectId(new UUID(13, 13))
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      // Seed a too-short key (only 5 bytes instead of 17) directly into the errorTree
+      tree <- errorTree
+      tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      _ <- tree.set(Key(Array[Byte](0, 1, 2, 3, 4)), Value(Array[Byte]()))(using tx)
+      _ <- tx.commit()
+      // Seed a valid entry after the malformed one to prove the scan continued
+      _ <- seedErrorEntry(objectId, Array[Byte](1))
+      result <- repairer.scan(storeId, policy)
+      validEntryStillThere <- errorEntryExists(objectId)
+    yield
+      // Both entries count as seen -- the malformed one is counted before it is decoded -- but
+      // only the valid one is repaired. The point is that the scan completes at all: before the
+      // decode was moved inside a Future, the throw escaped foreachInRange's failure handling
+      // and left the walk's promise uncompleted, hanging this scan forever.
+      target.deletions shouldBe List((objectId, Seq[Byte](1)))
+      result.seen shouldBe 2
+      result.repaired shouldBe 1
+      validEntryStillThere shouldBe false
+
+  // ---- Repair through the live host -----------------------------------------------------------
+  //
+  // TestNetwork can make a store miss a transaction outright: while its transaction messages are dropped it hears
+  // nothing of the transaction, so the finalizer marks it in the errorTree. Dropping another store for the next
+  // transaction makes the first one part of that transaction's write threshold, so it applies it.
+
+  private def sid(i: Int): StoreId = net.stores(i).storeId
+
+  /** The state store `i` has persisted for an object */
+  private def stored(i: Int, id: ObjectId): Option[io.github.aspen_ddp.aspen.server.store.ObjectState] =
+    net.stores(i).m.get(id)
+
+  /** Whether store `i` holds a live copy. MapBackend keeps a deleted object's zero-refcount state; repairDelete drops
+    * it
+    */
+  private def storeHasObject(i: Int, id: ObjectId): Boolean = stored(i, id).exists(_.metadata.refcount.count > 0)
+
+  private def storeKeys(i: Int, ptr: KeyValueObjectPointer): Set[Key] =
+    stored(i, ptr.id).flatMap(_.kvState).map(_.content.keySet).getOrElse(Set())
+
+  private def storeRefcount(i: Int, ptr: DataObjectPointer): Option[ObjectRefcount] =
+    stored(i, ptr.id).map(_.metadata.refcount)
+
+  /** The keys of store `i`'s errorTree entries */
+  private def errorEntries(i: Int): Future[List[Key]] =
+    @volatile var keys: List[Key] = Nil
+    val min = Key(Array[Byte](i.toByte))
+    val max = Key(Array[Byte]((i + 1).toByte))
+    for
+      tree <- errorTree
+      _ <- tree.foreachInRange(min, max, (_, key, _) => { synchronized { keys = key :: keys }; Future.unit })
+    yield keys
+
+  /** The keys of store `i`'s UnackedCommits entries */
+  private def unackedEntries(i: Int): Future[List[Key]] =
+    @volatile var keys: List[Key] = Nil
+    val min = Key(Array[Byte](i.toByte))
+    val max = Key(Array[Byte]((i + 1).toByte))
+    for
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      _ <- pool.unackedCommitsTree.foreachInRange(min, max,
+             (_, key, _) => { synchronized { keys = key :: keys }; Future.unit })
+    yield keys
+
+  /** Deletes store `i`'s errorTree entries, so that only its UnackedCommits entries drive its repair */
+  private def dropErrorEntries(i: Int): Future[Unit] =
+    for
+      keys <- errorEntries(i)
+      tree <- errorTree
+      _ <- keys.foldLeft(Future.unit): (f, key) =>
+             f.flatMap: _ =>
+               val tx = TestTransactions.replaySafe(client.newRepairTransaction())
+               tree.delete(key)(using tx).flatMap(_ => pump(tx.commit(), deadline())).map(_ => ())
+      _ <- settle()
+      remaining <- errorEntries(i)
+    yield
+      remaining shouldBe empty
+
+  /** Completes with `f`, draining the host's events while it is pending: the host only queues repair work */
+  private def pump[T](f: Future[T], deadline: Long): Future[T] =
+    if f.isCompleted then
+      f
+    else if System.nanoTime() > deadline then
+      net.printTransactionStatus()
+      Future.failed(new AssertionError("Timed out pumping events"))
+    else
+      Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => pump(f, deadline))
+
+  private def deadline(): Long = System.nanoTime() + Duration(30, SECONDS).toNanos
+
+  /** Completes once store `i` joins transactions started from now on (TestNetwork.loadFloorPassed), draining events */
+  private def untilLoadFloorPassed(i: Int, until: Long = deadline()): Future[Unit] =
+    if net.loadFloorPassed(net.stores(i).storeId) then
+      Future.unit
+    else if System.nanoTime() > until then
+      Future.failed(new AssertionError(s"store $i never passed its load floor"))
+    else
+      Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => untilLoadFloorPassed(i, until))
+
+  /** Completes once no host has transactions, draining the host's events meanwhile. Finalization actions, the
+    * errorTree marks among them, need events drained after their last message
+    */
+  private def settle(until: Long = deadline()): Future[Unit] =
+    net.handleEvents()
+    if !net.hasTransactions then
+      Future.unit
+    else if System.nanoTime() > until then
+      net.printTransactionStatus()
+      Future.failed(new AssertionError("Transactions never completed"))
+    else
+      Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => settle(until))
+
+  /** Commits a transaction built by `build` that store `i` misses outright: none of its messages reach the store.
+    * The store is reported offline meanwhile, so it is not chosen as the transaction's designated leader
+    */
+  private def missedBy(i: Int)(build: Transaction => Unit): Future[Unit] = missedByTx(i)(build).map(_ => ())
+
+  /** missedBy, completing with the missed transaction's id. `newTx` makes the transaction: a
+    * `client.newRepairTransaction()` commits an untracked write, one the store misses with no entry recorded
+    */
+  private def missedByTx(i: Int, newTx: => Transaction = client.newTransaction())
+                        (build: Transaction => Unit): Future[TransactionId] =
+    missedByTxAsync(i, newTx)(tx => { build(tx); Future.unit })
+
+  /** missedByTx for a `build` that completes asynchronously, as a TKVL write does */
+  private def missedByTxAsync(i: Int, newTx: => Transaction)(build: Transaction => Future[Unit]): Future[TransactionId] =
+    net.unreachableStores = Set(sid(i))
+    val tx = TestTransactions.replaySafe(newTx)
+    build(tx).flatMap: _ =>
+      net.droppedTx = net.droppedTx + ((sid(i), tx.id))
+      pump(tx.commit(), deadline())
+    .transformWith: committed =>
+      settle().transform: settled =>
+        net.droppedTx = net.droppedTx - ((sid(i), tx.id))
+        net.unreachableStores = Set()
+        committed.flatMap(_ => settled).map(_ => tx.id)
+
+  /** missedByTx, standing in for a commit voter that crashed holding its vote and dropped it on recovery: its copies
+    * lack the change, and it has the UnackedCommits entry the finalizer writes for a voter that sent no TxCommitted,
+    * naming `objects`. A store that missed the transaction outright gets no entry: it never voted
+    */
+  private def missedByCrashedVoter(i: Int, objects: ObjectPointer*)(build: Transaction => Unit): Future[TransactionId] =
+    val start = HLCTimestamp.now
+    for
+      txid <- missedByTx(i)(build)
+      entry = MissedUnackedCommit(sid(i), txid, UnackedCommitEntry(start, None, objects.toList))
+      _ <- pump(client.missedUpdateMarker.mark(Nil, List(entry)), deadline())
+      _ <- settle()
+    yield txid
+
+  /** Scans store `i` through the live host until its errorTree and UnackedCommits ranges are empty */
+  private def scanUntilQuiet(i: Int, repairer: StoreRepairer = StoreRepairer(client, SeamTarget()),
+                             passes: Int = 20): Future[Unit] =
+    for
+      _ <- settle()
+      _ <- pump(repairer.scan(sid(i), RepairPolicy.Default), deadline())
+      _ <- settle()
+      errors <- errorEntries(i)
+      unacked <- unackedEntries(i)
+      remaining = errors ++ unacked
+      _ <- if remaining.isEmpty then Future.unit
+           else if passes <= 1 then Future.failed(new AssertionError(s"store $i never went quiet: $remaining"))
+           else scanUntilQuiet(i, repairer, passes - 1)
+    yield ()
+
+  private def scanAllUntilQuiet(): Future[Unit] =
+    (0 until net.stores.size).foldLeft(Future.unit)((f, i) => f.flatMap(_ => scanUntilQuiet(i)))
+
+  private val k0 = Key(Array[Byte](0))
+  private val k1 = Key(Array[Byte](1))
+  private val k2 = Key(Array[Byte](2))
+  private val k3 = Key(Array[Byte](3))
+
+  /** A KeyValue object every store holds, with `initial` as its content */
+  private def sharedKVObject(initial: Map[Key, Value]): Future[KeyValueObjectPointer] =
+    for
+      ptr <- client.transactUntilSuccessful: tx =>
+               given Transaction = tx
+               tx.replaySafe("test")
+               for
+                 pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+                 p <- new PoolObjectAllocator(client, pool).allocateKeyValueObject(initial)
+               yield p
+      _ <- scanAllUntilQuiet()
+    yield
+      withClue("every store holds the object before the scenario: "):
+        (0 until net.stores.size).foreach(i => storeKeys(i, ptr) shouldBe initial.keySet)
+      ptr
+
+  /** A revision-less update of `ptr`. Each Delete requires its key's revision as an online store holds it, and each
+    * Insert `Exists` or `DoesNotExist` as most online stores hold it (a store that missed a write may differ): the
+    * builder refuses an unchecked write (BlindKeyValueWrite)
+    */
+  private def kvUpdate(ptr: KeyValueObjectPointer, ops: List[io.github.aspen_ddp.aspen.common.objects.KeyValueOperation])
+                      (tx: Transaction): Unit =
+    val online = (0 until net.stores.size).filterNot(i => net.unreachableStores.contains(sid(i)))
+    def heldAt(key: Key) = online.map(i => stored(i, ptr.id).flatMap(_.kvState).flatMap(_.content.get(key)))
+    val checks = ops.collect {
+      case d: io.github.aspen_ddp.aspen.common.objects.Delete =>
+        KeyValueUpdate.KeyRevision(d.key, heldAt(d.key).flatten.head.revision)
+      case i: Insert =>
+        val held = heldAt(i.key)
+        if held.count(_.nonEmpty) * 2 > held.size then KeyValueUpdate.Exists(i.key)
+        else KeyValueUpdate.DoesNotExist(i.key)
+    }
+    tx.update(ptr, None, None, checks, ops)
+
+  test("a store that missed a KV insert and then applied a later update to another key gets the missed key"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ <- missedBy(0)(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed only the first insert: "):
+            storeKeys(2, kvPtr) shouldBe Set(k0, k2)
+            marked should not be empty
+      _ <- scanUntilQuiet(2)
+      remaining <- errorEntries(2)
+    yield
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+      remaining shouldBe empty
+
+  test("a store that missed a KV delete and then applied a later update to another key loses the deleted key"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(io.github.aspen_ddp.aspen.common.objects.Delete(k1))))
+      _ <- missedBy(0)(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed only the delete: "):
+            storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+            marked should not be empty
+      _ <- scanUntilQuiet(2)
+      remaining <- errorEntries(2)
+    yield
+      storeKeys(2, kvPtr) should not contain k1
+      storeKeys(2, kvPtr) shouldBe Set(k0, k2)
+      remaining shouldBe empty
+
+  test("a store that missed a refcount change on a DataObject and then applied a later data write gets the refcount"):
+    for
+      dataPtr <- client.transactUntilSuccessful: tx =>
+                   given Transaction = tx
+                   tx.replaySafe("test")
+                   for
+                     pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+                     p <- new PoolObjectAllocator(client, pool).allocateDataObject(DataBuffer(Array[Byte](1)))
+                   yield p
+      _ <- scanAllUntilQuiet()
+      before <- client.read(dataPtr)
+      expected = before.refcount.setCount(before.refcount.count + 1)
+      _ <- missedBy(2)(_.setRefcount(dataPtr, before.refcount, expected))
+      _ <- missedBy(0)(_.overwrite(dataPtr, before.revision, DataBuffer(Array[Byte](2))))
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed only the refcount change: "):
+            storeRefcount(2, dataPtr) shouldBe Some(before.refcount)
+            stored(2, dataPtr.id).map(_.data.getByteArray.toSeq) shouldBe Some(Seq[Byte](2))
+            marked should not be empty
+      _ <- scanUntilQuiet(2)
+      remaining <- errorEntries(2)
+    yield
+      storeRefcount(2, dataPtr) shouldBe Some(expected)
+      remaining shouldBe empty
+
+  test("a store that missed a DataObject data write and then applied a later refcount change gets the missed data"):
+    for
+      dataPtr <- client.transactUntilSuccessful: tx =>
+                   given Transaction = tx
+                   tx.replaySafe("test")
+                   for
+                     pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+                     p <- new PoolObjectAllocator(client, pool).allocateDataObject(DataBuffer(Array[Byte](1)))
+                   yield p
+      _ <- scanAllUntilQuiet()
+      before <- client.read(dataPtr)
+      expected = before.refcount.setCount(before.refcount.count + 1)
+      _ <- missedBy(2)(_.overwrite(dataPtr, before.revision, DataBuffer(Array[Byte](2))))
+      _ <- missedBy(0)(_.setRefcount(dataPtr, before.refcount, expected))
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed only the data write: "):
+            storeRefcount(2, dataPtr) shouldBe Some(expected)
+            stored(2, dataPtr.id).map(_.data.getByteArray.toSeq) shouldBe Some(Seq[Byte](1))
+            marked should not be empty
+      _ <- scanUntilQuiet(2)
+      after <- client.read(dataPtr)
+      remaining <- errorEntries(2)
+    yield
+      stored(2, dataPtr.id).map(_.data.getByteArray.toSeq) shouldBe Some(Seq[Byte](2))
+      stored(2, dataPtr.id).map(_.metadata.revision) shouldBe Some(after.revision)
+      storeRefcount(2, dataPtr) shouldBe Some(expected)
+      remaining shouldBe empty
+
+  test("a commit applied between the snapshot and the install survives and is retried next pass"):
+    // The repair reads the object before k3 is inserted, so the read lacks k3. The store applies the insert before
+    // the install: only the snapshot check keeps the install from deleting it
+    @volatile var target: Option[KeyValueObjectPointer] = None
+    @volatile var paused = false
+    val repairer = StoreRepairer(client, SeamTarget(), testingOnlyBeforeReconcile = (s, ptr) =>
+      if !paused && s == sid(2) && target.exists(_.id == ptr.id) then
+        paused = true
+        missedBy(0)(kvUpdate(target.get, List(Insert(k3, Array[Byte](3)))))
+      else
+        Future.unit)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ = target = Some(kvPtr)
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ <- pump(repairer.scan(sid(2), RepairPolicy.Default), deadline())
+      _ <- settle()
+      afterFirstPass <- errorEntries(2)
+      keysAfterFirstPass = storeKeys(2, kvPtr)
+      _ <- scanUntilQuiet(2, repairer)
+      remaining <- errorEntries(2)
+    yield
+      paused shouldBe true
+      keysAfterFirstPass should contain (k3)
+      keysAfterFirstPass should contain (k1)
+      afterFirstPass should not be empty
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k3)
+      remaining shouldBe empty
+
+  /** Builds and starts committing a transaction whose messages are held back from every store: it takes its start
+    * timestamp now but reaches no store until `deliver`. Completes with the transaction's id, its commit, and
+    * `deliver`, which hands the held prepares to every store but those in `missing`, and keeps dropping every message
+    * of it to those (they miss it outright). They are reported offline while it is built, so none leads it: a leader
+    * whose messages are dropped would stall it. The commit settles only after `deliver`
+    */
+  private def heldTx(missing: Set[Int] = Set())(build: Transaction => Unit)
+                    : Future[(TransactionId, Future[Unit], () => Future[Unit])] =
+    val tx = TestTransactions.replaySafe(client.newTransaction())
+    build(tx)
+    val held = scala.collection.mutable.ListBuffer[TxPrepare]()
+    net.recordTxMessage = m => m.transactionId == tx.id
+    net.dropTxMessage = m => m.transactionId == tx.id
+    net.unreachableStores = missing.map(sid)
+    val committed = tx.commit().map(_ => ())
+
+    def untilHeld(until: Long): Future[Unit] =
+      val prepares = net.takeRecordedTxMessages().collect { case p: TxPrepare => p }
+      held ++= prepares
+      if held.map(_.to).toSet.size == net.stores.size then Future.unit
+      else if System.nanoTime() > until then Future.failed(new AssertionError("prepares never sent"))
+      else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => untilHeld(until))
+
+    def deliver(): Future[Unit] =
+      val dropped = missing.map(sid)
+      net.recordTxMessage = _ => false
+      net.dropTxMessage = _ => false
+      net.unreachableStores = dropped
+      net.droppedTx = net.droppedTx ++ dropped.map(s => (s, tx.id))
+      held.filterNot(p => dropped.contains(p.to)).foreach(net.deliverTransactionMessage)
+      pump(committed, deadline()).transformWith: c =>
+        settle().transform: s =>
+          net.droppedTx = net.droppedTx -- dropped.map(s => (s, tx.id))
+          net.unreachableStores = Set()
+          c.flatMap(_ => s)
+
+    untilHeld(deadline()).map: _ =>
+      net.unreachableStores = Set()
+      (tx.id, committed, () => deliver())
+
+  /** Store `i`'s object timestamp for `ptr` */
+  private def storeTimestamp(i: Int, ptr: ObjectPointer): Option[HLCTimestamp] =
+    stored(i, ptr.id).map(_.metadata.timestamp)
+
+  test("an entry for a blind write applied ahead of an earlier-started one completes in one pass (repair F3)"):
+    // T0 starts first but applies last on every store; store 2 misses T1. The entry records T1's start. Applies keep
+    // the object timestamp monotone, so the read's timestamp reaches T1's start and the gate passes
+    val repairer = StoreRepairer(client, SeamTarget())
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      (_, _, deliverT0) <- heldTx()(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      t1Applied = storeTimestamp(0, kvPtr).get
+      _ <- deliverT0()
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed only T1, and T0 applied last without lowering the timestamp: "):
+            storeKeys(2, kvPtr) shouldBe Set(k0, k2)
+            storeKeys(0, kvPtr) shouldBe Set(k0, k1, k2)
+            storeTimestamp(0, kvPtr) shouldBe Some(t1Applied)
+            marked should not be empty
+      _ <- pass(2, repairer, DeferralState())
+      remaining <- errorEntries(2)
+    yield
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+      remaining shouldBe empty
+
+  /** Store 2 misses T2 (inserting k2), so its entry for the object holds T2's start. A repair pass reads the object,
+    * and before it reconciles, T (inserting k1), started before T2, commits without store 2 and its finalizer marks
+    * the object at T's start, older than the held mark. Returns the object, T's id, a timestamp no later than T's
+    * start, and the repairer, whose reconcile counter for store 2 is `reconciles`
+    */
+  private def markedDuringRepair(reconciles: java.util.concurrent.atomic.AtomicInteger)
+      : Future[(KeyValueObjectPointer, TransactionId, HLCTimestamp, () => Future[Unit], StoreRepairer)] =
+    @volatile var target: Option[ObjectId] = None
+    @volatile var deliverT: Option[() => Future[Unit]] = None
+    val repairer = StoreRepairer(client, SeamTarget(), testingOnlyBeforeReconcile = (s, ptr) =>
+      if s == sid(2) && target.contains(ptr.id) then
+        reconciles.incrementAndGet()
+        deliverT match
+          case Some(deliver) =>
+            deliverT = None
+            deliver()
+          case None => Future.unit
+      else
+        Future.unit)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      beforeT = HLCTimestamp.now
+      (txid, _, deliver) <- heldTx(missing = Set(2))(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      marks <- errorEntries(2)
+      _ = withClue("store 2 missed T2 and holds T2's entry: "):
+            storeKeys(2, kvPtr) shouldBe Set(k0)
+            marks should not be empty
+      _ = target = Some(kvPtr.id)
+    yield (kvPtr, txid, beforeT, () => { deliverT = Some(deliver); Future.unit }, repairer)
+
+  test("a mark for an earlier-started transaction committed during a repair keeps the entry for the next pass (RP-W1)"):
+    val reconciles = java.util.concurrent.atomic.AtomicInteger(0)
+    for
+      (kvPtr, _, _, armT, repairer) <- markedDuringRepair(reconciles)
+      _ <- armT()
+      _ <- pass(2, repairer, DeferralState())
+      afterFirstPass <- errorEntries(2)
+      keysAfterFirstPass = storeKeys(2, kvPtr)
+      _ <- scanUntilQuiet(2, repairer)
+    yield
+      withClue("the first pass installed a read older than T, and T's older mark kept the entry: "):
+        keysAfterFirstPass shouldBe Set(k0, k2)
+        afterFirstPass should not be empty
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+
+  test("an errorTree pass whose entry delete fails does not stand in for a UnackedCommits entry (RP-W1)"):
+    val reconciles = java.util.concurrent.atomic.AtomicInteger(0)
+    for
+      (kvPtr, txid, beforeT, armT, repairer) <- markedDuringRepair(reconciles)
+      // Store 2 owes T as a voter that forgot it without applying
+      entry = MissedUnackedCommit(sid(2), txid, UnackedCommitEntry(beforeT, None, List(kvPtr)))
+      _ <- pump(new MissedUpdateMarker(client).mark(Nil, List(entry)), deadline())
+      _ <- settle()
+      _ <- armT()
+      _ <- pass(2, repairer, DeferralState())
+      entries <- unackedEntries(2)
+    yield
+      withClue("the UnackedCommits entry reconciles the object itself, after T committed: "):
+        reconciles.get shouldBe 2
+        storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+      entries shouldBe empty
+
+  test("an entry whose missed transaction started before the store's copied timestamp completes with its content"):
+    // Store 2's copy is installed by repair from a read, so its timestamp is copied (as a rebuild's is), and is
+    // later than T0's start: T0 started before that read but reaches the other stores only afterwards. The entry for
+    // T0 completes only once a read reflects T0, and the install gives store 2 T0's key
+    val repairer = StoreRepairer(client, SeamTarget())
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      (_, _, deliverT0) <- heldTx(missing = Set(2))(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ <- pass(2, repairer, DeferralState())
+      copied = storeTimestamp(2, kvPtr).get
+      afterCopy <- errorEntries(2)
+      _ = withClue("store 2's copy was installed by repair: "):
+            storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+            afterCopy shouldBe empty
+      _ <- deliverT0()
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed T0, whose start precedes its copied timestamp: "):
+            storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+            storeTimestamp(2, kvPtr) shouldBe Some(copied)
+            marked should not be empty
+      _ <- pass(2, repairer, DeferralState())
+      remaining <- errorEntries(2)
+    yield
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+      remaining shouldBe empty
+
+  // ---- UnackedCommits entries, deferral and proofs ---------------------------------------------------------------
+
+  /** The live host, with test seams: `live` stands in for transactions a store still holds live, `lockedKeys` and
+    * `objectLocked` for locks every read of an object reports. Only a proof transaction gets past those locks: the
+    * reconciliation that follows a committed proof ignores what the read reported on the proven parts. `mayJoin`
+    * stands in for the store's forget floor: by default every transaction is below it, as the host's would be once its
+    * horizon passed, so these scenarios need not wait the horizon out (the host's own answer: HostRepairTargetSuite)
+    */
+  private class SeamTarget extends RepairTarget:
+    @volatile var live: Set[(StoreId, TransactionId)] = Set()
+    @volatile var mayJoin: (StoreId, HLCTimestamp) => Boolean = (_, _) => false
+    override def mayJoinTransaction(storeId: StoreId, start: HLCTimestamp): Boolean = mayJoin(storeId, start)
+    @volatile var lockedKeys: Map[ObjectId, Set[Key]] = Map()
+    @volatile var objectLocked: Set[ObjectId] = Set()
+
+    def repairableStoreIds: List[StoreId] = net.smgr.repairableStoreIds
+    def isRepairable(storeId: StoreId): Boolean = net.smgr.isRepairable(storeId)
+    def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean =
+      live.contains((storeId, txid)) || net.smgr.holdsTransaction(storeId, txid)
+    def snapshot(storeId: StoreId, pointer: ObjectPointer, p: Promise[RepairSnapshot]): Unit =
+      net.smgr.snapshot(storeId, pointer, p)
+    def reconcile(storeId: StoreId, snapshot: RepairSnapshot, read: ClientObjectState,
+                  p: Promise[ReconcileResult]): Unit =
+      val id = read.pointer.id
+      read.readLocks = ReadLocks(read.readLocks.keys ++ lockedKeys.getOrElse(id, Set()),
+                                 read.readLocks.objectLevel || objectLocked.contains(id))
+      net.smgr.reconcile(storeId, snapshot, read, p)
+    def repairDelete(storeId: StoreId, objectId: ObjectId, storePointer: Array[Byte], completion: Promise[Unit]): Unit =
+      net.smgr.repairDelete(storeId, objectId, storePointer, completion)
+
+  /** One scan of store `i`, then settle */
+  private def pass(i: Int, repairer: StoreRepairer, deferral: DeferralState,
+                   policy: RepairPolicy = RepairPolicy.Default): Future[ScanResult] =
+    for
+      _ <- settle()
+      result <- pump(repairer.scan(sid(i), policy, deferral), deadline())
+      _ <- settle()
+    yield result
+
+  private def passes(n: Int, i: Int, repairer: StoreRepairer, deferral: DeferralState): Future[Unit] =
+    (1 to n).foldLeft(Future.unit)((f, _) => f.flatMap(_ => pass(i, repairer, deferral).map(_ => ())))
+
+  private def sharedDataObject(): Future[DataObjectPointer] =
+    for
+      ptr <- client.transactUntilSuccessful: tx =>
+               given Transaction = tx
+               tx.replaySafe("test")
+               for
+                 pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+                 p <- new PoolObjectAllocator(client, pool).allocateDataObject(DataBuffer(Array[Byte](1)))
+               yield p
+      _ <- scanAllUntilQuiet()
+    yield ptr
+
+  test("a repair stale for several passes asks the store to wait for the object to settle, and completes (repair F8)"):
+    // Store 2's copy is busy at every install unless the repair waits for it to settle (the Frontend side of that
+    // wait: FrontendSuite "a repair asked to wait for its object to settle ...")
+    @volatile var asked = List[Boolean]()
+    val target = new SeamTarget:
+      override def reconcile(storeId: StoreId, snapshot: RepairSnapshot, read: ClientObjectState,
+                             p: Promise[ReconcileResult]): Unit =
+        if storeId == sid(2) then synchronized { asked = snapshot.awaitSettle :: asked }
+        if storeId == sid(2) && !snapshot.awaitSettle then p.success(ReconcileResult(Set(), false, stale = true))
+        else super.reconcile(storeId, snapshot, read, p)
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ <- passes(StoreRepairer.ParkAfterStalePasses, 2, repairer, deferral)
+      afterStale <- errorEntries(2)
+      _ = withClue("each busy pass leaves the entry: "):
+            afterStale should not be empty
+            storeKeys(2, kvPtr) shouldBe Set(k0)
+      _ <- pass(2, repairer, deferral)
+      remaining <- errorEntries(2)
+    yield
+      asked.reverse shouldBe List.fill(StoreRepairer.ParkAfterStalePasses)(false) :+ true
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+      remaining shouldBe empty
+      deferral.size shouldBe 0
+
+  test("a complete pass resets an entry's stale count, and a lock-deferred one keeps it"):
+    Future.successful:
+      val deferral = DeferralState()
+      val key = Key(Array[Byte](1, 2, 3))
+      val stale = ReconcileResult(Set(), false, stale = true)
+      deferral.recordStale(key, stale) shouldBe 1
+      deferral.recordStale(key, stale) shouldBe 2
+      deferral.staleCount(key) shouldBe 2
+      deferral.recordStale(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 0
+      withClue("a repair that started waiting for the object goes on waiting: "):
+        deferral.staleCount(key) shouldBe 2
+      deferral.recordStale(key, ReconcileResult(Set(), false, stale = false)) shouldBe 0
+      deferral.staleCount(key) shouldBe 0
+      deferral.recordStale(key, stale) shouldBe 1
+      deferral.clear(key)
+      deferral.staleCount(key) shouldBe 0
+
+  test("a UnackedCommits entry for a transaction the store holds live is skipped"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- dropErrorEntries(2)
+      before <- unackedEntries(2)
+      _ = target.live += (sid(2) -> txid)
+      result <- pass(2, repairer, DeferralState())
+      after <- unackedEntries(2)
+    yield
+      before shouldBe List(UnackedCommitEntry.key(sid(2), txid))
+      after shouldBe before
+      result.unackedSeen shouldBe 1
+      result.deferred shouldBe 1
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+
+  // ---- Applied stub cleanup ---------------------------------------------------------------------------------------
+
+  private def storeFrontend(i: Int) = net.smgr.control.router.loaded(sid(i)).frontend
+
+  /** Gives store `i` an applied stub for `txid`, durable */
+  private def writeStub(i: Int, txid: TransactionId): Future[Unit] =
+    for
+      _ <- pump(net.smgr.control.router.onStore(sid(i))(_.frontend.recordAppliedStub(txid, HLCTimestamp.now)(())), deadline())
+      _ <- settle()
+    yield ()
+
+  private def hasStub(i: Int, txid: TransactionId): Boolean = storeFrontend(i).hasAppliedStub(txid)
+
+  // A store expires its stubs itself (Frontend.expireStubs; transaction-recovery 5.4): the scan reads and drops none
+  test("deleting an UnackedCommits entry leaves the store's stub for it"):
+    val repairer = StoreRepairer(client, SeamTarget())
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- dropErrorEntries(2)
+      _ <- writeStub(2, txid)
+      _ <- scanUntilQuiet(2, repairer)
+      remaining <- unackedEntries(2)
+    yield
+      remaining shouldBe empty
+      hasStub(2, txid) shouldBe true
+
+  test("a UnackedCommits entry whose delete the ownership fence refuses keeps the entry"):
+    // The pool moves store 2 to another host after the scan's first check, before the entry's delete, which re-checks
+    // (ownershipRecheck = Duration.Zero): the entry stays for the store's current copy
+    val target = new SeamTarget:
+      override def localDevice(storeId: StoreId): Option[StorageDeviceId] = net.smgr.localDevice(storeId)
+    val moved = new AtomicBoolean(false)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- dropErrorEntries(2)
+      poolState <- client.getStoragePoolState(sid(2).poolId)
+      owner = poolState.stores(sid(2).poolIndex)
+      repairer = StoreRepairer(client, target, Some(owner.hostId), ownershipRecheck = Duration.Zero,
+        testingOnlyBeforeReconcile = (_, _) =>
+          if moved.compareAndSet(false, true) then
+            movePoolEntry(sid(2), HostId(new UUID(5, 5)), owner.storageDeviceId)
+          else
+            Future.unit)
+      result <- pass(2, repairer, DeferralState())
+      remaining <- unackedEntries(2)
+    yield
+      moved.get shouldBe true
+      // The entry's object was reconciled, so only the fence kept its delete from running
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+      result.repaired shouldBe 0
+      remaining shouldBe List(UnackedCommitEntry.key(sid(2), txid))
+
+  test("a scan cancelled part way starts no further entry and keeps the store's deferral state (repair F9)"):
+    // Two objects, each with an entry. The first reconcile cancels the scan: the second entry is left untouched, and
+    // the cancelled scan does not prune the deferral state by the few entries it saw
+    val control = ScanControl()
+    @volatile var reconciled = List[ObjectId]()
+    val repairer = StoreRepairer(client, SeamTarget(), testingOnlyBeforeReconcile = (s, ptr) =>
+      if s == sid(2) then
+        synchronized { reconciled = ptr.id :: reconciled }
+        control.cancel()
+      Future.unit)
+    val deferral = DeferralState()
+    val unrelated = StoreRepairer.errorDeferralKey(Key(Array[Byte](2, 9)))
+    deferral.record(unrelated, ReconcileResult(Set(k0), false, false))
+    for
+      a <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      b <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(a, List(Insert(k1, Array[Byte](1)))))
+      _ <- missedBy(2)(kvUpdate(b, List(Insert(k1, Array[Byte](1)))))
+      before <- errorEntries(2)
+      _ = before.size shouldBe 2
+      _ <- settle()
+      result <- pump(repairer.scan(sid(2), RepairPolicy.Default, deferral, control), deadline())
+      _ <- settle()
+      after <- errorEntries(2)
+    yield
+      reconciled.size shouldBe 1
+      result.seen shouldBe 1
+      control.sawEntries shouldBe true
+      after.size shouldBe 1
+      deferral.deferredKeys(unrelated) shouldBe Some(Set(k0))
+
+  test("a UnackedCommits entry is reconciled and deleted once the store no longer holds it"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- dropErrorEntries(2)
+      _ = target.live += (sid(2) -> txid)
+      _ <- pass(2, repairer, DeferralState())
+      held <- unackedEntries(2)
+      _ = target.live = Set()
+      _ <- scanUntilQuiet(2, repairer)
+      remaining <- unackedEntries(2)
+    yield
+      held should not be empty
+      remaining shouldBe empty
+      storeKeys(2, kvPtr) should not contain k1
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+
+  // A silent voter has an errorTree mark for every object its UnackedCommits entry names (the marker marks every store
+  // that sent no TxCommitted). The errorTree pass's completed repair already covers the entry, so the UnackedCommits
+  // pass does not read and reconcile the object a second time (repair-process 5.3)
+  test("a UnackedCommits entry whose objects the errorTree pass repaired is deleted without reconciling them again"):
+    @volatile var target: Option[ObjectId] = None
+    val reconciles = java.util.concurrent.atomic.AtomicInteger(0)
+    val repairer = StoreRepairer(client, SeamTarget(), testingOnlyBeforeReconcile = (s, ptr) =>
+      if s == sid(2) && target.contains(ptr.id) then reconciles.incrementAndGet()
+      Future.unit)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      _ = target = Some(kvPtr.id)
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      marks <- errorEntries(2)
+      entries <- unackedEntries(2)
+      result <- pass(2, repairer, DeferralState())
+      remainingMarks <- errorEntries(2)
+      remainingEntries <- unackedEntries(2)
+    yield
+      marks should not be empty
+      entries shouldBe List(UnackedCommitEntry.key(sid(2), txid))
+      remainingMarks shouldBe empty
+      remainingEntries shouldBe empty
+      result.unackedSeen shouldBe 1
+      reconciles.get shouldBe 1
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+
+  test("a UnackedCommits entry whose object's errorTree repair was deferred reconciles the object itself"):
+    @volatile var target: Option[ObjectId] = None
+    val reconciles = java.util.concurrent.atomic.AtomicInteger(0)
+    val seam = SeamTarget()
+    val repairer = StoreRepairer(client, seam, testingOnlyBeforeReconcile = (s, ptr) =>
+      if s == sid(2) && target.contains(ptr.id) then reconciles.incrementAndGet()
+      Future.unit)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      _ = target = Some(kvPtr.id)
+      _ <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ = seam.lockedKeys = Map(kvPtr.id -> Set(k1))
+      _ <- pass(2, repairer, DeferralState())
+      deferredReconciles = reconciles.get
+      marks <- errorEntries(2)
+      entries <- unackedEntries(2)
+      _ = seam.lockedKeys = Map()
+      _ <- scanUntilQuiet(2, repairer)
+    yield
+      withClue("a mark left deferred does not stand in for the entry's own reconcile: "):
+        deferredReconciles shouldBe 2
+        marks should not be empty
+        entries should not be empty
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+
+  test("an errorTree mark older than a UnackedCommits entry does not stand in for the entry's reconcile"):
+    @volatile var target: Option[ObjectId] = None
+    val reconciles = java.util.concurrent.atomic.AtomicInteger(0)
+    val repairer = StoreRepairer(client, SeamTarget(), testingOnlyBeforeReconcile = (s, ptr) =>
+      if s == sid(2) && target.contains(ptr.id) then reconciles.incrementAndGet()
+      Future.unit)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ = target = Some(kvPtr.id)
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      // An entry for a transaction that started after the marked miss
+      txid = TransactionId(UUID.randomUUID())
+      later = MissedUnackedCommit(sid(2), txid, UnackedCommitEntry(HLCTimestamp.now, None, List(kvPtr)))
+      _ <- pump(new MissedUpdateMarker(client).mark(Nil, List(later)), deadline())
+      _ <- settle()
+      _ = reconciles.set(0)
+      _ <- pass(2, repairer, DeferralState())
+      marks <- errorEntries(2)
+      entries <- unackedEntries(2)
+    yield
+      withClue("the mark's repair completes, and the entry still reconciles the object: "):
+        marks shouldBe empty
+        reconciles.get shouldBe 2
+      // No read reaches the entry's timestamp, so it stays
+      entries shouldBe List(UnackedCommitEntry.key(sid(2), txid))
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+
+  // A replay may create a Tx for T at a store whose floor T is still above, after the scan's holdsTransaction check,
+  // and apply T late through the entry once its reconcile is done. Deleting the entry then would leave that apply
+  // unrepaired (repair-process 5.4), so the entry waits until no new Tx for T can appear
+  test("a UnackedCommits entry whose transaction the store may still join is left for a later pass"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- dropErrorEntries(2)
+      before <- unackedEntries(2)
+      _ = target.mayJoin = (s, _) => s == sid(2)
+      result <- pass(2, repairer, DeferralState())
+      held <- unackedEntries(2)
+      keysWhileJoinable = storeKeys(2, kvPtr)
+      _ = target.mayJoin = (_, _) => false
+      _ <- scanUntilQuiet(2, repairer)
+      remaining <- unackedEntries(2)
+    yield
+      before shouldBe List(UnackedCommitEntry.key(sid(2), txid))
+      withClue("while the store may join T the entry is neither reconciled nor deleted: "):
+        held shouldBe before
+        result.deferred shouldBe 1
+        keysWhileJoinable shouldBe Set(k0, k1)
+      remaining shouldBe empty
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+
+  test("an errorTree entry whose transaction the store may still join is left for a later pass"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      before <- errorEntries(2)
+      _ = target.mayJoin = (s, _) => s == sid(2)
+      result <- pass(2, repairer, DeferralState())
+      held <- errorEntries(2)
+      keysWhileJoinable = storeKeys(2, kvPtr)
+      _ = target.mayJoin = (_, _) => false
+      _ <- scanUntilQuiet(2, repairer)
+      remaining <- errorEntries(2)
+    yield
+      before should not be empty
+      withClue("while the store may join the missed transaction its entry is neither reconciled nor deleted: "):
+        held shouldBe before
+        result.deferred shouldBe before.size
+        keysWhileJoinable shouldBe Set(k0)
+      remaining shouldBe empty
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+
+  // A re-run finalizer, or a replay of its marker batch, can write an entry again after the scan deleted it (the
+  // marker keeps no tombstone). The store held no Tx for the transaction when it was deleted and never rejoins one it
+  // forgot, so the entry only costs a reconcile that changes nothing
+  test("a UnackedCommits entry written again after the scan deleted it changes nothing and is deleted again"):
+    val repairer = StoreRepairer(client, SeamTarget())
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- dropErrorEntries(2)
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      key = UnackedCommitEntry.key(sid(2), txid)
+      entry <- pool.unackedCommitsTree.get(key).map(vs => UnackedCommitEntry.decode(vs.get.value.bytes))
+      _ <- scanUntilQuiet(2, repairer)
+      deleted <- unackedEntries(2)
+      repaired = stored(2, kvPtr.id).map(_.metadata)
+      _ <- pump(new MissedUpdateMarker(client).mark(Nil, List(MissedUnackedCommit(sid(2), txid, entry))), deadline())
+      recreated <- unackedEntries(2)
+      _ <- scanUntilQuiet(2, repairer)
+      remaining <- unackedEntries(2)
+    yield
+      deleted shouldBe empty
+      recreated shouldBe List(key)
+      remaining shouldBe empty
+      stored(2, kvPtr.id).map(_.metadata) shouldBe repaired
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+      hasStub(2, txid) shouldBe false
+
+  test("a UnackedCommits entry for a deleted object deletes it from the store"):
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      _ <- missedByCrashedVoter(2, dataPtr)(_.setRefcount(dataPtr, before.refcount, before.refcount.setCount(0)))
+      _ <- dropErrorEntries(2)
+      _ = withClue("store 2 missed the deletion: "):
+            storeHasObject(2, dataPtr.id) shouldBe true
+            storeHasObject(0, dataPtr.id) shouldBe false
+      marked <- unackedEntries(2)
+      _ <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState(), noDeletionAge)
+      remaining <- unackedEntries(2)
+    yield
+      marked should not be empty
+      storeHasObject(2, dataPtr.id) shouldBe false
+      stored(2, dataPtr.id) shouldBe None
+      remaining shouldBe empty
+
+  // cross-document-review 2.6: a client keeps a deleted object's pointer and the last state it read (an application's
+  // own pointer, amoebafs's cached inode or segment, a TKVL cached node), while one store missed the deletion and
+  // still serves a live copy, a zombie slice. Nothing the client can build from that state reads or revives the
+  // object: every store that applied the deletion fails each requirement on it (MissingObject), and the zombies are
+  // at most width - writeThreshold stores, short of both thresholds. The zombie itself is unchanged, and repair
+  // removes it.
+
+  /** Commits a transaction `build` makes, completing with the failure it ends with */
+  private def attemptFails(build: Transaction => Unit): Future[Throwable] =
+    val tx = TestTransactions.replaySafe(client.newTransaction())
+    build(tx)
+    pump(tx.commit(), deadline()).failed.flatMap(e => settle().map(_ => e))
+
+  private def provesDeletion(e: Throwable): Boolean = e match
+    case io: io.github.aspen_ddp.aspen.client.InvalidObject => io.provesDeletion
+    case _ => false
+
+  test("a deleted DataObject's stale pointer and state cannot read or revive it through a zombie slice (G7)"):
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      deleted = before.refcount.setCount(0)
+      _ <- missedBy(2)(_.setRefcount(dataPtr, before.refcount, deleted))
+      _ = withClue("store 2 missed the deletion: "):
+            storeHasObject(2, dataPtr.id) shouldBe true
+            storeHasObject(0, dataPtr.id) shouldBe false
+            storeHasObject(1, dataPtr.id) shouldBe false
+      zombie = stored(2, dataPtr.id).map(s => (s.metadata.revision, s.metadata.refcount))
+      readFailure <- client.read(dataPtr).failed
+      overwrite <- attemptFails(_.overwrite(dataPtr, before.revision, DataBuffer(Array[Byte](2))))
+      bump <- attemptFails(_.bumpVersion(dataPtr, before.revision))
+      revive <- attemptFails(_.setRefcount(dataPtr, before.refcount, before.refcount.increment()))
+      // The deleter knows the zero refcount it wrote: raising it fails too
+      reviveFromZero <- attemptFails(_.setRefcount(dataPtr, deleted, deleted.setCount(1)))
+      _ <- settle()
+      afterAttempts = stored(2, dataPtr.id).map(s => (s.metadata.revision, s.metadata.refcount))
+      rereadFailure <- client.read(dataPtr).failed
+      _ <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState(), noDeletionAge)
+    yield
+      withClue("the read proves the deletion: ")(provesDeletion(readFailure) shouldBe true)
+      List(overwrite, bump, revive, reviveFromZero).foreach(_ shouldBe a[io.github.aspen_ddp.aspen.client.TransactionAborted])
+      withClue("the zombie was not written: ")(afterAttempts shouldBe zombie)
+      withClue("no read or transaction spread it: "):
+        storeHasObject(0, dataPtr.id) shouldBe false
+        storeHasObject(1, dataPtr.id) shouldBe false
+      provesDeletion(rereadFailure) shouldBe true
+      withClue("repair removed the zombie: ")(storeHasObject(2, dataPtr.id) shouldBe false)
+
+  test("a deleted KeyValue object's stale pointer cannot take a key write through a zombie slice (G7)"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      before <- client.read(kvPtr)
+      _ <- missedBy(2)(_.setRefcount(kvPtr, before.refcount, before.refcount.setCount(0)))
+      _ = withClue("store 2 missed the deletion: "):
+            storeHasObject(2, kvPtr.id) shouldBe true
+            storeHasObject(0, kvPtr.id) shouldBe false
+      readFailure <- client.read(kvPtr).failed
+      // A revision-less DoesNotExist insert needs nothing of the object's state, so a client needs only the pointer
+      // to send it
+      blindInsert <- attemptFails(_.update(kvPtr, None, None, List(KeyValueUpdate.DoesNotExist(k1)),
+                       List(Insert(k1, Array[Byte](1)))))
+      keyed <- attemptFails(_.update(kvPtr, None, None,
+                 List(KeyValueUpdate.KeyRevision(k0, before.contents(k0).revision), KeyValueUpdate.DoesNotExist(k2)),
+                 List(Delete(k0), Insert(k2, Array[Byte](2)))))
+      atRevision <- attemptFails(_.update(kvPtr, Some(before.revision), None, Nil, List(Insert(k3, Array[Byte](3)))))
+      _ <- settle()
+      zombieKeys = storeKeys(2, kvPtr)
+      _ <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState(), noDeletionAge)
+    yield
+      provesDeletion(readFailure) shouldBe true
+      List(blindInsert, keyed, atRevision).foreach(_ shouldBe a[io.github.aspen_ddp.aspen.client.TransactionAborted])
+      withClue("the zombie took no key: ")(zombieKeys shouldBe Set(k0))
+      storeHasObject(0, kvPtr.id) shouldBe false
+      storeHasObject(1, kvPtr.id) shouldBe false
+      withClue("repair removed the zombie: ")(storeHasObject(2, kvPtr.id) shouldBe false)
+
+  /** Writes the object's allocationTree entry back, standing in for a DeletionFinalizationAction that has yet to run:
+    * the object is deleted, and only its record lingers
+    */
+  private def restoreAllocation(ptr: ObjectPointer): Future[Unit] =
+    val key = Key(ptr.id.toBytes)
+    for
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      _ <- pool.allocationTree.set(key, Value(ptr.toArray))(using tx)
+      _ <- tx.commit()
+      held <- pool.allocationTree.get(key)
+    yield
+      held shouldBe defined
+
+  // A deleted object whose allocation entry has not been removed yet fails its repair read with InvalidObject. A
+  // read that proves the deletion drops the slice whether or not the allocation tree still lists the object
+  test("an errorTree entry for a deleted object the allocation tree still lists deletes it from the store"):
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      _ <- missedBy(2)(_.setRefcount(dataPtr, before.refcount, before.refcount.setCount(0)))
+      marked <- errorEntries(2)
+      _ <- restoreAllocation(dataPtr)
+      _ = withClue("store 2 missed the deletion: "):
+            storeHasObject(2, dataPtr.id) shouldBe true
+            storeHasObject(0, dataPtr.id) shouldBe false
+      result <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState())
+      remaining <- errorEntries(2)
+    yield
+      marked should not be empty
+      storeHasObject(2, dataPtr.id) shouldBe false
+      stored(2, dataPtr.id) shouldBe None
+      remaining shouldBe empty
+      result.repaired shouldBe 1
+
+  test("a UnackedCommits entry for a deleted object the allocation tree still lists deletes it from the store"):
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      _ <- missedByCrashedVoter(2, dataPtr)(_.setRefcount(dataPtr, before.refcount, before.refcount.setCount(0)))
+      _ <- dropErrorEntries(2)
+      marked <- unackedEntries(2)
+      _ <- restoreAllocation(dataPtr)
+      _ = withClue("store 2 missed the deletion: "):
+            storeHasObject(2, dataPtr.id) shouldBe true
+      _ <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState())
+      remaining <- unackedEntries(2)
+    yield
+      marked should not be empty
+      storeHasObject(2, dataPtr.id) shouldBe false
+      stored(2, dataPtr.id) shouldBe None
+      remaining shouldBe empty
+
+  // repair-process 8.3: an object absent from the allocation tree may be live, its AllocationFinalizationAction
+  // late. A read decides, not the entry's age, and the object is repaired instead of dropped
+  test("an aged errorTree entry for a live object the allocation tree does not list repairs it, not deletes it"):
+    val repairer = StoreRepairer(client, SeamTarget())
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      marked <- errorEntries(2)
+      _ <- forgetAllocation(kvPtr.id)
+      _ <- pass(2, repairer, DeferralState(), noDeletionAge)
+      remaining <- errorEntries(2)
+    yield
+      marked should not be empty
+      storeHasObject(2, kvPtr.id) shouldBe true
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+      remaining shouldBe empty
+
+  test("an aged UnackedCommits entry for a live object the allocation tree does not list repairs it, not deletes it"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ <- dropErrorEntries(2)
+      marked <- unackedEntries(2)
+      _ <- forgetAllocation(kvPtr.id)
+      _ <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState(), noDeletionAge)
+      remaining <- unackedEntries(2)
+    yield
+      marked should not be empty
+      storeHasObject(2, kvPtr.id) shouldBe true
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+      remaining shouldBe empty
+
+  /** A policy treating any entry whose object has no allocation as a deletion, however young */
+  private val noDeletionAge: RepairPolicy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+
+  test("a young UnackedCommits entry whose object has no allocation yet does not delete the live object"):
+    // An allocation's RefcountUpdate is traceless, so a store missing it gets an entry before
+    // AllocationFinalizationAction records the allocation: absent from the allocation tree is not yet a deletion
+    val oid = ObjectId(new UUID(7, 70))
+    val ptr = DataObjectPointer(oid, PoolId.BootstrapPoolId, Array[Byte]())
+    val txid = TransactionId(new UUID(7, 71))
+    net.stores(2).bootstrapAllocate(oid, io.github.aspen_ddp.aspen.common.objects.ObjectType.Data,
+      io.github.aspen_ddp.aspen.common.objects.Metadata(io.github.aspen_ddp.aspen.common.objects.ObjectRevision(txid),
+        ObjectRefcount(1, 1), HLCTimestamp.now), DataBuffer(Array[Byte](3)))
+    for
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      _ <- pool.unackedCommitsTree.set(UnackedCommitEntry.key(sid(2), txid),
+             Value(UnackedCommitEntry(HLCTimestamp.now, None, List(ptr)).encode))(using tx)
+      _ <- pump(tx.commit(), deadline())
+      result <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState())
+      remaining <- unackedEntries(2)
+    yield
+      storeHasObject(2, oid) shouldBe true
+      remaining shouldBe List(UnackedCommitEntry.key(sid(2), txid))
+      result.unackedSeen shouldBe 1
+      result.deferred shouldBe 1
+
+  test("a store holding none of its entries' transactions live clears every UnackedCommits entry in one scan"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      expected = before.refcount.setCount(before.refcount.count + 1)
+      _ <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- missedByCrashedVoter(2, dataPtr)(_.setRefcount(dataPtr, before.refcount, expected))
+      _ <- dropErrorEntries(2)
+      marked <- unackedEntries(2)
+      result <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState())
+      remaining <- unackedEntries(2)
+    yield
+      marked.size shouldBe 2
+      result.unackedSeen shouldBe 2
+      remaining shouldBe empty
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+      storeRefcount(2, dataPtr) shouldBe Some(expected)
+
+  // A rebuild drops the store's CRL, so it holds none of its entries' transactions live, and rebuilds its copies from
+  // current reads: no hook in rebuild is needed, the first scan passes every entry at once and changes nothing. The
+  // rebuild's end state is stood in for by store 2 restarted with no CRL state and a peer's copies (Replication, so
+  // the slices are the same)
+  test("after a rebuild, the first scan clears the store's UnackedCommits entries and changes nothing"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1))))
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      expected = before.refcount.setCount(before.refcount.count + 1)
+      _ <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ <- missedByCrashedVoter(2, dataPtr)(_.setRefcount(dataPtr, before.refcount, expected))
+      _ <- dropErrorEntries(2)
+      marked <- unackedEntries(2)
+      _ = net.stores(2).m = net.stores(0).m.map: (id, os) =>
+            id -> new io.github.aspen_ddp.aspen.server.store.ObjectState(id, os.metadata, os.objectType, os.data)
+      _ <- pump(net.restartStore(net.stores(2)), deadline())
+      _ <- settle()
+      // The repair pass's transactions start once the restarted store joins new ones
+      _ <- untilLoadFloorPassed(2)
+      rebuilt = Map(kvPtr.id -> stored(2, kvPtr.id).map(_.metadata), dataPtr.id -> stored(2, dataPtr.id).map(_.metadata))
+      result <- pass(2, StoreRepairer(client, SeamTarget()), DeferralState())
+      remaining <- unackedEntries(2)
+    yield
+      withClue("the rebuilt store holds the transactions' changes: "):
+        storeKeys(2, kvPtr) shouldBe Set(k0)
+        storeRefcount(2, dataPtr) shouldBe Some(expected)
+      marked.size shouldBe 2
+      result.unackedSeen shouldBe 2
+      result.repaired shouldBe 2
+      remaining shouldBe empty
+      Map(kvPtr.id -> stored(2, kvPtr.id).map(_.metadata), dataPtr.id -> stored(2, dataPtr.id).map(_.metadata)) shouldBe
+        rebuilt
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+
+  /** An object every store holds with k0, k1 and k2, and a transaction store 2 missed that deletes k1 and k2. Every
+    * read reports k2 locked. Completes with the object and the deferral key of the missed transaction's entry
+    */
+  private def lockedKeyScenario(target: SeamTarget): Future[(KeyValueObjectPointer, Key)] =
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1)),
+                                  k2 -> Value(Array[Byte](2))))
+      txid <- missedByCrashedVoter(2, kvPtr)(kvUpdate(kvPtr, List(Delete(k1), Delete(k2))))
+      _ <- dropErrorEntries(2)
+      _ = target.lockedKeys += kvPtr.id -> Set(k2)
+    yield
+      withClue("store 2 missed the deletes: "):
+        storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+      (kvPtr, StoreRepairer.unackedDeferralKey(UnackedCommitEntry.key(sid(2), txid), kvPtr.id))
+
+  test("one permanently locked key is deferred while every other key of the object is reconciled at once"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      result <- pass(2, repairer, deferral)
+      remaining <- unackedEntries(2)
+    yield
+      storeKeys(2, kvPtr) shouldBe Set(k0, k2)
+      deferral.deferredKeys(entryKey) shouldBe Some(Set(k2))
+      result.deferred shouldBe 1
+      remaining should not be empty
+
+  test("a key deferred for proofAfterDeferrals passes is proven and reconciled"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    val n = RepairPolicy.Default.proofAfterDeferrals
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      _ <- passes(n - 1, 2, repairer, deferral)
+      keysBeforeProof = storeKeys(2, kvPtr)
+      entriesBeforeProof <- unackedEntries(2)
+      _ <- pass(2, repairer, deferral)
+      remaining <- unackedEntries(2)
+    yield
+      keysBeforeProof shouldBe Set(k0, k2)
+      entriesBeforeProof should not be empty
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+      (0 until net.stores.size).foreach(i => storeKeys(i, kvPtr) shouldBe Set(k0))
+      remaining shouldBe empty
+      deferral.deferredKeys(entryKey) shouldBe None
+
+  test("an errorTree entry re-marked between passes keeps its lock deferrals and reaches a proof"):
+    // Every later mark of (store 2, object) rewrites the entry, moving its revision, as a commit error on a hot key
+    // does. The rewritten entry keeps its counts, and starts over only with a whole-object pass
+    @volatile var proofs = 0
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1)
+    val deferral = DeferralState()
+    val n = RepairPolicy.Default.proofAfterDeferrals
+    def remark(kvPtr: KeyValueObjectPointer): Future[Unit] =
+      val again = MissedUpdate(sid(2), kvPtr.id, Some(kvPtr.objectType), kvPtr.storePointer, HLCTimestamp.Zero)
+      pump(new MissedUpdateMarker(client).mark(List(again)), deadline()).flatMap(_ => settle())
+    def entryRevision(kvPtr: KeyValueObjectPointer): Future[Option[ObjectRevision]] =
+      errorTree.flatMap(_.get(MissedUpdateMarker.errorKey(sid(2), kvPtr.id))).map(_.map(_.revision))
+    def remarkedPasses(left: Int, kvPtr: KeyValueObjectPointer): Future[Unit] =
+      if left == 0 then Future.unit
+      else
+        for
+          before <- entryRevision(kvPtr)
+          _ <- remark(kvPtr)
+          after <- entryRevision(kvPtr)
+          _ = withClue("the mark rewrote the entry: ")(after should not be before)
+          _ <- pass(2, repairer, deferral)
+          _ <- remarkedPasses(left - 1, kvPtr)
+        yield ()
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1)),
+                                  k2 -> Value(Array[Byte](2))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Delete(k1), Delete(k2))))
+      _ = target.lockedKeys += kvPtr.id -> Set(k2)
+      marked <- errorEntries(2)
+      _ = marked should not be empty
+      _ <- remarkedPasses(n - 1, kvPtr)
+      keysBeforeProof = storeKeys(2, kvPtr)
+      _ = proofs shouldBe 0
+      _ <- remarkedPasses(1, kvPtr)
+      remaining <- errorEntries(2)
+    yield
+      keysBeforeProof shouldBe Set(k0, k2)
+      proofs shouldBe 1
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+      remaining shouldBe empty
+      deferral.size shouldBe 0
+
+  test("a hot object alternating stale and lock-deferred passes still reaches a proof (RP-W2)"):
+    // Store 2's copy is busy at every install the store does not wait out, and k2 is locked whenever it settles.
+    // Stale passes neither count toward the proof nor reset its count, and once parking starts it continues until a
+    // complete pass, so the parked, lock-deferred passes run up to the proof
+    @volatile var proofs = 0
+    val target = new SeamTarget:
+      override def reconcile(storeId: StoreId, snapshot: RepairSnapshot, read: ClientObjectState,
+                             p: Promise[ReconcileResult]): Unit =
+        if storeId == sid(2) && !snapshot.awaitSettle then p.success(ReconcileResult(Set(), false, stale = true))
+        else super.reconcile(storeId, snapshot, read, p)
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1)
+    val deferral = DeferralState()
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      _ <- passes(StoreRepairer.ParkAfterStalePasses + RepairPolicy.Default.proofAfterDeferrals, 2, repairer, deferral)
+      remaining <- unackedEntries(2)
+    yield
+      proofs shouldBe 1
+      storeKeys(2, kvPtr) shouldBe Set(k0)
+      remaining shouldBe empty
+      deferral.size shouldBe 0
+      deferral.staleCount(entryKey) shouldBe 0
+
+  test("a stale pass neither counts toward nor resets an entry's lock deferrals"):
+    Future.successful:
+      val deferral = DeferralState()
+      val key = Key(Array[Byte](1, 2, 3))
+      val locked = ReconcileResult(Set(k0), false, stale = false)
+      val stale = ReconcileResult(Set(), false, stale = true)
+      deferral.record(key, locked) shouldBe 1
+      deferral.deferredKeys(key) shouldBe Some(Set(k0))
+      withClue("a stale pass does not count: "):
+        deferral.record(key, stale) shouldBe 0
+      withClue("a stale pass left something undone, so the next pass reconciles the whole object: "):
+        deferral.deferredKeys(key) shouldBe None
+      deferral.record(key, locked) shouldBe 2
+      deferral.record(key, ReconcileResult(Set(), false, stale = false)) shouldBe 0
+      deferral.size shouldBe 0
+      deferral.record(key, locked) shouldBe 1
+
+  test("a rewritten entry keeps its counts and drops only the next pass's narrowing"):
+    Future.successful:
+      val deferral = DeferralState()
+      val key = StoreRepairer.errorDeferralKey(Key(Array[Byte](2, 9)))
+      val r1 = ObjectRevision(TransactionId(new UUID(1, 1)))
+      val r2 = ObjectRevision(TransactionId(new UUID(2, 2)))
+      deferral.observeEntry(key, r1)
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 1
+      deferral.recordStale(key, ReconcileResult(Set(), false, stale = true)) shouldBe 1
+      deferral.observeEntry(key, r1)
+      deferral.deferredKeys(key) shouldBe Some(Set(k0))
+      deferral.observeEntry(key, r2)
+      withClue("the rewrite may name other keys, so the next pass reconciles the whole object: "):
+        deferral.deferredKeys(key) shouldBe None
+      deferral.staleCount(key) shouldBe 1
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 2
+      deferral.clear(key)
+      deferral.size shouldBe 0
+      deferral.staleCount(key) shouldBe 0
+
+  test("an aborted proof leaves the key deferred for a later pass"):
+    // On the proof's pass, k2 is written between the read and the proof: the proof requires k2 absent, as the read
+    // saw it, and aborts
+    val target = SeamTarget()
+    @volatile var writeK2: Option[KeyValueObjectPointer] = None
+    @volatile var proofs: List[ReadLocks] = Nil
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, proven) => proofs = proofs :+ proven,
+                                 testingOnlyBeforeReconcile = (s, ptr) =>
+      writeK2.filter(p => s == sid(2) && p.id == ptr.id) match
+        case Some(p) =>
+          writeK2 = None
+          val tx = TestTransactions.replaySafe(client.newTransaction())
+          kvUpdate(p, List(Insert(k2, Array[Byte](7))))(tx)
+          pump(tx.commit(), deadline()).flatMap(_ => settle())
+        case None => Future.unit)
+    val deferral = DeferralState()
+    val n = RepairPolicy.Default.proofAfterDeferrals
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      _ <- passes(n - 1, 2, repairer, deferral)
+      proofsBefore = proofs
+      _ = writeK2 = Some(kvPtr)
+      _ <- pass(2, repairer, deferral)
+      proofsOnAbortPass = proofs
+      afterAbort <- unackedEntries(2)
+      keysAfterAbort = storeKeys(2, kvPtr)
+      deferredAfterAbort = deferral.deferredKeys(entryKey)
+      _ <- pass(2, repairer, deferral)
+      remaining <- unackedEntries(2)
+    yield
+      writeK2 shouldBe None
+      proofsBefore shouldBe empty
+      withClue("the n-th pass ran a proof, which aborted and proved nothing: "):
+        proofsOnAbortPass shouldBe List(ReadLocks(Set(), false))
+      afterAbort should not be empty
+      deferredAfterAbort shouldBe Some(Set(k2))
+      keysAfterAbort shouldBe Set(k0, k2)
+      (0 until net.stores.size).foreach(i => storeKeys(i, kvPtr) shouldBe Set(k0, k2))
+      remaining shouldBe empty
+
+  test("a refcount under an object lock is deferred and then proven"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    val n = RepairPolicy.Default.proofAfterDeferrals
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      expected = before.refcount.setCount(before.refcount.count + 1)
+      _ <- missedByCrashedVoter(2, dataPtr)(_.setRefcount(dataPtr, before.refcount, expected))
+      _ <- dropErrorEntries(2)
+      _ = target.objectLocked += dataPtr.id
+      first <- pass(2, repairer, deferral)
+      _ <- passes(n - 2, 2, repairer, deferral)
+      refcountBeforeProof = storeRefcount(2, dataPtr)
+      entriesBeforeProof <- unackedEntries(2)
+      _ <- pass(2, repairer, deferral)
+      remaining <- unackedEntries(2)
+    yield
+      first.deferred shouldBe 1
+      refcountBeforeProof shouldBe Some(before.refcount)
+      entriesBeforeProof should not be empty
+      storeRefcount(2, dataPtr) shouldBe Some(expected)
+      remaining shouldBe empty
+
+  // RP-W11: a DataObject's object level is its refcount and its data revision. A DataUpdate committed after the read
+  // leaves the refcount as read, so a refcount proof alone would prove the stale revision too, and the reconcile would
+  // return complete over a copy that lacks the update
+  test("a DataObject's object-level proof fails when a data write committed after the read"):
+    @volatile var armed = false
+    @volatile var proofs = List[ReadLocks]()
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target,
+      testingOnlyBeforeReconcile = (s, ptr) =>
+        if armed && s == sid(2) then
+          armed = false
+          // The pass has read the object: the write commits after the read, missed by store 2
+          val dataPtr = ptr.asInstanceOf[DataObjectPointer]
+          client.read(dataPtr).flatMap: now =>
+            missedBy(2)(_.overwrite(dataPtr, now.revision, DataBuffer(Array[Byte](2))))
+        else
+          Future.unit,
+      testingOnlyOnProof = (_, _, proven) => proofs = proven :: proofs)
+    val deferral = DeferralState()
+    val n = RepairPolicy.Default.proofAfterDeferrals
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      expected = before.refcount.setCount(before.refcount.count + 1)
+      _ <- missedByCrashedVoter(2, dataPtr)(_.setRefcount(dataPtr, before.refcount, expected))
+      _ <- dropErrorEntries(2)
+      _ = target.objectLocked += dataPtr.id
+      _ <- passes(n - 1, 2, repairer, deferral)
+      _ = armed = true
+      _ <- pass(2, repairer, deferral)
+      remaining <- unackedEntries(2)
+      dataAfterProof = stored(2, dataPtr.id).map(_.data.getByteArray.toSeq)
+      _ = target.objectLocked -= dataPtr.id
+      _ <- scanUntilQuiet(2, repairer)
+      after <- client.read(dataPtr)
+    yield
+      armed shouldBe false
+      proofs.map(_.objectLevel) shouldBe List(false)
+      dataAfterProof shouldBe Some(Seq[Byte](1))
+      remaining should not be empty
+      stored(2, dataPtr.id).map(_.data.getByteArray.toSeq) shouldBe Some(Seq[Byte](2))
+      stored(2, dataPtr.id).map(_.metadata.revision) shouldBe Some(after.revision)
+      storeRefcount(2, dataPtr) shouldBe Some(expected)
+
+  test("a future dated entry is never eligible for deletion repair"):
+    Future.successful:
+      val now = HLCTimestamp(1_756_742_400_000L << 16)
+      val future = HLCTimestamp((1_756_742_400_000L + 5_000) << 16)
+      StoreRepairer.errorEntryMayBeDeleted(future, now, Duration(60, SECONDS)).shouldBe(false)
+
+  test("a freshly written entry is not yet eligible for deletion repair"):
+    Future.successful:
+      val now = HLCTimestamp(1_756_742_400_000L << 16)
+      val recent = HLCTimestamp((1_756_742_400_000L - 5_000) << 16)
+      StoreRepairer.errorEntryMayBeDeleted(recent, now, Duration(60, SECONDS)).shouldBe(false)
+
+  test("an aged entry is eligible for deletion repair"):
+    Future.successful:
+      val now = HLCTimestamp(1_756_742_400_000L << 16)
+      val old = HLCTimestamp((1_756_742_400_000L - 120_000) << 16)
+      StoreRepairer.errorEntryMayBeDeleted(old, now, Duration(60, SECONDS)).shouldBe(true)
+
+  test("a deletion repair deletes its entry under the entry's KeyRevision"):
+    val objectId = ObjectId(new UUID(7, 8))
+    val errorKey = buildErrorKey(0.toByte, objectId)
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    for
+      _ <- seedErrorEntry(objectId, Array[Byte](4, 5))
+      tree <- errorTree
+      entry <- tree.get(errorKey)
+      audit = new PinAudit(client)
+      _ <- repairer.scan(storeId, policy)
+      _ = audit.stop()
+      stillThere <- errorEntryExists(objectId)
+    yield
+      stillThere shouldBe false
+      audit.built should not be empty
+      audit.unpinned shouldBe empty
+      val keyReqs = audit.built.flatMap(_.description.requirements).collect:
+        case kvu: KeyValueUpdate => kvu.requirements
+      keyReqs.flatten should contain (KeyValueUpdate.KeyRevision(errorKey, entry.get.revision))
+
+  // Deleting an entry can empty its node, which then absorbs its right neighbor or is left empty. Either needs the
+  // upper-tier finalization action the tree's own delete registers, or the tier above keeps an entry for a deleted
+  // node and the tree never shrinks.
+  test("deleting entries that join tier-0 nodes removes their upper-tier entries"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val policy = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration(0, SECONDS))
+    // Each entry carries a 400 KiB store pointer, so the 1 MiB tier-0 nodes hold two each
+    val objectIds = (1 to 8).toList.map(i => ObjectId(new UUID(11, i)))
+    val bigPointer = Array.fill[Byte](400 * 1024)(3)
+
+    for
+      _ <- objectIds.foldLeft(Future.unit)((f, oid) => f.flatMap(_ => seedErrorEntry(oid, bigPointer)))
+      _ <- net.waitForTransactionsToComplete()
+      tree <- errorTree
+      (seededTier, _, _) <- tree.rootManager.getFreshRootNode()
+      // One scan: its walk resumes past the joins its own deletes cause
+      _ <- repairer.scan(storeId, policy)
+      _ <- net.waitForTransactionsToComplete()
+      present <- Future.sequence(objectIds.map(errorEntryExists))
+      (tier, _, _) <- tree.rootManager.getFreshRootNode()
+    yield
+      seededTier should be >= 1
+      present should not contain true
+      target.deletions.map(_._1) shouldBe objectIds
+      tier shouldBe 0
+
+  test("repair proofs of a key and of a DataObject's object level are marked replay-safe"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    val n = RepairPolicy.Default.proofAfterDeferrals
+    for
+      (kvPtr, _) <- lockedKeyScenario(target)
+      _ <- passes(n - 1, 2, repairer, deferral)
+      audit = new PinAudit(client)
+      _ <- pass(2, repairer, deferral)
+      _ = audit.stop()
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      audit2 = new PinAudit(client)
+      proven <- RepairProofs.proveObjectLevel(client, before)
+      _ = audit2.stop()
+    yield
+      audit.unpinned shouldBe empty
+      audit.replaySafeWith("repair proof changes nothing") should not be empty
+      proven shouldBe true
+      audit2.unpinned shouldBe empty
+      audit2.replaySafeWith("repair proof changes nothing").size shouldBe 1
+
+  test("a repair proof of the object level is marked replay-safe"):
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      read <- client.read(kvPtr)
+      audit = new PinAudit(client)
+      proven <- RepairProofs.proveObjectLevel(client, read)
+      _ = audit.stop()
+    yield
+      proven shouldBe true
+      audit.unpinned shouldBe empty
+      audit.replaySafeWith("repair proof changes nothing").size shouldBe 1
+
+  // ---- The bootstrap tree sweep ---------------------------------------------------------------------------------
+  //
+  // Writes to the bootstrap pool's own ErrorTree and UnackedCommits nodes run untracked, so a bootstrap store that
+  // misses one gets no entry; only sweepBootstrapTrees heals its copy.
+
+  /** Inserts `key` into the bootstrap errorTree in an untracked transaction store `i` misses */
+  private def untrackedErrorTreeWrite(i: Int, key: Key, value: Value): Future[Unit] =
+    errorTree.flatMap: tree =>
+      missedByTxAsync(i, client.newRepairTransaction())(tx => tree.set(key, value)(using tx).map(_ => ()))
+    .map(_ => ())
+
+  /** Every node of `tree`, with its tier */
+  private def treeNodes(tree: TieredKeyValueList): Future[List[(Int, KeyValueObjectPointer)]] =
+    @volatile var nodes: List[(Int, KeyValueObjectPointer)] = Nil
+    tree.foreachNode((tier, ptr) => { synchronized { nodes = (tier, ptr) :: nodes }; Future.unit })
+      .map(_ => nodes.reverse)
+
+  private def nodeKeys(i: Int, id: ObjectId): Set[Key] =
+    stored(i, id).flatMap(_.kvState).map(_.content.keySet).getOrElse(Set())
+
+  /** Store `i`'s copy of a node: its keys and revision */
+  private def nodeCopy(i: Int, id: ObjectId): Option[(Set[Key], io.github.aspen_ddp.aspen.common.objects.ObjectRevision)] =
+    stored(i, id).map(s => (nodeKeys(i, id), s.metadata.revision))
+
+  private def sweep(i: Int, repairer: StoreRepairer, deferral: DeferralState): Future[SweepResult] =
+    for
+      _ <- settle()
+      result <- pump(repairer.sweepBootstrapTrees(sid(i), RepairPolicy.Default, deferral), deadline())
+      _ <- settle()
+    yield result
+
+  test("a bootstrap store that missed an untracked errorTree write is reconciled by a sweep"):
+    val key = buildErrorKey(1.toByte, ObjectId(UUID.randomUUID()))
+    for
+      _ <- settle()
+      _ <- untrackedErrorTreeWrite(2, key, buildErrorValue(HLCTimestamp.now, Array[Byte](1)))
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      tier0 = nodes.collect { case (0, ptr) => ptr }
+      heldBefore = tier0.exists(ptr => nodeKeys(2, ptr.id).contains(key))
+      heldElsewhere = tier0.exists(ptr => nodeKeys(0, ptr.id).contains(key))
+      entries <- errorEntries(2)
+      result <- sweep(2, StoreRepairer(client, SeamTarget()), DeferralState())
+    yield
+      heldElsewhere shouldBe true
+      withClue("store 2 missed the write, with no entry: "):
+        heldBefore shouldBe false
+        entries shouldBe empty
+      tier0.exists(ptr => nodeKeys(2, ptr.id).contains(key)) shouldBe true
+      result.reconciled should be >= 1
+
+  test("a sweep reconciles a stale upper-tier node"):
+    // Each entry carries a 400 KiB store pointer, so the 1 MiB tier-0 nodes hold two each and the tree grows a tier
+    val bigPointer = Array.fill[Byte](400 * 1024)(3)
+    def entryKey(n: Int) = buildErrorKey(1.toByte, ObjectId(new UUID(12, n)))
+    def seed(ns: Range): Future[Unit] =
+      ns.foldLeft(Future.unit): (f, n) =>
+        f.flatMap(_ => untrackedErrorTreeWrite(2, entryKey(n), buildErrorValue(HLCTimestamp.Zero, bigPointer)))
+    val repairer = StoreRepairer(client, SeamTarget())
+    val deferral = DeferralState()
+    def sweepUntilConverged(passes: Int): Future[Int] =
+      sweep(2, repairer, deferral).flatMap: result =>
+        if !result.needsAnotherPass then Future.successful(passes)
+        else if passes <= 1 then Future.failed(new AssertionError(s"the sweep never converged: $result"))
+        else sweepUntilConverged(passes - 1)
+    for
+      _ <- settle()
+      _ <- seed(1 to 4)
+      tree <- errorTree
+      (tier, _, root) <- tree.rootManager.getFreshRootNode()
+      // Store 2 also misses the splits' (tracked) writes of the upper tier: their entries are dropped below, so only
+      // the sweep can heal its copy
+      _ <- net.withStoreBehind(sid(2), root.get.pointer.id)(seed(5 to 8))
+      _ <- dropErrorEntries(2)
+      before <- treeNodes(tree)
+      staleUpper = before.filter((t, ptr) => t >= 1 && nodeCopy(2, ptr.id) != nodeCopy(0, ptr.id))
+      _ <- sweepUntilConverged(5)
+      after <- treeNodes(tree)
+    yield
+      tier should be >= 1
+      staleUpper should not be empty
+      after.foreach: (t, ptr) =>
+        withClue(s"tier $t node ${ptr.id}: "):
+          nodeCopy(2, ptr.id) shouldBe nodeCopy(0, ptr.id)
+      succeed
+
+  test("a sweep of a converged store changes nothing and needs no further pass"):
+    val repairer = StoreRepairer(client, SeamTarget())
+    val deferral = DeferralState()
+    for
+      _ <- scanAllUntilQuiet()
+      _ <- sweep(2, repairer, deferral)
+      second <- sweep(2, repairer, deferral)
+    yield
+      second.reconciled shouldBe 0
+      second.needsAnotherPass shouldBe false
+
+  test("a store that becomes unrepairable mid-sweep leaves the sweep needing another pass"):
+    // Unrepairable means not repairable here (offline, rebuilding), not only departed: it may be repairable again at
+    // the next tick, so the skipped nodes must keep the store's pacing at the floor
+    val unrepairable = new AtomicBoolean(false)
+    val target = new SeamTarget:
+      override def isRepairable(storeId: StoreId): Boolean = !unrepairable.get && super.isRepairable(storeId)
+      override def reconcile(storeId: StoreId, snapshot: RepairSnapshot, read: ClientObjectState,
+                             p: Promise[ReconcileResult]): Unit =
+        unrepairable.set(true)
+        super.reconcile(storeId, snapshot, read, p)
+    for
+      _ <- scanAllUntilQuiet()
+      _ <- settle()
+      result <- pump(StoreRepairer(client, target).sweepBootstrapTrees(sid(2), RepairPolicy.Default, DeferralState()),
+                     deadline())
+    yield
+      result.needsAnotherPass shouldBe true
+
+  test("a sweep runs no proofs"):
+    val target = SeamTarget()
+    @volatile var proofs = 0
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1)
+    val deferral = DeferralState()
+    val key = buildErrorKey(1.toByte, ObjectId(UUID.randomUUID()))
+    val n = RepairPolicy.Default.proofAfterDeferrals + 1
+    def sweeps(left: Int, results: List[SweepResult]): Future[List[SweepResult]] =
+      if left == 0 then Future.successful(results.reverse)
+      else sweep(2, repairer, deferral).flatMap(r => sweeps(left - 1, r :: results))
+    for
+      _ <- untrackedErrorTreeWrite(2, key, buildErrorValue(HLCTimestamp.now, Array[Byte](1)))
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      holder = nodes.collect { case (0, ptr) if nodeKeys(0, ptr.id).contains(key) => ptr }.head
+      _ = target.lockedKeys += holder.id -> Set(key)
+      results <- sweeps(n, Nil)
+    yield
+      proofs shouldBe 0
+      results.foreach(_.incomplete should be >= 1)
+      nodeKeys(2, holder.id) should not contain key
+
+  test("a sweep after a lock deferral reconciles the whole node, not only the deferred key"):
+    // Sweep 1 defers the locked key; store 2 then misses an untracked write of another key of the same node. No
+    // entry records that miss, so sweep 2 must reconcile the whole node
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    val locked = buildErrorKey(1.toByte, ObjectId(new UUID(13, 1)))
+    val later = buildErrorKey(1.toByte, ObjectId(new UUID(13, 2)))
+    for
+      _ <- settle()
+      _ <- seedErrorEntry(ObjectId(new UUID(13, 0)), Array[Byte](1))
+      _ <- untrackedErrorTreeWrite(2, locked, buildErrorValue(HLCTimestamp.now, Array[Byte](1)))
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      holder = nodes.collect { case (0, ptr) if nodeKeys(0, ptr.id).contains(locked) => ptr }.head
+      _ = target.lockedKeys += holder.id -> Set(locked)
+      first <- sweep(2, repairer, deferral)
+      _ <- untrackedErrorTreeWrite(2, later, buildErrorValue(HLCTimestamp.now, Array[Byte](2)))
+      missedLater = !nodeKeys(2, holder.id).contains(later)
+      laterInHolder = nodeKeys(0, holder.id).contains(later)
+      second <- sweep(2, repairer, deferral)
+    yield
+      first.incomplete should be >= 1
+      withClue("store 2 missed the later write to the same node: "):
+        laterInHolder shouldBe true
+        missedLater shouldBe true
+      nodeKeys(2, holder.id) should contain (later)
+      second.reconciled should be >= 1
+
+  test("sweeping a store of another pool is rejected"):
+    val repairer = StoreRepairer(client, SeamTarget())
+    recoverToSucceededIf[IllegalArgumentException]:
+      repairer.sweepBootstrapTrees(StoreId(PoolId(UUID.randomUUID()), 0.toByte), RepairPolicy.Default,
+                                   DeferralState())

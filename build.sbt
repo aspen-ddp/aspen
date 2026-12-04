@@ -7,7 +7,8 @@ lazy val root = (project in file(".")).
     name         := "aspen",
     version      := "0.1",
     scalaVersion := "3.7.3",
-    organization := "org.aspen_ddp",
+    organization := "io.github.aspen-ddp",
+    homepage     := Some(url("https://github.com/aspen-ddp/aspen")),
       
     scalacOptions ++= Seq("-feature", "-deprecation"), //, "-rewrite", "-source", "3.7-migration"),
 
@@ -56,7 +57,7 @@ lazy val root = (project in file(".")).
   )
 
   Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5")
-  Test / testOptions += Tests.Setup(cl => cl.loadClass("org.aspen_ddp.aspen.TestLoggingConfig$").getField("MODULE$").get(null))
+  Test / testOptions += Tests.Setup(cl => cl.loadClass("io.github.aspen_ddp.aspen.TestLoggingConfig$").getField("MODULE$").get(null))
 
  Compile / PB.targets := Seq(
   scalapb.gen(flatPackage = true) -> (Compile / sourceManaged).value

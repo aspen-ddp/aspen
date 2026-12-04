@@ -1,6 +1,6 @@
 # Store Rebuild Process: Safety Specification
 
-Code paths are relative to `src/main/scala/org/aspen_ddp/aspen/` unless they start with `docs/`. Mechanisms are cited
+Code paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/` unless they start with `docs/`. Mechanisms are cited
 as `path/File.scala` plus the symbol. Thresholds follow `CLAUDE.md`: `t` is a pool's `writeThreshold`, `r` its read
 threshold `IDA.consistentRestoreThreshold` (a majority for every IDA), `w` its width.
 

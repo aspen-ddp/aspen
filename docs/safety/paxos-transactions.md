@@ -3,7 +3,7 @@
 This document specifies how a transaction's outcome is decided, delivered and remembered: the store votes, the
 Paxos instance among the primary pool's stores, the client's commit learned from votes, the transaction horizon and
 forget floor, and expiry. It states the invariants each mechanism establishes and the safety argument that rests on
-them. Paths are relative to `src/main/scala/org/aspen_ddp/aspen/` unless they start with `docs/`. Code is cited as
+them. Paths are relative to `src/main/scala/io/github/aspen_ddp/aspen/` unless they start with `docs/`. Code is cited as
 `path/File.scala` plus the symbol.
 
 Designs: `docs/superpowers/specs/2026-11-16-client-1rtt-commit-design.md` (votes to the client, abort-certain tallies,

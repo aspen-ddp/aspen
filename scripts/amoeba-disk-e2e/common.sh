@@ -8,7 +8,7 @@ DISK="${DISK:-vd1}"
 SIZE="${SIZE:-10G}"
 BLOCK_SIZE="${BLOCK_SIZE:-4096}"
 CONTROL="${CONTROL:-hw_block_size=$BLOCK_SIZE}"
-IQN="${IQN:-iqn.2026-10.org.aspen-ddp:${DISK}}"
+IQN="${IQN:-iqn.2026-10.io.github.aspen-ddp:${DISK}}"
 MOUNT="${MOUNT:-/mnt/$DISK}"
 AMOEBA_DISK="${AMOEBA_DISK:-$REPO/amoeba-disk}"
 CLIENT_CONFIG="${CLIENT_CONFIG:-}"
@@ -38,7 +38,7 @@ refuse_tcmu_runner() {
 }
 
 # The JVM's command line. The aspen launcher runs java as its child, so the JVM is what has to be killed.
-SERVER_PATTERN='org\.aspen_ddp\.aspen\.amoebadisk\.cmdline\.Main serve'
+SERVER_PATTERN='io\.github\.aspen_ddp\.aspen\.amoebadisk\.cmdline\.Main serve'
 
 server_pid() {
   local pids
@@ -52,7 +52,7 @@ server_config() {
   local args i
   mapfile -d '' args <"/proc/$1/cmdline"
   for ((i = 0; i + 2 < ${#args[@]}; i++)); do
-    if [[ ${args[i]} == org.aspen_ddp.aspen.amoebadisk.cmdline.Main && ${args[i + 1]} == serve ]]; then
+    if [[ ${args[i]} == io.github.aspen_ddp.aspen.amoebadisk.cmdline.Main && ${args[i + 1]} == serve ]]; then
       echo "${args[i + 2]}"
       return 0
     fi

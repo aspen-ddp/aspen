@@ -86,17 +86,6 @@ class Configfs(core: os.Path = os.root / "sys" / "kernel" / "config" / "target" 
     catch case _: NumberFormatException =>
       throw new java.io.IOException(s"cannot parse the Size field in $p (expected an unsigned integer): '$digits'")
 
-  /** The VPD unit serial, or None when the file is absent or has no value. */
-  def unitSerial(hba: String, device: String): Option[String] =
-    val p = devDir(hba, device) / "wwn" / "vpd_unit_serial"
-    if !os.isFile(p) then
-      None
-    else
-      val text = readText(p, "a unit serial").trim
-      // The kernel prints "T10 VPD Unit Serial Number: <serial>"; the serial itself may contain ':'
-      val serial = text.substring(text.indexOf(':') + 1).trim
-      Option.when(serial.nonEmpty)(serial)
-
   def action(hba: String, device: String, name: String, value: Int): Unit =
     writeFile(devDir(hba, device) / "action" / name, value.toString)
 

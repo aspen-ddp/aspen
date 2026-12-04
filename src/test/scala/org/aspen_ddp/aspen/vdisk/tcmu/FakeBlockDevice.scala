@@ -18,14 +18,14 @@ import scala.concurrent.duration.FiniteDuration
   */
 final class FakeBlockDevice(
     @volatile var geo: DiskGeometry = DiskGeometry(8L * 1024 * 1024, 4096, 16384),
-    @volatile var auto: Boolean = true) extends LockableBlockDevice:
+    @volatile var auto: Boolean = true,
+    val diskId: UUID = UUID.randomUUID()) extends LockableBlockDevice:
 
   import FakeBlockDevice.Call
 
   @volatile var settings: DiskSettings = DiskSettings()
   @volatile var state: LockState = LockState.Locked
   @volatile var fence: FenceState = FenceState.Initial
-  val diskId: UUID = UUID.randomUUID()
   /** Data returned by a read of (offset, length) */
   @volatile var readData: (Long, Int) => Array[Byte] = (offset, length) =>
     Array.tabulate(length)(i => ((offset + i) % 251).toByte)

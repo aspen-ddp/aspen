@@ -95,8 +95,7 @@ final class TcmuService(kernel: TcmuKernel,
     @volatile var tcmu: Option[TcmuDevice] = None
     def where: String = s"device ${label(name, minor, disk)}"
 
-  private final case class KernelView(uio: UioName, size: Long, blockSize: Int, maxSectors: Int, mapSize: Long,
-                                      serial: Option[String])
+  private final case class KernelView(uio: UioName, size: Long, blockSize: Int, maxSectors: Int, mapSize: Long)
 
   // Guarded by this
   private val served = mutable.HashMap[Int, Served]()
@@ -251,7 +250,7 @@ final class TcmuService(kernel: TcmuKernel,
     val c = kernel.configfs
     try
       Some(KernelView(uio, c.size(uio.hba, uio.device), c.hwBlockSize(uio.hba, uio.device),
-        c.hwMaxSectors(uio.hba, uio.device), c.mapSize(a.minor), c.unitSerial(uio.hba, uio.device)))
+        c.hwMaxSectors(uio.hba, uio.device), c.mapSize(a.minor)))
     catch case NonFatal(e) => throw LifecycleError(EIO, e.getMessage)
 
   /** The kernel reused a served minor for another device: it unregistered the old one without a remove, which it
@@ -291,7 +290,7 @@ final class TcmuService(kernel: TcmuKernel,
     val ring = Ring.open(segment).fold(r => throw LifecycleError(EINVAL, s"invalid ring: $r"), identity)
     a.step = "start serving"
     val settings = DeviceSettings(k.size, k.blockSize, k.maxSectors, geometry.blockObjectSize, k.uio.device,
-      k.serial.getOrElse(a.disk), writeBack = device.settings.writeCache == WriteCache.WriteBack)
+      device.diskId.toString, writeBack = device.settings.writeCache == WriteCache.WriteBack)
     // Every report names the device, its UIO minor and its disk
     val failures = FailureLog(label(k.uio.device, a.minor, a.disk), log = log)
     val commands = ScsiCommands(device, settings, failures)

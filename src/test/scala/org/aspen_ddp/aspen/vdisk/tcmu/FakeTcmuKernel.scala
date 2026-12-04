@@ -40,17 +40,14 @@ final class FakeTcmuKernel extends TcmuKernel:
 
   /** Creates the configfs, sysfs and kernel-ring state of one TCMU device. */
   def addDevice(minor: Int, device: String, cfgstring: String, size: Long, blockSize: Int = 4096,
-                maxSectors: Int = 1024, hba: String = "1",
-                serial: Option[String] = None): FakeKernel =
+                maxSectors: Int = 1024, hba: String = "1"): FakeKernel =
     val d = core / s"user_$hba" / device
     os.makeDir.all(d / "attrib")
     os.makeDir.all(d / "action")
-    os.makeDir.all(d / "wwn")
     os.write.over(d / "attrib" / "hw_block_size", s"$blockSize\n")
     os.write.over(d / "attrib" / "hw_max_sectors", s"$maxSectors\n")
     os.write.over(d / "info", s"Status: ACTIVATED  Config: $cfgstring  Size: $size  MaxDataAreaMB: 8\n")
     for a <- List("block_dev", "reset_ring") do os.write.over(d / "action" / a, "")
-    serial.foreach(s => os.write.over(d / "wwn" / "vpd_unit_serial", s"T10 VPD Unit Serial Number: $s\n"))
     val k = FakeKernel()
     val u = uio / s"uio$minor"
     os.makeDir.all(u / "maps" / "map0")

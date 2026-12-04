@@ -10,6 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import scribe.Level
 
 import java.lang.foreign.ValueLayout.JAVA_SHORT
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.locks.LockSupport
 import scala.collection.concurrent.TrieMap
@@ -36,8 +37,9 @@ class TcmuServiceSuite extends AnyFunSuite with Matchers:
   private final class Fixture(val kernel: FakeTcmuKernel, val service: TcmuService,
                               val disks: TrieMap[String, FakeBlockDevice], val log: Sink):
     def disk(name: String, auto: Boolean = true,
-             geo: DiskGeometry = DiskGeometry(8 * Mi, Bs, 16384)): FakeBlockDevice =
-      val d = FakeBlockDevice(geo, auto)
+             geo: DiskGeometry = DiskGeometry(8 * Mi, Bs, 16384),
+             diskId: UUID = UUID.randomUUID()): FakeBlockDevice =
+      val d = FakeBlockDevice(geo, auto, diskId)
       disks(name) = d
       d
 
@@ -483,16 +485,25 @@ class TcmuServiceSuite extends AnyFunSuite with Matchers:
       fx.kernel.wasOpened(2) should be (false)
       readServed(fx, 0, dev)
 
-  test("the unit serial is the WWN when present"):
+  test("two hosts' devices for one disk have the same identity"):
     withService(): fx =>
-      fx.disk("vd1")
-      val k = fx.kernel.addDevice(3, "dev1", "aspen/vd1", 8 * Mi, serial = Some("serial-42"))
-      status(fx.service.added(3, reopen = false)) should be (0)
-      // INQUIRY, VPD page 0x80 (unit serial number)
-      k.submit(Array[Byte](0x12, 1, 0x80.toByte, 0, 0xff.toByte, 0), readLen = 255)
-      val c = completion(k)
-      c.status should be (ScsiStatus.Good)
-      String(c.data, java.nio.charset.StandardCharsets.US_ASCII) should include ("serial-42")
+      val id = UUID.randomUUID()
+      fx.disk("vd1", diskId = id)
+      fx.disk("vd2", diskId = id)
+      fx.disk("vd3", diskId = UUID.randomUUID())
+      val k1 = fx.kernel.addDevice(3, "hostA-dev", "aspen/vd1", 8 * Mi)
+      val k2 = fx.kernel.addDevice(4, "hostB-dev", "aspen/vd2", 8 * Mi)
+      val k3 = fx.kernel.addDevice(5, "hostC-dev", "aspen/vd3", 8 * Mi)
+      for m <- 3 to 5 do status(fx.service.added(m, reopen = false)) should be (0)
+      def vpd(k: FakeKernel, page: Int): List[Byte] =
+        k.submit(Array[Byte](0x12, 1, page.toByte, 0, 0xff.toByte, 0), readLen = 255)
+        val c = completion(k)
+        c.status should be (ScsiStatus.Good)
+        c.data.toList
+      for page <- List(0x80, 0x83) do
+        val a = vpd(k1, page)
+        vpd(k2, page) should be (a)
+        vpd(k3, page) should not be (a)
 
   test("a served device's failure reports name the device, its UIO minor and its disk"):
     withService(): fx =>

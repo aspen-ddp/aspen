@@ -29,11 +29,9 @@ class ConfigfsSuite extends AnyFunSuite with Matchers:
       val d = devDir(hba, device)
       os.makeDir.all(d / "attrib")
       os.makeDir.all(d / "action")
-      os.makeDir.all(d / "wwn")
       os.write(d / "attrib" / "hw_block_size", "512\n")
       os.write(d / "attrib" / "hw_max_sectors", "128\n")
       os.write(d / "info", infoText)
-      os.write(d / "wwn" / "vpd_unit_serial", "T10 VPD Unit Serial Number: abc-123\n")
       d
 
     def uioDev(minor: Int, name: String, mapSize: String = "0x800000\n"): Unit =
@@ -56,14 +54,13 @@ class ConfigfsSuite extends AnyFunSuite with Matchers:
             throw new java.io.IOException("injected " + path.last)
       (c, log)
 
-  test("reads block size, max sectors, info Size and unit serial"):
+  test("reads block size, max sectors, and info Size"):
     val t = Tree()
     t.configfsDev()
     val c = t.configfs
     c.hwBlockSize("30", "vd1") should be (512)
     c.hwMaxSectors("30", "vd1") should be (128)
     c.size("30", "vd1") should be (8388608L)
-    c.unitSerial("30", "vd1") should be (Some("abc-123"))
 
   test("size accepts Size as the last field of info"):
     val t = Tree()
@@ -92,18 +89,6 @@ class ConfigfsSuite extends AnyFunSuite with Matchers:
     os.write.over(d / "attrib" / "hw_max_sectors", "zzz\n")
     val e = intercept[Exception](t.configfs.hwMaxSectors("30", "vd1"))
     e.getMessage should include ((d / "attrib" / "hw_max_sectors").toString)
-
-  test("a unit serial containing ':' is kept whole"):
-    val t = Tree()
-    val d = t.configfsDev()
-    os.write.over(d / "wwn" / "vpd_unit_serial", "T10 VPD Unit Serial Number: naa:6001:abc\n")
-    t.configfs.unitSerial("30", "vd1") should be (Some("naa:6001:abc"))
-
-  test("missing unit serial is None"):
-    val t = Tree()
-    val d = t.configfsDev()
-    os.remove(d / "wwn" / "vpd_unit_serial")
-    t.configfs.unitSerial("30", "vd1") should be (None)
 
   test("action writes the value to action/<name>"):
     val t = Tree()

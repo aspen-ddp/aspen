@@ -82,7 +82,8 @@ CLI (names **[call]**):
   re-added, and that the initiator must then log in again or rescan.
 - `vdisk list` shows both settings.
 - Moving a disk to `alua` requires restarting the server already serving it **before** a second host is added: until
-  then it may still be acknowledging writes from memory. The setup guide says so, and so does `set-access`.
+  then it may still be acknowledging writes from memory. Moving to `single` requires stopping every other host's server
+  first, since one still in `alua` mode could take the disk back. The setup guide says both, and so does `set-access`.
 
 ### 2. Write-through
 
@@ -108,8 +109,14 @@ the active fence check]**.
   proves the takeover had not committed by then. An ordinary read can miss a committed takeover.
 - **Reads.** Once a read has gathered all its bytes, and before it completes, the lease must be valid. This covers cache
   hits, fetches, and zeros for blocks believed unallocated. If the lease has lapsed, the read waits for a successful
-  renewal, or fails with `Fenced`. It does not fail just because Aspen is slow.
+  renewal, or fails with `Fenced`. It does not fail just because Aspen is slow, except by stepping down (below). The check
+  belongs in `VirtualDisk.read`, so it also covers the read inside COMPARE AND WRITE, whose MISCOMPARE no commit checks.
 - **Start.** A new owner's lease runs from when its takeover's transaction began.
+- **Stepping down [call].** An `alua` owner whose last successful renewal began more than 15 s ago gives up the disk: it stops
+  as if fenced, its waiting commands fail with NOT READY 0x040B, and it reports standby. Otherwise a host that has lost Aspen
+  but not its initiator would go on reporting an active path, and only the kernel's 30 s command timeout could move the
+  initiator. Nothing acknowledged is lost, because the disk is write-through. 15 s rides out short stalls. If no host can reach
+  Aspen, every path is standby until one can be activated. `single` disks never step down: there is nowhere to go.
 - **Writes** need no lease: every commit already carries a shared lock on the fence.
 - **Clock.** The local monotonic clock. Hosts need to agree on the rate of time, not on the time. A suspended host or paused
   VM can stop that clock, so it could serve stale cached reads for up to 5 s after it resumes. This is unsupported, and the
@@ -141,16 +148,21 @@ waits. A failed mark is logged and ignored, since it costs only a wait.
 A release happens when the device is removed, or when the initiator sets the local group to standby. An initiator that moves
 to another host normally tells only the new host, so a planned path switch usually includes the wait of about 5.5 s.
 
-Taking a `single` disk does not wait, as now, so a restarted server serves at once. Only one path exists in that mode, so no
-initiator can read through the old server.
+The fence names group 0 when a `single` owner or `vdisk delete` takes it. Taking a `single` disk waits only if the fence it
+replaces names a non-zero group and is not `released`, which happens just after a change from `alua` **[call]**. Otherwise it
+serves at once, as now: only one path exists in that mode, so no initiator can read through the old server. `delete` never
+waits, since it serves nothing.
+
+An owner that takes its own disk again (after `DiskFailed`, say) waits like any other. That is rare, and not worth a special
+case.
 
 ### 5. Device lifecycle
 
 - **Add, `alua`.** Open the disk, check its geometry and start serving in standby without taking ownership. This applies to
   the startup scan too: a restarted server does not take back what it owned, and the initiator activates it again.
 - **Add, `single`.** As now.
-- **Size.** If the kernel's size is larger than the Aspen size, the add grows the disk, as now. Growing does not need
-  ownership, and a standby host can do it. An online grow means setting `dev_size` on every host. A takeover must load a
+- **Size.** If the kernel's size is larger than the Aspen size, the add grows the disk, as now. `DiskCatalog.grow` does not
+  need ownership, so a standby host can do it, but `DiskHandle.grow` requires it today and has to change. An online grow means setting `dev_size` on every host. A takeover must load a
   disk at least as large as the kernel's size; if not, the activation fails and is logged.
 - **Remove.** Release if it is the owner, then close.
 - **Identity.** The unit serial and the NAA designator are derived from the disk's Aspen id, for every disk, instead of from
@@ -205,7 +217,8 @@ designators of the local port, as `scsi.c` does.
   parameter list is checked before anything is done.
 - A failed or timed-out takeover returns SET TARGET PORT GROUPS COMMAND FAILED (0x670A) and leaves the host in standby. A
   takeover that then completes late must be released, not served.
-- The wait and the load fit well within the kernel's default 30 s `cmd_time_out`. The takeover is bounded below that.
+- The wait and the load fit well within the kernel's default 30 s `cmd_time_out`. The takeover is bounded below that, so it
+  cannot use `TcmuServiceConfig.acquireTimeout` (60 s).
 
 STPG and RTPG must not block the device's ring thread.
 
@@ -222,7 +235,7 @@ as the answer to the open question.
 | The active host dies | The initiator activates another path. I/O pauses for its own detection time plus about 5.5 s and the takeover. |
 | The active host loses its initiator network only | The same. The old host finds it is fenced within about a second, drops its caches and reports standby. |
 | The initiator returns to the old host | Standby, until an STPG activates it, which loads the disk afresh. |
-| The active host loses Aspen | Its reads wait once the lease lapses, and writes wait. The initiator's timeouts move it. |
+| The active host loses Aspen | Writes wait, and reads once the lease lapses. After 15 s it steps down and the initiator activates another host. |
 | `vdisk serve` restarts, `single`, write-through | Nothing acknowledged is lost. |
 | `vdisk serve` restarts, `single`, write-back | Acknowledged, unflushed writes are lost, and a filesystem mounted on a live initiator can be silently corrupted. |
 | Two initiators activate different hosts | Ownership moves back and forth. It is slow but safe. |
@@ -260,3 +273,9 @@ targetcli groups and a `multipath.conf`; correct "as on power loss"; unmount bef
 - Where the lease and the access state live, and how tests control the clock.
 - The exact deadline of a lease renewal, of the RTPG fence read and of the takeover, within the bounds above.
 - Phasing. A sensible order: write-through and its CLI (useful alone), the lease, the fence and takeover, then ALUA.
+
+Not left open: **check the kernel before building section 6 [call].** Section 6 rests on the kernel passing MAINTENANCE IN and
+OUT to user space. That can be tested with today's server on one machine: export a disk with a port group configured, send
+`sg_rtpg` and `sg_stpg`, and see whether opcodes 0xA3 and 0xA4 appear in the server's debug trace. It needs root, so the user
+runs it from a small script. If they do not arrive, stop and revise section 6 (the device's `alua_support` attribute, or
+writing group states to configfs) rather than build on it. Sections 1 to 4 do not depend on the result.

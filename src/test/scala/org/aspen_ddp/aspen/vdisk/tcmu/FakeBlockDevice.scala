@@ -1,10 +1,12 @@
 package org.aspen_ddp.aspen.vdisk.tcmu
 
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, DiskSettings, LockState, LockableBlockDevice}
+import org.aspen_ddp.aspen.vdisk.{DiskGeometry, DiskSettings, FenceState, LockState, LockableBlockDevice}
 
+import java.util.UUID
 import scala.collection.immutable.ArraySeq
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.FiniteDuration
 
 /** A scriptable [[LockableBlockDevice]] for tests.
   *
@@ -22,6 +24,8 @@ final class FakeBlockDevice(
 
   @volatile var settings: DiskSettings = DiskSettings()
   @volatile var state: LockState = LockState.Locked
+  @volatile var fence: FenceState = FenceState.Initial
+  val diskId: UUID = UUID.randomUUID()
   /** Data returned by a read of (offset, length) */
   @volatile var readData: (Long, Int) => Array[Byte] = (offset, length) =>
     Array.tabulate(length)(i => ((offset + i) % 251).toByte)
@@ -75,7 +79,8 @@ final class FakeBlockDevice(
   def flush(): Future[Unit] = record("flush", Nil, ())
   def unmap(ranges: List[(Long, Long)]): Future[Unit] = record("unmap", List(ranges), ())
   def grow(newSize: Long): Future[Unit] = record("grow", List(newSize), ())
-  def acquire(): Future[Unit] = record("acquire", Nil, ())
+  def acquire(portGroup: Int): Future[Unit] = record("acquire", List(portGroup), ())
+  def fenceState(within: FiniteDuration): Future[FenceState] = record("fenceState", List(within), fence)
   def release(): Future[Unit] = record("release", Nil, ())
   def lockState: LockState = state
   def close(): Unit = synchronized(closes += 1)

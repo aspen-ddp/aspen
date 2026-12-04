@@ -252,6 +252,47 @@ class DiskHandleSuite extends IntegrationTestSuite:
       shrink shouldBe a [VDiskError.InvalidGeometry]
       info.geometry.size should be (131072L)
 
+  atest("grow without ownership grows the disk and takes nothing"):
+    for
+      info <- createDisk()
+      owner <- open()
+      h <- open()
+      _ <- owner.acquire()
+      before <- owner.fenceState(10.seconds)
+      _ <- h.grow(131072)
+      again <- h.grow(131072).transform(scala.util.Success(_))
+      bad <- h.grow(32768).failed
+      after <- h.fenceState(10.seconds)
+      loaded <- DiskCatalog.load(client, "d")
+    yield
+      h.geometry should be (info.geometry.copy(size = 131072))
+      h.lockState should be (LockState.Unlocked)
+      loaded.geometry.size should be (131072L)
+      again.isSuccess should be (true)
+      bad shouldBe a [VDiskError.InvalidGeometry]
+      after should be (before)
+      owner.lockState should be (LockState.Locked)
+
+  atest("grow of a fenced disk grows it and takes nothing"):
+    for
+      info <- createDisk()
+      h1 <- open()
+      h2 <- open()
+      _ <- h1.acquire()
+      _ <- h2.acquire()
+      _ <- h1.write(0, pattern(4096, 11), fua = false)
+      _ <- h1.flush().failed
+      before <- h2.fenceState(10.seconds)
+      _ <- h1.grow(131072)
+      after <- h2.fenceState(10.seconds)
+      loaded <- DiskCatalog.load(client, "d")
+    yield
+      h1.lockState should be (LockState.Fenced)
+      h1.geometry should be (info.geometry.copy(size = 131072))
+      loaded.geometry.size should be (131072L)
+      after should be (before)
+      h2.lockState should be (LockState.Locked)
+
   atest("open of a missing disk fails DiskNotFound"):
     for
       r <- DiskHandle.open(client, "nope", NoRenewals).failed

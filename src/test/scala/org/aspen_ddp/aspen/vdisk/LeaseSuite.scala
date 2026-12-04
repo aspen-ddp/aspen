@@ -197,7 +197,8 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       info <- createDisk(poolId = poolId)
       a <- acquire()
       _ <- waitForTransactionsToComplete()
-      release <- acknowledgedOnly(DiskCatalog.takeOwnership(client, info, UUID.randomUUID()).map(_ => ()),
+      release <- acknowledgedOnly(
+        DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 0, DiskAccess.Single).map(_ => ()),
         _.poolId == poolId)
       read = a.fenceReader
       // The takeover is applied only once the stores have answered the renewal's first requests. Those for the config

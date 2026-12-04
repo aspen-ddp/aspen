@@ -2,7 +2,8 @@ package org.aspen_ddp.aspen.vdisk
 
 import java.util.UUID
 
-import org.aspen_ddp.aspen.client.{AspenClient, InvalidObject, TransactionAborted, TransactionOutcomeUnknown, ObjectAllocator, ObjectAllocatorId, StopRetrying, Transaction}
+import org.aspen_ddp.aspen.client.{AspenClient, DataObjectState, InvalidObject, TransactionAborted,
+  TransactionOutcomeUnknown, ObjectAllocator, ObjectAllocatorId, StopRetrying, Transaction}
 import org.aspen_ddp.aspen.client.registries.NamespacedUUIDRegistry
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator, TieredKeyValueList,
   TreeKind}
@@ -13,6 +14,7 @@ import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import org.aspen_ddp.aspen.vdisk.VDiskError.*
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.FiniteDuration
 
 /** The catalog of virtual disks. A disk is its name (registered in the `"vdisk"` namespace, mapping to the disk id),
   * its disk id (registered in the object registry, mapping to the config object), the config object, the fence
@@ -191,26 +193,63 @@ object DiskCatalog:
   private object AlreadyAtSize extends Exception("disk already has the requested size"):
     override def fillInStackTrace(): Throwable = this
 
-  /** Makes `owner` the disk's owner, fencing the previous one. Returns the new state and the revision at which it
-    * committed. `beforeOverwrite` runs on every attempt, between the fence's read and its overwrite; failing it with
-    * `StopRetrying` ends the takeover.
+  /** The result of taking a disk.
+    *
+    * @param state the fence as the new owner left it
+    * @param revision the fence's revision, which every commit of the new owner locks
+    * @param mayBeLeased an owner that this takeover replaced may still serve reads under its lease, so the new one must
+    *                    wait that out before it serves anything
     */
-  def takeOwnership(client: AspenClient, info: DiskInfo, owner: UUID,
-                    beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[(FenceState, ObjectRevision)] =
+  final case class Takeover(state: FenceState, revision: ObjectRevision, mayBeLeased: Boolean)
+
+  /** Makes `owner`, on the host with `portGroup`, the disk's owner, fencing the previous one. Completes once the
+    * overwrite of the fence is known to have committed. `beforeOverwrite` runs on every attempt, between the fence's
+    * read and its overwrite; failing it with `StopRetrying` ends the takeover.
+    */
+  def takeOwnership(client: AspenClient, info: DiskInfo, owner: UUID, portGroup: Int, access: DiskAccess,
+                    beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[Takeover] =
     given ExecutionContext = client.clientContext
+
+    // Over all attempts, which run one after another: one that reported a failure may have committed, and the next then
+    // reads this takeover's own fence instead of the previous owner's
+    var mayBeLeased = false
 
     client.transactUntilSuccessful { tx =>
       for
         state <- stopOnMissing(info.name, client.read(info.fencePointer, s"Fence of virtual disk ${info.name}"))
         _ <- beforeOverwrite()
       yield
-        val current =
-          try FenceState.fromArray(state.data.getByteArray)
-          catch case e: IllegalArgumentException => throw StopRetrying(DiskFailed(s"malformed fence: ${e.getMessage}"))
-        val next = FenceState(current.epoch + 1, owner)
+        val current = decodeFence(state)
+        mayBeLeased ||= current.mayBeLeased(access)
+        val next = FenceState(current.epoch + 1, owner, portGroup, released = false)
         tx.overwrite(info.fencePointer, state.revision, DataBuffer(next.toArray))
-        (next, tx.revision)
+        Takeover(next, tx.revision, mayBeLeased)
     }
+
+  /** Marks the fence released, provided that it is still as the takeover of `owned` left it, at `revision`. Only for an
+    * owner that waited out the lease of the one before it and no longer serves reads. A single attempt: a fence left
+    * unmarked costs the next owner a wait, and nothing else
+    */
+  def markReleased(client: AspenClient, info: DiskInfo, owned: FenceState, revision: ObjectRevision): Future[Unit] =
+    given ExecutionContext = client.clientContext
+
+    client.transact: tx =>
+      tx.overwrite(info.fencePointer, revision, DataBuffer(owned.copy(released = true).toArray))
+      Future.unit
+
+  /** The fence with every takeover and release committed before the call. Fails with `ReadTimeout` after `within` */
+  def readFence(client: AspenClient, info: DiskInfo, within: FiniteDuration): Future[FenceState] =
+    given ExecutionContext = client.clientContext
+
+    client.settledReaderBy(within.fromNow).read(info.fencePointer, s"Fence of virtual disk ${info.name}")
+      .map(decodeFence)
+      .recoverWith:
+        case _: InvalidObject => Future.failed(DiskNotFound(info.name))
+        case StopRetrying(e) => Future.failed(e)
+
+  private def decodeFence(state: DataObjectState): FenceState =
+    try FenceState.fromArray(state.data.getByteArray)
+    catch case e: IllegalArgumentException => throw StopRetrying(DiskFailed(s"malformed fence: ${e.getMessage}"))
 
   /** A deleted object can never be read again, so a retry loop must give up rather than spin */
   private def stopOnMissing[A](name: String, read: Future[A])(using ExecutionContext): Future[A] =
@@ -276,12 +315,13 @@ object DiskCatalog:
 
     def deleteContents(info: DiskInfo): Future[Unit] =
       for
-        (_, fenceRevision) <- takeOwnership(client, info, UUID.randomUUID())
+        // Nobody is served, so there is no lease to wait out
+        taken <- takeOwnership(client, info, UUID.randomUUID(), portGroup = 0, DiskAccess.Single)
         manager = KVObjectRootManager(client, DiskConfig.MapRootKey, info.configPointer)
         tree <- manager.getDataObjectTree()
         // Block deletions carry delete's own fence revision, so a newer owner cannot add blocks that then leak
         _ <- tree.deleteTree(Some((_, v) =>
-          deleteBlock(client, info, ObjectPointer(v.bytes).asInstanceOf[DataObjectPointer], fenceRevision)))
+          deleteBlock(client, info, ObjectPointer(v.bytes).asInstanceOf[DataObjectPointer], taken.revision)))
           .recoverWith:
             // The tree walk's own transactions are not retried: an abort starts delete over, as Fenced does. Most
             // often a concurrent delete took ownership after ours, but the loser of a race can be the newer owner

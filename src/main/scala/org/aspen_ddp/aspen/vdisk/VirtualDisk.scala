@@ -63,7 +63,7 @@ import scala.util.{Failure, Success}
   */
 final class VirtualDisk private (val client: AspenClient,
                                  val info: DiskInfo,
-                                 fenceRevision: ObjectRevision,
+                                 private[vdisk] val takeover: DiskCatalog.Takeover,
                                  blockMap: BlockMap,
                                  allocator: ObjectAllocator,
                                  config: VDiskConfig,
@@ -72,6 +72,7 @@ final class VirtualDisk private (val client: AspenClient,
 
   private given ExecutionContext = client.clientContext
 
+  private val fenceRevision = takeover.revision
   private val writeThrough = info.settings.writeCache == WriteCache.WriteThrough
 
   @volatile private var currentGeometry: DiskGeometry = info.geometry
@@ -264,10 +265,12 @@ final class VirtualDisk private (val client: AspenClient,
     synchronized(stopped) match
       case Some(err) => Future.failed(err)
       case None =>
-        DiskCatalog.grow(client, info.name, newSize).map: grown =>
-          synchronized:
-            if grown.geometry.size > currentGeometry.size then
-              currentGeometry = grown.geometry
+        DiskCatalog.grow(client, info.name, newSize).map(grown => adoptSize(grown.geometry.size))
+
+  /** Serves `size`, which the disk's config already has, unless it is smaller than the size served now */
+  private[vdisk] def adoptSize(size: Long): Unit = synchronized:
+    if size > currentGeometry.size then
+      currentGeometry = currentGeometry.copy(size = size)
 
   def close(): Unit = locked(stop(Fenced))
 
@@ -1001,8 +1004,10 @@ object VirtualDisk:
   private object StaleFetch extends Exception("fetch returned a revision other than the known one"):
     override def fillInStackTrace(): Throwable = this
 
-  /** Loads the disk and takes ownership of it, fencing any previous owner. `beforeOverwrite` can stop the takeover
-    * (see `DiskCatalog.takeOwnership`). The disk is served with `settings`, or with its stored ones if None.
+  /** Loads the disk and takes ownership of it for the host with `portGroup`, fencing any previous owner.
+    * `beforeOverwrite` can stop the takeover (see `DiskCatalog.takeOwnership`). The disk is served with `settings`, or
+    * with its stored ones if None. If `takeover.mayBeLeased`, the caller must wait out the previous owner's lease
+    * before it passes the disk any request, as `DiskHandle` does. The disk renews its own lease meanwhile.
     *
     * A flush is acknowledged once the stores have voted for its commits, before they apply them, and an ordinary read by
     * another client can return what such a commit replaces. So the size, the map and each block's first fetch are read
@@ -1011,6 +1016,7 @@ object VirtualDisk:
     * transactions holding write locks, since any of them may have been flushed.
     */
   def acquire(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig(),
+              portGroup: Int = 0,
               settings: Option[DiskSettings] = None,
               beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[VirtualDisk] =
     given ExecutionContext = client.clientContext
@@ -1019,14 +1025,15 @@ object VirtualDisk:
       info <- DiskCatalog.load(client, name, settled = true)
       // The lease runs from before the takeover: another owner may take the disk as soon as it has committed
       leaseStart = config.nanoTime()
-      (_, fenceRevision) <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), beforeOverwrite)
+      served = info.copy(settings = settings.getOrElse(info.settings))
+      takeover <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), portGroup, served.settings.access,
+        beforeOverwrite)
       // The owner is the map's only writer and BlockMap remembers its changes, so any root can be cached
       tree <- KVObjectRootManager(client, DiskConfig.MapRootKey, info.configPointer,
         LruTierCache(TierCache.DefaultNodesPerTier, anyRoot = true), Some(client.settledReader)).getDataObjectTree()
       allocator <- client.getAllocator(info.allocatorId)
     yield
-      val served = info.copy(settings = settings.getOrElse(info.settings))
-      val disk = new VirtualDisk(client, served, fenceRevision, BlockMap(tree), allocator, config, leaseStart)
+      val disk = new VirtualDisk(client, served, takeover, BlockMap(tree), allocator, config, leaseStart)
       disk.synchronized(disk.scheduleRenewal(leaseStart))
       disk
 

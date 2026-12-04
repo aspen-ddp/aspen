@@ -143,7 +143,7 @@ class TcmuServiceSuite extends AnyFunSuite with Matchers:
       fx.log.warnings.exists(l => l.contains(s"growing Aspen disk vdgrow from ${8 * Mi} to ${16 * Mi} to match " +
         "the targetcli size")) should be (true)
       readServed(fx, 3, dev)
-      dev.logged.take(3) should be (List(("acquire", Nil), ("grow", List(16 * Mi)), ("read", List(Bs.toLong, Bs))))
+      dev.logged.take(3) should be (List(("acquire", List(0)), ("grow", List(16 * Mi)), ("read", List(Bs.toLong, Bs))))
       readCapacity(fx.kernel.kernel(3)) should be (16 * Mi)
 
   test("serving starts only after the grow on add commits"):

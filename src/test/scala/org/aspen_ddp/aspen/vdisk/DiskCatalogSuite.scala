@@ -1,10 +1,11 @@
 package org.aspen_ddp.aspen.vdisk
 
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import org.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator}
+import org.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator, TransactionAborted}
 import org.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import org.aspen_ddp.aspen.client.Transaction
 import org.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, LruTierCache, Root, TierCache, TieredKeyValueList}
@@ -15,6 +16,7 @@ import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
 import org.aspen_ddp.aspen.common.metadata.AllocationGroupState
 
 import scala.concurrent.Future
+import scala.concurrent.duration.*
 
 class DiskCatalogSuite extends IntegrationTestSuite:
 
@@ -234,21 +236,129 @@ class DiskCatalogSuite extends IntegrationTestSuite:
   atest("changeSettings of an unknown disk"):
     DiskCatalog.changeSettings(client, "nope", identity).failed.map(_ shouldBe a [VDiskError.DiskNotFound])
 
+  test("a fence round-trips"):
+    val states = List(
+      FenceState.Initial,
+      FenceState(7L, UUID.randomUUID(), 0, released = false),
+      FenceState(Long.MaxValue, UUID.randomUUID(), 65535, released = false),
+      FenceState(8L, UUID.randomUUID(), 3, released = true))
+    states.foreach: s =>
+      s.toArray.length should be (29)
+      FenceState.fromArray(s.toArray) should be (s)
+    FenceState.Initial should be (FenceState(0L, new UUID(0L, 0L), 0, released = true))
+
+  private def fence(info: DiskInfo): Future[FenceState] = DiskCatalog.readFence(client, info, 10.seconds)
+
   atest("takeOwnership increments the epoch"):
     val o1 = UUID.randomUUID()
     val o2 = UUID.randomUUID()
     for
       alloc <- allocator()
       info <- DiskCatalog.create(client, "d1", alloc, 65536)
-      (s1, r1) <- DiskCatalog.takeOwnership(client, info, o1)
-      (s2, r2) <- DiskCatalog.takeOwnership(client, info, o2)
+      t1 <- DiskCatalog.takeOwnership(client, info, o1, 1, DiskAccess.Alua)
+      t2 <- DiskCatalog.takeOwnership(client, info, o2, 2, DiskAccess.Alua)
       state <- client.read(info.fencePointer)
+      read <- fence(info)
     yield
-      s1 should be (FenceState(1, o1))
-      s2 should be (FenceState(2, o2))
-      r1 should not be r2
-      state.revision should be (r2)
-      FenceState.fromArray(state.data.getByteArray) should be (s2)
+      t1.state should be (FenceState(1, o1, 1, released = false))
+      t2.state should be (FenceState(2, o2, 2, released = false))
+      t1.revision should not be t2.revision
+      state.revision should be (t2.revision)
+      FenceState.fromArray(state.data.getByteArray) should be (t2.state)
+      read should be (t2.state)
+
+  atest("a first takeover follows nobody who may be leased"):
+    for
+      alloc <- allocator()
+      i1 <- DiskCatalog.create(client, "d1", alloc, 65536)
+      i2 <- DiskCatalog.create(client, "d2", alloc, 65536)
+      t1 <- DiskCatalog.takeOwnership(client, i1, UUID.randomUUID(), 1, DiskAccess.Alua)
+      t2 <- DiskCatalog.takeOwnership(client, i2, UUID.randomUUID(), 0, DiskAccess.Single)
+    yield
+      t1.mayBeLeased should be (false)
+      t2.mayBeLeased should be (false)
+
+  // (access of the taker, port group of the fence it replaces, whether that was released) -> mayBeLeased
+  for
+    (access, group, released, expected) <- List(
+      (DiskAccess.Alua, 0, false, true),
+      (DiskAccess.Alua, 2, false, true),
+      (DiskAccess.Alua, 0, true, false),
+      (DiskAccess.Alua, 2, true, false),
+      (DiskAccess.Single, 0, false, false),
+      (DiskAccess.Single, 2, false, true),
+      (DiskAccess.Single, 0, true, false),
+      (DiskAccess.Single, 2, true, false))
+  do
+    val replaced = s"${if released then "a released" else "an unreleased"} fence of group $group"
+    atest(s"taking a disk as ${access.label} from $replaced: mayBeLeased is $expected"):
+      for
+        alloc <- allocator()
+        info <- DiskCatalog.create(client, "d1", alloc, 65536)
+        before <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), group, DiskAccess.Alua)
+        _ <- if released then markReleased(info, before) else Future.unit
+        t <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 1, access)
+      yield
+        t.mayBeLeased should be (expected)
+
+  /** Waits first for the takeover's locks on the fence to be gone, as this is a single attempt */
+  private def markReleased(info: DiskInfo, owned: DiskCatalog.Takeover): Future[Unit] =
+    waitForTransactionsToComplete().flatMap(_ =>
+      DiskCatalog.markReleased(client, info, owned.state, owned.revision))
+
+  atest("a retry does not forget the owner it replaced"):
+    val owner = UUID.randomUUID()
+    val attempts = AtomicInteger()
+    // What an attempt leaves that commits but reports a failure: this owner's fence, which no single owner waits for
+    def commitFirst(info: DiskInfo)(): Future[Unit] =
+      if attempts.incrementAndGet() == 1 then
+        client.transactUntilSuccessful: tx =>
+          client.read(info.fencePointer).map: state =>
+            val current = FenceState.fromArray(state.data.getByteArray)
+            tx.overwrite(info.fencePointer, state.revision,
+              DataBuffer(FenceState(current.epoch + 1, owner, 0, released = false).toArray))
+      else
+        Future.unit
+    for
+      alloc <- allocator()
+      info <- DiskCatalog.create(client, "d1", alloc, 65536)
+      _ <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 1, DiskAccess.Alua)
+      t <- DiskCatalog.takeOwnership(client, info, owner, 0, DiskAccess.Single, commitFirst(info))
+    yield
+      attempts.get should be >= 2
+      t.state should be (FenceState(3, owner, 0, released = false))
+      t.mayBeLeased should be (true)
+
+  atest("markReleased sets only the flag"):
+    for
+      alloc <- allocator()
+      info <- DiskCatalog.create(client, "d1", alloc, 65536)
+      t <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 3, DiskAccess.Alua)
+      _ <- markReleased(info, t)
+      after <- fence(info)
+    yield
+      after should be (t.state.copy(released = true))
+
+  atest("markReleased changes nothing once the fence has moved"):
+    for
+      alloc <- allocator()
+      info <- DiskCatalog.create(client, "d1", alloc, 65536)
+      t1 <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 1, DiskAccess.Alua)
+      t2 <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 2, DiskAccess.Alua)
+      r <- markReleased(info, t1).failed
+      after <- fence(info)
+    yield
+      r shouldBe a [TransactionAborted]
+      after should be (t2.state)
+
+  atest("readFence of a deleted disk fails with DiskNotFound"):
+    for
+      alloc <- allocator()
+      info <- DiskCatalog.create(client, "d1", alloc, 65536)
+      _ <- DiskCatalog.delete(client, "d1")
+      r <- fence(info).failed
+    yield
+      r should be (VDiskError.DiskNotFound("d1"))
 
   atest("delete removes the disk and its registrations"):
     for
@@ -308,7 +418,7 @@ class DiskCatalogSuite extends IntegrationTestSuite:
       alloc <- allocator()
       info <- DiskCatalog.create(client, "d1", alloc, 65536)
       _ <- DiskCatalog.delete(client, "d1")
-      r <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID()).failed
+      r <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 0, DiskAccess.Single).failed
     yield
       r should be (VDiskError.DiskNotFound("d1"))
 
@@ -373,7 +483,7 @@ class DiskCatalogSuite extends IntegrationTestSuite:
         yield p
       // a block deleted under a stale fence revision must not commit
       stale <- client.read(info.fencePointer)
-      _ <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID())
+      _ <- DiskCatalog.takeOwnership(client, info, UUID.randomUUID(), 0, DiskAccess.Single)
       r <- DiskCatalog.deleteBlock(client, info, ptr, stale.revision).failed
       still <- client.read(ptr)
     yield

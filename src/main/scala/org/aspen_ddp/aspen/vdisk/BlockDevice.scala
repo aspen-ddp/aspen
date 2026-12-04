@@ -1,6 +1,9 @@
 package org.aspen_ddp.aspen.vdisk
 
+import java.util.UUID
+
 import scala.concurrent.Future
+import scala.concurrent.duration.FiniteDuration
 
 /** The block-device interface a frontend (the native TCMU frontend in `vdisk.tcmu`) serves.
   * Requests may be outstanding together and may complete in any order. Failures are reported as [[VDiskError]]s,
@@ -25,13 +28,15 @@ trait BlockDevice:
   /** Each range is (offset, length). Unmapped bytes read back as zero. */
   def unmap(ranges: List[(Long, Long)]): Future[Unit]
 
+  /** Grows the disk to `newSize`, or does nothing if it has that size already */
   def grow(newSize: Long): Future[Unit]
 
   /** Crash-only: discards dirty data without flushing it and fails pending requests with `Fenced` */
   def close(): Unit
 
 enum LockState:
-  case Unlocked, Locked, Fenced
+  /** `Acquiring` from the start of an `acquire` until it has completed, while nothing is served */
+  case Unlocked, Acquiring, Locked, Fenced
   case Failed(reason: String)
 
 /** A block device whose ownership of the underlying disk can be taken and given up, so a frontend can map its
@@ -39,13 +44,29 @@ enum LockState:
   */
 trait LockableBlockDevice extends BlockDevice:
 
+  /** Needs no ownership, and takes none */
+  def grow(newSize: Long): Future[Unit]
+
   /** The disk's settings as of when this device was opened, which it keeps however they are changed later */
   def settings: DiskSettings
 
-  /** Takes ownership (fencing any other owner). Idempotent while Locked; concurrent calls share one takeover */
-  def acquire(): Future[Unit]
+  /** The disk's id, the same on every host */
+  def diskId: UUID
 
-  /** Locked: flush, then close. Any other state: close. Ends Unlocked */
+  /** Takes ownership (fencing any other owner) for the host with the ALUA target port group `portGroup`, 0 if the disk
+    * is single. Completes once the disk is served, after any lease of the previous owner has ended. Idempotent while
+    * Locked; concurrent calls share one takeover
+    */
+  def acquire(portGroup: Int = 0): Future[Unit]
+
+  /** Waits for an `acquire` in progress. Then Locked: flush, close, and spare the next owner the wait. Any other state:
+    * close. Ends Unlocked
+    */
   def release(): Future[Unit]
+
+  /** Who owns the disk, on whichever host, with every takeover and release that completed before the call. Fails if it
+    * cannot be read within `within`
+    */
+  def fenceState(within: FiniteDuration): Future[FenceState]
 
   def lockState: LockState

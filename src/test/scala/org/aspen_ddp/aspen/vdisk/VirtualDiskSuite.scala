@@ -921,6 +921,151 @@ class VirtualDiskSuite extends IntegrationTestSuite:
       waiting should be (false)
       err should be (VDiskError.Fenced)
 
+  // ---- Writeback scheduling ----
+
+  atest("a full block is written back without waiting, a partial one waits"):
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.read(0, DiskSize)
+      _ <- d1.write(0, pattern(12288, 80), fua = false)
+      partial = d1.waitingBytes
+      _ <- d1.write(4096, pattern(4096, 81), fua = false)
+      rewritten = d1.waitingBytes
+      _ <- d1.write(12288, pattern(4096, 82), fua = false)
+      full = d1.waitingBytes
+      _ <- d1.flush()
+    yield
+      partial should be (12288L)
+      rewritten should be (12288L)
+      full should be (0L)
+      d1.stats.mapTxCount should be (1L)
+
+  atest("a pending flush does not write back blocks written after it"):
+    val gate = Promise[Unit]()
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.read(0, DiskSize)
+      _ = d1.commitGate = () => gate.future
+      _ <- d1.write(0, pattern(4096, 83), fua = false)
+      flushed = d1.flush()
+      _ <- d1.write(BlockSize, pattern(4096, 84), fua = false)
+      waiting = d1.waitingBytes
+      pending = flushed.isCompleted
+      _ = gate.success(())
+      _ <- flushed
+    yield
+      waiting should be (4096L)
+      pending should be (false)
+      d1.dirtyBytes should be (4096L)
+      d1.waitingBytes should be (4096L)
+
+  atest("a flush covers a write made during its block's commit"):
+    val gate = Promise[Unit]()
+    val model = pattern(8192, 85)
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.read(0, DiskSize)
+      _ = d1.commitGate = () => gate.future
+      _ <- d1.write(0, model.take(4096), fua = false)
+      first = d1.flush()
+      _ <- d1.write(4096, model.drop(4096), fua = false)
+      second = d1.flush()
+      _ = gate.success(())
+      _ <- first
+      _ <- second
+      dirty = d1.dirtyBytes
+      d2 <- acquire()
+      r <- d2.read(0, 8192)
+    yield
+      dirty should be (0L)
+      r should be (model)
+
+  atest("a write during a full block's commit waits for its own window"):
+    val started = Promise[Unit]()
+    val gate = Promise[Unit]()
+    val whole = pattern(BlockSize, 86)
+    val newer = pattern(4096, 87)
+    val model = whole.clone()
+    applyTo(model, 4096, newer)
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.write(0, pattern(4096, 88), fua = true)
+      _ = d1.commitGate = () =>
+        started.trySuccess(())
+        gate.future
+      _ <- d1.write(0, whole, fua = false)
+      flushed = d1.flush()
+      // The commit has taken its snapshot once it reaches the gate
+      _ <- started.future
+      _ <- d1.write(4096, newer, fua = false)
+      _ = gate.success(())
+      _ <- flushed
+      waiting = d1.waitingBytes
+      own <- d1.read(0, BlockSize)
+      _ <- d1.flush()
+      d2 <- acquire()
+      r <- d2.read(0, BlockSize)
+    yield
+      own should be (model)
+      r should be (model)
+      waiting should be (4096L)
+
+  atest("a short last block waits out its window and flush commits it"):
+    val data = pattern(4096, 89)
+    for
+      _ <- createDisk(size = DiskSize + 4096)
+      d1 <- acquire(Held)
+      _ <- d1.read(0, DiskSize + 4096)
+      _ <- d1.write(DiskSize, data, fua = false)
+      waiting = d1.waitingBytes
+      _ <- d1.flush()
+      d2 <- acquire()
+      r <- d2.read(DiskSize, 4096)
+    yield
+      waiting should be (4096L)
+      d1.waitingBytes should be (0L)
+      r should be (data)
+
+  atest("unmap and close take a block's bytes off the waiting total"):
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.read(0, DiskSize)
+      _ <- d1.write(0, pattern(4096, 90), fua = false)
+      _ <- d1.write(BlockSize, pattern(8192, 91), fua = false)
+      both = d1.waitingBytes
+      _ <- d1.unmap(List((0L, BlockSize.toLong)))
+      one = d1.waitingBytes
+      _ = d1.close()
+    yield
+      both should be (12288L)
+      one should be (8192L)
+      d1.waitingBytes should be (0L)
+
+  // Waits out a real (short) window: the point is that writes do not extend it
+  atest("a block written without pause is still written back"):
+    def writeUntilCommitted(d: VirtualDisk, i: Int): Future[Int] =
+      d.write((i % 3) * 4096, pattern(4096, i), fua = false).flatMap: _ =>
+        if d.stats.mapTxCount > 0 || i >= 1000 then
+          Future.successful(i)
+        else
+          val p = Promise[Unit]()
+          client.backgroundTaskManager.schedule(5.millis)(p.success(()))
+          p.future.flatMap(_ => writeUntilCommitted(d, i + 1))
+    for
+      _ <- createDisk()
+      d1 <- acquire(VDiskConfig(coalesceWindow = 50.millis))
+      _ <- writeUntilCommitted(d1, 0)
+    yield
+      d1.stats.mapTxCount should be > 0L
+
+  atest("the default coalescing window is one second"):
+    Future.successful(VDiskConfig().coalesceWindow should be (1.second))
+
   /** A reader whose first call returns `old`'s bytes at an unknown revision, as a lagging store would */
   private def staleOnce(old: Array[Byte]): RangeReader =
     val first = new java.util.concurrent.atomic.AtomicBoolean(true)

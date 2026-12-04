@@ -17,10 +17,10 @@ import scala.util.{Failure, Success}
 /** A virtual disk served by its single owner, with write-back caching.
   *
   * Writes complete once they are in `BlockState.dirty`. Background writeback commits each block's dirty data after
-  * `coalesceWindow`, or at once for FLUSH, FUA, waiting flushes and dirty data above `dirtySoftLimit`. Each block has
-  * at most one commit in flight and blocks commit in parallel. Blocks without an object are created by map
-  * transactions, one at a time per disk, each batching every such block waiting at the time. Every commit
-  * shared-locks the fence at the revision this owner took ownership at.
+  * `coalesceWindow`, or at once for FLUSH, FUA, a block dirty from end to end and dirty data above `dirtySoftLimit`. A
+  * FLUSH hurries only the blocks it waits for. Each block has at most one commit in flight and blocks commit in
+  * parallel. Blocks without an object are created by map transactions, one at a time per disk, each batching every
+  * such block waiting at the time. Every commit shared-locks the fence at the revision this owner took ownership at.
   *
   * All state is guarded by this object's monitor. Aspen calls and promise completions are collected while holding
   * it (see `locked`) and run after it is released. In-flight commit data stays in `BlockState.dirty` until the
@@ -67,8 +67,9 @@ final class VirtualDisk private (val client: AspenClient,
   private var nextSeq = 0L
   /** Sum of every block's dirty bytes */
   private var dirtyTotal = 0L
+  /** Sum of the dirty bytes of the blocks whose timer is set, kept by `countWaiting` */
+  private var waitingTotal = 0L
   private var stopped: Option[VDiskError] = None
-  private var pendingFlushes = 0
   private var mapTxRunning = false
   /** Set under the monitor to start a map transaction once the current monitor section is done, so that every
     * block it makes ready joins one batch
@@ -97,6 +98,7 @@ final class VirtualDisk private (val client: AspenClient,
   private val throttled = ListBuffer[Promise[Unit]]()
 
   private[vdisk] def dirtyBytes: Long = synchronized(dirtyTotal)
+  private[vdisk] def waitingBytes: Long = synchronized(waitingTotal)
   private[vdisk] def mapTxInFlight: Boolean = synchronized(mapTxRunning)
   private[vdisk] def stats: Stats = synchronized(counters)
   /** Number of `readRanges` calls made by reads */
@@ -185,14 +187,11 @@ final class VirtualDisk private (val client: AspenClient,
         if targets.isEmpty && deletes.isEmpty then
           Future.unit
         else
-          pendingFlushes += 1
           val waits = targets.map((_, st) => st.awaitCommitted(st.dirty.maxSeq)) ++ deletes
           targets.foreach((b, st) => kick(b, st))
           if pendingDeletes.nonEmpty then
             mapKickRequested = true
-          val all = Future.sequence(waits).map(_ => ())
-          all.onComplete(_ => synchronized { pendingFlushes -= 1 })
-          all
+          Future.sequence(waits).map(_ => ())
 
   /** Every covered byte reads as zero once this completes. Each block the ranges cover entirely is unmapped: its
     * object is deleted by a later map transaction, which FLUSH waits for. Each other covered piece is zeroed by a
@@ -272,6 +271,7 @@ final class VirtualDisk private (val client: AspenClient,
       blocks.values.foreach: st =>
         st.timer.foreach(_.cancel())
         st.timer = None
+        countWaiting(st)
         st.takeAllWaiters().foreach(p => later(p.failure(err)))
       blocks.clear()
       pendingReads.foreach(p => later(p.tryFailure(err)))
@@ -297,7 +297,9 @@ final class VirtualDisk private (val client: AspenClient,
     st.inFlight.nonEmpty || st.lookupInFlight || awaitingMap.contains(b) || awaitingData.contains(b)
 
   private def urgent(st: BlockState): Boolean =
-    config.coalesceWindow.length == 0 || pendingFlushes > 0 || st.hasWaiters || dirtyTotal > config.dirtySoftLimit ||
+    // Dirty pieces do not overlap, so this many bytes cover the whole block
+    val full = st.dirty.bytes >= currentGeometry.blockObjectSize
+    config.coalesceWindow.length == 0 || st.hasWaiters || full || dirtyTotal > config.dirtySoftLimit ||
       dirtyTotal >= config.dirtyHardLimit
 
   /** The block has new dirty data. Its map lookup, if still needed, runs during the coalescing window */
@@ -322,6 +324,14 @@ final class VirtualDisk private (val client: AspenClient,
                 case Success(_) => if !st.dirty.isEmpty then dirtied(b, st, urgent = false)
                 case Failure(e) => fail(s"map lookup of block $b failed: $e")
 
+  /** Brings the block's share of `waitingTotal` up to date. Called after any change to its timer, or to its dirty data
+    * while the timer may be set. Under the monitor
+    */
+  private def countWaiting(st: BlockState): Unit =
+    val now = if st.timer.nonEmpty then st.dirty.bytes else 0L
+    waitingTotal += now - st.waiting
+    st.waiting = now
+
   private def armTimer(b: Long, st: BlockState)(using Deferred): Unit =
     if st.timer.isEmpty && !busy(b, st) then
       st.timerSeq += 1
@@ -330,14 +340,17 @@ final class VirtualDisk private (val client: AspenClient,
         locked:
           if st.timerSeq == mine && st.timer.nonEmpty then
             st.timer = None
+            countWaiting(st)
             kick(b, st)
       }
       st.timer = Some(task)
+    countWaiting(st)
 
   /** Starts writing the block back now, unless something already in progress will */
   private def kick(b: Long, st: BlockState)(using Deferred): Unit =
     st.timer.foreach(_.cancel())
     st.timer = None
+    countWaiting(st)
     if stopped.isEmpty && !busy(b, st) && !st.dirty.isEmpty then
       if !st.lookedUp then
         startLookup(b, st)
@@ -455,6 +468,7 @@ final class VirtualDisk private (val client: AspenClient,
     st.timer = None
     dirtyTotal -= st.dirty.bytes
     st.dirty.removeUpTo(Long.MaxValue)
+    countWaiting(st)
     // Its writes are superseded and will never be committed
     st.committedSeq = math.max(st.committedSeq, nextSeq)
     val superseded = st.takeSatisfied()

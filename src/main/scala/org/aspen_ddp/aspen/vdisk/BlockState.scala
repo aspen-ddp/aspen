@@ -49,6 +49,8 @@ final class BlockState:
   var timer: Option[ScheduledTask] = None
   /** Identifies the most recently armed timer, so a stale one that already fired cannot clear a newer one */
   var timerSeq: Long = 0L
+  /** The dirty bytes this block adds to the disk's total of those waiting on a timer (see `countWaiting`) */
+  var waiting: Long = 0L
 
   private val waiters = mutable.TreeMap[Long, List[Promise[Unit]]]()
 

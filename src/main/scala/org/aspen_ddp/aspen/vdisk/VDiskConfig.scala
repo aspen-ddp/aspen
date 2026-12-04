@@ -6,8 +6,9 @@ import scala.concurrent.duration.*
   *
   * @param dirtyHardLimit bytes of uncommitted write data at which writers are throttled
   * @param dirtySoftLimit bytes of uncommitted write data above which writeback skips the coalescing window
-  * @param coalesceWindow how long a block's dirty data waits for more writes before it is written back. FLUSH and
-  *                       FUA bypass it
+  * @param coalesceWindow how long a block's dirty data waits for more writes before it is written back, from its first
+  *                       write. A transaction costs the hosts about the same however little it carries. FLUSH, FUA
+  *                       and a block dirty from end to end bypass it
   * @param maxInFlightDataTx most data transactions in flight at once
   * @param maxMapTxBytes initial content bytes a single map transaction allocates, beyond its first block
   * @param cleanCacheBytes bound on cached committed data
@@ -15,7 +16,7 @@ import scala.concurrent.duration.*
   */
 final case class VDiskConfig(dirtyHardLimit: Long = 256L * 1024 * 1024,
                              dirtySoftLimit: Long = 64L * 1024 * 1024,
-                             coalesceWindow: FiniteDuration = 20.millis,
+                             coalesceWindow: FiniteDuration = 1.second,
                              maxInFlightDataTx: Int = 64,
                              maxMapTxBytes: Long = 32L * 1024 * 1024,
                              cleanCacheBytes: Long = 512L * 1024 * 1024,

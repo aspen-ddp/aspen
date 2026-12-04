@@ -50,9 +50,7 @@ final class SegmentMap:
     if data.length > 0 then
       val end = offset + data.length
       // Remove every piece overlapping [offset, end), keeping the parts outside it
-      val first = Option(pieces.floorEntry(offset)).filter(_.getValue.end > offset).map(_.getKey).getOrElse(offset)
-      val overlapped = pieces.subMap(first, true, end, false).values.asScala.toList
-      overlapped.foreach: p =>
+      overlapping(offset, end).toList.foreach: p =>
         remove(p)
         if p.offset < offset then
           add(Piece(p.offset, java.util.Arrays.copyOfRange(p.data, 0, offset - p.offset), p.seq))
@@ -64,9 +62,19 @@ final class SegmentMap:
     val ps = pieces.values.asScala.map(p => (p.offset, p.data)).toVector
     SegmentSnapshot(ps, maxSeq)
 
+  /** The pieces overlapping [from, to), whole. Looks at no others, since a randomly written block holds many */
+  def slice(from: Int, to: Int): SegmentSnapshot =
+    val ps = if from < to then overlapping(from, to).toVector else Vector.empty
+    SegmentSnapshot(ps.map(p => (p.offset, p.data)), ps.foldLeft(0L)((m, p) => math.max(m, p.seq)))
+
   /** Drops every piece whose seq is <= `seq` */
   def removeUpTo(seq: Long): Unit =
     pieces.values.asScala.filter(_.seq <= seq).toList.foreach(remove)
+
+  /** A view of the pieces overlapping the non-empty range [from, to) */
+  private def overlapping(from: Int, to: Int): Iterable[Piece] =
+    val first = Option(pieces.floorEntry(from)).filter(_.getValue.end > from).map(_.getKey).getOrElse(from)
+    pieces.subMap(first, true, to, false).values.asScala
 
   private def add(p: Piece): Unit =
     pieces.put(p.offset, p)

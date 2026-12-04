@@ -323,6 +323,28 @@ class VirtualDiskSuite extends IntegrationTestSuite:
       (r0 ++ r1 ++ r2 ++ r3) should be (data)
       reread should be (data)
 
+  atest("readahead over dirty data leaves the dirty bytes on top"):
+    val old = pattern(BlockSize, 70)
+    val dirty = pattern(4096, 71)
+    val model = old.clone()
+    applyTo(model, 8192, dirty)
+    for
+      _ <- createDisk()
+      d1 <- acquire(Held)
+      _ <- d1.write(0, old, fua = false)
+      _ <- d1.flush()
+      d2 <- acquire(Held)
+      _ <- d2.write(8192, dirty, fua = false)
+      // The second read is sequential, so it reads ahead over the dirty piece
+      r0 <- d2.read(0, 4096)
+      r1 <- d2.read(4096, 4096)
+      r2 <- d2.read(8192, 8192)
+      _ <- d2.flush()
+      after <- d2.read(0, BlockSize)
+    yield
+      (r0 ++ r1 ++ r2) should be (model)
+      after should be (model)
+
   atest("clean cache evicts beyond its byte bound"):
     val data = pattern(BlockSize, 15)
     for

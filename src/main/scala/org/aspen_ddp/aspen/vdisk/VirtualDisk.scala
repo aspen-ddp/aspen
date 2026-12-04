@@ -744,7 +744,8 @@ final class VirtualDisk private (val client: AspenClient,
 
   /** Bytes of one segment: the dirty overlay over committed content, which comes from the clean cache or a ranged
     * read. The overlay is taken before any I/O, so every write completed before the read is reflected. A fetch also
-    * reads `[segment end, fetchEnd)` ahead into the clean cache
+    * reads `[segment end, fetchEnd)` ahead into the clean cache. The overlay holds only the dirty pieces up to
+    * `fetchEnd`, since the gaps to fetch are computed that far
     */
   private def readSegment(seg: BlockSegment, fetchEnd: Int): Future[Array[Byte]] =
     val from = seg.offsetInBlock
@@ -755,7 +756,7 @@ final class VirtualDisk private (val client: AspenClient,
         case Some(err) => Left(Future.failed(err))
         case None =>
           val st = block(b)
-          val overlay = st.dirty.snapshot
+          val overlay = st.dirty.slice(from, fetchEnd)
           if covers(overlay.pieces, from, to) then
             Left(Future.successful(assemble(seg, Vector.empty, Nil, overlay)))
           else

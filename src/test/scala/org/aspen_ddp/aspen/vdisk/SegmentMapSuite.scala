@@ -78,6 +78,18 @@ class SegmentMapSuite extends AnyFunSuite with Matchers:
     m.removeUpTo(1)
     shape(s) should be (List((0, arr(8, 1).toList)))
 
+  test("slice holds the pieces overlapping the range, whole"):
+    val m = SegmentMap()
+    m.put(0, arr(10, 1), 1)
+    m.put(10, arr(10, 2), 2)
+    m.put(30, arr(10, 3), 3)
+    m.slice(10, 30).pieces.map(_._1) should be (Vector(10))
+    m.slice(9, 31).pieces.map(_._1) should be (Vector(0, 10, 30))
+    m.slice(15, 16).pieces.map(_._1) should be (Vector(10))
+    m.slice(20, 30).pieces should be (Vector.empty)
+    m.slice(15, 15).pieces should be (Vector.empty)
+    m.slice(9, 12).maxSeq should be (2L)
+
   test("randomized against a per-byte model"):
     val rnd = Random(12345)
     val size = 64
@@ -112,6 +124,10 @@ class SegmentMapSuite extends AnyFunSuite with Matchers:
         m.maxSeq should be (modelSeq.max)
         s.maxSeq should be (modelSeq.max)
         s.end should be (modelSeq.lastIndexWhere(_ != 0) + 1)
+        val from = rnd.nextInt(size)
+        val to = from + 1 + rnd.nextInt(size - from)
+        m.slice(from, to).pieces.map(_._1) should be (
+          s.pieces.filter((o, b) => o < to && from < o + b.length).map(_._1))
         // pieces are sorted and non-overlapping
         s.pieces.sliding(2).foreach: w =>
           if w.size == 2 then (w(0)._1 + w(0)._2.length <= w(1)._1) should be (true)

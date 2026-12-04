@@ -49,10 +49,6 @@ class TimedReadSuite extends IntegrationTestSuite:
     Future.successful(succeed)
   }
 
-  /** Fails the test instead of hanging it when `f` does not complete within `limit` */
-  private def within[T](limit: FiniteDuration, what: String)(f: Future[T]): Future[T] =
-    Future.firstCompletedOf(List(f, client.after(limit).map(_ => fail(s"$what did not complete within $limit"))))
-
   atest("a timed read bounds the pool lookup too, and an untimed load of the same pool is not failed by it") {
     // A pool the client has not loaded: its state can only be read through the silenced bootstrap stores
     val unloadedPool = PoolId(new UUID(9, 9))

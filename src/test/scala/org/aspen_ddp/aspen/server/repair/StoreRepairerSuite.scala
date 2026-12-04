@@ -192,10 +192,6 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       result.deferred shouldBe 0
       stillThere shouldBe false
 
-  /** Fails the test instead of hanging it when `f` does not complete within `limit` (real time) */
-  private def within[T](limit: FiniteDuration, what: String)(f: Future[T]): Future[T] =
-    Future.firstCompletedOf(List(f, client.after(limit).map(_ => fail(s"$what did not complete within $limit"))))
-
   test("an entry whose object read never completes is deferred, and the scan goes on to later entries"):
     val target = RecordingTarget(List(storeId))
     val repairer = StoreRepairer(client, target, objectReadTimeout = FiniteDuration(200, MILLISECONDS))

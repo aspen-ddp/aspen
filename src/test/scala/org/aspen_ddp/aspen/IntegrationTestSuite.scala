@@ -13,7 +13,7 @@ import org.scalatest.funsuite.AsyncFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.concurrent.duration.{Duration, MILLISECONDS}
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS}
 
 class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeAndAfter {
   var net: TestNetwork = scala.compiletime.uninitialized
@@ -89,6 +89,10 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
   def waitForTransactionsToComplete(): Future[Unit] = net.waitForTransactionsToComplete()
 
   def handleEvents(): Unit = net.handleEvents()
+
+  /** Fails the test instead of hanging it when `f` does not complete within `limit` (real time) */
+  def within[T](limit: FiniteDuration, what: String)(f: Future[T]): Future[T] =
+    Future.firstCompletedOf(List(f, client.after(limit).map(_ => fail(s"$what did not complete within $limit"))))
 
   /** Rewrite one device's state object in a single revision-guarded transaction. Metadata only:
     * no Host reacts to it. */

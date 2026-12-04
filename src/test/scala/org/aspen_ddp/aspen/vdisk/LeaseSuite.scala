@@ -57,6 +57,9 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
   private def settle(): Future[Unit] =
     (1 to 10).foldLeft(Future.unit)((f, _) => f.flatMap(_ => client.read(Radicle.pointer).map(_ => ())))
 
+  /** Bounds a wait that only a broken lease makes long */
+  private def soon[T](what: String)(f: Future[T]): Future[T] = within(10.seconds, what)(f)
+
   private def failRenewals(d: VirtualDisk): Unit =
     d.fenceReader = _ => Future.failed(new ReadTimeout(d.info.fencePointer))
 
@@ -86,7 +89,7 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       _ <- settle()
       during = held.isCompleted
       _ <- a.renewLease()
-      r <- held
+      r <- soon("the held read")(held)
     yield
       during should be (false)
       r should be (data)
@@ -102,7 +105,7 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       _ <- settle()
       during = held.isCompleted
       _ <- a.renewLease()
-      r <- held
+      r <- soon("the held read")(held)
     yield
       during should be (false)
       r should be (new Array[Byte](Sector))
@@ -124,7 +127,7 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       _ <- settle()
       during = (held.isCompleted, a.fetchCount)
       _ <- a.renewLease()
-      r <- held
+      r <- soon("the held read")(held)
     yield
       during should be ((false, 2L))
       r should be (data)
@@ -141,7 +144,7 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       _ <- settle()
       during = held.isCompleted
       _ <- a.renewLease()
-      _ <- held
+      _ <- soon("the held read")(held)
     yield
       during should be (false)
 
@@ -157,13 +160,13 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       _ <- a.renewLease()
       _ = a.fenceReader = read
       _ = advance(39.minutes)
-      _ <- a.read(0, Sector)
+      _ <- soon("the read under the renewed lease")(a.read(0, Sector))
       _ = advance(1.minute)
       held = a.read(0, Sector)
       _ <- settle()
       during = held.isCompleted
       _ <- a.renewLease()
-      _ <- held
+      _ <- soon("the held read")(held)
     yield
       during should be (false)
 
@@ -180,7 +183,7 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       b <- acquire()
       before = a.state
       _ <- a.renewLease()
-      err <- held.failed
+      err <- soon("the held read")(held.failed)
       r <- b.read(0, Sector)
     yield
       before should be (DiskState.Serving)
@@ -231,14 +234,14 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       _ = a.fenceReader = _ => throw new RuntimeException("injected")
       _ <- a.renewLease()
       _ = advance(29.minutes)
-      r1 <- a.read(0, Sector)
+      r1 <- soon("the read under the unexpired lease")(a.read(0, Sector))
       _ = advance(1.minute)
       held = a.read(0, Sector)
       _ <- settle()
       during = held.isCompleted
       _ = a.fenceReader = read
       _ <- a.renewLease()
-      r2 <- held
+      r2 <- soon("the held read")(held)
     yield
       a.state should be (DiskState.Serving)
       during should be (false)
@@ -263,8 +266,8 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       before = a.state
       _ = advance(1.nano)
       _ <- a.renewLease()
-      readErr <- heldRead.failed
-      writeErr <- heldWrite.failed
+      readErr <- soon("the held read")(heldRead.failed)
+      writeErr <- soon("the held write")(heldWrite.failed)
     yield
       before should be (DiskState.Serving)
       a.state should be (DiskState.Fenced)
@@ -315,7 +318,7 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
         if calls.incrementAndGet() == 3 then
           third.success(())
         read(reader)
-      _ <- third.future
+      _ <- soon("the third automatic renewal")(third.future)
       _ = a.close()
       atClose = calls.get
       // On the thread that runs the renewals' timer, so any renewal still scheduled comes first

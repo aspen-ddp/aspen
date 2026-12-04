@@ -805,11 +805,6 @@ class RebuildingStoreSuite extends IntegrationTestSuite:
       // The checkpoint advanced past it: one unreadable object cannot wedge the walk forever.
       saved.lastRestoredKey should not be None
 
-  /** Fails the test instead of hanging it when `f` does not complete within `limit` (real time) */
-  private def within[T](limit: FiniteDuration, what: String)(f: Future[T]): Future[T] =
-    given ExecutionContext = executionContext
-    Future.firstCompletedOf(List(f, client.after(limit).map(_ => fail(s"$what did not complete within $limit"))))
-
   atest("an object whose read never completes is a failed object, and the rebuild does not stall"):
     given ExecutionContext = executionContext
     val dev = deviceDir()

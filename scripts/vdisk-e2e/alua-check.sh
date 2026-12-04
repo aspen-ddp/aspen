@@ -1,29 +1,38 @@
 #!/usr/bin/env bash
 # Checks that the kernel's TCMU target passes ALUA commands (REPORT TARGET PORT GROUPS, SET TARGET PORT GROUPS) through
-# to vdisk serve. Run as root after setup.sh, against a running server. The disk may be mounted: nothing is written to
-# it. Puts the LUN in a new port group, aspen_check, sends one RTPG and one STPG, and looks for both opcodes in the
-# server's log (the server logs one debug line per SCSI command, with op=0x<hex>). Today's server rejects both with
-# INVALID COMMAND OPERATION CODE, which is enough: only the kernel's pass-through is checked. Then reads one block
-# with O_DIRECT, to show that the kernel does not reject I/O in a group at its default state. On exit, however it
-# ends, the LUN goes back to default_tg_pt_gp and the new group is removed.
+# to vdisk serve. Run as root after setup.sh, against a running server. The disk may be mounted but should be idle:
+# nothing is written to it. Puts the LUN in a new port group, aspen_check, sends each command COUNT times, and reads the
+# device's uio event counter, which the kernel raises once for each command it queues to the server. What the server
+# answers does not matter. Two controls show that the counter can be trusted: TEST UNIT READY, which the kernel passes
+# through, must raise it by COUNT, and REPORT LUNS, which the kernel answers itself, must not. Then reads one block with
+# O_DIRECT, to show that the kernel does not reject I/O in a group at its default state. On exit, however it ends, the
+# LUN goes back to default_tg_pt_gp and the new group is removed.
 #
-# Variables (see common.sh for defaults): DISK, IQN, BLOCK_SIZE, LOG, ALUA_TIMEOUT (seconds to wait for the log
-# lines, default 10).
+# Variables (see common.sh for defaults): DISK, IQN, BLOCK_SIZE, COUNT (times each command is sent, default 20).
 set -euo pipefail
 
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-ALUA_TIMEOUT="${ALUA_TIMEOUT:-10}"
+COUNT="${COUNT:-20}"
 GROUP=aspen_check
 LUN_GROUP_FILE="/sys/kernel/config/target/iscsi/$IQN/tpgt_1/lun/lun_0/alua_tg_pt_gp"
 
 require_root
 command -v sg_raw >/dev/null || die "sg_raw not found; install sg3_utils"
-[[ -r $LOG ]] || die "$LOG not found; is vdisk serve running (setup.sh)?"
+server_pid >/dev/null || die "vdisk serve is not running (setup.sh)"
 bs="$(backstore_dir)" || die "no backstore $DISK under /sys/kernel/config/target/core/user_*"
 [[ -w $LUN_GROUP_FILE ]] || die "$LUN_GROUP_FILE not found; is $IQN set up (setup.sh)?"
 dev="$(wait_for_device)"
+
+# The uio device is named tcm-user/<host>/<backstore>/<cfgstring>
+uio=""
+for d in /sys/class/uio/uio*; do
+  if [[ -r $d/name && "$(<"$d/name")" == tcm-user/*/"$DISK"/aspen/* ]]; then
+    uio="$d"
+  fi
+done
+[[ -n $uio ]] || die "no uio device for backstore $DISK"
 
 GROUP_DIR="$bs/alua/$GROUP"
 [[ ! -e $GROUP_DIR ]] || die "$GROUP_DIR exists from an earlier run; write default_tg_pt_gp to $LUN_GROUP_FILE and rmdir it"
@@ -57,38 +66,47 @@ echo 1 >"$GROUP_DIR/tg_pt_gp_id"
 GROUP_ASSIGNED=1
 echo "$GROUP" >"$LUN_GROUP_FILE"
 
-lines="$(wc -l <"$LOG")"
+# Opened read-only (-R): closing a writable descriptor makes udev probe the disk, which would raise the counter too
+send() {
+  sg_raw -R -t 10 "${@:2}" >"$WORK/$1.out" 2>&1
+}
 
-# The commands' own status is ignored: today's server answers INVALID COMMAND OPERATION CODE to both
-# RTPG, allocation length 128
-sg_raw -t 10 -r 128 "$dev" a3 0a 00 00 00 00 00 00 00 80 00 00 >"$WORK/rtpg.out" 2>&1 || true
-# STPG with one target port group descriptor header: 8 bytes, the last one 01
-printf '\x00\x00\x00\x00\x00\x00\x00\x01' >"$WORK/stpg.data"
-sg_raw -t 10 -s 8 -i "$WORK/stpg.data" "$dev" a4 0a 00 00 00 00 00 00 00 08 00 00 >"$WORK/stpg.out" 2>&1 || true
-
-# The log is written asynchronously
-seen_rtpg=0
-seen_stpg=0
-deadline=$((SECONDS + ALUA_TIMEOUT))
-while :; do
-  new="$(tail -n "+$((lines + 1))" "$LOG")"
-  grep -q 'op=0xa3' <<<"$new" && seen_rtpg=1
-  grep -q 'op=0xa4' <<<"$new" && seen_stpg=1
-  ((seen_rtpg && seen_stpg)) && break
-  ((SECONDS < deadline)) || break
-  sleep 0.2
+# Moving the LUN to another group leaves a unit attention, which the kernel reports for the next command instead of
+# passing that command on
+for ((i = 0; i < 10; i++)); do
+  send drain "$dev" 00 00 00 00 00 00 && break
 done
+((i < 10)) || { cat "$WORK/drain.out"; die "TEST UNIT READY keeps failing"; }
 
-echo "--- sg_raw RTPG"
+# How much the counter rose over COUNT sends of one command
+events() {
+  local before i
+  before="$(<"$uio/event")"
+  for ((i = 0; i < COUNT; i++)); do
+    send "$@" || true
+  done
+  echo $(($(<"$uio/event") - before))
+}
+
+# STPG with one target port group descriptor: active/optimized for group 0
+printf '\x00\x00\x00\x00\x00\x00\x00\x00' >"$WORK/stpg.data"
+
+tur="$(events tur "$dev" 00 00 00 00 00 00)"
+luns="$(events luns -r 4096 "$dev" a0 00 00 00 00 00 00 00 10 00 00 00)"
+rtpg="$(events rtpg -r 128 "$dev" a3 0a 00 00 00 00 00 00 00 80 00 00)"
+stpg="$(events stpg -s 8 -i "$WORK/stpg.data" "$dev" a4 0a 00 00 00 00 00 00 00 08 00 00)"
+
+echo "--- last sg_raw RTPG"
 cat "$WORK/rtpg.out"
-echo "--- sg_raw STPG"
+echo "--- last sg_raw STPG"
 cat "$WORK/stpg.out"
-echo "--- new $LOG lines with op=0xa3 or op=0xa4"
-grep -E 'op=0xa[34]' <<<"$new" || true
+echo "--- commands queued to the server, of $COUNT sent: TUR $tur, REPORT LUNS $luns, RTPG $rtpg, STPG $stpg"
 
 failed=()
-((seen_rtpg)) || failed+=("RTPG (op=0xa3) did not reach the server")
-((seen_stpg)) || failed+=("STPG (op=0xa4) did not reach the server")
+((tur >= COUNT)) || failed+=("control: TEST UNIT READY did not raise $uio/event, so this check proves nothing")
+((luns < COUNT)) || failed+=("control: REPORT LUNS raised $uio/event; is the disk busy? This check proves nothing")
+((rtpg >= COUNT)) || failed+=("RTPG (0xa3) did not reach the server")
+((stpg >= COUNT)) || failed+=("STPG (0xa4) did not reach the server")
 
 # Reads, never writes
 if ! dd if="$dev" of=/dev/null iflag=direct bs="$BLOCK_SIZE" count=1 status=none 2>"$WORK/dd.err"; then

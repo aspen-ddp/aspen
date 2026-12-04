@@ -8,8 +8,9 @@ import scala.concurrent.duration.*
   * @param dirtySoftLimit bytes of write data waiting out the coalescing window above which the blocks with the most
   *                       are written back at once
   * @param coalesceWindow how long a block's dirty data waits for more writes before it is written back, from its first
-  *                       write. A transaction costs the hosts about the same however little it carries. FLUSH, FUA
-  *                       and a block dirty from end to end bypass it
+  *                        write, or from the end of its map lookup or of a commit in flight. A transaction costs the
+  *                        hosts about the same however little it carries. FLUSH, FUA and a block dirty from end to end
+  *                        bypass it
   * @param maxInFlightDataTx most data transactions in flight at once
   * @param maxMapTxBytes initial content bytes a single map transaction allocates, beyond its first block
   * @param cleanCacheBytes bound on cached committed data

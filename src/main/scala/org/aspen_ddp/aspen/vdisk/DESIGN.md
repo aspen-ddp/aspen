@@ -222,7 +222,7 @@ add a Host method; don't reach into `VirtualDisk`.
 `write` validates the request, assigns `seq` and splits the request into block segments. For each segment,
 `putDirty` adds the piece to `dirty`, updates `dirtyTotal` and calls `dirtied`:
 
-- **Map entry unknown:** start a lookup (`startLookup`). The lookup overlaps the coalescing window.
+- **Map entry unknown:** start a lookup (`startLookup`). The coalescing window starts once it is done.
 - **Urgent:** call `kick`, which starts a commit now. A block is urgent when FUA is set, the block has waiters (a FUA
   write or a FLUSH), it is dirty from end to end, the dirty total is at `dirtyHardLimit`, or the coalescing window is
   0. A FLUSH hurries only the blocks it waits for: those written after it began keep their window.

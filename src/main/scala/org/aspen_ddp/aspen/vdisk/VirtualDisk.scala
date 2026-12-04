@@ -25,7 +25,7 @@ import scala.util.{Failure, Success}
   *
   * All state is guarded by this object's monitor. Aspen calls and promise completions are collected while holding
   * it (see `locked`) and run after it is released. In-flight commit data stays in `BlockState.dirty` until the
-  * commit succeeds, so a read's overlay is the dirty snapshot alone.
+  * commit succeeds, so a read's overlay is just the dirty pieces in its range.
   *
   * Committed bytes are held in a bounded `CleanCache`, always at the block's known revision. Reads fetch only what
   * neither cache holds. A read that `SequentialDetector` finds continuing a stream adds readahead, within the same
@@ -302,7 +302,7 @@ final class VirtualDisk private (val client: AspenClient,
     val full = st.dirty.bytes >= currentGeometry.blockObjectSize
     config.coalesceWindow.length == 0 || st.hasWaiters || full || dirtyTotal >= config.dirtyHardLimit
 
-  /** The block has new dirty data. Its map lookup, if still needed, runs during the coalescing window */
+  /** The block has new dirty data. Its map lookup, if still needed, comes before the coalescing window */
   private def dirtied(b: Long, st: BlockState, urgent: Boolean)(using Deferred): Unit =
     if !st.lookedUp then
       startLookup(b, st)
@@ -974,8 +974,8 @@ object VirtualDisk:
                           b: IndexedSeq[(Int, Array[Byte])]): List[(Int, Int)] =
     gaps(from, to, a).flatMap((s, e) => gaps(s, e, b))
 
-  /** The pieces that overlap any of the writes, each once. Both are sorted and non-overlapping, so one walk over the two
-    * finds them
+  /** The pieces that overlap any of the writes, each once. Both are sorted and non-overlapping, so one walk over the
+    * two finds them
     */
   private[vdisk] def overlapping(pieces: IndexedSeq[(Int, Array[Byte])],
                                  writes: Seq[RangedWrite]): Vector[(Int, Array[Byte])] =

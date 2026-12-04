@@ -82,3 +82,14 @@ class PieceGapsSuite extends AnyFunSuite with Matchers:
     val many = Counting(pieces((0 until n).map(i => (i * 4096, 4096))*))
     VirtualDisk.overlapping(many, writes((0 until n by 2).map(i => (i * 4096, 4096))*)).size should be(n / 2)
     many.touched should be < 4 * n
+
+  test("overlapping equals checking every piece against every write"):
+    val rnd = scala.util.Random(7)
+    def randomRanges(): Vector[(Int, Int)] =
+      val cuts = Vector.fill(10)(rnd.nextInt(65)).distinct.sorted
+      cuts.zip(cuts.drop(1)).filter(_ => rnd.nextBoolean()).map((a, e) => (a, e - a))
+    for _ <- 0 until 2000 do
+      val ps = pieces(randomRanges()*)
+      val writes = randomRanges().map((o, len) => RangedWrite(o, new Array[Byte](len)))
+      VirtualDisk.overlapping(ps, writes).map(_._1) should be(
+        ps.filter((o, b) => writes.exists(w => o < w.end && w.offset < o + b.length)).map(_._1))

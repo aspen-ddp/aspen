@@ -196,6 +196,22 @@ class TransactionRangedWriteSuite extends AnyFunSuite with Matchers {
       state.oldBytes(14, 7)
   }
 
+  test("old bytes of random pieces are those a per-byte model holds") {
+    val rnd = scala.util.Random(11)
+    for _ <- 0 until 2000 do
+      val ranges = List.fill(rnd.nextInt(6)):
+        val from = rnd.nextInt(L)
+        (from, from + rnd.nextInt(L - from + 1))
+      val state = RangedWriteState.fromRanges(p1, rev1, L, ranges.map((a, e) => (a, content.slice(a, e))))
+      val offset = rnd.nextInt(L)
+      val end = offset + 1 + rnd.nextInt(L - offset)
+      if (offset until end).forall(i => ranges.exists((a, e) => a <= i && i < e)) then
+        state.oldBytes(offset, end - offset).toList should be (content.slice(offset, end).toList)
+      else
+        intercept[IllegalArgumentException]:
+          state.oldBytes(offset, end - offset)
+  }
+
   test("state missing old bytes for a written range throws") {
     // Holds [4, 10) and [10, 12) of a 30 byte object
     val state = RangedWriteState.fromRanges(p1, rev1, L, List((4, content.slice(4, 10)), (10, content.slice(10, 12))))

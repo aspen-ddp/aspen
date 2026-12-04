@@ -25,8 +25,8 @@ so in a unique way that emphasizes flexibility in both application design and ru
   runtime operators
 * **Resilient** - Missed updates are repaired automatically and lost data stores are rebuilt while the system is
   running. Hosts may be killed at any time without losing committed data.
-* **AmoebaFS** - Provides a distributed file system that demonstrates Aspen's capabilities
-* **Amoeba Disks** - Provides virtual block devices that can be exported over iSCSI
+* **Applications** - [AmoebaFS](https://github.com/aspen-ddp/amoebafs), a distributed file system, and
+  [amoeba-disk](https://github.com/aspen-ddp/amoeba-disk), virtual block devices exported over iSCSI, demonstrate what can be built on it.
 
 ## Motivation
 
@@ -158,8 +158,8 @@ that updates the task state to the next step. It's as simple as that. Aspen is a
 self-hosting system and makes use of this strategy to implement many of its internal
 features.
 
-For an example of how Aspen is used, the following is a simplified snippet from the AmoebaFS
-implementation. As part of the transaction that removes a file's directory entry, this method
+For an example of how Aspen is used, the following is a simplified snippet from the
+[AmoebaFS](https://github.com/aspen-ddp/amoebafs) implementation. As part of the transaction that removes a file's directory entry, this method
 either decrements the inode's link count or, for the last link, deletes the inode and creates a
 durable task to delete the file content:
 ```scala
@@ -225,27 +225,18 @@ The [Operation](Operation.md) document describes how to bootstrap and operate an
 system. At least, to some degree. Given the early-development stage Aspen is currently in, much
 of the practical knowledge and experience to effectively operate the system has yet to be developed.
 
-# AmoebaFS
-[AmoebaFS](Amoebafs.md) is a distributed file system built on top of Aspen and is 
-currently being co-developed with it. AmoebaFS was created for a couple of reasons.
+# Applications built on Aspen
+These are separate projects that use Aspen as a library. Both are being co-developed with it.
 
-1. It provides a real-world use case for Aspen to help uncover and fix weaknesses in
-   Aspen's design and implementation.
-2. It's a strong use-case for Aspen's architecture. 
-3. There are a wide variety of potential features that could be added to it.
+* [AmoebaFS](https://github.com/aspen-ddp/amoebafs) is a distributed file system, exported over NFS. It is a strong use case for Aspen's
+  architecture, and a real-world one that helps uncover and fix weaknesses in Aspen's design and implementation.
+* [amoeba-disk](https://github.com/aspen-ddp/amoeba-disk) provides virtual block devices that can be exported over iSCSI.
 
-See the [AmoebaFS](Amoebafs.md) document for more information.
+To build an application of your own, run `sbt publishLocal` and depend on
+`"io.github.aspen-ddp" %% "aspen" % "0.1-SNAPSHOT"`. Aspen is not published to a public repository yet. Its test fixtures,
+which run a whole Aspen system in memory, are published too (`% "compile->compile;test->test"`).
 
-# Amoeba Disks
-Amoeba disks are virtual block devices stored in Aspen. The `amoeba-disk` program manages them and serves them to the Linux
-kernel's iSCSI target. See [Virtual Disks](UsageGuide.md#virtual-disks) in the Usage Guide for an overview and
-[the setup guide](docs/amoeba-disk-tcmu-setup.md) for a complete walk-through.
-
-# AmoebaFS NFS Server Demo
-
-<p align="center">
-  <img src="assets/amoebafs-demo.png" alt="Amoeba NFS Demo Architecture" width="700">
-</p>
+# Running an Aspen System
 
 ### Setup
 1. Ensure jdk22+ is installed and JAVA_HOME is set correctly
@@ -284,29 +275,6 @@ the directory itself.
 ./aspen host /tmp/aspen-test/bootstrap-host
 ```
 
-In a second terminal, create a filesystem. It is stored in the storage pool or allocation group
-given. In a freshly bootstrapped system, use the storage pool `aspen-bootstrap`. Any number of
-filesystems may coexist, each under its own name; `./amoebafs list <config>` shows them.
-```
-./amoebafs create /tmp/aspen-test/aspen-client-config.yaml myfs aspen-bootstrap
-```
-
-Then launch the AmoebaFS NFS server process to allow clients to attach to the file system via the
-normal NFS mounting process for the client machine. Only NFSv4 (4.1) is served, on TCP port
-2049; NFSv3 is not supported, and no rpcbind service is needed.
-```
-./amoebafs serve /tmp/aspen-test/aspen-client-config.yaml myfs
-```
-
-To use the AmoebaFS file system, just mount it like you would any other NFS filesystem. On Linux,
-execute the following to mount it at /mnt:
-```
-umount -f /mnt; mount -v -t nfs4 -o "vers=4.1" <Server IP Address>:/ /mnt
-```
-
-
-
-
-
-
-
+The system is now ready for use. To try a file system on it, continue with the
+[AmoebaFS demo](https://github.com/aspen-ddp/amoebafs#nfs-server-demo). For virtual disks, see the
+[amoeba-disk setup guide](https://github.com/aspen-ddp/amoeba-disk/blob/main/docs/amoeba-disk-tcmu-setup.md).

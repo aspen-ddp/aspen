@@ -982,8 +982,8 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   private[aspen] def heldVotes(stores: List[StoreId], needed: Int, stopWhen: () => Boolean)
     : Future[List[io.github.aspen_ddp.aspen.common.network.HeldVote]]
 
-  /** Completes after `delay`, on the client's background timer */
-  private[aspen] def after(delay: scala.concurrent.duration.FiniteDuration): Future[Unit]
+  /** Completes after `delay`, on the timer of `backgroundTaskManager` */
+  def after(delay: scala.concurrent.duration.FiniteDuration): Future[Unit]
   private[aspen] def sendHostMessage(msg: HostMessage): Unit
 
   /** Sends a message that is purely a latency optimization: the receiving host reaches the

@@ -9,6 +9,7 @@
 #   section        smoke.fio section: randrw-verify or seqwrite
 #   fio-directory  the mounted amoeba-disk (default /mnt/vd1)
 #
+# smoke.fio comes from a checkout of the amoeba-disk repository: AMOEBA_DISK_REPO, by default beside this repository.
 # The meta file records the host's --store-threads setting ("default" when it has none), which analyze.py reports.
 # Use one label per setting, such as after-2t and after-4t.
 # Run it as your own user, not under sudo: fio runs through sudo, and jcmd runs as the host JVM's owner.
@@ -35,8 +36,8 @@ esac
 [[ -d $fio_dir ]] || die "no directory $fio_dir; is the amoeba-disk mounted?"
 
 here="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fio_file="$here/../amoeba-disk-e2e/smoke.fio"
-[[ -f $fio_file ]] || die "missing $fio_file"
+fio_file="${AMOEBA_DISK_REPO:-$here/../../../amoeba-disk}/scripts/amoeba-disk-e2e/smoke.fio"
+[[ -f $fio_file ]] || die "missing $fio_file; set AMOEBA_DISK_REPO to a checkout of the amoeba-disk repository"
 
 #--- The host JVM ------------------------------------------------------------------------
 

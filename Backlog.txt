@@ -6,8 +6,6 @@ Backlog
 
 --- Mid Term ---
 
-amoeba-disk: run scripts/amoeba-disk-e2e/alua-failover.sh on two VMs
-
 Slow-device detection (follow-up to Todo.txt "Hung devices" project 2, which detects hangs only; 2026-11-24)
   - Goal: notice a device that still completes I/O but has become slow enough to matter (ailing hardware: retries,
     remapped sectors, a failing controller), and report it in the device's health state alongside a hang.
@@ -150,48 +148,6 @@ Off-device CRLs
     which copy wins and make the switch a single durable step.
   - CRL sizing (`crl-num-streams`/`crl-max-file-size-mb`) still travels with the device config, so a moved CRL opens
     with the same geometry.
-
-AmoebaFS: POSIX permission rules nfs4j's PseudoFs cannot enforce
-  nfs/AmoebaNFS.scala
-  The NFSv4 server wraps AmoebaNFS in nfs4j's PseudoFs, which checks Unix mode/uid/gid and the export
-  options on every operation. It does not cover:
-  - the sticky bit (S_ISVTX) on remove/rename: only the entry's owner, the directory's owner or root may do them
-  - chgrp by a non-root owner only to a group they belong to (PseudoFs checks only WRITE_ATTRIBUTES)
-  - clearing setuid/setgid on write and on chown by non-root
-  - setgid directories: new entries inherit the directory's gid, and new subdirectories inherit the setgid bit
-  - a non-owner with write permission setting atime/mtime to "now" (PseudoFs requires the owner)
-  AmoebaNFS cannot do these itself because remove/move/setattr/write do not receive the caller's subject.
-  Fix: a subject-aware layer (a custom NFSv4 OperationFactory), or nfs4j support.
-
-AmoebaFS: truncate's splitTree can race outstanding split/join finalization actions
-  impl/simple/SimpleFileContent.scala (truncate), client/tkvl/TieredKeyValueList.scala (splitTree doc)
-  TKVL documents that a split racing outstanding split/join finalization can leave errant content in the left
-  tree. A truncate right after heavy writes could keep (or resurrect) segments past the new end.
-  No good solution at present. Candidates: wait for the tree's pending finalizations before splitting, or have the
-  truncate re-check (and delete) keys >= the split key in the left tree.
-
-AmoebaFS: Accurate filesystem usage reporting (statfs)
-    nfs/AmoebaNFS.scala getFsStat
-    getFsStat reports placeholder values (1 EiB / 2^48 files total, 0 used) because no accurate figure exists.
-    Factors to resolve:
-    - Raw usage is already tracked: per device (server/usage/StorageDeviceUsageManager), per pool as mean store
-      usage and maximumStoreSize (StoragePoolUsageManager, StoragePoolState), per group as
-      currentUsage/maximumSize (AllocationGroupState). Logical space needs the IDA expansion (replication xN,
-      Reed-Solomon width/k) and per-object and tree overhead (inode table, directory and file-content TKVLs).
-    - Sharing: a pool or group may serve several filesystems and other applications, so pool usage is not this
-      filesystem's usage. Per-filesystem accounting (bytes, inodes) or quotas need a design that avoids
-      hot-counter collisions (sharded or approximate counters, or periodic scans).
-    - Inodes have no fixed limit: total files is policy (a quota) or "large"; used files needs a count.
-    - Growth: groups gain pools, child groups and devices; which pools the filesystem allocates from depends on
-      its allocation strategy.
-    - Free vs available: reserves (CRL min-free, rebuild headroom) and degraded stores.
-    - Cost and staleness: statfs is called often; serve a cached value refreshed in the background.
-
-AmoebaFS: Outside AmoebaFS (nfs4j limitations, noted only)
-  - nfs4j's v4 CREATE discards the device major/minor, so mknod over v4 always stores rdev 0. GETATTR also always
-    reports rawdev 0.
-  - nfs4j's v4 SETATTR ignores the atime, so utimensat, touch -a and cp -p cannot set it.
-  - nfs4j's v4 CREATE (mkdir, symlink, mknod) returns times, not change attributes, as the directory's change_info.
 
 Follow-up to the DataObject TKVL: a RandomAccessReedSolomon-specialized, append-based DataObject node
 encoding. Rather than a full overwrite on every kv insert/delete, append operations insert kv pairs

@@ -58,7 +58,7 @@
   enrollments that a caller's own guards would not stop pass a fixed `taskId` to `prepareSystemDurableTask`
 - `SimpleTaskExecutor.allocateTask` uses one key per allocation, so a retry after an Unknown returns the committed
   attempt's task object. Its allocations run one at a time per executor, so they do not collide on the executor
-  object's cached revision. `DiskCatalog.deleteContents` maps unknown to `Fenced`.
+  object's cached revision. amoeba-disk's `DiskCatalog.deleteContents` maps unknown to `Fenced`.
   `SimpleTaskExecutor.prepareTask` re-reads the task object (settled) when its transaction fails, and runs the task if
   the object holds the one that transaction enrolled. If the object is free but has a newer revision, another process's
   executor uses it, and this one drops it

@@ -23,7 +23,7 @@
   `deleteTree` leaves before it clears the root. A host naming a different root (a root reduction ran between the two
   reads) restarts the read, at most `MaxRootRereads` times. Every other failure (a timeout, an unproven
   InvalidObject) fails the read: reporting such a tree as empty would let callers delete or overwrite live content.
-  The amoebafs managers (`SimpleDirectoryRootManager`, `SimpleFileRootManager`) take `readWith` like
+  AmoebaFS's managers (`SimpleDirectoryRootManager` and `SimpleFileRootManager`, in its repository) take `readWith` like
   `KVObjectRootManager`
 - Every time a new node is added to a list, an the minimum value of the new node and a pointer to the new object is
   inserted into the tier above it.

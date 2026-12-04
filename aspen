@@ -1,7 +1,6 @@
 #!/bin/bash
 #
-# Launcher for the command line programs: aspen, amoebafs and amoeba-disk. The latter two are symlinks
-# to this script, which runs the program named by the link it was invoked through.
+# Launcher for the aspen command line program.
 #
 # The runtime classpath is exported from sbt and cached under target/ rather than being
 # hardcoded here, so this script contains no machine-specific paths and can be checked in.
@@ -27,33 +26,17 @@ invocation_dir="$PWD"
 # ELOOP and never gets here.
 src="${BASH_SOURCE[0]}"
 
-# The first name in the chain that is a program's decides which one runs, so a link of any name to
-# amoeba-disk runs amoeba-disk. A chain that names neither amoebafs nor amoeba-disk runs aspen.
-program=""
-note_program() {
-  case "${1##*/}" in
-    amoebafs|amoeba-disk) program="${program:-${1##*/}}" ;;
-  esac
-}
-note_program "$src"
-
 while [[ -L $src ]]
 do
   link_dir="$(cd -P "$(dirname "$src")" && pwd)" || exit 1
   src="$(readlink "$src")"
-  note_program "$src"
 
   # A relative link target resolves against the directory holding the link, not the cwd.
   [[ $src == /* ]] || src="$link_dir/$src"
 done
 
-program="${program:-aspen}"
-
-case "$program" in
-  aspen) main_class=io.github.aspen_ddp.aspen.cmdline.Main ;;
-  amoeba-disk) main_class=io.github.aspen_ddp.aspen.amoebadisk.cmdline.Main ;;
-  *) main_class="io.github.aspen_ddp.aspen.$program.cmdline.Main" ;;
-esac
+program=aspen
+main_class=io.github.aspen_ddp.aspen.cmdline.Main
 
 repo_root="$(cd -P "$(dirname "$src")" && pwd)" || exit 1
 cd "$repo_root" || exit 1

@@ -1251,7 +1251,7 @@ transaction eventually resolves without operator action given a healthy quorum.
   never-saw stores, which are owed it.
 * **Retried unknowns.** `FailedStorageDeviceDurableTask` (`tombstone`, `moveStore`) and
   `MigratePoolToSetDurableTask.markComplete` detect their own commit by throwing, which each step handles (a misleading
-  log line, a lost best-effort nudge, one extra poll). `DiskCatalog.takeOwnership` may bump the fence epoch twice
+  log line, a lost best-effort nudge, one extra poll). amoeba-disk's `DiskCatalog.takeOwnership` may bump the fence epoch twice
   (harmless). `RebalancingDurableService.enroll` could enroll a stale plan again only if the task finished between the
   attempts. The "done" checks of `requestRebuild`, `transferStore`, `replaceRebuild` and `abortStoreTransfer` accept a
   state someone else produced, but only after an Unknown. Durable tasks enrolled by a larger transaction

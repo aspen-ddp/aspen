@@ -72,7 +72,7 @@ to the host's on-disk copy if the Radicle cannot be read within two seconds, and
 both fail. This endpoint is unauthenticated, which is an accepted risk for now.
 
 Clients never need a hand-maintained copy of the bootstrap config. Instead, every client command
-(everything except `bootstrap` and `host`, including those of `amoebafs` and `amoeba-disk`) takes an
+(everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and `amoeba-disk`) takes an
 `aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
 current working directory, or to the file named by `--output-client-config <file>`. Before creating
 anything, it checks that the file's directory exists and is writable and that the file does not

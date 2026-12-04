@@ -3,7 +3,6 @@ package io.github.aspen_ddp.aspen.common
 import java.nio.ByteBuffer
 import java.util.UUID
 
-import io.github.aspen_ddp.aspen.amoebafs.impl.simple.SimpleSymlink.SetSymLink
 import io.github.aspen_ddp.aspen.codec
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StoragePoolState}
@@ -54,10 +53,6 @@ class ContentEqualitySuite extends AnyFunSuite with Matchers {
 
   test("ServiceMessage") {
     checkContentEquality(i => ServiceMessage(HostId(uuid(1)), ClientId(uuid(2)), uuid(3), bytes(i, 0)))
-  }
-
-  test("SimpleSymlink.SetSymLink") {
-    checkContentEquality(i => SetSymLink(bytes(i, 0)))
   }
 
   test("QuicMessageCodec.Prefix") {

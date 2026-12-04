@@ -213,15 +213,6 @@ class MainSuite extends CommandLineProgramTests:
 
   private def parseCmd(cmd: String, args: String*): Option[Main.Args] = parseClientCommand(Main, cmd, args*)
 
-  test("aspen no longer takes the AmoebaFS commands"):
-    Main.Commands.map(_.name).toSet.intersect(Set("amoebafs", "create-filesystem", "list-filesystems")) shouldBe empty
-    parseCmd("list-filesystems") shouldBe None
-
-  test("aspen no longer takes the amoeba-disk commands"):
-    Main.Commands.map(_.name).toSet.intersect(
-      Set("vdisk-server", "create-disk", "list-disks", "grow-disk", "delete-disk")) shouldBe empty
-    parseCmd("list-disks") shouldBe None
-
   test("event-log parses its options as HLC bounds, a type and a limit"):
     val bare = parseCmd("event-log").getOrElse(fail("event-log did not parse"))
     bare.mode shouldBe "event-log"

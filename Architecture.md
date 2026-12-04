@@ -708,13 +708,13 @@ planned move: it takes the device's DataStores offline cleanly and marks the dev
 shut-down drive left in, or returned to, its original host stays offline until `restart-device` is 
 used. A drive is adopted only when its CRL is on it.
 
-Aspen is currently being co-developed with the distributed file system [AmoebaFS](Amoebafs.md) which is 
+Aspen is currently being co-developed with the distributed file system [AmoebaFS](https://github.com/aspen-ddp/amoebafs) which is 
 Aspen's first real-world use case. AmoebaFS is designed to both validate and demonstrate most of 
 Aspen's capabilities. It's still in the early stages of development but the core functionality is in 
 place and it serves as a good demonstration of how to use Aspen's feature set.
 
-A second application is included as well. Amoeba disks are virtual block devices stored in Aspen that can be exported
-as iSCSI LUNs. They are covered in [Virtual Disks](UsageGuide.md#virtual-disks).
+A second application, [amoeba-disk](https://github.com/aspen-ddp/amoeba-disk), provides virtual block devices stored in Aspen that can be
+exported as iSCSI LUNs. Both are separate projects that use Aspen as a library.
 
 For those interested in the details, the `docs/safety` directory contains specifications of the guarantees provided by
 the transaction, recovery, repair, and rebuild processes along with the reasoning behind them.

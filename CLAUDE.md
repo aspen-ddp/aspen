@@ -28,10 +28,9 @@ or spans modules, Read the relevant guides below explicitly.**
 | `server/crl/CLAUDE.md` | Crash Recovery Log format, sizing, admission limit, applied stubs |
 | `server/repair/CLAUDE.md` | ErrorTree/UnackedCommits repair scans, RepairProofs |
 | `server/rebuild/CLAUDE.md` | Store rebuilds, acceptor-since |
-| `amoebadisk/CLAUDE.md` | Virtual block devices and the TCMU frontend |
 
 Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/safety`, `Architecture.md`,
-`amoebadisk/DESIGN.md`, `server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
+`server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
 
 ## Key Architectural Components
 - **Objects**: all data lives in objects, identified by UUID, carrying a Revision (UUID of the last transaction to
@@ -69,7 +68,9 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
   that does the work and records the step done; after a crash the next unfinished step restarts. Exactly-once
 - **Hosts** (`server.Host`): a thin shell over `DeviceControl` (device management on one control thread) and
   `StoreRouter` (stores on their own executors)
-- **Amoeba disks** (`amoebadisk`): virtual block devices on Aspen, served to the kernel via TCMU
+- **Applications** live in their own repositories and use Aspen as a library, through `sbt publishLocal`: AmoebaFS
+  (https://github.com/aspen-ddp/amoebafs, a file system served over NFS) and amoeba-disk
+  (https://github.com/aspen-ddp/amoeba-disk, block devices served via TCMU). Normally checked out beside this one
 
 ## Cross-cutting invariants
 - **Pin rule**: every client transaction must contain a pin, a write that invalidates its own requirement once
@@ -107,12 +108,17 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
   (e.g. DSYNC channels, free-space queries); convert at the boundary with `os.Path.toNIO`
   (or `toIO` for `java.io.File`)
 - **Netty 4.2 QUIC** (`netty-codec-native-quic`, BoringSSL): the QUIC network plugin
-- **Protocol Buffers**: all Aspen encoding in `common.network.Codec` and one `codec.proto`. AmoebaFS inodes have their
-  own `amoebafs.proto`, which must not import it
+- **Protocol Buffers**: all Aspen encoding in `common.network.Codec` and one `codec.proto`. Applications
+  define their own formats and must not import it
 
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability
 - Prefer indented if/then/else syntax. Avoid single lines e.g. "if a == 1 then value" unless it enhances readability
-- `cmdline` is a work-in-progress; treat its interfaces as unstable. `aspen`, `amoebafs` and `amoeba-disk` are separate
-  programs on the `cmdline` toolkit (`CommandLineProgram`); `ProgramBoundarySuite` enforces what each may import
+- `cmdline` is a work-in-progress; treat its interfaces as unstable. Its toolkit (`CommandLineProgram`, `ClientSession`)
+  is also used by the applications' programs, so it may use neither `server` nor the `aspen` program;
+  `ProgramBoundarySuite` enforces this
+- AmoebaFS and amoeba-disk use the public API of `client`, `common`, `compute` and `cmdline`, and the test fixtures
+  (`IntegrationTestSuite`, `TestNetwork`, `LaggingStores`, `LogCapture`, `PinAudit`, `CommandLineProgramTests`). After
+  changing any of these, run `sbt publishLocal` here and `sbt test` in both
+- They are ordinary users with no special access: what they need from Aspen is made public, never `private[aspen_ddp]`
 - When changing a subsystem's behavior, update its module CLAUDE.md, not this file, unless an invariant above changes

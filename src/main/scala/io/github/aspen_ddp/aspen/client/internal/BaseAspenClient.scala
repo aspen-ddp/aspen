@@ -741,7 +741,7 @@ abstract class BaseAspenClient(
     if q.result.isCompleted then allocationQueries.remove(q.queryUUID)
     q.result
 
-  override private[aspen] def after(delay: FiniteDuration): Future[Unit] =
+  override def after(delay: FiniteDuration): Future[Unit] =
     val p = scala.concurrent.Promise[Unit]()
     backgroundTaskManager.schedule(delay)(p.trySuccess(()))
     p.future

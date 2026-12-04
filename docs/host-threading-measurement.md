@@ -18,7 +18,9 @@ Use the same hardware and Aspen system as the runs behind the "Store commit dela
 - one host, with a 16-store RS 16/10/12 FSIF pool, all 16 stores on one disk;
 - one amoeba-disk in that pool, served by `amoeba-disk serve` and mounted through `scripts/amoeba-disk-e2e/setup.sh`.
 
-The prerequisites are in `scripts/amoeba-disk-e2e/README.md` and `docs/amoeba-disk-tcmu-setup.md`. Keep everything
+The amoeba-disk files named in this document (`scripts/amoeba-disk-e2e/` and `docs/amoeba-disk-tcmu-setup.md`) are in the
+[amoeba-disk repository](https://github.com/aspen-ddp/amoeba-disk). `capture-job.sh` looks for a checkout of it beside this one, or in
+`AMOEBA_DISK_REPO`. The prerequisites are in `scripts/amoeba-disk-e2e/README.md` and `docs/amoeba-disk-tcmu-setup.md`. Keep everything
 except the host build the same between the two runs: the system, pool, disk, mount, amoeba-disk build and fio jobs.
 Leave the machine otherwise idle.
 

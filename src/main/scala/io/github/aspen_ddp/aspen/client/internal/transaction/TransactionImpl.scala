@@ -238,7 +238,7 @@ class TransactionImpl(val client: AspenClient,
 
     private[aspen] def deletedObjects: List[ObjectPointer] = TransactionImpl.this.deletedObjects
 
-    private[aspen] def updates(objectPointer: ObjectPointer): Boolean = TransactionImpl.this.updates(objectPointer)
+    def updates(objectPointer: ObjectPointer): Boolean = TransactionImpl.this.updates(objectPointer)
 
     private[aspen] def attachment[T <: AnyRef](key: AnyRef)(init: => T): T = TransactionImpl.this.attachment(key)(init)
 

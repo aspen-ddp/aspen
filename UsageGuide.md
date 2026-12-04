@@ -791,7 +791,7 @@ received by the network on to the client.
 ```
 
 ### Initializing AmoebaFS
-The next excerpt is condensed from AmoebaFS and shows the steps needed to create and register a new 
+The next excerpt is condensed from [AmoebaFS](https://github.com/aspen-ddp/amoebafs) and shows the steps needed to create and register a new 
 filesystem with Aspen. Everything happens in a single transaction, so there is never a filesystem without a name or a name
 without a filesystem. The complete version, in `SimpleFileSystem.scala`, also allows the inodes, directories, and file
 content to be allocated from different pools.
@@ -1055,53 +1055,8 @@ or if two different types share a UUID. A UUID collision names both classes and 
 from, including when one of them is a built-in Aspen type. Every type's UUID must be unique and must
 never change once it has been used, since it is stored in Aspen objects.
 
-## Virtual Disks
-A virtual disk is a block device stored in Aspen. Disks are managed with the `amoeba-disk` program (all commands also
-take the usual `--bootstrap-host` option):
-
-```
-amoeba-disk create <client-config> <disk-name> <size> --group <group-name> [--block-size 512|4096]
-    [--write-cache write-through|write-back] [--access single|alua]
-amoeba-disk list <client-config>
-amoeba-disk grow <client-config> <disk-name> <new-size>
-amoeba-disk delete <client-config> <disk-name>
-amoeba-disk set-write-cache <client-config> <disk-name> write-through|write-back
-amoeba-disk set-access <client-config> <disk-name> single|alua
-```
-
-Sizes are byte counts with an optional `K`, `M`, `G` or `T` binary suffix (`100G`). The size must be a multiple of
-the logical block size (4096 by default). The disk's objects, its block map included, are allocated from the given
-allocation group, which must have a maximum slice size; a disk can then grow beyond any one pool by adding pools to
-the group. Disks can only grow. `amoeba-disk delete` removes the disk and
-all of its data.
-
-Two settings control how a disk behaves:
-
-* **Write cache**: with `write-through`, the default, a write completes once it has been committed to Aspen. With `write-back`,
-  it completes as soon as it is in the memory of the server and becomes durable when the disk is flushed. This is faster, but
-  if `amoeba-disk serve` restarts while a filesystem on the disk is mounted, the filesystem can be silently corrupted.
-* **Access**: a `single` disk, the default, is served by one host at a time. An `alua` disk may be added on several hosts,
-  which lets the initiator fail over from one to another with multipath. It cannot be combined with `write-back`.
-
-A changed setting takes effect once the disk's servers have been restarted. Read `docs/amoeba-disk-tcmu-setup.md` before
-changing either of them on a disk that is in use.
-
-### Serving virtual disks
-`amoeba-disk serve` is a daemon that serves disks to the Linux kernel's TCMU target (LIO's `user:aspen` backstore), so
-they can be exported as iSCSI LUNs. It replaces tcmu-runner, which must be stopped, and must run as root:
-
-```
-sudo amoeba-disk serve <client-config> [--network-cache-dir <dir>] [--bootstrap-host ...]
-```
-
-It owns the `org.kernel.TCMUService1` D-Bus name (install `deploy/dbus/org.kernel.TCMUService1.conf` in
-`/etc/dbus-1/system.d/`), so targetcli can create backstores with
-`targetcli /backstores/user:aspen create name=<name> size=<size> cfgstring=<disk>`. `--network-cache-dir` persists
-network lookups across restarts and must not be shared with another process. See `docs/amoeba-disk-tcmu-setup.md` for
-the full setup.
-
 ## Where To Go From Here
-The AmoebaFS implementation is a good source for examples of how to use Aspen as are portions of the
+The [AmoebaFS](https://github.com/aspen-ddp/amoebafs) implementation is a good source for examples of how to use Aspen as are portions of the
 Aspen codebase itself. Aspen is a self-hosting system and is implemented in terms of itself. All the
 metadata needed to define and run an Aspen system is stored within the Aspen system as are most 
 of the operations it performs. Things like migrating a DataStore from one StorageDevice to another are 

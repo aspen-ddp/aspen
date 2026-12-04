@@ -2,7 +2,6 @@ package io.github.aspen_ddp.aspen.client
 
 import java.util.UUID
 
-import io.github.aspen_ddp.aspen.amoebafs.impl.StaticTypeRegistry
 import io.github.aspen_ddp.aspen.{client, common, server}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -19,9 +18,9 @@ object TypeRegistrySuite:
 class TypeRegistrySuite extends AnyFunSuite with Matchers:
   import TypeRegistrySuite.*
 
-  test("the built-in and amoebafs type lists register without duplicates"):
+  test("the built-in type lists register without duplicates"):
     noException should be thrownBy TypeRegistry(common.TypeFactories.factories, client.TypeFactories.factories,
-      server.TypeFactories.factories, StaticTypeRegistry.factories)
+      server.TypeFactories.factories)
 
   test("two factories sharing a UUID fail registration naming both classes"):
     val e = intercept[TypeRegistry.DuplicateTypeRegistration](TypeRegistry(List(FactoryA), List(FactoryB)))

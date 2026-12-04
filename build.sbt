@@ -12,12 +12,6 @@ lazy val root = (project in file(".")).
       
     scalacOptions ++= Seq("-feature", "-deprecation"), //, "-rewrite", "-source", "3.7-migration"),
 
-    resolvers += "mvnrepository" at "https://mvnrepository.com/artifact/",
-    
-    resolvers += "dCache Repository" at "https://download.dcache.org/nexus/content/repositories/releases",
-    resolvers += "Oracle Repository" at "https://download.oracle.com/maven",
-    resolvers += "sonatype-nexus-snapshots" at "https://oss.sonatype.org/content/repositories/snapshots",
-
     libraryDependencies ++= Seq(
       "org.scalatest"                    %% "scalatest"               % "3.2.18" % "test",
       "com.github.blemale"               %% "scaffeine"               % "5.2.1" % "compile",
@@ -28,7 +22,6 @@ lazy val root = (project in file(".")).
       "com.github.scopt"                 %% "scopt"                   % "4.1.0",
       "com.outr"                         %% "scribe"                  % "3.19.0",
       "com.outr"                         %% "scribe-slf4j2"           % "3.19.0",
-      "org.dcache"                       %  "nfs4j-core"              % "0.24.0",
       "org.yaml"                         %  "snakeyaml"               % "1.25",
       "io.scalecube"                     %  "scalecube-cluster"       % "2.7.12",
       "com.thesamet.scalapb"             %% "scalapb-runtime"         % scalapbVersion % "protobuf",
@@ -43,9 +36,6 @@ lazy val root = (project in file(".")).
                                                                                        classifier "osx-aarch_64",
       // Linux only: QuicNet falls back to NIO without it
       "io.netty"                         %  "netty-transport-native-epoll" % "4.2.19.Final" classifier "linux-x86_64",
-      // amoeba-disk serve's org.kernel.TCMUService1 D-Bus service (targetcli)
-      "com.github.hypfvieh"              %  "dbus-java-core"          % "5.2.2",
-      "com.github.hypfvieh"              %  "dbus-java-transport-native-unixsocket" % "5.2.2",
     ),
 
     // Include the Backblaze Java source files during compilation

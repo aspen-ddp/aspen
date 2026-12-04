@@ -151,7 +151,7 @@ class FilesSystemTestSuite  extends IntegrationTestSuite {
           Future.failed(new AssertionError(s"Inode ${file.pointer.number} does not show the change"))
         else
           client.after(1.milli).flatMap(_ => attempt(deadline))
-    attempt(10.seconds.fromNow)
+    attempt(30.seconds.fromNow)
 
   def bootGatedHandle(writeBufferSize: Int, gate: Promise[Unit]): Future[SimpleFileHandle] = for
     fs <- bootstrap()

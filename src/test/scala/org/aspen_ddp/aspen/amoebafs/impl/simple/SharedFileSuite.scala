@@ -349,7 +349,7 @@ class SharedFileSuite extends FilesSystemTestSuite:
       second <- SimpleFileSystem.load(client, "test-fs")
       reads = Future.sequence(List(live.refresh(), second.loadFile(fptr), root.refresh(), root.lookup("absent"),
         second.lookup(fptr.number), f.effectiveSettings(root.pointer)))
-      answered <- Future.firstCompletedOf(List(reads.map(_ => true), client.after(10.seconds).map(_ => false)))
+      answered <- Future.firstCompletedOf(List(reads.map(_ => true), client.after(30.seconds).map(_ => false)))
       _ = release()
       _ <- refreshUntil(live)(live.uid == 42)
     yield

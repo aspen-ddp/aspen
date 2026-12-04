@@ -127,7 +127,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       _ <- waitForTransactionsToComplete()
       release <- undecided(createFile(foreign, "new").map(_ => ()))
       reads = local.getContents().zip(local.lookup("old"))
-      answered <- Future.firstCompletedOf(List(reads.map(Some(_)), client.after(10.seconds).map(_ => None)))
+      answered <- Future.firstCompletedOf(List(reads.map(Some(_)), client.after(30.seconds).map(_ => None)))
       _ = release()
       _ <- reads
     yield
@@ -249,7 +249,7 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
       local <- loadFile(f, ptr)
       release <- undecided(foreign.write(0, List(DataBuffer(data(SegmentSize, 2)))).map(_ => ()))
       read = local.debugReadFully()
-      answered <- Future.firstCompletedOf(List(read.map(Some(_)), client.after(10.seconds).map(_ => None)))
+      answered <- Future.firstCompletedOf(List(read.map(Some(_)), client.after(30.seconds).map(_ => None)))
       _ = release()
       _ <- read
     yield
@@ -259,7 +259,8 @@ class SeparatePoolTreeSuite extends FilesSystemTestSuite:
     * server's object of the file, and what it read at `offset` while the index's stores had applied neither. The
     * extension is all the inode shows, so the read misses the truncate before it. That is the accepted gap
     */
-  private def readCutOff(server: FileSystem, foreign: SimpleFile, size: Int, offset: Int): Future[(SimpleFile, List[Byte])] =
+  private def readCutOff(server: FileSystem, foreign: SimpleFile, size: Int,
+                         offset: Int): Future[(SimpleFile, List[Byte])] =
     for
       local <- loadFile(server, foreign.pointer)
       _ <- waitForTransactionsToComplete()

@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.vdisk.tcmu
 
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, LockableBlockDevice, VDiskError}
+import org.aspen_ddp.aspen.vdisk.{DiskGeometry, LockableBlockDevice, VDiskError, WriteCache}
 import org.aspen_ddp.aspen.vdisk.tcmu.ring.Ring
 import org.aspen_ddp.aspen.vdisk.tcmu.scsi.ScsiCommands
 import org.aspen_ddp.aspen.vdisk.tcmu.sys.{Libc, Linux}
@@ -291,7 +291,7 @@ final class TcmuService(kernel: TcmuKernel,
     val ring = Ring.open(segment).fold(r => throw LifecycleError(EINVAL, s"invalid ring: $r"), identity)
     a.step = "start serving"
     val settings = DeviceSettings(k.size, k.blockSize, k.maxSectors, geometry.blockObjectSize, k.uio.device,
-      k.serial.getOrElse(a.disk))
+      k.serial.getOrElse(a.disk), writeBack = device.settings.writeCache == WriteCache.WriteBack)
     // Every report names the device, its UIO minor and its disk
     val failures = FailureLog(label(k.uio.device, a.minor, a.disk), log = log)
     val commands = ScsiCommands(device, settings, failures)

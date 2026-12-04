@@ -8,6 +8,7 @@ package org.aspen_ddp.aspen.vdisk.tcmu
   * @param blockObjectSize size in bytes of the disk's block objects, a multiple of `blockSize`
   * @param deviceName      the configfs device name
   * @param wwn             the unit serial: configfs `wwn/vpd_unit_serial` if present, otherwise the disk name
+  * @param writeBack       whether a WRITE completes from memory, reported as WCE
   */
 final case class DeviceSettings(
   size: Long,
@@ -15,6 +16,7 @@ final case class DeviceSettings(
   maxSectors: Int,
   blockObjectSize: Int,
   deviceName: String,
-  wwn: String):
+  wwn: String,
+  writeBack: Boolean):
 
   def lbaCount: Long = size / blockSize

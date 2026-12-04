@@ -1,6 +1,6 @@
 package org.aspen_ddp.aspen.vdisk.tcmu.scsi
 
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -24,10 +24,11 @@ trait ScsiHandler:
   *
   * Differences from tcmu-runner: a payload whose length does not match the transfer length is INVALID FIELD IN CDB
   * (tcmu-runner: HARDWARE ERROR); an UNMAP whose descriptor data length runs past the parameter list is PARAMETER
-  * LIST LENGTH ERROR and nothing is unmapped (tcmu-runner reads past the list); WRITE AND VERIFY writes then
-  * flushes instead of reading back; WRITE SAME with the UNMAP bit unmaps only an aligned range whose block is all
-  * zero (tcmu-runner also unmaps a non-zero block); COMPARE AND WRITE honors FUA; FORMAT UNIT unmaps the device,
-  * which reads back as zeros as tcmu-runner's zero-fill does, without the FORMAT IN PROGRESS state.
+  * LIST LENGTH ERROR and nothing is unmapped (tcmu-runner reads past the list); WRITE AND VERIFY makes the
+  * write durable (with a flush, on a write-back disk) instead of reading back; WRITE SAME with the UNMAP bit unmaps
+  * only an aligned range whose block is all zero (tcmu-runner also unmaps a non-zero block); COMPARE AND WRITE honors
+  * FUA; FORMAT UNIT unmaps the device, which reads back as zeros as tcmu-runner's zero-fill does, without the FORMAT
+  * IN PROGRESS state.
   *
   * A [[VDiskError]] maps to sense through [[ErrorMap]]; any other failure, synchronous or not, fails the returned
   * Future. Repeated per-command problems (disk errors, payload lengths that disagree with the CDB) go to `failures`,
@@ -48,6 +49,7 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
   private val MaxCawLength = 1                      // MAX_CAW_LENGTH
   private val ReportLuns = 0xA0
   private val MaxWriteSameChunk = 1024L * 1024
+  private val WriteSameInFlight = 16                // chunks of one WRITE SAME written at once
 
   @volatile private var current = initial
   private val capacityChanged = new AtomicBoolean(false)
@@ -192,7 +194,8 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
       val offset = lba * s.blockSize
       locked(List((offset, data.length.toLong)), caw = false):
         val written = device.write(offset, data, Cdb.fua(cdb))
-        if verify then
+        // A write-through disk's write is durable already, and a flush would wait for other commands' writes too
+        if verify && s.writeBack then
           written.flatMap(_ => device.flush())
         else
           written
@@ -269,15 +272,36 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
           val maxChunk = math.min(s.maxSectors.toLong, math.max(1L, MaxWriteSameChunk / s.blockSize))
           val chunkBlocks = math.max(1L, math.min(maxChunk, blocks)).toInt
           val chunk = Array.concat(Seq.fill(chunkBlocks)(block)*)
-          def from(next: Long): Future[Unit] =
-            if next == blocks then
-              Future.unit
-            else
-              val n = math.min(chunkBlocks.toLong, blocks - next).toInt
-              val data = if n == chunkBlocks then chunk else chunk.take(n * s.blockSize)
-              device.write((lba + next) * bs, data, fua = false).flatMap(_ => from(next + n))
-          from(0)
+          def write(at: Long): Future[Unit] =
+            val n = math.min(chunkBlocks.toLong, blocks - at).toInt
+            val data = if n == chunkBlocks then chunk else chunk.take(n * s.blockSize)
+            device.write((lba + at) * bs, data, fua = false)
+          writeChunks(blocks, chunkBlocks, write)
       .map(_ => (ScsiResult.Good, Array.emptyByteArray))
+
+  /** Calls `write` with the start of each chunk, at most `WriteSameInFlight` at once. The chunks carry the same data,
+    * so their order does not matter. After a failure no more are started, and the result fails once those in flight
+    * have ended: until then the caller must hold the range lock
+    */
+  private def writeChunks(blocks: Long, chunkBlocks: Int, write: Long => Future[Unit]): Future[Unit] =
+    val next = new AtomicLong(0)
+    val failed = Promise[Unit]()
+    def run(): Future[Unit] =
+      val at = if failed.isCompleted then blocks else next.getAndAdd(chunkBlocks)
+      if at >= blocks then
+        Future.unit
+      else
+        // A synchronous throw must not leave the other chunks behind either
+        val written =
+          try write(at)
+          catch case e: Throwable if !e.isInstanceOf[VirtualMachineError] => Future.failed(e)
+        written.transformWith:
+          case scala.util.Success(_) => run()
+          case scala.util.Failure(e) =>
+            failed.tryFailure(e)
+            Future.unit
+    Future.sequence(List.fill(WriteSameInFlight)(run())).flatMap: _ =>
+      if failed.isCompleted then failed.future else Future.unit
 
   // ---- COMPARE AND WRITE ----
 

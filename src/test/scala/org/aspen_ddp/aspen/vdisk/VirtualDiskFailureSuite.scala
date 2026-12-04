@@ -39,7 +39,8 @@ class VirtualDiskFailureSuite extends IntegrationTestSuite:
     client.getStoragePool(Radicle.poolId).map(pool => new PoolObjectAllocator(client, pool))
 
   private def createDisk(name: String = "d"): Future[DiskInfo] =
-    allocator().flatMap(alloc => DiskCatalog.create(client, name, alloc, DiskSize))
+    allocator().flatMap(alloc => DiskCatalog.create(client, name, alloc, DiskSize,
+      settings = DiskSettings(WriteCache.WriteBack)))
 
   private def acquire(config: VDiskConfig = VDiskConfig(), name: String = "d"): Future[VirtualDisk] =
     VirtualDisk.acquire(client, name, config).map: d =>

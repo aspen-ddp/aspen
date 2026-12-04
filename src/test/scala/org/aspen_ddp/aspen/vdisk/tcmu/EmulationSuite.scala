@@ -9,7 +9,8 @@ import org.scalatest.matchers.should.Matchers
 class EmulationSuite extends AnyFunSuite with Matchers:
 
   private val Wwn = "a5d1e2f3-4a5b-46c7-8d9e-0f1a2b3c4d5e"
-  private val settings = DeviceSettings(8L * 1024 * 1024, 4096, 1024, 16384, "vd1", Wwn)
+  private val settings = DeviceSettings(8L * 1024 * 1024, 4096, 1024, 16384, "vd1", Wwn, writeBack = true)
+  private val writeThrough = settings.copy(writeBack = false)
 
   private def hex(s: String): Array[Byte] =
     s.split("\\s+").filter(_.nonEmpty).map(b => Integer.parseInt(b, 16).toByte)
@@ -20,11 +21,12 @@ class EmulationSuite extends AnyFunSuite with Matchers:
 
   private def cdb(bytes: Int*): Array[Byte] = bytes.map(_.toByte).toArray
 
-  private def run(c: Array[Byte], dataOut: Array[Byte] = Array.empty): (ScsiResult, Array[Byte]) =
-    Emulation.handle(c, settings, () => dataOut).getOrElse(fail(f"opcode 0x${c(0)}%02x not handled"))
+  private def run(c: Array[Byte], dataOut: Array[Byte] = Array.empty, s: DeviceSettings = settings)
+      : (ScsiResult, Array[Byte]) =
+    Emulation.handle(c, s, () => dataOut).getOrElse(fail(f"opcode 0x${c(0)}%02x not handled"))
 
-  private def ok(c: Array[Byte]): Array[Byte] =
-    val (r, data) = run(c)
+  private def ok(c: Array[Byte], s: DeviceSettings = settings): Array[Byte] =
+    val (r, data) = run(c, s = s)
     r.status should be (ScsiStatus.Good)
     r.readLen should be (Some(data.length))
     data
@@ -88,7 +90,7 @@ class EmulationSuite extends AnyFunSuite with Matchers:
 
   // scsi.c:tcmu_emulate_mode_sense over modesense_handlers (handle_rwrecovery_page, handle_cache_page,
   // handle_control_page), no block descriptors. Differences, by design: the header's device-specific parameter
-  // has DPOFUA (10h) set, and the caching page has WCE (byte 2 bit 2) set because the disk is always write-back.
+  // has DPOFUA (10h) set, and the caching page has WCE (byte 2 bit 2) set when the disk is write-back, as here.
   private val GoldenModeSense6All = Array.concat(
     hex("2f 00 10 00"),
     hex("01 0a"), zeros(10),
@@ -206,6 +208,13 @@ class EmulationSuite extends AnyFunSuite with Matchers:
     d(4) should be (0x08.toByte)
     (d(4 + 2) & 0x04) should not be (0)
 
+  test("the caching page of a write-through disk has WCE clear, and the header still has DPOFUA"):
+    val six = ok(modeSense6(0x08), writeThrough)
+    six.toSeq should be (Array.concat(hex("17 00 10 00 08 12 00"), zeros(17)).toSeq)
+    val ten = ok(modeSense10(0x08), writeThrough)
+    ten.toSeq should be (Array.concat(hex("00 1a 00 10 00 00 00 00 08 12 00"), zeros(17)).toSeq)
+    ok(modeSense6(0x08))(4 + 2) should be (0x04.toByte)
+
   test("MODE SENSE 6 all pages golden vector"):
     ok(modeSense6(0x3f)).toSeq should be (GoldenModeSense6All.toSeq)
 
@@ -253,6 +262,15 @@ class EmulationSuite extends AnyFunSuite with Matchers:
     page(2) = 0
     val list = Array.concat(hex("00 00 00 00"), page)
     sameSense(run(modeSelect6(0x10, list.length), list)._1, Sense.InvalidFieldInParamList)
+
+  test("MODE SELECT on a write-through disk accepts only WCE clear"):
+    val clear = cachingPage.clone()
+    clear(2) = 0
+    def select(page: Array[Byte]): ScsiResult =
+      val list = Array.concat(hex("00 00 00 00"), page)
+      run(modeSelect6(0x10, list.length), list, writeThrough)._1
+    select(clear) should be (ScsiResult.Good)
+    sameSense(select(cachingPage), Sense.InvalidFieldInParamList)
 
   test("MODE SELECT with SP set is rejected"):
     val list = Array.concat(hex("00 00 00 00"), cachingPage)

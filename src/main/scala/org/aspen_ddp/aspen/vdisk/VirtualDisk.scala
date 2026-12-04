@@ -14,7 +14,11 @@ import scala.collection.mutable.ListBuffer
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success}
 
-/** A virtual disk served by its single owner, with write-back caching.
+/** A virtual disk served by its single owner, write-through or write-back (`DiskSettings.writeCache`).
+  *
+  * On a write-through disk a write or unmap completes once everything it changed is committed. Each write is treated
+  * as FUA, so it commits at once, and those arriving during a block's commit share the next one. The rest of this
+  * describes a write-back disk, whose mechanisms a write-through one shares.
   *
   * Writes complete once they are in `BlockState.dirty`. Background writeback commits each block's dirty data after
   * `coalesceWindow`, or at once for FLUSH, FUA and a block dirty from end to end. When the waiting blocks hold more
@@ -60,6 +64,8 @@ final class VirtualDisk private (val client: AspenClient,
 
   private given ExecutionContext = client.clientContext
 
+  private val writeThrough = info.settings.writeCache == WriteCache.WriteThrough
+
   @volatile private var currentGeometry: DiskGeometry = info.geometry
 
   def geometry: DiskGeometry = currentGeometry
@@ -93,7 +99,7 @@ final class VirtualDisk private (val client: AspenClient,
   private var nextDeleteSeq = 0L
   /** Seqs of the deletions not yet done, whether pending or in the running map transaction */
   private val outstandingDeletes = mutable.TreeSet[Long]()
-  /** FLUSHes waiting for every deletion up to a seq */
+  /** FLUSHes, write-through unmaps and superseded writes waiting for every deletion up to a seq */
   private val deleteWaiters = ListBuffer[(Long, Promise[Unit])]()
   /** Writes waiting for the dirty total to drop below `dirtyHardLimit` */
   private val throttled = ListBuffer[Promise[Unit]]()
@@ -166,6 +172,7 @@ final class VirtualDisk private (val client: AspenClient,
         stopped match
           case Some(err) => Future.failed(err)
           case None =>
+            val durable = fua || writeThrough
             nextSeq += 1
             val seq = nextSeq
             val segs = geom.segments(offset, data.length)
@@ -174,9 +181,9 @@ final class VirtualDisk private (val client: AspenClient,
               val bytes =
                 if segs.size == 1 then data
                 else Arrays.copyOfRange(data, seg.offsetInRequest, seg.offsetInRequest + seg.length)
-              putDirty(seg.blockIndex, block(seg.blockIndex), seg.offsetInBlock, bytes, seq, fua)
+              putDirty(seg.blockIndex, block(seg.blockIndex), seg.offsetInBlock, bytes, seq, durable)
             val throttle = throttleWrite()
-            if fua then Future.sequence(waits).flatMap(_ => throttle) else throttle
+            if durable then Future.sequence(waits).flatMap(_ => throttle) else throttle
 
   def flush(): Future[Unit] = locked:
     stopped match
@@ -194,12 +201,13 @@ final class VirtualDisk private (val client: AspenClient,
             mapKickRequested = true
           Future.sequence(waits).map(_ => ())
 
-  /** Every covered byte reads as zero once this completes. Each block the ranges cover entirely is unmapped: its
-    * object is deleted by a later map transaction, which FLUSH waits for. Each other covered piece is zeroed by a
-    * write, as a non-FUA `write` would, unless its block holds nothing that could read as non-zero. Blocks with such
-    * a piece whose map entry is not yet known are looked up first, and everything is then applied in one monitor
-    * section. Such an unmap therefore takes effect only after that lookup, so a write that overlaps it in time may be
-    * applied before it; SCSI does not order overlapping commands, so either outcome is allowed.
+  /** Every covered byte reads as zero once this completes, and on a write-through disk stays so after a crash. Each
+    * block the ranges cover entirely is unmapped: its object is deleted by a later map transaction, which FLUSH waits
+    * for. Each other covered piece is zeroed by a write, as a non-FUA `write` would, unless its block holds nothing
+    * that could read as non-zero. Blocks with such a piece whose map entry is not yet known are looked up first, and
+    * everything is then applied in one monitor section. Such an unmap therefore takes effect only after that lookup,
+    * so a write that overlaps it in time may be applied before it; SCSI does not order overlapping commands, so either
+    * outcome is allowed.
     */
   def unmap(ranges: List[(Long, Long)]): Future[Unit] =
     val geom = currentGeometry
@@ -425,7 +433,9 @@ final class VirtualDisk private (val client: AspenClient,
 
   // ---- UNMAP ----
 
-  /** Unmaps the whole blocks and zeroes the other pieces. Under the monitor */
+  /** Unmaps the whole blocks and zeroes the other pieces. On a write-through disk, completes once the zeros are
+    * committed and the deletions done. Under the monitor
+    */
   private def applyUnmap(ranges: List[(Long, Long)])(using Deferred): Future[Unit] =
     stopped match
       case Some(err) => Future.failed(err)
@@ -443,11 +453,17 @@ final class VirtualDisk private (val client: AspenClient,
           val st = block(seg.blockIndex)
           !wholeSet.contains(seg.blockIndex) &&
             !(st.lookedUp && st.pointer.isEmpty && st.dirty.isEmpty && st.inFlight.isEmpty)
-        zeroed.foreach: seg =>
+        val waits = zeroed.map: seg =>
           putDirty(seg.blockIndex, block(seg.blockIndex), seg.offsetInBlock, new Array[Byte](seg.length), seq,
-            fua = false)
+            fua = writeThrough)
         releaseThrottled()
-        if zeroed.nonEmpty then throttleWrite() else Future.unit
+        val throttle = if zeroed.nonEmpty then throttleWrite() else Future.unit
+        if writeThrough then
+          // Even when this queued no deletion: a block that already reads as zeros may owe it to an earlier unmap whose
+          // deletion is still pending or in a running map transaction. Every later deletion has a higher seq
+          Future.sequence(waits ++ awaitDeletes(nextDeleteSeq)).flatMap(_ => throttle)
+        else
+          throttle
 
   /** Every block entirely covered by one of the ranges, each once */
   private def fullyCovered(geom: DiskGeometry, ranges: List[(Long, Long)]): List[Long] =
@@ -910,7 +926,7 @@ object VirtualDisk:
     override def fillInStackTrace(): Throwable = this
 
   /** Loads the disk and takes ownership of it, fencing any previous owner. `beforeOverwrite` can stop the takeover
-    * (see `DiskCatalog.takeOwnership`).
+    * (see `DiskCatalog.takeOwnership`). The disk is served with `settings`, or with its stored ones if None.
     *
     * A flush is acknowledged once the stores have voted for its commits, before they apply them, and an ordinary read by
     * another client can return what such a commit replaces. So the size, the map and each block's first fetch are read
@@ -919,6 +935,7 @@ object VirtualDisk:
     * transactions holding write locks, since any of them may have been flushed.
     */
   def acquire(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig(),
+              settings: Option[DiskSettings] = None,
               beforeOverwrite: () => Future[Unit] = () => Future.unit): Future[VirtualDisk] =
     given ExecutionContext = client.clientContext
 
@@ -930,7 +947,8 @@ object VirtualDisk:
         LruTierCache(TierCache.DefaultNodesPerTier, anyRoot = true), Some(client.settledReader)).getDataObjectTree()
       allocator <- client.getAllocator(info.allocatorId)
     yield
-      new VirtualDisk(client, info, fenceRevision, BlockMap(tree), allocator, config)
+      val served = info.copy(settings = settings.getOrElse(info.settings))
+      new VirtualDisk(client, served, fenceRevision, BlockMap(tree), allocator, config)
 
   /** Sub-ranges of [from, to) that no piece covers. `pieces` are sorted by offset and do not overlap, as a
     * CleanBlock's and a SegmentSnapshot's are. Only the pieces overlapping the range are looked at, the first found by

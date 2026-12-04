@@ -6,8 +6,10 @@ import scala.concurrent.Future
   * Requests may be outstanding together and may complete in any order. Failures are reported as [[VDiskError]]s,
   * which the frontend translates to SCSI status.
   *
-  * Writes complete once the data is held in memory. `flush`, and writes with `fua`, complete only once the covered
-  * data is committed. A read always returns the bytes of every write that completed before it was issued.
+  * On a write-through disk (`DiskSettings.writeCache`) `write` and `unmap` complete only once everything they changed
+  * is committed. On a write-back one they complete once the change is held in memory, and only `flush`, and writes
+  * with `fua`, wait for the covered data to be committed. A read always returns the bytes of every write that
+  * completed before it was issued.
   */
 trait BlockDevice:
 
@@ -36,6 +38,9 @@ enum LockState:
   * own lock operations onto it
   */
 trait LockableBlockDevice extends BlockDevice:
+
+  /** The disk's settings as of when this device was opened, which it keeps however they are changed later */
+  def settings: DiskSettings
 
   /** Takes ownership (fencing any other owner). Idempotent while Locked; concurrent calls share one takeover */
   def acquire(): Future[Unit]

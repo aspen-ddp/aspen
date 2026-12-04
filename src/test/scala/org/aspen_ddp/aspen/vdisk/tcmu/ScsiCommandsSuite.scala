@@ -14,7 +14,7 @@ class ScsiCommandsSuite extends AsyncFunSuite with Matchers:
 
   private val Mi = 1024L * 1024
   private val Bs = 4096
-  private val settings = DeviceSettings(8 * Mi, Bs, 1024, 16384, "vd1", "wwn")
+  private val settings = DeviceSettings(8 * Mi, Bs, 1024, 16384, "vd1", "wwn", writeBack = true)
 
   private def fixture(geo: DiskGeometry = DiskGeometry(8 * Mi, Bs, 16384)): (FakeBlockDevice, ScsiCommands) =
     val dev = new FakeBlockDevice(geo)
@@ -209,7 +209,7 @@ class ScsiCommandsSuite extends AsyncFunSuite with Matchers:
     val p = pattern(Bs, 9)
     run(cmds, writeSame16(0, 5, unmap = false), p).map: (r, _) =>
       good(r)
-      dev.logged.map(c => (c._2(0), c._2(1).asInstanceOf[List[Byte]].length)) should be (List(
+      dev.logged.map(c => (c._2(0), c._2(1).asInstanceOf[Seq[Byte]].length)) should be (List(
         (0L, 2 * Bs), (2L * Bs, 2 * Bs), (4L * Bs, Bs)))
 
   test("WRITE SAME chunks are at most 1 MiB"):
@@ -217,8 +217,57 @@ class ScsiCommandsSuite extends AsyncFunSuite with Matchers:
     val p = pattern(Bs, 3)
     run(cmds, writeSame16(0, 300, unmap = false), p).map: (r, _) =>
       good(r)
-      dev.logged.map(c => (c._2(0), c._2(1).asInstanceOf[List[Byte]].length)) should be (List(
+      dev.logged.map(c => (c._2(0), c._2(1).asInstanceOf[Seq[Byte]].length)) should be (List(
         (0L, 256 * Bs), (256L * Bs, 44 * Bs)))
+
+  /** A 64 MiB WRITE SAME that cannot be an unmap, as it starts at LBA 1. It is written in 64 chunks, each held. The
+    * first chunks are issued together, so all of them have been once `dev.call(0)` continues
+    */
+  private def longWriteSame(): (FakeBlockDevice, ScsiCommands, Future[(ScsiResult, Array[Byte])]) =
+    val dev = new FakeBlockDevice(DiskGeometry(128 * Mi, Bs, 16384), auto = false)
+    val cmds = new ScsiCommands(dev, settings.copy(size = 128 * Mi))
+    (dev, cmds, run(cmds, writeSame16(1, 64 * Mi / Bs, unmap = true), new Array[Byte](Bs)))
+
+  test("a chunked WRITE SAME has several chunks in flight"):
+    val (dev, _, done) = longWriteSame()
+    for
+      _ <- dev.call(0)
+      _ = dev.names should be (List.fill(16)("write"))
+      _ = dev.calls(3).succeed()
+      next <- dev.call(16)
+      _ = dev.names should be (List.fill(17)("write"))
+      _ = dev.auto = true
+      _ = dev.calls.filterNot(_.promise.isCompleted).foreach(_.succeed())
+      (r, _) <- done
+    yield
+      next.args.head should be (Bs + 16 * Mi)
+      good(r)
+      dev.calls.map(_.args.head) should be (List.tabulate(64)(i => Bs + i * Mi))
+
+  test("a failed chunk fails the command only once the chunks in flight have ended"):
+    val (dev, cmds, done) = longWriteSame()
+    for
+      _ <- dev.call(0)
+      chunks = dev.calls
+      _ = chunks.length should be (16)
+      _ = dev.auto = true
+      _ = dev.readData = (_, n) => new Array[Byte](n)
+      _ = chunks(3).fail(VDiskError.DiskFailed("x"))
+      _ = chunks.zipWithIndex.foreach((c, i) => if i != 3 && i != 9 then c.succeed())
+      // Overlaps the command's range, so it starts only once that is released
+      cawDone = run(cmds, caw(1, 1), new Array[Byte](2 * Bs))
+      // Other commands run meanwhile, so anything that could follow from the failure has happened
+      _ <- run(cmds, write10(0, 1), new Array[Byte](Bs)).flatMap(_ => run(cmds, read10(0, 1), capacity = Bs))
+      _ = (done.isCompleted, dev.names.drop(16)) should be ((false, List("write", "read")))
+      _ = chunks(9).succeed()
+      (r, _) <- done
+      (cawResult, _) <- cawDone
+    yield
+      expectSense(r, Sense.WriteError)
+      good(cawResult)
+      // The COMPARE AND WRITE's own calls: no chunk was issued after the failure
+      dev.logged.drop(18).map((name, args) => (name, args.head)) should be (
+        List(("read", Bs.toLong), ("write", Bs.toLong)))
 
   test("WRITE SAME rejects a zero count, a bad payload and an out-of-range block"):
     val (dev, cmds) = fixture()
@@ -238,6 +287,14 @@ class ScsiCommandsSuite extends AsyncFunSuite with Matchers:
     run(cmds, writeVerify10(7, 1), data).map: (r, _) =>
       good(r)
       dev.logged should be (List(("write", List(7L * Bs, data.toList, false)), ("flush", Nil)))
+
+  test("WRITE AND VERIFY on a write-through disk does not flush"):
+    val dev = new FakeBlockDevice()
+    val cmds = new ScsiCommands(dev, settings.copy(writeBack = false))
+    val data = pattern(Bs, 2)
+    run(cmds, writeVerify10(7, 1), data).map: (r, _) =>
+      good(r)
+      dev.logged should be (List(("write", List(7L * Bs, data.toList, false))))
 
   test("COMPARE AND WRITE writes on match"):
     val (dev, cmds) = fixture()

@@ -49,9 +49,10 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
     synchronized(handles.toList).foreach(h => Try(h.close()))
     synchronized(handles.clear())
 
-  private def createDisk(): Future[DiskInfo] =
+  private def createDisk(writeCache: WriteCache): Future[DiskInfo] =
     client.getStoragePool(Radicle.poolId).flatMap: pool =>
-      DiskCatalog.create(client, "d", new PoolObjectAllocator(client, pool), DiskSize)
+      DiskCatalog.create(client, "d", new PoolObjectAllocator(client, pool), DiskSize,
+        settings = DiskSettings(writeCache))
 
   private def openHandle(name: String): Future[DiskHandle] =
     DiskHandle.open(client, name, Held).map: h =>
@@ -66,7 +67,8 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
   /** Creates disk `d`, a fake kernel device of `kernelSize` for it and the service; adds the device, runs `body`,
     * then removes every device, whatever `body`'s outcome.
     */
-  private def withDevice(kernelSize: Long = DiskSize, beforeAdd: => Future[Unit] = Future.unit)(
+  private def withDevice(kernelSize: Long = DiskSize, beforeAdd: => Future[Unit] = Future.unit,
+                         writeCache: WriteCache = WriteCache.WriteBack)(
       body: Fx => Future[Assertion]): Future[Assertion] =
     val k = FakeTcmuKernel()
     kernel = Some(k)
@@ -74,7 +76,7 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
     val fx = Fx(k, service)
     val result =
       for
-        _ <- createDisk()
+        _ <- createDisk(writeCache)
         _ <- beforeAdd
         _ = k.addDevice(Minor, "dev1", "aspen/d", kernelSize)
         _ <- service.added(Minor, reopen = false)
@@ -180,6 +182,22 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
         h <- takeOver()
         r <- h.read(3L * Bs, data.length)
       yield
+        good(w)
+        r.toList should be (data.toList)
+
+  atest("a write-through device reports WCE clear and its completed WRITE is durable after takeover"):
+    val data = pattern(2 * Bs, 8)
+    val cachingPage = Array[Byte](0x1a, 0, 0x08, 0, 24, 0)
+    withDevice(writeCache = WriteCache.WriteThrough): fx =>
+      for
+        m <- run(fx.ring, cachingPage, readLen = 24)
+        w <- run(fx.ring, write10(3, 2), data)
+        _ = fx.served.close()
+        h <- takeOver()
+        r <- h.read(3L * Bs, data.length)
+      yield
+        good(m)
+        (m.data(4 + 2) & 0x04) should be (0)
         good(w)
         r.toList should be (data.toList)
 

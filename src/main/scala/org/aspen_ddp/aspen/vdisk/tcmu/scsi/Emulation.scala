@@ -10,9 +10,10 @@ import org.aspen_ddp.aspen.vdisk.tcmu.DeviceSettings
 /** Emulation of the SCSI commands that do not touch disk data, following tcmu-runner's `scsi.c` and
   * `tcmur_cmd_handler.c:handle_sync_cmd` for a handler with no ALUA port.
   *
-  * Intentional differences from tcmu-runner: the disk is write-back, so the caching page has WCE set and the mode
-  * parameter header has DPOFUA set; logical block provisioning is always enabled with an unmap granularity of one
-  * block object; INQUIRY reports SPC-4 and no 3PC (EXTENDED COPY is not implemented); VPD 0xB1 is not offered.
+  * Intentional differences from tcmu-runner: the caching page has WCE set only when the disk is write-back, and
+  * the mode parameter header always has DPOFUA set; logical block provisioning is always enabled with an unmap
+  * granularity of one block object; INQUIRY reports SPC-4 and no 3PC (EXTENDED COPY is not implemented); VPD 0xB1 is
+  * not offered.
   *
   * REPORT SUPPORTED OPERATION CODES is not emulated: tcmu-runner's MAINTENANCE IN handling covers only REPORT
   * TARGET PORT GROUPS (ALUA), so MAINTENANCE IN is not owned here.
@@ -55,10 +56,10 @@ object Emulation:
           case Op.TestUnitReady => (ScsiResult.Good, Array.emptyByteArray)
           case Op.RequestSense => requestSense(cdb)
           case Op.Inquiry => inquiry(cdb, settings)
-          case Op.ModeSense6 => modeSense(cdb, ten = false)
-          case Op.ModeSense10 => modeSense(cdb, ten = true)
-          case Op.ModeSelect6 => modeSelect(cdb, ten = false, dataOut)
-          case Op.ModeSelect10 => modeSelect(cdb, ten = true, dataOut)
+          case Op.ModeSense6 => modeSense(cdb, settings, ten = false)
+          case Op.ModeSense10 => modeSense(cdb, settings, ten = true)
+          case Op.ModeSelect6 => modeSelect(cdb, settings, ten = false, dataOut)
+          case Op.ModeSelect10 => modeSelect(cdb, settings, ten = true, dataOut)
           case Op.StartStop => startStop(cdb)
           case Op.ReadCapacity10 => readCapacity10(cdb, settings)
           case _ => readCapacity16(cdb, settings))
@@ -231,12 +232,13 @@ object Emulation:
     buf(1) = 0x0a
     buf
 
-  /** scsi.c:handle_cache_page, with WCE always set */
-  private def cachingPage: Array[Byte] =
+  /** scsi.c:handle_cache_page */
+  private def cachingPage(settings: DeviceSettings): Array[Byte] =
     val buf = new Array[Byte](20)
     buf(0) = 0x08
     buf(1) = 0x12
-    buf(2) = 0x04 // WCE
+    if settings.writeBack then
+      buf(2) = 0x04 // WCE
     buf
 
   /** scsi.c:handle_control_page */
@@ -251,23 +253,25 @@ object Emulation:
     buf
 
   /** Current values of every mode page, in page code order (scsi.c:modesense_handlers) */
-  private def modePages: List[Array[Byte]] = List(rwRecoveryPage, cachingPage, controlPage)
+  private def modePages(settings: DeviceSettings): List[Array[Byte]] =
+    List(rwRecoveryPage, cachingPage(settings), controlPage)
 
-  private def modePage(code: Int): Option[Array[Byte]] = modePages.find(p => (p(0) & 0x3f) == code)
+  private def modePage(settings: DeviceSettings, code: Int): Option[Array[Byte]] =
+    modePages(settings).find(p => (p(0) & 0x3f) == code)
 
   /** scsi.c:tcmu_emulate_mode_sense. No block descriptors; DPOFUA set in the header. No field is changeable, so
     * changeable values (PC = 1) are all zero; saved values (PC = 3) are not supported.
     */
-  private def modeSense(cdb: Array[Byte], ten: Boolean): Response =
+  private def modeSense(cdb: Array[Byte], settings: DeviceSettings, ten: Boolean): Response =
     val pc = (cdb(2) >> 6) & 0x03
     val pageCode = cdb(2) & 0x3f
     val subpage = cdb(3) & 0xff
     val allocLen = if ten then be(cdb, 7, 2) else (cdb(4) & 0xffL)
     val selected =
       if pageCode == 0x3f then
-        Some(modePages)
+        Some(modePages(settings))
       else if subpage == 0 then
-        modePage(pageCode).map(List(_))
+        modePage(settings, pageCode).map(List(_))
       else
         None
     selected match
@@ -297,7 +301,8 @@ object Emulation:
     * Unlike tcmu-runner, which takes the page code from reserved CDB byte 2, the pages are read from the
     * parameter list, and SP gives SAVING PARAMETERS NOT SUPPORTED.
     */
-  private def modeSelect(cdb: Array[Byte], ten: Boolean, dataOut: () => Array[Byte]): Response =
+  private def modeSelect(cdb: Array[Byte], settings: DeviceSettings, ten: Boolean, dataOut: () => Array[Byte])
+      : Response =
     val listLen = (if ten then be(cdb, 7, 2) else (cdb(4) & 0xffL)).toInt
     val headerLen = if ten then 8 else 4
     if listLen == 0 then
@@ -316,12 +321,12 @@ object Emulation:
         if blockDescLen != 0 then
           error(Sense.InvalidFieldInParamList)
         else
-          checkPages(list, headerLen) match
+          checkPages(list, headerLen, settings) match
             case Some(r) => error(r)
             case None => (ScsiResult.Good, Array.emptyByteArray)
 
   @tailrec
-  private def checkPages(list: Array[Byte], offset: Int): Option[ScsiResult] =
+  private def checkPages(list: Array[Byte], offset: Int, settings: DeviceSettings): Option[ScsiResult] =
     if offset == list.length then
       None
     else if offset + 2 > list.length then
@@ -330,7 +335,7 @@ object Emulation:
       val end = offset + 2 + (list(offset + 1) & 0xff)
       // PS (bit 7) is reserved in MODE SELECT; SPF (bit 6) would select a subpage, of which there are none
       val code = list(offset) & 0x7f
-      modePage(code) match
+      modePage(settings, code) match
         case None => Some(Sense.InvalidFieldInParamList)
         case Some(_) if end > list.length => Some(Sense.ParamListLength)
         case Some(current) =>
@@ -339,7 +344,7 @@ object Emulation:
           if !java.util.Arrays.equals(sent, current) then
             Some(Sense.InvalidFieldInParamList)
           else
-            checkPages(list, end)
+            checkPages(list, end, settings)
 
   // ---- Other ----
 

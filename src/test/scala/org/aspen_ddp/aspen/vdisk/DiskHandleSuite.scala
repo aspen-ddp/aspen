@@ -33,7 +33,8 @@ class DiskHandleSuite extends IntegrationTestSuite:
 
   private def createDisk(name: String = "d"): Future[DiskInfo] =
     client.getStoragePool(Radicle.poolId).flatMap: pool =>
-      DiskCatalog.create(client, name, new PoolObjectAllocator(client, pool), DiskSize)
+      DiskCatalog.create(client, name, new PoolObjectAllocator(client, pool), DiskSize,
+        settings = DiskSettings(WriteCache.WriteBack))
 
   private def open(config: VDiskConfig = VDiskConfig()): Future[DiskHandle] =
     DiskHandle.open(client, "d", config).map: h =>

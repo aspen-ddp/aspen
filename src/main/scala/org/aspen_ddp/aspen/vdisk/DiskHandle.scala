@@ -16,7 +16,8 @@ import scala.util.control.NonFatal
 final class DiskHandle private (client: AspenClient,
                                 name: String,
                                 config: VDiskConfig,
-                                loaded: DiskGeometry) extends LockableBlockDevice:
+                                loaded: DiskGeometry,
+                                val settings: DiskSettings) extends LockableBlockDevice:
 
   private given ExecutionContext = client.clientContext
 
@@ -88,7 +89,8 @@ final class DiskHandle private (client: AspenClient,
           val acquired =
             try
               old.foreach(_.close())
-              VirtualDisk.acquire(client, name, config, () => takeoverGate().flatMap(_ => stillWanted(gen)))
+              VirtualDisk.acquire(client, name, config, settings = Some(settings),
+                beforeOverwrite = () => takeoverGate().flatMap(_ => stillWanted(gen)))
             catch
               case NonFatal(e) => Future.failed(e)
           acquired.onComplete: r =>
@@ -162,7 +164,7 @@ final class DiskHandle private (client: AspenClient,
 
 object DiskHandle:
 
-  /** Loads the disk without taking ownership of it */
+  /** Loads the disk without taking ownership of it. The handle serves it with the settings loaded here */
   def open(client: AspenClient, name: String, config: VDiskConfig = VDiskConfig()): Future[DiskHandle] =
-    DiskCatalog.load(client, name).map(info => new DiskHandle(client, name, config, info.geometry))(
+    DiskCatalog.load(client, name).map(info => new DiskHandle(client, name, config, info.geometry, info.settings))(
       client.clientContext)

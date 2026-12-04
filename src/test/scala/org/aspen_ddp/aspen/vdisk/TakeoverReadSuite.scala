@@ -46,7 +46,8 @@ class TakeoverReadSuite extends IntegrationTestSuite with LaggingStores:
       poolId <- servedPool("blocks", maxSliceSize = Some(BlockSize))
       pool <- client.getStoragePool(poolId)
       fencePool <- client.getStoragePool(Radicle.poolId)
-      info <- DiskCatalog.create(client, "d", new FenceApart(pool, fencePool), DiskSize)
+      info <- DiskCatalog.create(client, "d", new FenceApart(pool, fencePool), DiskSize,
+        settings = DiskSettings(WriteCache.WriteBack))
       _ <- waitForTransactionsToComplete()
     yield
       info.fencePointer.poolId should be (Radicle.poolId)

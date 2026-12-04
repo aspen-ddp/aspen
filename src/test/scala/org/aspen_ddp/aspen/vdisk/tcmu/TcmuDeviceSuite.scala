@@ -22,7 +22,7 @@ import scala.util.Try
 class TcmuDeviceSuite extends AnyFunSuite with Matchers:
 
   private val Bs = 4096
-  private val settings = DeviceSettings(8L * 1024 * 1024, Bs, 1024, 16384, "vd1", "wwn")
+  private val settings = DeviceSettings(8L * 1024 * 1024, Bs, 1024, 16384, "vd1", "wwn", writeBack = true)
 
   /** A log sink that records every line. */
   private final class Sink extends ((Level, String) => Unit):

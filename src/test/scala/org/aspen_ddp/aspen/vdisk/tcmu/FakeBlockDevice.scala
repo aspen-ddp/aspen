@@ -1,7 +1,8 @@
 package org.aspen_ddp.aspen.vdisk.tcmu
 
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, LockState, LockableBlockDevice}
+import org.aspen_ddp.aspen.vdisk.{DiskGeometry, DiskSettings, LockState, LockableBlockDevice}
 
+import scala.collection.immutable.ArraySeq
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.{Future, Promise}
 
@@ -19,6 +20,7 @@ final class FakeBlockDevice(
 
   import FakeBlockDevice.Call
 
+  @volatile var settings: DiskSettings = DiskSettings()
   @volatile var state: LockState = LockState.Locked
   /** Data returned by a read of (offset, length) */
   @volatile var readData: (Long, Int) => Array[Byte] = (offset, length) =>
@@ -33,7 +35,7 @@ final class FakeBlockDevice(
   /** Every call so far, in order */
   def calls: List[Call] = synchronized(log.toList)
 
-  /** Name and arguments of every call so far. Write data is given as a List so it compares by value. */
+  /** Name and arguments of every call so far. Write data is given as a Seq so it compares by value. */
   def logged: List[(String, List[Any])] = calls.map(c => (c.name, c.args))
 
   def names: List[String] = calls.map(_.name)
@@ -69,7 +71,7 @@ final class FakeBlockDevice(
   def read(offset: Long, length: Int): Future[Array[Byte]] =
     record("read", List(offset, length), readData(offset, length))
   def write(offset: Long, data: Array[Byte], fua: Boolean): Future[Unit] =
-    record("write", List(offset, data.toList, fua), ())
+    record("write", List(offset, ArraySeq.unsafeWrapArray(data.clone()), fua), ())
   def flush(): Future[Unit] = record("flush", Nil, ())
   def unmap(ranges: List[(Long, Long)]): Future[Unit] = record("unmap", List(ranges), ())
   def grow(newSize: Long): Future[Unit] = record("grow", List(newSize), ())

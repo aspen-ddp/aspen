@@ -136,7 +136,7 @@ private[vdisk] final class BlockCommitter(client: AspenClient,
           val fstate = (revision, length) match
             case (Some(r), Some(len)) if writes.forall(w => covers(clean, w.offset, math.min(w.end, len).toInt)) =>
               val needed = overlapping(clean, writes).filter((o, bytes) => o + bytes.length <= len)
-              Future.successful(RangedWriteState.fromRanges(ptr, r, len, needed.toList))
+              Future.successful(RangedWriteState.fromSortedRanges(ptr, r, len, needed))
             case _ =>
               host.preImageRead()
               client.readRangedWriteState(ptr, writes)

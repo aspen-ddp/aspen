@@ -212,6 +212,19 @@ class TransactionRangedWriteSuite extends AnyFunSuite with Matchers {
           state.oldBytes(offset, end - offset)
   }
 
+  test("sorted ranges are used as given, and refused when not sorted or outside the object") {
+    def piece(from: Int, to: Int) = (from, content.slice(from, to))
+    def state(pieces: (Int, Array[Byte])*) = RangedWriteState.fromSortedRanges(p1, rev1, L, pieces.toVector)
+    val s = state(piece(2, 6), piece(6, 10), piece(20, L))
+    s.oldBytes(3, 6).toList should be (content.slice(3, 9).toList)
+    s.oldBytes(25, 10).toList should be (content.slice(25, L).toList)
+    intercept[IllegalArgumentException](s.oldBytes(9, 2))
+    intercept[IllegalArgumentException](state().oldBytes(0, 1))
+    intercept[IllegalArgumentException](state(piece(6, 10), piece(2, 6)))
+    intercept[IllegalArgumentException](state(piece(2, 10), piece(4, 6)))
+    intercept[IllegalArgumentException](state((L - 1, new Array[Byte](2))))
+  }
+
   test("state missing old bytes for a written range throws") {
     // Holds [4, 10) and [10, 12) of a 30 byte object
     val state = RangedWriteState.fromRanges(p1, rev1, L, List((4, content.slice(4, 10)), (10, content.slice(10, 12))))

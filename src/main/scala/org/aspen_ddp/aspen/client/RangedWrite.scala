@@ -79,15 +79,34 @@ object RangedWriteState:
     revision: ObjectRevision,
     length: Int,
     pieces: List[(Int, Array[Byte])]): RangedWriteState =
-    require(length >= 0, s"Invalid object length $length")
-    pieces.foreach: (o, b) =>
-      require(o >= 0 && o.toLong + b.length <= length,
-        s"Piece at $o of ${b.length} bytes lies outside an object of $length bytes")
     // A piece ending no later than one before it adds no bytes
     val rising = Vector.newBuilder[(Int, Array[Byte])]
     var covered = 0
     pieces.sortBy(_._1).foreach: (o, b) =>
+      checkWithin(o, b, length)
       if o + b.length > covered then
         rising += ((o, b))
         covered = o + b.length
-    new RangedWriteState(pointer, revision, length, rising.result())
+    fromSortedRanges(pointer, revision, length, rising.result())
+
+  /** As `fromRanges`, for pieces already sorted by offset, each ending after the one before it. They are used as given,
+    * without a sort or copy
+    */
+  private[aspen] def fromSortedRanges(
+    pointer: DataObjectPointer,
+    revision: ObjectRevision,
+    length: Int,
+    pieces: IndexedSeq[(Int, Array[Byte])]): RangedWriteState =
+    require(length >= 0, s"Invalid object length $length")
+    var lastOffset = 0
+    var lastEnd = 0
+    pieces.foreach: (o, b) =>
+      checkWithin(o, b, length)
+      require(o >= lastOffset && o + b.length > lastEnd, s"Piece at $o of ${b.length} bytes is out of order")
+      lastOffset = o
+      lastEnd = o + b.length
+    new RangedWriteState(pointer, revision, length, pieces)
+
+  private def checkWithin(offset: Int, bytes: Array[Byte], length: Int): Unit =
+    require(offset >= 0 && offset.toLong + bytes.length <= length,
+      s"Piece at $offset of ${bytes.length} bytes lies outside an object of $length bytes")

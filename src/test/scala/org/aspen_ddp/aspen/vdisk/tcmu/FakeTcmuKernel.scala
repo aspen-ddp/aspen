@@ -57,6 +57,26 @@ final class FakeTcmuKernel extends TcmuKernel:
     dirs(d) = minor
     k
 
+  /** Adds an ALUA port group with one member LUN, `iscsi/<wwn>/tpgt_<tpgt>/lun_0`, and the target port files it names.
+    * The wwn is `iqn.2003-01.org.aspen:t<minor>`, so every group of a device shares one target.
+    */
+  def addPortGroup(minor: Int, name: String, id: Int, tpgt: Int, relativeId: Int, enabled: Boolean): Unit =
+    val d = dirs.collectFirst { case (p, m) if m == minor => p }.get
+    val g = d / "alua" / name
+    os.makeDir.all(g)
+    val wwn = s"iqn.2003-01.org.aspen:t$minor"
+    os.write.over(g / "tg_pt_gp_id", s"$id\n")
+    os.write.over(g / "preferred", "0\n")
+    os.write.over(g / "implicit_trans_secs", "0\n")
+    os.write.over(g / "members", s"iSCSI/$wwn/tpgt_$tpgt/lun_0\n")
+    val tpg = root / "iscsi" / wwn / s"tpgt_$tpgt"
+    val stats = tpg / "lun" / "lun_0" / "statistics"
+    os.makeDir.all(stats / "scsi_port")
+    os.makeDir.all(stats / "scsi_transport")
+    os.write.over(tpg / "enable", if enabled then "1\n" else "0\n")
+    os.write.over(stats / "scsi_port" / "indx", s"$relativeId\n")
+    os.write.over(stats / "scsi_transport" / "proto_id", "5\n")
+
   def kernel(minor: Int): FakeKernel = kernels(minor)
 
   /** True once `openRing` returned a ring for `minor`. */

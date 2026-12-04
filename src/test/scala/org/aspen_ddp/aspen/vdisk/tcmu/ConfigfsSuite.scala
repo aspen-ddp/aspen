@@ -203,3 +203,95 @@ class ConfigfsSuite extends AnyFunSuite with Matchers:
       val e = intercept[Exception](t.configfs.hwBlockSize("30", "vd1"))
       e.getMessage should include ((d / "attrib" / "hw_block_size").toString)
       e.getMessage should include (bad)
+
+  // Port groups: the target root is core / os.up, i.e. t.root.
+  private def addGroup(t: Tree, name: String, id: Int, members: String, preferred: String = "0\n"): os.Path =
+    val g = t.devDir() / "alua" / name
+    os.makeDir.all(g)
+    os.write.over(g / "tg_pt_gp_id", s"$id\n")
+    os.write.over(g / "preferred", preferred)
+    os.write.over(g / "implicit_trans_secs", "15\n")
+    os.write.over(g / "members", members)
+    g
+
+  private def addPort(t: Tree, wwn: String, tpgt: Int, indx: Int, proto: Int, enable: String): Unit =
+    val tpg = t.root / "iscsi" / wwn / s"tpgt_$tpgt"
+    val stats = tpg / "lun" / "lun_0" / "statistics"
+    os.makeDir.all(stats / "scsi_port")
+    os.makeDir.all(stats / "scsi_transport")
+    os.write.over(tpg / "enable", enable)
+    os.write.over(stats / "scsi_port" / "indx", s"$indx\n\u0000")
+    os.write.over(stats / "scsi_transport" / "proto_id", s"$proto\n")
+
+  test("portGroups reads two groups sorted by id, one enabled"):
+    val t = Tree()
+    t.configfsDev()
+    val wwn = "iqn.2003-01.org.aspen:vd1-a.b"
+    addPort(t, wwn, 1, 7, 5, "1\n")
+    addPort(t, wwn, 2, 8, 5, "0\n")
+    addGroup(t, "gB", 2, s"iSCSI/$wwn/tpgt_2/lun_0\n")
+    addGroup(t, "gA", 1, s"iSCSI/$wwn/tpgt_1/lun_0\n\u0000", preferred = "1\n")
+    val pgs = t.configfs.portGroups("30", "vd1")
+    pgs.all should be (List(
+      PortGroup("gA", 1, true, 15, List(TargetPort(7, 5, true))),
+      PortGroup("gB", 2, false, 15, List(TargetPort(8, 5, false)))))
+    pgs.local should be (Right((pgs.all.head, TargetPort(7, 5, true))))
+
+  test("portGroups ignores default_tg_pt_gp and keeps a group with no members, never local"):
+    val t = Tree()
+    t.configfsDev()
+    addGroup(t, "default_tg_pt_gp", 0, "")
+    addGroup(t, "empty", 3, "")
+    val pgs = t.configfs.portGroups("30", "vd1")
+    pgs.all should be (List(PortGroup("empty", 3, false, 15, Nil)))
+    pgs.local should be (Left("no port group has an enabled port"))
+
+  test("portGroups of a device without an alua directory is empty"):
+    val t = Tree()
+    t.configfsDev()
+    t.configfs.portGroups("30", "vd1") should be (PortGroups(Nil))
+
+  test("portGroups names the members file when a line does not parse"):
+    val t = Tree()
+    t.configfsDev()
+    val g = addGroup(t, "g", 1, "garbage\n")
+    val e = intercept[java.io.IOException](t.configfs.portGroups("30", "vd1"))
+    e.getMessage should include ((g / "members").toString)
+
+  test("portGroups names a missing port file"):
+    val t = Tree()
+    t.configfsDev()
+    addGroup(t, "g", 1, "iSCSI/w/tpgt_1/lun_0\n")
+    val e = intercept[java.io.IOException](t.configfs.portGroups("30", "vd1"))
+    e.getMessage should include ((t.root / "iscsi" / "w" / "tpgt_1" / "lun" / "lun_0" / "statistics" /
+      "scsi_port" / "indx").toString)
+
+  test("local with two groups that have enabled ports names both"):
+    val t = Tree()
+    t.configfsDev()
+    addPort(t, "w", 1, 1, 5, "1\n")
+    addPort(t, "w", 2, 2, 5, "1\n")
+    addGroup(t, "gA", 1, "iSCSI/w/tpgt_1/lun_0\n")
+    addGroup(t, "gB", 2, "iSCSI/w/tpgt_2/lun_0\n")
+    val Left(msg) = t.configfs.portGroups("30", "vd1").local: @unchecked
+    msg should include ("gA")
+    msg should include ("gB")
+
+  test("two enabled ports in one group are fine and the first is local"):
+    val t = Tree()
+    t.configfsDev()
+    addPort(t, "w", 1, 4, 5, "1\n")
+    addPort(t, "w", 2, 9, 5, "1\n")
+    addGroup(t, "g", 1, "iSCSI/w/tpgt_1/lun_0\niSCSI/w/tpgt_2/lun_0\n")
+    val pgs = t.configfs.portGroups("30", "vd1")
+    pgs.local.map(_._2) should be (Right(TargetPort(4, 5, true)))
+
+  test("FakeTcmuKernel.addPortGroup is read back by portGroups"):
+    val k = FakeTcmuKernel()
+    try
+      k.addDevice(0, "vd1", "aspen/vd1", 8388608L)
+      k.addPortGroup(0, "a", 1, 1, 11, true)
+      k.addPortGroup(0, "b", 2, 2, 12, false)
+      k.configfs.portGroups("1", "vd1").all.map(g => (g.id, g.ports.map(p => (p.relativeId, p.enabled)))) should be (
+        List((1, List((11, true))), (2, List((12, false)))))
+    finally k.cleanup()

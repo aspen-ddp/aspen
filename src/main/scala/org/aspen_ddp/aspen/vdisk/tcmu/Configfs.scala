@@ -63,6 +63,47 @@ class Configfs(core: os.Path = os.root / "sys" / "kernel" / "config" / "target" 
       throw new java.io.IOException(s"bad value in $p (expected an integer from 1 to ${Int.MaxValue}): $v")
     v.toInt
 
+  private val MemberLine = """([^/]+)/([^/]+)/tpgt_(\d+)/lun_(\d+)""".r
+
+  /** The device's ALUA port groups, read as tcmu-runner's `tcmu_get_alua_grp` and `tcmu_get_tgt_port` do. Each
+    * `members` line is `<fabric>/<wwn>/tpgt_<n>/lun_<m>`; fabric `iSCSI` is the directory `iscsi`. Blocking.
+    */
+  def portGroups(hba: String, device: String): PortGroups =
+    val alua = devDir(hba, device) / "alua"
+    val targetRoot = core / os.up
+    def port(members: os.Path, line: String): TargetPort = line match
+      case MemberLine(fabric, wwn, tpgt, lun) =>
+        val tpg = targetRoot / (if fabric == "iSCSI" then "iscsi" else fabric) / wwn / s"tpgt_$tpgt"
+        val stats = tpg / "lun" / s"lun_$lun" / "statistics"
+        TargetPort(
+          nonNegativeInt(stats / "scsi_port" / "indx"),
+          nonNegativeInt(stats / "scsi_transport" / "proto_id"),
+          nonNegativeInt(tpg / "enable") != 0)
+      case _ =>
+        throw new java.io.IOException(
+          s"cannot parse $members (expected <fabric>/<wwn>/tpgt_<n>/lun_<m> per line): '$line'")
+    val groups =
+      if !os.isDir(alua) then
+        Nil
+      else
+        os.list(alua).filter(p => os.isDir(p) && p.last != "default_tg_pt_gp").toList.map: g =>
+          val members = g / "members"
+          val lines = readText(members, "one <fabric>/<wwn>/tpgt_<n>/lun_<m> per line").linesIterator
+            .map(_.trim).filter(_.nonEmpty).toList
+          PortGroup(
+            g.last,
+            nonNegativeInt(g / "tg_pt_gp_id"),
+            nonNegativeInt(g / "preferred") != 0,
+            nonNegativeInt(g / "implicit_trans_secs"),
+            lines.map(port(members, _)))
+    PortGroups(groups.sortBy(_.id))
+
+  private def nonNegativeInt(p: os.Path): Int =
+    val v = readLong(p, 10, "an integer from 0 to 2147483647")
+    if v < 0 || v > Int.MaxValue then
+      throw new java.io.IOException(s"bad value in $p (expected an integer from 0 to ${Int.MaxValue}): $v")
+    v.toInt
+
   def hwBlockSize(hba: String, device: String): Int =
     val p = devDir(hba, device) / "attrib" / "hw_block_size"
     positiveInt(p)

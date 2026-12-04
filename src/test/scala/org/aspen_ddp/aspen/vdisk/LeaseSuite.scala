@@ -339,27 +339,14 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       d.state should be (DiskState.Fenced)
 
   atest("a failed disk's renewals run by themselves until it is closed"):
-    val calls = new AtomicInteger(0)
-    val third = Promise[Unit]()
-    val later = Promise[Unit]()
     for
       _ <- createDisk()
       d <- acquire(NoRenewals.copy(leaseRenewInterval = 5.millis))
       _ <- failDisk(d)
-      read = d.fenceReader
-      _ = d.fenceReader = reader =>
-        if calls.incrementAndGet() == 3 then
-          third.success(())
-        read(reader)
-      _ <- soon("the third automatic renewal")(third.future)
-      failed = d.state
-      _ = d.close()
-      atClose = calls.get
-      _ = client.backgroundTaskManager.schedule(25.millis)(later.success(()))
-      _ <- later.future
+      (atClose, calls) <- closeInThirdRenewal(d)
     yield
-      failed shouldBe a [DiskState.Failed]
-      calls.get should be (atClose)
+      atClose shouldBe a [DiskState.Failed]
+      calls.get should be (3)
 
   // ---- The timer ----
 
@@ -383,24 +370,37 @@ class LeaseSuite extends IntegrationTestSuite with LaggingStores:
       during should be (1)
       calls.get should be (2)
 
-  atest("renewals run by themselves"):
+  /** Closes the disk while its third automatic renewal reads the fence, so that no other renewal can be on its way
+    * then. Completes with the disk's state before that and the count of renewals, once another would have followed
+    */
+  private def closeInThirdRenewal(d: VirtualDisk): Future[(DiskState, AtomicInteger)] =
     val calls = new AtomicInteger(0)
-    val third = Promise[Unit]()
-    val later = Promise[Unit]()
+    val third = Promise[DiskState]()
+    val read = d.fenceReader
+    d.fenceReader = reader =>
+      if calls.incrementAndGet() == 3 then
+        val state = d.state
+        d.close()
+        val fence = read(reader)
+        third.completeWith(fence.map(_ => state))
+        fence
+      else
+        read(reader)
+    for
+      state <- soon("the third automatic renewal")(third.future)
+      // On the thread that runs the renewals' timer, so any renewal still scheduled comes first
+      later = Promise[Unit]()
+      _ = client.backgroundTaskManager.schedule(25.millis)(later.success(()))
+      _ <- soon("the end of the renewals")(later.future)
+    yield
+      (state, calls)
+
+  atest("renewals run by themselves"):
     for
       _ <- createDisk()
       a <- acquire(NoRenewals.copy(leaseRenewInterval = 5.millis))
-      read = a.fenceReader
-      _ = a.fenceReader = reader =>
-        if calls.incrementAndGet() == 3 then
-          third.success(())
-        read(reader)
-      _ <- soon("the third automatic renewal")(third.future)
-      _ = a.close()
-      atClose = calls.get
-      // On the thread that runs the renewals' timer, so any renewal still scheduled comes first
-      _ = client.backgroundTaskManager.schedule(25.millis)(later.success(()))
-      _ <- later.future
+      (atClose, calls) <- closeInThirdRenewal(a)
       _ <- a.renewLease()
     yield
-      calls.get should be (atClose)
+      atClose should be (DiskState.Serving)
+      calls.get should be (3)

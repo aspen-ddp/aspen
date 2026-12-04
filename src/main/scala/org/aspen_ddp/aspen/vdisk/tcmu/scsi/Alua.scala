@@ -44,6 +44,8 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
   private var takeover: Option[Takeover] = None
   /** The release in progress. The current takeover starts only once it has ended */
   @volatile private var leaving: Option[Future[Unit]] = None
+  /** Once set, no takeover starts. Under the monitor */
+  private var closed = false
 
   /** Completes after the given time. Tests replace it to end a timeout themselves */
   @volatile private[vdisk] var after: FiniteDuration => Future[Unit] = delay =>
@@ -133,8 +135,10 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
 
   private def activate(group: Int): Future[ScsiResult] =
     val joined = synchronized:
-      if takeover.isEmpty && state == LockState.Locked then
-        None
+      if closed then
+        Left(Sense.StpgFailed)
+      else if takeover.isEmpty && state == LockState.Locked then
+        Left(ScsiResult.Good)
       else
         val t = takeover.getOrElse:
           val t = Takeover(group)
@@ -143,10 +147,10 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
             start(t)
           t
         t.waiting += 1
-        Some(t)
+        Right(t)
     joined match
-      case None => Future.successful(ScsiResult.Good)
-      case Some(t) =>
+      case Left(answered) => Future.successful(answered)
+      case Right(t) =>
         val result = Promise[ScsiResult]()
         t.result.future.foreach(result.trySuccess)
         after(takeoverTimeout).foreach(_ => timedOut(t, result))
@@ -196,9 +200,8 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
   private def leave(): Future[Unit] =
     val abandoned = takeover
     takeover = None
-    abandoned.foreach(_.result.success(Sense.StpgFailed))
     // A takeover that a release in progress holds up has not started, so that release is enough
-    leaving.getOrElse:
+    val ended = leaving.getOrElse:
       val left = Promise[Unit]()
       leaving = Some(left.future)
       val released = attempt:
@@ -213,6 +216,18 @@ final class Alua(device: LockableBlockDevice, groups: () => PortGroups, required
           takeover.foreach(start)
         left.success(())
       left.future
+    // Only now, as the initiator may activate another host at once, which the takeover must not fence
+    abandoned.foreach(_.result.success(Sense.StpgFailed))
+    ended
+
+  /** For a device that is going away, before its disk is released or closed, so that no STPG takes the disk after that.
+    * From now on every STPG to active fails, also one that is reading the port groups or waits for a release. A
+    * takeover in progress is given up as if it had timed out. A disk already held is left to the caller
+    */
+  def close(): Unit = synchronized:
+    closed = true
+    if takeover.nonEmpty then
+      leave(): Unit
 
   // ---- INQUIRY ----
 

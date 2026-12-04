@@ -1,8 +1,8 @@
 package org.aspen_ddp.aspen.vdisk.tcmu
 
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, LockableBlockDevice, VDiskError, WriteCache}
+import org.aspen_ddp.aspen.vdisk.{DiskAccess, DiskGeometry, LockableBlockDevice, VDiskError, WriteCache}
 import org.aspen_ddp.aspen.vdisk.tcmu.ring.Ring
-import org.aspen_ddp.aspen.vdisk.tcmu.scsi.ScsiCommands
+import org.aspen_ddp.aspen.vdisk.tcmu.scsi.{Alua, ScsiCommands}
 import org.aspen_ddp.aspen.vdisk.tcmu.sys.{Libc, Linux}
 import scribe.Level
 
@@ -69,6 +69,9 @@ final case class TcmuServiceConfig(acquireTimeout: FiniteDuration = 60.seconds)
   * while an add is still acquiring its disk waits for that add. A failed add leaves nothing open: the disk is
   * closed crash-only and the ring is unmapped.
   *
+  * An add takes ownership of a `single` disk. An `alua` disk is served in standby, also by the startup scan, until an
+  * initiator activates this host (see [[Alua]]).
+  *
   * Statuses are `0` or `-errno`, as the kernel expects in the netlink reply.
   *
   * `log` is the sink for every line this service and the devices it serves log, scribe by default.
@@ -82,7 +85,7 @@ final class TcmuService(kernel: TcmuKernel,
 
   private final class Served(val minor: Int, val uio: UioName, val disk: String, val name: String,
                              val device: LockableBlockDevice, val commands: ScsiCommands, val tcmu: TcmuDevice,
-                             val unmap: () => Unit):
+                             val alua: Option[Alua], val unmap: () => Unit):
     def label: String = TcmuService.label(name, minor, disk)
 
   /** What a device add has opened so far, for its failure log and teardown. */
@@ -93,6 +96,7 @@ final class TcmuService(kernel: TcmuKernel,
     @volatile var device: Option[LockableBlockDevice] = None
     @volatile var unmap: Option[() => Unit] = None
     @volatile var tcmu: Option[TcmuDevice] = None
+    @volatile var alua: Option[Alua] = None
     def where: String = s"device ${label(name, minor, disk)}"
 
   private final case class KernelView(uio: UioName, size: Long, blockSize: Int, maxSectors: Int, mapSize: Long)
@@ -103,6 +107,8 @@ final class TcmuService(kernel: TcmuKernel,
   private val tails = mutable.HashMap[Int, Future[Unit]]()
 
   def devices: Map[Int, String] = synchronized(served.view.mapValues(_.disk).toMap)
+
+  private[vdisk] def alua(minor: Int): Option[Alua] = synchronized(served.get(minor).flatMap(_.alua))
 
   def onEvent(event: TcmuEvent): Future[Int] =
     val result =
@@ -143,7 +149,7 @@ final class TcmuService(kernel: TcmuKernel,
         Future.unit
       case Some(s) =>
         val where = s"device ${s.label}"
-        Future(logged(where, "stop serving")(s.tcmu.stop()))
+        Future(stopServing(where, s.alua, s.tcmu))
           .flatMap: _ =>
             withTimeout("released", attempt(s.device.release())).recover:
               case LifecycleError(ETIMEDOUT, message) =>
@@ -205,12 +211,19 @@ final class TcmuService(kernel: TcmuKernel,
             case _: VDiskError.DiskNotFound => ENOENT
           }.flatMap: d =>
             a.device = Some(d)
+            a.step = "check settings"
+            d.settings.invalid.foreach(reason => throw LifecycleError(EINVAL, reason))
             a.step = "check geometry"
             val geometry = d.geometry
             checkGeometry(k, geometry)
-            a.step = "acquire"
-            mapped(withTimeout("acquired", d.acquire()))(PartialFunction.empty).flatMap: _ =>
-              // The size as of the acquire: a concurrent vdisk grow may have changed it since the open
+            val acquired =
+              if d.settings.access == DiskAccess.Alua then
+                Future.unit
+              else
+                a.step = "acquire"
+                mapped(withTimeout("acquired", d.acquire()))(PartialFunction.empty)
+            acquired.flatMap: _ =>
+              // The size as of the acquire, if any: a concurrent vdisk grow may have changed it since the open
               val size = d.geometry.size
               if k.size > size then
                 a.step = "grow"
@@ -260,7 +273,7 @@ final class TcmuService(kernel: TcmuKernel,
     val where = s"device ${s.label}"
     log(Level.Warn, s"tcmu: uio$minor is now ${now.device} (${now.cfgstring}); dropping the stale $where")
     synchronized(served.remove(minor)): Unit
-    logged(where, "stop serving")(s.tcmu.stop())
+    stopServing(where, s.alua, s.tcmu)
     logged(where, "close disk")(s.device.close())
     logged(where, "unmap")(s.unmap())
 
@@ -273,7 +286,7 @@ final class TcmuService(kernel: TcmuKernel,
     if k.size % k.blockSize != 0 then
       throw LifecycleError(EINVAL, s"configfs size ${k.size} is not a multiple of the block size ${k.blockSize}")
 
-  /** Steps 7 to 10 of an add, once the disk is acquired (and grown). */
+  /** Steps 7 to 10 of an add, once the disk is acquired, unless it is alua, and grown if need be. */
   private def serve(a: Adding, k: KernelView, device: LockableBlockDevice, geometry: DiskGeometry,
                     reopen: Boolean): Unit =
     val control = kernel.configfs.control(k.uio.hba, k.uio.device)
@@ -293,19 +306,29 @@ final class TcmuService(kernel: TcmuKernel,
       device.diskId.toString, writeBack = device.settings.writeCache == WriteCache.WriteBack)
     // Every report names the device, its UIO minor and its disk
     val failures = FailureLog(label(k.uio.device, a.minor, a.disk), log = log)
-    val commands = ScsiCommands(device, settings, failures)
+    lazy val commands: ScsiCommands = ScsiCommands(device, settings, failures, alua)
+    // Lazy, as each refers to the other: an activation needs the size as of then, which a reconfig changes
+    lazy val alua = Option.when(device.settings.access == DiskAccess.Alua):
+      Alua(device, () => kernel.configfs.portGroups(k.uio.hba, k.uio.device), () => commands.settings.size, failures)
     val tcmu = TcmuDevice(k.uio.device, ring, channel, control, commands, failures)
     a.tcmu = Some(tcmu)
+    a.alua = alua
     tcmu.start()
-    synchronized:
-      served(a.minor) = Served(a.minor, k.uio, a.disk, k.uio.device, device, commands, tcmu, unmap)
     log(Level.Info, s"tcmu: serving ${a.where}: ${k.size} bytes, block size ${k.blockSize}")
+    // Last, so that a failed add leaves no entry
+    synchronized:
+      served(a.minor) = Served(a.minor, k.uio, a.disk, k.uio.device, device, commands, tcmu, alua, unmap)
 
   /** Crash-only: stop serving, unmap, close the disk. */
   private def teardown(a: Adding): Unit =
-    a.tcmu.foreach(t => logged(a.where, "stop serving")(t.stop()))
+    a.tcmu.foreach(stopServing(a.where, a.alua, _))
     a.unmap.foreach(u => logged(a.where, "unmap")(u()))
     a.device.foreach(d => logged(a.where, "close disk")(d.close()))
+
+  /** The first step of every end of a device. No command takes the disk any more once this returns */
+  private def stopServing(where: String, alua: Option[Alua], tcmu: TcmuDevice): Unit =
+    alua.foreach(a => logged(where, "stop port group changes")(a.close()))
+    logged(where, "stop serving")(tcmu.stop())
 
   private def logged(where: String, what: String)(body: => Unit): Unit =
     try body

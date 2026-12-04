@@ -6,22 +6,24 @@ import org.scalatest.Assertion
 import org.scalatest.matchers.should.Matchers
 
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 
 class AluaSuite extends BoundedTests with Matchers:
 
   private val local = PortGroup("a", 1, false, 15, List(TargetPort(1, 5, true)))
   private val remote = PortGroup("b", 2, false, 15, List(TargetPort(2, 5, false)))
 
-  private final class Fixture(takeoverTimeout: FiniteDuration = 25.seconds):
+  private final class Fixture(takeoverTimeout: FiniteDuration = 25.seconds,
+                              context: ExecutionContext = executionContext):
     val dev = new FakeBlockDevice()
     dev.state = LockState.Unlocked
     val failures = FailureLog("vd1", log = (_, _) => ())
     @volatile var groups: () => PortGroups = () => PortGroups(List(local, remote))
     @volatile var requiredSize = dev.geo.size
-    val alua = new Alua(dev, () => groups(), () => requiredSize, failures, takeoverTimeout)
+    val alua = new Alua(dev, () => groups(), () => requiredSize, failures, takeoverTimeout)(using context)
 
     def rtpg(allocation: Long = 1024, extended: Boolean = false): Future[(ScsiResult, Array[Byte])] =
       alua.report(cdb(0xA3, if extended then 0x2A else 0x0A, allocation))
@@ -362,6 +364,25 @@ class AluaSuite extends BoundedTests with Matchers:
       // Cancels the takeover
       f.dev.closes should be (1)
 
+  boundedTest("a takeover is cancelled and released before its STPG is told that it failed"):
+    // What follows from a completed future happens at once, as another thread could have it
+    val f = Fixture(context = ExecutionContext.parasitic)
+    val timeout = Promise[Unit]()
+    f.alua.after = _ => timeout.future
+    f.dev.auto = false
+    val answer = f.alua.set(cdb(0xA4, 0x0A, 8), Array[Byte](0, 0, 0, 0, 0, 0, 0, 1))
+    val answeredAtRelease = f.dev.call(1).map(_ => answer.isCompleted)(using ExecutionContext.parasitic)
+    for
+      _ <- f.dev.call(0)
+      _ = timeout.success(())
+      (r, _) <- answer
+      early <- answeredAtRelease
+    yield
+      same(r, Sense.StpgFailed)
+      early should be (false)
+      f.dev.names should be (List("acquire", "release"))
+      f.dev.closes should be (1)
+
   boundedTest("an STPG after a timed-out one makes its own acquire call"):
     val f = Fixture()
     val timeouts = Timeouts(f)
@@ -509,6 +530,85 @@ class AluaSuite extends BoundedTests with Matchers:
       same(r2, ScsiResult.Good)
       f.dev.names should be (List("acquire", "release"))
       f.dev.closes should be (1)
+
+  // ---- Close ----
+
+  boundedTest("an STPG after close fails and takes nothing"):
+    val f = Fixture()
+    f.alua.close()
+    for
+      unlocked <- f.stpg(1 -> 0)
+      _ = f.dev.state = LockState.Locked
+      locked <- f.stpg(1 -> 0)
+    yield
+      same(unlocked, Sense.StpgFailed)
+      same(locked, Sense.StpgFailed)
+      f.dev.calls shouldBe empty
+
+  boundedTest("an STPG that is reading the port groups at close fails and takes nothing"):
+    val f = Fixture()
+    val reading = Promise[Unit]()
+    val closed = new CountDownLatch(1)
+    f.groups = () =>
+      reading.success(())
+      closed.await(10, TimeUnit.SECONDS)
+      PortGroups(List(local, remote))
+    val answer = f.stpg(1 -> 0)
+    for
+      _ <- reading.future
+      _ = f.alua.close()
+      _ = closed.countDown()
+      r <- answer
+    yield
+      same(r, Sense.StpgFailed)
+      f.dev.calls shouldBe empty
+
+  boundedTest("close gives up a takeover in progress"):
+    val f = Fixture()
+    f.dev.auto = false
+    val answer = f.stpg(1 -> 0)
+    for
+      acquire <- f.dev.call(0)
+      _ = f.alua.close()
+      r <- answer
+      closes = f.dev.closes
+      // Too late to matter
+      _ = acquire.succeed()
+      release <- f.dev.call(1)
+      _ = release.succeed()
+      later <- f.stpg(1 -> 0)
+    yield
+      same(r, Sense.StpgFailed)
+      closes should be (1)
+      same(later, Sense.StpgFailed)
+      f.dev.names should be (List("acquire", "release"))
+
+  boundedTest("an STPG that waits for a release at close never acquires"):
+    val f = Fixture()
+    val timeouts = Timeouts(f)
+    f.dev.state = LockState.Locked
+    f.dev.auto = false
+    val standby = f.stpg(1 -> 2)
+    for
+      release <- f.dev.call(0)
+      queued = f.stpg(1 -> 0)
+      _ <- timeouts(1)
+      _ = f.alua.close()
+      r <- queued
+      _ = release.succeed()
+      // The end of the release would have started the takeover
+      released <- standby
+    yield
+      same(r, Sense.StpgFailed)
+      same(released, ScsiResult.Good)
+      f.dev.names should be (List("release"))
+
+  boundedTest("close leaves an owned disk to the caller"):
+    val f = Fixture()
+    f.dev.state = LockState.Locked
+    f.alua.close()
+    f.dev.calls shouldBe empty
+    f.dev.closes should be (0)
 
   // ---- VPD 0x83 ----
 

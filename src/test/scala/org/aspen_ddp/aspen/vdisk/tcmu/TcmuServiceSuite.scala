@@ -1,6 +1,7 @@
 package org.aspen_ddp.aspen.vdisk.tcmu
 
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, LockableBlockDevice, VDiskError}
+import org.aspen_ddp.aspen.vdisk.{DiskAccess, DiskGeometry, DiskSettings, LockState, LockableBlockDevice, VDiskError,
+  WriteCache}
 import org.aspen_ddp.aspen.vdisk.tcmu.FakeKernel.read10
 import org.aspen_ddp.aspen.vdisk.tcmu.ring.RingLayout.MbVersion
 import org.aspen_ddp.aspen.vdisk.tcmu.scsi.ScsiStatus
@@ -11,7 +12,7 @@ import scribe.Level
 
 import java.lang.foreign.ValueLayout.JAVA_SHORT
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.locks.LockSupport
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.*
@@ -19,17 +20,20 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
-class TcmuServiceSuite extends AnyFunSuite with Matchers:
+class TcmuServiceSuite extends AnyFunSuite with Matchers with TestCdbs:
 
   private given ExecutionContext = ExecutionContext.global
 
   private val Bs = 4096
   private val Mi = 1024L * 1024
 
-  /** A log sink that records every line, from any thread */
+  /** A log sink that records every line, from any thread, and then calls `onLine` with it */
   private final class Sink extends ((Level, String) => Unit):
     private val lines = ConcurrentLinkedQueue[(Level, String)]()
-    def apply(level: Level, message: String): Unit = lines.add((level, message)): Unit
+    @volatile var onLine: String => Unit = _ => ()
+    def apply(level: Level, message: String): Unit =
+      lines.add((level, message))
+      onLine(message)
     /** Lines at warn or above */
     def warnings: List[String] = lines.asScala.toList.filter(_._1.value >= Level.Warn.value).map(_._2)
     def at(level: Level): List[String] = lines.asScala.toList.filter(_._1 == level).map(_._2)
@@ -516,6 +520,211 @@ class TcmuServiceSuite extends AnyFunSuite with Matchers:
       val reports = fx.log.at(Level.Error).filter(_.contains("malformed-entry"))
       reports.size should be (1)
       reports.head should startWith ("dev1 (uio3, disk vd1): malformed-entry")
+
+  // ---- ALUA ----
+
+  /** A disk for several hosts, which this one does not own */
+  private def aluaDisk(fx: Fixture, auto: Boolean = true): FakeBlockDevice =
+    val dev = fx.disk("vd1", auto)
+    dev.settings = DiskSettings(access = DiskAccess.Alua)
+    dev.state = LockState.Unlocked
+    dev
+
+  /** Device `dev1` of the disk, uio3, in the local port group 1 and with the remote one 2 */
+  private def aluaDevice(fx: Fixture, size: Long = 8 * Mi): FakeKernel =
+    val k = fx.kernel.addDevice(3, "dev1", "aspen/vd1", size)
+    fx.kernel.addPortGroup(3, "a", id = 1, tpgt = 1, relativeId = 1, enabled = true)
+    fx.kernel.addPortGroup(3, "b", id = 2, tpgt = 2, relativeId = 2, enabled = false)
+    k
+
+  private def sense(c: FakeCompletion): (Int, Int, Int) =
+    c.status should be (ScsiStatus.CheckCondition)
+    (c.sense(2) & 0x0f, c.sense(12) & 0xff, c.sense(13) & 0xff)
+
+  private def testUnitReady(k: FakeKernel): FakeCompletion =
+    k.submit(TestUnitReady)
+    completion(k)
+
+  /** SET TARGET PORT GROUPS: the local group to active */
+  private def submitActivate(k: FakeKernel): Unit =
+    val (cdb, par) = setTargetPortGroup(1, state = 0)
+    k.submit(cdb, par): Unit
+
+  private val Standby = (2, 0x04, 0x0b)
+  private val StpgFailed = (4, 0x67, 0x0a)
+
+  test("an alua add serves in standby without acquiring"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      fx.service.devices should be (Map(3 -> "vd1"))
+      sense(testUnitReady(k)) should be (Standby)
+      k.submit(read10(1, 1), readLen = Bs)
+      sense(completion(k)) should be (Standby)
+      dev.names should be (empty)
+
+  test("a startup scan serves an alua disk in standby without acquiring"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      await(fx.service.startupScan())
+      fx.service.devices should be (Map(3 -> "vd1"))
+      fx.kernel.events should contain ("reset_ring 1")
+      sense(testUnitReady(k)) should be (Standby)
+      dev.names should be (empty)
+
+  test("an alua add with a larger kernel size grows the disk and does not acquire"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx, size = 16 * Mi)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      dev.logged should be (List(("grow", List(16 * Mi))))
+      readCapacity(k) should be (16 * Mi)
+      sense(testUnitReady(k)) should be (Standby)
+
+  test("an alua disk with a write-back cache is -EINVAL"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      dev.settings = DiskSettings(WriteCache.WriteBack, DiskAccess.Alua)
+      aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (-Linux.EINVAL)
+      fx.log.at(Level.Error).exists(_.contains(dev.settings.invalid.get)) should be (true)
+      dev.names should be (empty)
+      dev.closes should be (1)
+      fx.kernel.wasOpened(3) should be (false)
+      fx.service.devices should be (empty)
+
+  test("a single disk is acquired on add and answers no ALUA command"):
+    withService(): fx =>
+      val dev = fx.disk("vd1")
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      dev.logged should be (List(("acquire", List(0))))
+      testUnitReady(k).status should be (ScsiStatus.Good)
+      k.submit(ReportTargetPortGroups, readLen = RtpgLength)
+      sense(completion(k)) should be ((5, 0x20, 0x00))
+
+  test("an STPG acquires an alua disk for the local port group, and a remove releases it"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      submitActivate(k)
+      completion(k).status should be (ScsiStatus.Good)
+      dev.logged should be (List(("acquire", List(1))))
+      dev.state = LockState.Locked
+      testUnitReady(k).status should be (ScsiStatus.Good)
+      status(fx.service.removed(3)) should be (0)
+      dev.names should be (List("acquire", "release"))
+      dev.closes should be (0)
+      fx.kernel.isMapped(3) should be (false)
+
+  test("a remove of an alua device in standby releases the disk"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      status(fx.service.removed(3)) should be (0)
+      dev.names should be (List("release"))
+
+  test("an activation needs the size set by the last reconfig"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      // The disk this host would load is still at its old size
+      status(fx.service.reconfig(3, ReconfigChange.Size(16 * Mi))) should be (0)
+      sense(testUnitReady(k)) should be ((6, 0x2a, 0x09))
+      submitActivate(k)
+      sense(completion(k)) should be (StpgFailed)
+      dev.names should be (List("grow", "acquire", "release"))
+      dev.geo = dev.geo.copy(size = 16 * Mi)
+      submitActivate(k)
+      completion(k).status should be (ScsiStatus.Good)
+
+  // ---- An STPG and the end of its device ----
+
+  /** Holds every read of the port groups from when it has begun until `release` */
+  private final class HeldPortGroups(fx: Fixture):
+    private val begun = CountDownLatch(1)
+    private val held = CountDownLatch(1)
+    fx.kernel.beforePortGroups = () =>
+      begun.countDown()
+      held.await(10, TimeUnit.SECONDS): Unit
+    def awaitRead(): Unit = begun.await(5, TimeUnit.SECONDS) should be (true)
+    def release(): Unit = held.countDown()
+
+  /** The answer of an STPG whose device is gone, which tells that it has ended */
+  private def awaitDropped(fx: Fixture): Unit =
+    eventually("the end of the STPG")(fx.log.warnings.exists(_.contains("completed after stop; dropped")))
+
+  test("an STPG that is reading the port groups when its device is removed does not acquire the disk"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      val groups = HeldPortGroups(fx)
+      submitActivate(k)
+      groups.awaitRead()
+      status(fx.service.removed(3)) should be (0)
+      groups.release()
+      awaitDropped(fx)
+      dev.names should be (List("release"))
+
+  test("a remove gives up a takeover in progress"):
+    withService(): fx =>
+      val dev = aluaDisk(fx, auto = false)
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      submitActivate(k)
+      await(dev.call(0)).name should be ("acquire")
+      val remove = fx.service.removed(3)
+      await(dev.call(1)).name should be ("release")
+      // Without this the release would wait for the takeover, however long that takes
+      dev.closes should be (1)
+      await(dev.call(1)).succeed()
+      // The service's own release, which a DiskHandle makes one with the other
+      await(dev.call(2)).succeed()
+      status(remove) should be (0)
+      dev.names should be (List("acquire", "release", "release"))
+      fx.kernel.isMapped(3) should be (false)
+
+  test("an STPG that is reading the port groups when its stale device is dropped does not acquire the disk"):
+    withService(): fx =>
+      val old = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      val groups = HeldPortGroups(fx)
+      submitActivate(k)
+      groups.awaitRead()
+      fx.disk("vd2")
+      fx.kernel.addDevice(3, "dev2", "aspen/vd2", 8 * Mi)
+      status(fx.service.added(3, reopen = false)) should be (0)
+      fx.service.devices should be (Map(3 -> "vd2"))
+      groups.release()
+      awaitDropped(fx)
+      old.names should be (empty)
+      old.closes should be (1)
+
+  test("an STPG that is reading the port groups when its device's add fails does not acquire the disk"):
+    withService(): fx =>
+      val dev = aluaDisk(fx)
+      val k = aluaDevice(fx)
+      val groups = HeldPortGroups(fx)
+      // The last step of an add, with the device already serving
+      fx.log.onLine = line =>
+        if line.contains("tcmu: serving device") then
+          submitActivate(k)
+          groups.awaitRead()
+          throw RuntimeException("injected")
+      status(fx.service.added(3, reopen = false)) should be (-Linux.EIO)
+      fx.service.devices should be (empty)
+      fx.kernel.isMapped(3) should be (false)
+      groups.release()
+      awaitDropped(fx)
+      dev.names should be (empty)
+      dev.closes should be (1)
 
   test("LinuxTcmuKernel maps the uio device shared and the closer unmaps once"):
     val root = os.temp.dir(prefix = "linux-tcmu")

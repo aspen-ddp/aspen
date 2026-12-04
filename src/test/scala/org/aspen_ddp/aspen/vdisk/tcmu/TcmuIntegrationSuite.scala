@@ -7,16 +7,12 @@ import org.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
 import org.aspen_ddp.aspen.vdisk.*
 import org.aspen_ddp.aspen.vdisk.VDiskTestConfig.NoRenewals
 import org.aspen_ddp.aspen.vdisk.tcmu.FakeKernel.{read10, write10}
-import org.aspen_ddp.aspen.vdisk.tcmu.scsi.ScsiStatus
 import org.scalatest.Assertion
 
-import java.nio.ByteBuffer
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.concurrent.{Future, Promise}
 import scala.util.Try
-import scala.util.control.NonFatal
 
 /** The whole native TCMU stack: a fake kernel ring, TcmuService, TcmuDevice and ScsiCommands, over a real
   * DiskHandle on the in-process Aspen test system.
@@ -24,9 +20,7 @@ import scala.util.control.NonFatal
   * Everything Aspen does runs on the suite's serial execution context, so nothing here blocks on it: completions
   * are polled for on a separate thread and delivered through a Future.
   */
-class TcmuIntegrationSuite extends IntegrationTestSuite:
-
-  import TcmuIntegrationSuite.*
+class TcmuIntegrationSuite extends IntegrationTestSuite, RingCommands:
 
   override def testIda: IDA = RandomAccessReedSolomon(5, 3, 4, 64)
   override def testPoolMaxSliceSize: Option[Int] =
@@ -86,74 +80,6 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
     result.transformWith: r =>
       Future.sequence(service.devices.keys.map(service.removed)).transform(_ => r)
 
-  private def pattern(len: Int, seed: Int): Array[Byte] =
-    Array.tabulate(len)(i => ((i * 7 + seed * 13) % 251 + 1).toByte)
-
-  /** Submits one command and completes with its completion, failing after a deadline. */
-  private def run(k: FakeKernel, cdb: Array[Byte], data: Array[Byte] = Array.empty,
-                  readLen: Int = 0): Future[FakeCompletion] =
-    val id = k.submit(cdb, data, readLen)
-    val p = Promise[FakeCompletion]()
-    val deadline = System.nanoTime() + CompletionTimeout.toNanos
-    // One-shot polls, each scheduling the next only while unanswered: once p is completed nothing reads this
-    // ring's completions on its behalf, so a later command's completion cannot be consumed here
-    def poll(): Unit =
-      try
-        k.completions() match
-          case Nil =>
-            if System.nanoTime() > deadline then
-              p.failure(AssertionError(s"no completion for command $id within $CompletionTimeout"))
-            else
-              poller.schedule((() => poll()): Runnable, 200, TimeUnit.MICROSECONDS): Unit
-          case List(c) if c.cmdId == id => p.success(c)
-          case other => p.failure(AssertionError(s"unexpected completions for command $id: $other"))
-      catch case NonFatal(e) => p.tryFailure(e): Unit
-    poller.execute(() => poll())
-    p.future
-
-  private def good(c: FakeCompletion): Assertion =
-    withClue(f"sense key ${c.sense(2) & 0x0f}%x ASC/ASCQ ${c.sense(12) & 0xff}%02x/${c.sense(13) & 0xff}%02x: "):
-      c.status should be (ScsiStatus.Good)
-
-  private def checkCondition(c: FakeCompletion, key: Int, asc: Int, ascq: Int): Assertion =
-    c.status should be (ScsiStatus.CheckCondition)
-    (c.sense(2) & 0x0f, c.sense(12) & 0xff, c.sense(13) & 0xff) should be ((key, asc, ascq))
-
-  private def readCapacity(k: FakeKernel): Future[Long] =
-    val cdb = new Array[Byte](10)
-    cdb(0) = 0x25
-    run(k, cdb, readLen = 8).map: c =>
-      good(c)
-      val b = ByteBuffer.wrap(c.data)
-      (Integer.toUnsignedLong(b.getInt(0)) + 1) * b.getInt(4)
-
-  private def write16(lba: Long, blocks: Int, fua: Boolean): Array[Byte] =
-    val b = ByteBuffer.allocate(16)
-    b.put(0, 0x8a.toByte)
-    b.put(1, (if fua then 0x08 else 0).toByte)
-    b.putLong(2, lba)
-    b.putInt(10, blocks)
-    b.array()
-
-  private val SyncCache10: Array[Byte] =
-    val c = new Array[Byte](10)
-    c(0) = 0x35
-    c
-
-  private val TestUnitReady: Array[Byte] = new Array[Byte](6)
-
-  /** An UNMAP CDB and its parameter list with one block descriptor */
-  private def unmap(lba: Long, blocks: Int): (Array[Byte], Array[Byte]) =
-    val cdb = new Array[Byte](10)
-    cdb(0) = 0x42
-    cdb(8) = 24
-    val par = ByteBuffer.allocate(24)
-    par.putShort(0, 22)
-    par.putShort(2, 16)
-    par.putLong(8, lba)
-    par.putInt(16, blocks)
-    (cdb, par.array())
-
   /** Opens a new handle on `d`, which fences every earlier owner */
   private def takeOver(): Future[DiskHandle] =
     for
@@ -201,6 +127,80 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
         (m.data(4 + 2) & 0x04) should be (0)
         good(w)
         r.toList should be (data.toList)
+
+  /** Enough Aspen reads, one after another, that a command with nothing left to wait for has been answered: they run on
+    * the same serial execution context as everything that such a command still does
+    */
+  private def settle(): Future[Unit] =
+    (1 to 10).foldLeft(Future.unit)((f, _) => f.flatMap(_ => client.read(Radicle.pointer).map(_ => ())))
+
+  /** Runs a command whose commits are held until it has had the time to be answered without them, then crashes the
+    * device. Completes with whether it was, the command's completion, and a new owner
+    */
+  private def runThenCrash(fx: Fx, cdb: Array[Byte], data: Array[Byte] = Array.empty)
+      : Future[(Boolean, FakeCompletion, DiskHandle)] =
+    val started = Promise[Unit]()
+    val release = Promise[Unit]()
+    fx.served.ownedDisk.get.commitGate = () =>
+      started.trySuccess(())
+      release.future
+    val tail = fx.ring.mailboxTail
+    val command = run(fx.ring, cdb, data)
+    for
+      _ <- within(10.seconds, "the start of the command's commit")(started.future)
+      _ <- settle()
+      early = fx.ring.mailboxTail != tail
+      _ = release.success(())
+      c <- command
+      _ = fx.served.close()
+      h <- takeOver()
+    yield
+      (early, c, h)
+
+  atest("an acknowledged WRITE SAME survives a crash"):
+    val block = pattern(Bs, 9)
+    // More than one chunk of 1 MiB, and not aligned to the block objects
+    val blocks = 259
+    withDevice(writeCache = WriteCache.WriteThrough): fx =>
+      for
+        (early, c, h) <- runThenCrash(fx, writeSame16(1, blocks), block)
+        r <- h.read(0, (blocks + 2) * Bs)
+      yield
+        early should be (false)
+        good(c)
+        val expected = new Array[Byte](Bs) ++ Array.fill(blocks)(block).flatten ++ new Array[Byte](Bs)
+        java.util.Arrays.equals(r, expected) should be (true)
+
+  atest("an acknowledged COMPARE AND WRITE survives a crash"):
+    val before = pattern(Bs, 10)
+    val after = pattern(Bs, 11)
+    withDevice(writeCache = WriteCache.WriteThrough): fx =>
+      for
+        w <- run(fx.ring, write10(5, 1), before)
+        (early, c, h) <- runThenCrash(fx, compareAndWrite(5), before ++ after)
+        r <- h.read(5L * Bs, Bs)
+      yield
+        good(w)
+        early should be (false)
+        good(c)
+        r.toList should be (after.toList)
+
+  atest("an acknowledged FORMAT UNIT survives a crash"):
+    val data = pattern(6 * Bs, 12)
+    val last = (DiskSize / Bs).toInt - 1
+    withDevice(writeCache = WriteCache.WriteThrough): fx =>
+      for
+        w1 <- run(fx.ring, write10(0, 6), data)
+        w2 <- run(fx.ring, write10(last, 1), data.take(Bs))
+        (early, c, h) <- runThenCrash(fx, FormatUnit)
+        first <- h.read(0, data.length)
+        end <- h.read(last.toLong * Bs, Bs)
+      yield
+        List(w1, w2).foreach(good)
+        early should be (false)
+        good(c)
+        first.forall(_ == 0) should be (true)
+        end.forall(_ == 0) should be (true)
 
   atest("SYNCHRONIZE CACHE makes earlier writes durable"):
     val a = pattern(Bs, 3)
@@ -278,10 +278,3 @@ class TcmuIntegrationSuite extends IntegrationTestSuite:
       yield
         good(w)
         checkCondition(f, 2, 0x04, 0x0b)
-
-object TcmuIntegrationSuite:
-  private val CompletionTimeout = 10.seconds
-
-  /** Polls fake rings for completions, off the suite's serial execution context */
-  private lazy val poller: ScheduledExecutorService =
-    Executors.newSingleThreadScheduledExecutor(r => Thread.ofPlatform().name("tcmu-it-poll").daemon(true).unstarted(r))

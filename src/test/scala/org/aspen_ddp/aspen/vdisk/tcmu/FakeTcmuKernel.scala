@@ -29,7 +29,14 @@ final class FakeTcmuKernel extends TcmuKernel:
   private val opened = TrieMap[Int, AtomicBoolean]()
   @volatile var failOpenRing: Set[Int] = Set.empty
 
+  /** Called, on the reading thread, before each read of a device's port groups. Tests use it to hold one */
+  @volatile var beforePortGroups: () => Unit = () => ()
+
   val configfs: Configfs = new Configfs(core, uio, dev):
+    override def portGroups(hba: String, device: String): PortGroups =
+      beforePortGroups()
+      super.portGroups(hba, device)
+
     override protected def writeFile(path: os.Path, value: String): Unit =
       eventLog.add(s"${path.last} $value")
       super.writeFile(path, value)

@@ -7,6 +7,7 @@ final case class ScsiResult(status: Int, sense: Array[Byte] = Array.empty, readL
 
 object ScsiResult:
   val Good: ScsiResult = ScsiResult(ScsiStatus.Good)
+  val Busy: ScsiResult = ScsiResult(ScsiStatus.Busy)
   def good(readLen: Int): ScsiResult = ScsiResult(ScsiStatus.Good, readLen = Some(readLen))
 
 object ScsiStatus:
@@ -44,7 +45,10 @@ object Sense:
   val HardwareError: ScsiResult = check(4, 0x4400)
   val ReadError: ScsiResult = check(3, 0x1100)
   val WriteError: ScsiResult = check(3, 0x0C00)
+  /** Also what a path in standby answers */
   val Fenced: ScsiResult = check(2, 0x040B)
+  val Transitioning: ScsiResult = check(2, 0x040A)
+  val StpgFailed: ScsiResult = check(4, 0x670A)
   val CapacityChanged: ScsiResult = check(6, 0x2A09)
   val NotSuppSaveParams: ScsiResult = check(5, 0x3900)
 

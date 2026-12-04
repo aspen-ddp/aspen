@@ -8,15 +8,15 @@ import scala.annotation.tailrec
 import org.aspen_ddp.aspen.vdisk.tcmu.DeviceSettings
 
 /** Emulation of the SCSI commands that do not touch disk data, following tcmu-runner's `scsi.c` and
-  * `tcmur_cmd_handler.c:handle_sync_cmd` for a handler with no ALUA port.
+  * `tcmur_cmd_handler.c:handle_sync_cmd`. INQUIRY reports ALUA only for a disk that has it ([[Alua]]).
   *
   * Intentional differences from tcmu-runner: the caching page has WCE set only when the disk is write-back, and
   * the mode parameter header always has DPOFUA set; logical block provisioning is always enabled with an unmap
   * granularity of one block object; INQUIRY reports SPC-4 and no 3PC (EXTENDED COPY is not implemented); VPD 0xB1 is
   * not offered.
   *
-  * REPORT SUPPORTED OPERATION CODES is not emulated: tcmu-runner's MAINTENANCE IN handling covers only REPORT
-  * TARGET PORT GROUPS (ALUA), so MAINTENANCE IN is not owned here.
+  * MAINTENANCE IN and OUT are not owned here: [[Alua]] answers REPORT and SET TARGET PORT GROUPS, and as in
+  * tcmu-runner there are no others, so REPORT SUPPORTED OPERATION CODES is not emulated.
   */
 object Emulation:
   // scsi.h
@@ -39,9 +39,10 @@ object Emulation:
 
   /** Handles `cdb` if it is a non-data command emulated here, or returns `None`. `dataOut` supplies the MODE
     * SELECT parameter list. Data-in responses are truncated to the CDB's allocation length and `readLen` is the
-    * number of bytes returned.
+    * number of bytes returned. `aluaPorts` is defined for an ALUA disk: the designators that end VPD page 0x83.
     */
-  def handle(cdb: Array[Byte], settings: DeviceSettings, dataOut: () => Array[Byte]): Option[Response] =
+  def handle(cdb: Array[Byte], settings: DeviceSettings, dataOut: () => Array[Byte],
+             aluaPorts: Option[Array[Byte]] = None): Option[Response] =
     if cdb.isEmpty then
       None
     else
@@ -55,7 +56,7 @@ object Emulation:
         Some(op match
           case Op.TestUnitReady => (ScsiResult.Good, Array.emptyByteArray)
           case Op.RequestSense => requestSense(cdb)
-          case Op.Inquiry => inquiry(cdb, settings)
+          case Op.Inquiry => inquiry(cdb, settings, aluaPorts)
           case Op.ModeSense6 => modeSense(cdb, settings, ten = false)
           case Op.ModeSense10 => modeSense(cdb, settings, ten = true)
           case Op.ModeSelect6 => modeSelect(cdb, settings, ten = false, dataOut)
@@ -81,7 +82,7 @@ object Emulation:
   // ---- INQUIRY ----
 
   /** scsi.c:tcmu_emulate_inquiry */
-  private def inquiry(cdb: Array[Byte], settings: DeviceSettings): Response =
+  private def inquiry(cdb: Array[Byte], settings: DeviceSettings, aluaPorts: Option[Array[Byte]]): Response =
     val evpd = (cdb(1) & 0x01) != 0
     val page = cdb(2) & 0xff
     val allocLen = be(cdb, 3, 2)
@@ -89,18 +90,20 @@ object Emulation:
       if page != 0 then
         error(Sense.InvalidFieldInCdb)
       else
-        dataIn(standardInquiry, allocLen)
+        dataIn(standardInquiry(aluaPorts.isDefined), allocLen)
     else
-      vpdPage(page, settings) match
+      vpdPage(page, settings, aluaPorts.getOrElse(Array.emptyByteArray)) match
         case Some(data) => dataIn(data, allocLen)
         case None => error(Sense.InvalidFieldInCdb)
 
   /** scsi.c:tcmu_emulate_std_inquiry, with VERSION = SPC-4 and no 3PC */
-  private def standardInquiry: Array[Byte] =
+  private def standardInquiry(alua: Boolean): Array[Byte] =
     val buf = new Array[Byte](36)
     buf(2) = 0x06 // SPC-4
     buf(3) = 0x02 // response data format
     buf(4) = 31   // additional length
+    if alua then
+      buf(5) = 0x20 // TPGS: explicit only
     buf(7) = 0x02 // CmdQue
     System.arraycopy("LIO-ORG ".getBytes(US_ASCII), 0, buf, 8, 8)
     java.util.Arrays.fill(buf, 16, 32, 0x20.toByte)
@@ -109,11 +112,11 @@ object Emulation:
     buf
 
   /** scsi.c:tcmu_emulate_evpd_inquiry */
-  private def vpdPage(page: Int, settings: DeviceSettings): Option[Array[Byte]] =
+  private def vpdPage(page: Int, settings: DeviceSettings, ports: Array[Byte]): Option[Array[Byte]] =
     page match
       case 0x00 => Some(supportedVpdPages)
       case 0x80 => Some(unitSerial(settings))
-      case 0x83 => Some(deviceIdentification(settings))
+      case 0x83 => Some(deviceIdentification(settings, ports))
       case 0xB0 => Some(blockLimits(settings))
       case 0xB2 => Some(logicalBlockProvisioning)
       case _ => None
@@ -134,10 +137,10 @@ object Emulation:
     System.arraycopy(serial, 0, buf, 4, serial.length)
     buf
 
-  /** The T10 vendor id and NAA designators, as tcmu-runner builds them when there is no ALUA port. Its
-    * vendor-specific designator, which carries the handler cfgstring, is omitted.
+  /** The T10 vendor id and NAA designators, as tcmu-runner builds them, then those in `ports`. Its vendor-specific
+    * designator, which carries the handler cfgstring, is omitted, and so are its SCSI name strings.
     */
-  private def deviceIdentification(settings: DeviceSettings): Array[Byte] =
+  private def deviceIdentification(settings: DeviceSettings, ports: Array[Byte]): Array[Byte] =
     val serial = ascii(settings.wwn, MaxT10SerialLen)
 
     val t10 = new Array[Byte](4 + 8 + serial.length + 1)
@@ -168,13 +171,14 @@ object Emulation:
         i += 1
       high = !high
 
-    val used = t10.length + naa.length
+    val used = t10.length + naa.length + ports.length
     val buf = new Array[Byte](4 + used)
     buf(1) = 0x83.toByte
     buf(2) = (used >> 8).toByte
     buf(3) = used.toByte
     System.arraycopy(t10, 0, buf, 4, t10.length)
     System.arraycopy(naa, 0, buf, 4 + t10.length, naa.length)
+    System.arraycopy(ports, 0, buf, 4 + t10.length + naa.length, ports.length)
     buf
 
   /** Unmap granularity and its alignment are one block object (tcmu-runner: hw_max_sectors and 0) */

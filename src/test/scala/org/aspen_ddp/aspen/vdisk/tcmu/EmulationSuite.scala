@@ -145,6 +145,17 @@ class EmulationSuite extends AnyFunSuite with Matchers:
     d.toSeq should be (GoldenVpd83.toSeq)
     java.nio.ByteBuffer.wrap(d, 2, 2).getShort should be ((d.length - 4).toShort)
 
+  test("with ALUA, INQUIRY reports explicit TPGS and VPD 0x83 ends with the port designators"):
+    val ports = hex("51 94 00 04 00 00 00 01 51 95 00 04 00 00 00 01")
+    def alua(c: Array[Byte]): Array[Byte] =
+      Emulation.handle(c, settings, () => Array.empty, Some(ports)).get._2
+    val standard = GoldenInquiry.clone()
+    standard(5) = 0x20
+    alua(inquiry(evpd = false, 0)).toSeq should be (standard.toSeq)
+    val vpd = GoldenVpd83 ++ ports
+    vpd(3) = 0x55
+    alua(inquiry(evpd = true, 0x83)).toSeq should be (vpd.toSeq)
+
   test("VPD 0xB0 unmap granularity is one block object"):
     val d = ok(inquiry(evpd = true, 0xB0))
     u32(d, 8) should be (1024L)

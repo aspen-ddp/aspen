@@ -28,6 +28,7 @@ object Op:
   val WriteSame16 = 0x93
   val ServiceActionIn16 = 0x9E
   val MaintenanceIn = 0xA3
+  val MaintenanceOut = 0xA4
   val Read12 = 0xA8
   val Write12 = 0xAA
 

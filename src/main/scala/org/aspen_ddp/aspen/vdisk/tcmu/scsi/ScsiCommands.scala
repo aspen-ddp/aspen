@@ -33,9 +33,12 @@ trait ScsiHandler:
   * A [[VDiskError]] maps to sense through [[ErrorMap]]; any other failure, synchronous or not, fails the returned
   * Future. Repeated per-command problems (disk errors, payload lengths that disagree with the CDB) go to `failures`,
   * which logs the first of each kind and counts the rest.
+  *
+  * With an `alua`, data commands and TEST UNIT READY are refused unless this host serves the disk, and RTPG and STPG
+  * are answered. A pending unit attention comes first for these too, as SPC-4 has it: the initiator retries them.
   */
-final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, failures: FailureLog)(
-    using ExecutionContext) extends ScsiHandler:
+final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, failures: FailureLog,
+                         alua: Option[Alua] = None)(using ExecutionContext) extends ScsiHandler:
 
   /** Reports to a FailureLog of its own, labeled with the device name */
   def this(device: LockableBlockDevice, initial: DeviceSettings)(using ec: ExecutionContext) =
@@ -106,15 +109,56 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
       if !uaExempt && capacityChanged.compareAndSet(true, false) then
         done(Sense.CapacityChanged)
       else
-        val s = current
-        Emulation.handle(cdb, s, dataOut) match
-          case Some((r, data)) =>
-            if data.length > dataInCapacity then
-              val n = math.max(0L, dataInCapacity).toInt
-              Future.successful((r.copy(readLen = r.readLen.map(math.min(_, n))), data.take(n)))
-            else
-              Future.successful((r, data))
-          case None => dataCommand(op, cdb, s, dataOut, dataInCapacity)
+        val refused =
+          if op == Op.TestUnitReady || isDataCommand(op) then
+            alua.flatMap(_.refusal)
+          else
+            None
+        refused match
+          case Some(r) => done(r)
+          case None =>
+            alua match
+              case Some(a) if Alua.handles(cdb) => targetPortGroups(a, op, cdb, dataOut, dataInCapacity)
+              case Some(a) if op == Op.Inquiry => aluaInquiry(a, cdb, dataOut, dataInCapacity)
+              case _ =>
+                val s = current
+                Emulation.handle(cdb, s, dataOut) match
+                  case Some(r) => Future.successful(fit(r, dataInCapacity))
+                  case None => dataCommand(op, cdb, s, dataOut, dataInCapacity)
+
+  /** Cuts the data of an emulated command to what the command's data area holds */
+  private def fit(response: Response, dataInCapacity: Long): Response =
+    val (r, data) = response
+    if data.length > dataInCapacity then
+      val n = math.max(0L, dataInCapacity).toInt
+      (r.copy(readLen = r.readLen.map(math.min(_, n))), data.take(n))
+    else
+      response
+
+  // ---- ALUA ----
+
+  private def targetPortGroups(a: Alua, op: Int, cdb: Array[Byte], dataOut: () => Array[Byte], dataInCapacity: Long)
+      : Future[Response] =
+    if Cdb.length(cdb(0)).exists(cdb.length < _) then
+      done(Sense.InvalidFieldInCdb)
+    else if op == Op.MaintenanceIn then
+      a.report(cdb).map(fit(_, dataInCapacity))
+    else
+      a.set(cdb, dataOut())
+
+  /** Only VPD page 0x83 needs the port's designators, which come from configfs */
+  private def aluaInquiry(a: Alua, cdb: Array[Byte], dataOut: () => Array[Byte], dataInCapacity: Long)
+      : Future[Response] =
+    val identification = cdb.length > 2 && (cdb(1) & 0x01) != 0 && (cdb(2) & 0xff) == 0x83
+    val ports = if identification then a.designators() else Future.successful(Array.emptyByteArray)
+    ports.map(p => fit(Emulation.handle(cdb, current, dataOut, Some(p)).get, dataInCapacity))
+
+  private def isDataCommand(op: Int): Boolean =
+    op match
+      case Op.Read6 | Op.Read10 | Op.Read12 | Op.Read16 | Op.Write6 | Op.Write10 | Op.Write12 | Op.Write16 |
+           Op.WriteVerify10 | Op.WriteVerify16 | Op.SyncCache10 | Op.SyncCache16 | Op.Unmap |
+           Op.WriteSame10 | Op.WriteSame16 | Op.CompareAndWrite | Op.FormatUnit => true
+      case _ => false
 
   private def dataCommand(
       op: Int,
@@ -122,12 +166,7 @@ final class ScsiCommands(device: LockableBlockDevice, initial: DeviceSettings, f
       s: DeviceSettings,
       dataOut: () => Array[Byte],
       dataInCapacity: Long): Future[Response] =
-    val known = op match
-      case Op.Read6 | Op.Read10 | Op.Read12 | Op.Read16 | Op.Write6 | Op.Write10 | Op.Write12 | Op.Write16 |
-           Op.WriteVerify10 | Op.WriteVerify16 | Op.SyncCache10 | Op.SyncCache16 | Op.Unmap |
-           Op.WriteSame10 | Op.WriteSame16 | Op.CompareAndWrite | Op.FormatUnit => true
-      case _ => false
-    if !known then
+    if !isDataCommand(op) then
       done(Sense.InvalidOpcode)
     else if Cdb.length(cdb(0)).exists(cdb.length < _) then
       done(Sense.InvalidFieldInCdb)

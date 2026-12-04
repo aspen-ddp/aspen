@@ -2,15 +2,14 @@ package org.aspen_ddp.aspen.vdisk.tcmu
 
 import java.nio.ByteBuffer
 
-import org.aspen_ddp.aspen.vdisk.{DiskGeometry, VDiskError}
-import org.aspen_ddp.aspen.vdisk.tcmu.scsi.{Op, ScsiCommands, ScsiResult, ScsiStatus, Sense}
+import org.aspen_ddp.aspen.vdisk.{DiskGeometry, LockState, VDiskError}
+import org.aspen_ddp.aspen.vdisk.tcmu.scsi.{Alua, Op, ScsiCommands, ScsiResult, ScsiStatus, Sense}
 import org.scalatest.Assertion
-import org.scalatest.funsuite.AsyncFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import scala.concurrent.Future
 
-class ScsiCommandsSuite extends AsyncFunSuite with Matchers:
+class ScsiCommandsSuite extends BoundedTests with Matchers:
 
   private val Mi = 1024L * 1024
   private val Bs = 4096
@@ -531,3 +530,137 @@ class ScsiCommandsSuite extends AsyncFunSuite with Matchers:
     run(cmds, cdb(Op.Read10, 0, 0, 0)).map: (r, _) =>
       expectSense(r, Sense.InvalidFieldInCdb)
       dev.calls should be (empty)
+
+  // ---- ALUA ----
+
+  private val rtpg = cdb(Op.MaintenanceIn, 0x0A, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0)
+  private val stpg = cdb(Op.MaintenanceOut, 0x0A, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0)
+  private val activate = cdb(0, 0, 0, 0, 0, 0, 0, 1)
+
+  private def returned(r: ScsiResult, bytes: Int): Assertion =
+    (r.status, r.readLen) should be ((ScsiStatus.Good, Some(bytes)))
+
+  private def aluaFixture(state: LockState): (FakeBlockDevice, ScsiCommands) =
+    val dev = new FakeBlockDevice()
+    dev.state = state
+    val failures = FailureLog("vd1", log = (_, _) => ())
+    val groups = PortGroups(List(
+      PortGroup("a", 1, false, 15, List(TargetPort(1, 5, true))),
+      PortGroup("b", 2, false, 15, List(TargetPort(2, 5, false)))))
+    (dev, new ScsiCommands(dev, settings, failures, Some(new Alua(dev, () => groups, () => settings.size, failures))))
+
+  boundedTest("a standby path refuses data commands and TEST UNIT READY without touching the disk"):
+    val (dev, cmds) = aluaFixture(LockState.Unlocked)
+    val list = unmapList(List((0L, 4)))
+    val refused = List(
+      (read10(0, 1), Array.emptyByteArray, Bs),
+      (write10(0, 1), pattern(Bs, 0), 0),
+      (unmapCdb(list.length), list, 0),
+      (syncCache10, Array.emptyByteArray, 0),
+      (writeSame16(0, 4, unmap = true), new Array[Byte](Bs), 0),
+      (caw(0, 1), new Array[Byte](2 * Bs), 0),
+      (cdb(Op.FormatUnit, 0, 0, 0, 0, 0), Array.emptyByteArray, 0),
+      (testUnitReady, Array.emptyByteArray, 0))
+    Future.sequence(refused.map((c, data, capacity) => run(cmds, c, data, capacity))).map: results =>
+      results.foreach((r, _) => expectSense(r, Sense.Fenced))
+      dev.calls shouldBe empty
+
+  boundedTest("a standby path answers the commands that identify the disk"):
+    val (dev, cmds) = aluaFixture(LockState.Unlocked)
+    val answered = List(
+      inquiry,
+      cdb(Op.RequestSense, 0, 0, 0, 18, 0),
+      cdb(Op.ModeSense6, 0, 0x3f, 0, 255, 0),
+      cdb(Op.ModeSense10, 0, 0x3f, 0, 0, 0, 0, 0, 255, 0),
+      readCapacity10,
+      cdb(Op.ServiceActionIn16, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0))
+    Future.sequence(answered.map(run(cmds, _))).map: results =>
+      results.foreach: (r, d) =>
+        good(r)
+        d should not be empty
+      dev.calls shouldBe empty
+
+  boundedTest("an active path serves data commands, and one that is taking the disk reports the transition"):
+    val (dev, cmds) = aluaFixture(LockState.Locked)
+    for
+      (served, _) <- run(cmds, read10(0, 1), capacity = Bs)
+      (ready, _) <- run(cmds, testUnitReady)
+      _ = dev.state = LockState.Acquiring
+      (changing, _) <- run(cmds, read10(0, 1), capacity = Bs)
+    yield
+      good(served)
+      good(ready)
+      expectSense(changing, Sense.Transitioning)
+      dev.names should be (List("read"))
+
+  boundedTest("RTPG and STPG go to the Alua; other service actions are INVALID COMMAND OPERATION CODE"):
+    val (dev, cmds) = aluaFixture(LockState.Unlocked)
+    var gathered = 0
+    val set = cmds.handle(stpg, () => { gathered += 1; activate }, 0)
+    // The data area belongs to the command only until `handle` returns
+    gathered should be (1)
+    for
+      (setResult, _) <- set
+      _ = dev.state = LockState.Locked
+      (full, data) <- run(cmds, rtpg)
+      (cut, few) <- run(cmds, rtpg, capacity = 6)
+      (in, _) <- run(cmds, cdb(Op.MaintenanceIn, 0x0C, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0))
+      (out, _) <- run(cmds, cdb(Op.MaintenanceOut, 0x06, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0), activate)
+      (short, _) <- run(cmds, rtpg.take(6))
+    yield
+      good(setResult)
+      returned(full, 28)
+      data.length should be (28)
+      returned(cut, 6)
+      few.toList should be (data.take(6).toList)
+      expectSense(in, Sense.InvalidOpcode)
+      expectSense(out, Sense.InvalidOpcode)
+      expectSense(short, Sense.InvalidFieldInCdb)
+      dev.logged should be (List(("acquire", List(1))))
+
+  boundedTest("without an Alua, RTPG and STPG are INVALID COMMAND OPERATION CODE"):
+    val (dev, cmds) = fixture()
+    for
+      (r1, _) <- run(cmds, rtpg)
+      (r2, _) <- run(cmds, stpg, activate)
+    yield
+      expectSense(r1, Sense.InvalidOpcode)
+      expectSense(r2, Sense.InvalidOpcode)
+      dev.calls shouldBe empty
+
+  boundedTest("a unit attention is reported before RTPG or STPG does anything, and the retry works"):
+    val (dev, cmds) = aluaFixture(LockState.Unlocked)
+    cmds.resized(settings.size)
+    for
+      (set1, _) <- run(cmds, stpg, activate)
+      _ = dev.calls shouldBe empty
+      (set2, _) <- run(cmds, stpg, activate)
+      _ = cmds.resized(settings.size)
+      (report1, _) <- run(cmds, rtpg)
+      (report2, _) <- run(cmds, rtpg)
+    yield
+      expectSense(set1, Sense.CapacityChanged)
+      good(set2)
+      expectSense(report1, Sense.CapacityChanged)
+      good(report2)
+
+  boundedTest("INQUIRY of an alua disk has explicit TPGS and the local port's designators"):
+    val (_, cmds) = aluaFixture(LockState.Unlocked)
+    val (_, single) = fixture()
+    val vpd83 = cdb(Op.Inquiry, 1, 0x83, 0, 255, 0)
+    for
+      (_, standard) <- run(cmds, inquiry)
+      (_, plain) <- run(single, inquiry)
+      (r, ids) <- run(cmds, vpd83)
+      (_, plainIds) <- run(single, vpd83)
+      (cut, few) <- run(cmds, vpd83, capacity = 8)
+    yield
+      standard(5) should be (0x20.toByte)
+      plain(5) should be (0.toByte)
+      returned(r, plainIds.length + 16)
+      (ids(3) & 0xff) should be (ids.length - 4)
+      ids.slice(4, plainIds.length).toList should be (plainIds.drop(4).toList)
+      ids.takeRight(16).toList should be (
+        cdb(0x51, 0x94, 0, 4, 0, 0, 0, 1, 0x51, 0x95, 0, 4, 0, 0, 0, 1).toList)
+      returned(cut, 8)
+      few.toList should be (ids.take(8).toList)

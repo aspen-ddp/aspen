@@ -10,10 +10,12 @@ import org.aspen_ddp.aspen.common.ida.Replication
 import org.aspen_ddp.aspen.common.metadata.{HostId, HostState}
 import org.aspen_ddp.aspen.common.pool.PoolId
 import org.aspen_ddp.aspen.common.store.StoreId
+import org.aspen_ddp.aspen.common.transaction.TransactionHorizon
 import org.aspen_ddp.aspen.server.BootstrapHttpServer
 
 import java.util.UUID
 import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
 
 class ClientSessionSuite extends AnyFunSuite with Matchers:
 
@@ -24,6 +26,10 @@ class ClientSessionSuite extends AnyFunSuite with Matchers:
       fn(dir)
     finally
       os.remove.all(dir)
+
+  test("a client remembers its commits for as long as the hosts do"):
+    ClientSession.TxStatusCacheDuration should be >=
+      TransactionHorizon.statusCacheDuration(TransactionHorizon.Horizon, 1.second)
 
   test("client commands use one event loop"):
     ClientSession.ClientQuicConfig.eventLoopThreads shouldBe 1

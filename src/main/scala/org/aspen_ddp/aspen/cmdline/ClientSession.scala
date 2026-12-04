@@ -14,7 +14,7 @@ import scribe.Logging
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.ExecutionContext
-import scala.concurrent.duration.{Duration, SECONDS}
+import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
 
 /** Hands received client responses and gossip to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
 class NetworkBridge extends MessageHandler with Logging {
@@ -50,6 +50,12 @@ object ClientSession:
   val ClientQuicConfig: QuicConfig = QuicConfig(eventLoopThreads = 1)
 
   val HeartbeatPeriod: Duration = Duration(10, SECONDS)
+
+  /** How long a client's reads wait for the stores to apply a transaction it knows committed, as hosts remember one.
+    * AmoebaFS relies on it to see its own changes: a transaction whose leader died is applied only once another store
+    * has noticed
+    */
+  val TxStatusCacheDuration: FiniteDuration = FiniteDuration(30, SECONDS)
 
   // Set by createClientNetwork so main can drain outbound messages before System.exit. Plain rather
   // than volatile because it is thread-confined: every command builds its network by a direct
@@ -132,7 +138,6 @@ object ClientSession:
                         network: NetworkPlugin,
                         userTypeFactories: List[RegisteredTypeFactory]): (AspenClient, NetworkPlugin, KeyValueObjectPointer) = {
 
-    val txStatusCacheDuration = Duration(10, SECONDS)
     // A dropped read request or reply costs this long. A retry asks every store again, so it can't be so short that
     // ordinary reads under load repeat
     val initialReadDelay = Duration(2, SECONDS)
@@ -149,7 +154,7 @@ object ClientSession:
 
     val ret = (new SimpleAspenClient(network.clientMessenger, network.clientId, ec, Radicle.pointer,
       bootstrapIda,
-      txStatusCacheDuration,
+      TxStatusCacheDuration,
       initialReadDelay,
       maxReadDelay,
       txRetransmitDelay,

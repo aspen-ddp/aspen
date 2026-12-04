@@ -70,7 +70,8 @@ Serve it over iSCSI on 127.0.0.1, log in, format, mount, and run a short fio job
     cd .. && sudo CLIENT_CONFIG=$PWD/local/aspen-client-config.yaml scripts/vdisk-e2e/setup.sh
 
 `sudo scripts/vdisk-e2e/teardown.sh` undoes that last step. Run it before you make a new Aspen system: a `vdisk serve`
-that is still running goes on using the old one. Then stop the host and delete `local/`.
+that is still running goes on using the old one. Then stop the host and delete `local/bootstrap-host` and
+`local/aspen-client-config.yaml`, and nothing else that you keep in `local/`.
 
 ## 1. Create the disk
     vdisk create <client-config> vd1 10G --group vdisk-group [--write-cache write-through|write-back] \
@@ -235,6 +236,8 @@ wants, which then takes the disk. **Failover has not been run between two machin
     sudo CLIENT_CONFIG=<client-config> HOST_IP=<this host's address> INITIATOR_IQN=<initiator-iqn> \
         scripts/vdisk-e2e/alua-host.sh 1
 
+Set `SIZE` too if the disk's current size is not 10G. A larger one would grow the disk for good.
+
 By hand, after steps 2 and 3, each host gets the same configuration, made in the same order:
 
 | | Host 1 | Host 2 |
@@ -264,8 +267,8 @@ By hand, after steps 2 and 3, each host gets the same configuration, made in the
   and the same with `host2`, 2 and `tpgt_2`.
 * **Leave the groups' `alua_access_state` alone**, at active/optimized. vdisk serve keeps the real state itself. If the
   kernel believed a group to be in standby, it would reject I/O.
-* `targetcli saveconfig` does not store `rtpi`, so after a reboot set it again before enabling the TPG, or run
-  `alua-host.sh` again.
+* `targetcli saveconfig` does not store `rtpi`, so a TPG restored after a reboot is enabled and may have the wrong id.
+  Disable it, write the id and enable it again, or run `alua-host.sh` again, which does that.
 
 **Configure the initiator.** Install `multipath-tools` and put this in the `devices` section of `/etc/multipath.conf`
 (*verify on first run*):

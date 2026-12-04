@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Configures this machine as host 1 or host 2 of a disk that two hosts serve, with explicit ALUA failover between them.
 # Run as root, once on each host: alua-host.sh 1 on one, alua-host.sh 2 on the other. Idempotent: it does only the steps
-# not yet done, so run it again with the same settings to restart a killed vdisk serve or after a reboot. It does not
-# save the targetcli configuration, which has no place for the relative target port ids.
+# not yet done, so run it again to restart a killed vdisk serve or after a reboot, with the same settings except SIZE,
+# if the disk has grown. It does not save the targetcli configuration, which has no place for the relative target port
+# ids.
 #
 # The Aspen disk must exist, with access mode alua: vdisk create ... --access alua. Nothing here changes its settings.
+# A machine set up by setup.sh is refused: run teardown.sh there first.
 #
 # Both hosts get the same target name and, in the same order, portal groups 1 and 2, a LUN in each, and the disk's port
 # groups host1 (id 1, with portal group 1's LUN) and host2 (id 2, with portal group 2's). Host N enables only portal
@@ -12,7 +14,11 @@
 #
 # Variables. Required: CLIENT_CONFIG; HOST_IP, this host's IPv4 address on the initiator's network; INITIATOR_IQN, the
 # InitiatorName in the initiator's /etc/iscsi/initiatorname.iscsi. The same on both hosts (see common.sh for defaults):
-# DISK, SIZE (the disk's Aspen size), BLOCK_SIZE, CONTROL, IQN. Also: VDISK, NETWORK_CACHE_DIR, LOG, START_TIMEOUT.
+# DISK, SIZE, BLOCK_SIZE, CONTROL, IQN. Also: VDISK, NETWORK_CACHE_DIR, LOG, START_TIMEOUT.
+#
+# SIZE must be the disk's current Aspen size, also after a grow. A larger one would grow the disk for good, and with a
+# smaller one I/O past it would fail after a failover. It is compared with `vdisk list`, which rounds to 0.1 of a unit
+# (0.1 GiB for a disk of some GiB), so a smaller difference is not noticed: give the exact size, in bytes if need be.
 set -euo pipefail
 
 # shellcheck source=common.sh
@@ -54,17 +60,73 @@ delete_portals() {
   done
 }
 
+# vdisk serve reads a disk's settings when its device is added. A backstore that setup.sh made may have been added
+# before the disk became alua, and would still be served as single, possibly write-back. This script creates both portal
+# groups before the backstore and any LUN, so one without them is not its own, even after an interrupted run.
+refuse_foreign_setup() {
+  if [[ -d "$(tpg_dir 1)" && -d "$(tpg_dir 2)" ]]; then
+    return 0
+  fi
+  if backstore_dir >/dev/null || [[ -d "$(tpg_dir 1)/lun/lun_0" ]]; then
+    die "this machine already has a backstore $DISK or a LUN in $IQN that this script did not make (setup.sh?);" \
+      "run teardown.sh first, with the DISK, IQN and MOUNT it was set up with"
+  fi
+}
+
+# SIZE in bytes: digits with an optional K, M, G or T, as vdisk create takes it
+size_bytes() {
+  local shift=0
+  [[ $1 =~ ^([0-9]+)([KkMmGgTt]?)$ ]] || die "SIZE $1 is not a byte count with an optional K, M, G or T suffix"
+  case "${BASH_REMATCH[2]}" in
+    [Kk]) shift=10 ;;
+    [Mm]) shift=20 ;;
+    [Gg]) shift=30 ;;
+    [Tt]) shift=40 ;;
+  esac
+  echo $((10#${BASH_REMATCH[1]} << shift))
+}
+
+# A byte count as `vdisk list` shows it (CommandSupport.formatBytes): one decimal, rounded half up
+listed_size() {
+  local n=$1 unit=1024 tenths name
+  if ((n < 1024)); then
+    echo "$n B"
+    return 0
+  fi
+  for name in KiB MiB GiB TiB PiB; do
+    if ((n / 1024 < unit)) || [[ $name == PiB ]]; then
+      break
+    fi
+    unit=$((unit * 1024))
+  done
+  tenths=$((n / unit * 10 + (n % unit * 10 + unit / 2) / unit))
+  echo "$((tenths / 10)).$((tenths % 10)) $name"
+}
+
+# Checks the disk's line in the output of `vdisk list`:
+#   <name>  10.0 GiB  block 4096  object <n>  write-through  alua  <disk id>
+check_disk() {
+  local access listed bytes given
+  access="$(awk -v d="$DISK" '$1 == d { print $(NF - 1) }' <<<"$1")"
+  [[ -n $access ]] ||
+    die "no disk $DISK; create it with: vdisk create $CLIENT_CONFIG $DISK $SIZE --group <group> --access alua"
+  [[ $access == alua ]] || die "disk $DISK has access mode $access, not alua; create one with --access alua"
+  listed="$(awk -v d="$DISK" '$1 == d { print $2, $3 }' <<<"$1")"
+  bytes="$(size_bytes "$SIZE")" || exit 1
+  given="$(listed_size "$bytes")"
+  [[ $given == "$listed" ]] ||
+    die "SIZE $SIZE ($given) is not the size of disk $DISK, $listed; set SIZE to the disk's current size"
+}
+
+refuse_foreign_setup
+
 # The other host's portal group must never be served from here
 if [[ -d "$(tpg_dir "$OTHER")/lun/lun_0" ]] && tpg_enabled "$OTHER"; then
-  die "portal group $OTHER of $IQN is enabled here, so this machine is host $OTHER or was set up by setup.sh;" \
-    "run teardown.sh first"
+  die "portal group $OTHER of $IQN is enabled here, so this machine is host $OTHER; run teardown.sh first"
 fi
 
 disks="$("$VDISK" list "$CLIENT_CONFIG")" || die "vdisk list failed:"$'\n'"$disks"
-access="$(awk -v d="$DISK" '$1 == d { print $(NF - 1) }' <<<"$disks")"
-[[ -n $access ]] ||
-  die "no disk $DISK; create it with: vdisk create $CLIENT_CONFIG $DISK $SIZE --group <group> --access alua"
-[[ $access == alua ]] || die "disk $DISK has access mode $access, not alua; create one with --access alua"
+check_disk "$disks"
 
 modprobe target_core_user
 modprobe iscsi_target_mod
@@ -73,12 +135,8 @@ modprobe iscsi_target_mod
 install -m 0644 "$REPO/deploy/dbus/org.kernel.TCMUService1.conf" /etc/dbus-1/system.d/
 busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
-start_server
-check_dbus
-create_backstore "$SIZE"
-bs="$(backstore_dir)" || die "no backstore $DISK under $TARGET/core/user_*"
-
-# Both portal groups, before either has a LUN. targetcli enables each new one and may give it a portal on every address
+# Both portal groups, before the backstore and any LUN: refuse_foreign_setup relies on that order. targetcli enables
+# each new one and may give it a portal on every address
 [[ -d $TARGET/iscsi/$IQN ]] || targetcli /iscsi create "$IQN"
 for n in 1 2; do
   [[ -d "$(tpg_dir "$n")" ]] || targetcli "/iscsi/$IQN" create "$n"
@@ -90,14 +148,30 @@ for n in 1 2; do
   fi
 done
 
+start_server
+check_dbus
+create_backstore "$SIZE"
+bs="$(backstore_dir)" || die "no backstore $DISK under $TARGET/core/user_*"
+
 # Relative target port ids must be the same on both hosts, and different for the two portal groups. A kernel with this
 # attribute otherwise picks one when a portal group is enabled, which would be the same one on both hosts. An older one
 # numbers a device's LUNs as they are created, which the order below makes 1 and 2.
-for n in 1 2; do
-  rtpi="$(tpg_dir "$n")/rtpi"
-  if [[ -e $rtpi ]] && ! tpg_enabled "$n"; then
-    echo "$n" >"$rtpi"
+# The id can be set only while the portal group is disabled. One restored from a saved configuration is enabled and may
+# have the wrong id; it is enabled again below. The kernel may print the id in hexadecimal.
+set_rtpi() {
+  local rtpi
+  rtpi="$(tpg_dir "$1")/rtpi"
+  [[ -e $rtpi ]] || return 0
+  if tpg_enabled "$1"; then
+    if (($(<"$rtpi") == $1)); then
+      return 0
+    fi
+    targetcli "/iscsi/$IQN/tpg$1" disable
   fi
+  echo "$1" >"$rtpi"
+}
+for n in 1 2; do
+  set_rtpi "$n"
 done
 
 for n in 1 2; do

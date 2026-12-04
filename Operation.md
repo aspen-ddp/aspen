@@ -36,7 +36,9 @@ this host is no different from any other, so on a machine that will stay in the 
 long-term, choose the name you would give it with `add-host`.
 
 The storage device is created inside the host directory. All the DataStore instances backing the
-`aspen-bootstrap` pool are initially stored on the single storage device. This is the basis from
+`aspen-bootstrap` pool are initially stored on the single storage device. So are those of a second
+pool with the same IDA, `aspen-initial-storage-pool-metadata`, which keeps track of the content of the
+pools you create later (see [Metadata Pools](#metadata-pools)). This is the basis from
 which the deployment will grow. To expand the system, add new hosts and new storage devices.
 
 The `<address>` argument is needed to facilitate the expansion of the system. It is combined with
@@ -70,7 +72,7 @@ to the host's on-disk copy if the Radicle cannot be read within two seconds, and
 both fail. This endpoint is unauthenticated, which is an accepted risk for now.
 
 Clients never need a hand-maintained copy of the bootstrap config. Instead, every client command
-(everything except `bootstrap` and `host`, including `amoebafs`) takes an
+(everything except `bootstrap` and `host`, including those of `amoebafs` and `amoeba-disk`) takes an
 `aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
 current working directory, or to the file named by `--output-client-config <file>`. Before creating
 anything, it checks that the file's directory exists and is writable and that the file does not
@@ -93,7 +95,8 @@ puts one more host at the front of the list, which is useful when every cached h
 host answers, the command fails with "No cached hosts could be reached" and lists each attempt. A
 config fetched from a different `aspen-system-id` is a hard error. When the fetched set of hosts
 differs from the cache, the client config is rewritten if it is writable; otherwise a warning is
-printed to stderr. Long-running `amoebafs` mounts update the cache whenever they refresh.
+printed to stderr. Long-running `amoebafs serve` and `amoeba-disk serve` processes update the cache
+whenever they refresh.
 
 Bootstrapping also creates the Aspen certificate authority (CA). Each host's config file
 (`aspen-host-config.yaml`) contains that host's TLS certificate and private key, signed by the CA.
@@ -107,6 +110,16 @@ Systems bootstrapped by earlier versions are not supported: a fresh bootstrap is
 Hosts and clients communicate with Netty QUIC over UDP on each host's `data-port`. Every connection
 is mutual TLS against the Aspen CA: hosts present the certificate in their host config, clients the
 one in the client config.
+
+**Synchronize the clocks of every machine** that runs a host or a client, using NTP or similar. Aspen
+bounds the lifetime of each transaction to 20 seconds by comparing the start time chosen by the client with
+the clocks of the hosts. Hosts ignore a transaction that starts more than 2 seconds in their future until their
+clocks catch up, and refuse one that appears to be more than 20 seconds old. A machine whose clock is off by more
+than a second or two therefore sees slow or failing transactions. See "The Transaction Horizon" in
+[Architecture](Architecture.md#the-transaction-horizon).
+
+Operations do not fail when hosts are unreachable. By default, reads wait for as long as it takes, so a command or
+application that appears to be stuck is usually waiting for a pool that has too few DataStores online.
 
 ## Operation
 
@@ -145,10 +158,23 @@ aspen host /srv/aspen/bootstrap-host
 
 The host runs in the foreground until the process is killed. Run it under whatever supervises your
 long-running services (systemd, a container runtime, etc.) and have that restart it if it exits.
+It logs to the terminal and to `logs/host.log` in the host directory.
 
 Aspen is deliberately "crash-only": there is no clean shutdown. Stopping a host means killing the
 process, and restarting it is the normal recovery path. Nothing is lost by doing so, because every
-committed transaction is already on disk.
+committed transaction is already on disk. While the host is down, its DataStores are merely offline. Once it
+returns, Aspen finds the updates they missed and repairs them in the background. No data is moved or rebuilt
+because of an offline host, no matter how long it is gone.
+
+The defaults should suit most hosts, but a few options are available for tuning:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--store-threads <n>` | A quarter of the CPUs, at most 4 | Threads that process transactions and reads. The host's DataStores are spread over them |
+| `--device-io-threads <n>` | 4 | Threads each storage device gets for its reads and writes |
+| `--device-read-bound <n>` | 4096 | Reads that may be outstanding on a device before it ignores new ones. Clients then use the pool's other DataStores |
+| `--device-probe-interval <seconds>` | 90 | Time between health probes of a device |
+| `--device-hang-threshold <seconds>` | 120 | How long a probe may go unanswered before the device is reported as Hung |
 
 #### Hosts and your application's code
 
@@ -296,7 +322,15 @@ aspen rebalance ~/aspen/aspen-client-config.yaml 4b0c1d8e-5f8a-4d44-9a43-1f7e2c3
 
 Adding devices to the `bootstrap` set lets the DataStores of the `aspen-bootstrap` pool, which holds the
 system's own metadata, spread out across machines. Do this early, so the system's metadata does not
-depend on the single bootstrap device.
+depend on the single bootstrap device. The same goes for the initial metadata pool, which is placed on
+the `bootstrap` set too.
+
+Aspen reserves some space on each device for logs. The largest is the Crash Recovery Log, which holds the
+transactions in progress. It starts at about 0.2% of the device's capacity (at least 256 MiB) and may grow to about 1%
+(at least 1.25 GiB) under heavy load. Its settings, and those of the journal shared by the device's `fsif` stores, can be
+changed in the `aspen-storage-device-config.yaml` file in the device's directory. The sizes apply only when the logs
+are created, which a running host does as soon as it finds the device. To change them, register the device while its
+host is stopped and edit the file before starting the host again.
 
 ### Creating a Storage Pool
 
@@ -310,13 +344,19 @@ A storage pool is where objects are actually stored. Each pool has:
     ranges, and partially rewritten efficiently. Good for large, growing data such as file contents.
 * **A width**: the number of DataStores in the pool. The pool spreads its DataStores across the
   devices of its set, one per device where possible.
-* **A read threshold**: for erasure coding, the number of pieces each object is split into, and so the
-  number of DataStores that must be read to rebuild it. It must be a majority of the width. Replication
-  ignores it, since any one copy holds the whole object, but the argument is still required.
+* **A read threshold**: how many DataStores must be read to obtain an object. For erasure coding, this is the
+  number of pieces each object is split into. It must be a majority of the width. An object that is held by
+  fewer DataStores than this is lost. For replication it is always a majority of the width, since that many must
+  agree on which copy is current. The argument is ignored but still required, and it may not exceed the
+  write threshold.
 * **A write threshold**: how many DataStores must accept a write for it to succeed. It must be at least
   the read threshold, and for replication at least a majority of the width. The gap between the write
-  threshold and the width is how many DataStores can be unavailable while writes keep working.
+  threshold and the width is how many DataStores can be unavailable while writes keep working. The gap
+  between the read threshold and the write threshold is how many more can be lost for good without losing
+  the most recent writes.
 * **A storage device set**: where the pool's DataStores live.
+* **A backend**: how the DataStores keep the objects on disk. `rocksdb` is the default and suits most pools.
+  `fsif` is meant for large numbers of similarly sized data objects. See [FSIF Pools](#fsif-pools).
 
 Choosing the right IDA requires a good understanding of the IDAs TODO(Add IDA document) and the
 application's design. The chosen IDA doesn't have to be ideally matched to the initial runtime
@@ -328,14 +368,15 @@ The command is `create-pool <pool-name> <ida-type> <width> <read-threshold> <wri
 <device-set-name> [maximum-store-size]`:
 
 ```shell
-# Erasure coded across 5 SSDs: any 3 pieces rebuild an object, writes need 4
+# Erasure coded across 16 SSDs: any 10 pieces rebuild an object, writes need 12
 aspen create-pool ~/aspen/aspen-client-config.yaml app-index reed-solomon 16 10 12 ssd
 
-# Three full copies on the HDD set
-aspen create-pool ~/aspen/aspen-client-config.yaml app-meta replication 3 2 2 hdd
+# Five full copies on the HDD set: writes need 4, so a new object survives the loss of one of those
+aspen create-pool ~/aspen/aspen-client-config.yaml app-meta replication 5 3 4 hdd
 
 # Appendable, range-readable bulk data, with a soft 100 GiB per-store size limit
-aspen create-pool ~/aspen/aspen-client-config.yaml app-bulk random-access-reed-solomon 16 10 12 hdd
+aspen create-pool ~/aspen/aspen-client-config.yaml app-bulk random-access-reed-solomon 16 10 12 hdd \
+    107374182400
 ```
 
 Note that the IDA choice needs to be guided by a blend of application design choices and operational
@@ -351,11 +392,60 @@ Options:
   caps the object size the pool accepts (see "Object Size Limits" in the [Usage Guide](UsageGuide.md)).
   It is fixed when the pool is created.
 * `--cell-size <bytes>` sets the row cell size for `random-access-reed-solomon` (default 16).
+* `--metadata-group <group-name>` chooses the metadata group that keeps track of the pool's content. See
+  [Metadata Pools](#metadata-pools).
+* `--backend`, `--max-object-size` and `--segment-count` select and size the backend. See [FSIF Pools](#fsif-pools).
+
+Whatever the limits, no DataStore should hold more than 10 MiB of any one object. Transactions that send too much
+data to a single DataStore are dropped and can never commit.
 
 A pool works best when its set has at least as many devices, on as many different hosts, as its width.
 If there are fewer, some devices hold more than one of the pool's DataStores, so losing one device
 costs the pool more than one DataStore. A set with no devices cannot hold a pool at all. A pool can be
 moved to a different set later with `migrate-pool`.
+
+#### FSIF Pools
+
+An `fsif` DataStore is a flat file divided into fixed-size segments, each holding one object. It handles appends and
+small writes into large objects efficiently, which makes it the backend of choice for virtual disks and the
+content of files. It must be told how large the objects may be and how many of them each DataStore can hold:
+
+```shell
+# Objects of up to 5 MiB, at most 200,000 of them. Each DataStore uses up to about 100 GB
+aspen create-pool ~/aspen/aspen-client-config.yaml app-files random-access-reed-solomon 16 10 12 hdd \
+    --backend fsif --max-object-size 5242880 --segment-count 200000
+```
+
+Both values are fixed when the pool is created. Every object occupies a whole segment however small it is, so don't
+use these pools for objects of widely varying sizes. Key-value objects work but are inefficient. The file grows as needed
+and shrinks again when objects are deleted. If the device runs out of space, the DataStore holds its writes until
+space is available and continues to serve reads.
+
+The segment size is also an object size limit. An allocation group must therefore be created with a compatible
+`--max-slice-size` before an `fsif` pool can join it (see below).
+
+#### Metadata Pools
+
+Aspen records every object allocated from a pool, and every update that one of its DataStores missed, in trees that are
+stored outside of the pool. They are kept in metadata pools, which hold nothing else. `bootstrap` creates one, and
+the allocation group `aspen-default-storage-pool-metadata` which contains it. New pools use that group unless
+`--metadata-group` names another.
+
+Nothing further is needed to get started. As the system grows, add more metadata pools to the group. Place them on fast
+devices, since every allocation in the system writes to them:
+
+```shell
+aspen create-metadata-pool ~/aspen/aspen-client-config.yaml app-metadata-1 replication 5 3 4 ssd
+aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-metadata-1 aspen-default-storage-pool-metadata
+```
+
+`create-metadata-pool` takes the same arguments as `create-pool` except for `--metadata-group`, and it does not support the
+`fsif` backend. Separate metadata groups may be created with `create-allocation-group --metadata`, for example to keep
+the metadata of a site's pools at that site. Metadata pools can only join metadata groups and ordinary pools can only join
+ordinary groups.
+
+Protect metadata pools at least as well as the pools that depend on them. Without its metadata, a pool can't
+record new allocations or rebuild a lost DataStore.
 
 ### Allocation Groups
 
@@ -379,7 +469,7 @@ mistake. The command is `create-allocation-group <name> <level> <ida-type> <widt
 
 ```shell
 # A group for the erasure-coded index pools
-aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-index 0 reed-solomon 5 3 4
+aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-index 0 reed-solomon 16 10 12
 ```
 
 Options:
@@ -393,7 +483,15 @@ Options:
 * `--max-slice-size <bytes>` gives the group an object size limit. Members with no limit, or with a limit
   at least this large, may join, so every member can hold any object the group accepts. A group without a
   limit accepts only members without one. It requires an IDA, so it cannot be combined with
-  `--allow-any-ida`.
+  `--allow-any-ida`. Groups for `fsif` pools need it, as those pools always have a limit:
+
+  ```shell
+  aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-files 0 random-access-reed-solomon 16 10 12 \
+      --max-slice-size 524288
+  aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-files app-files
+  ```
+
+* `--metadata` creates a metadata group (see [Metadata Pools](#metadata-pools)).
 * `--cell-size <bytes>` is used with `random-access-reed-solomon`, as for `create-pool`.
 
 The group's IDA, policy, and size limit are fixed when it is created.
@@ -419,7 +517,7 @@ When the group's pools start filling up, create another pool and add it. New all
 right away and favor it while it is emptier than the others:
 
 ```shell
-aspen create-pool ~/aspen/aspen-client-config.yaml app-index-2 reed-solomon 5 3 4 ssd
+aspen create-pool ~/aspen/aspen-client-config.yaml app-index-2 reed-solomon 16 10 12 ssd
 aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-index-2 app-index
 ```
 
@@ -428,6 +526,114 @@ compatible with the group's. Groups are nested the same way with `add-group-to-g
 The destination must have a higher level than the source:
 
 ```shell
-aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-index-global 1 reed-solomon 5 3 4
+aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-index-global 1 reed-solomon 16 10 12
 aspen add-group-to-group ~/aspen/aspen-client-config.yaml app-index app-index-global
 ```
+
+### Moving Data Between Devices
+
+Aspen moves DataStores while the system is running. A DataStore is offline while it is being copied, so Aspen
+only starts as many transfers at once as the pools involved can tolerate.
+
+* **Rebalancing** evens out the usage of the devices in a level-0 set. It happens every 8 hours by default.
+  `system-rebalance-period` displays the interval and changes it:
+
+  ```shell
+  aspen system-rebalance-period ~/aspen/aspen-client-config.yaml
+  aspen system-rebalance-period ~/aspen/aspen-client-config.yaml 2 days
+  aspen system-rebalance-period ~/aspen/aspen-client-config.yaml disabled
+  ```
+
+* **Migrating a pool** moves all of its DataStores to another device set, from HDD to SSD for example. `show-pool`
+  shows the progress:
+
+  ```shell
+  aspen migrate-pool ~/aspen/aspen-client-config.yaml app-meta ssd
+  ```
+
+* **Transferring a single DataStore** to a specific device is occasionally useful. The DataStore is named by the pool's UUID
+  and the store's index within the pool. The command refuses a transfer that would leave the pool with too few online
+  DataStores unless `--force` is given:
+
+  ```shell
+  aspen transfer-store ~/aspen/aspen-client-config.yaml <pool-uuid>:<index> <device-uuid>
+  ```
+
+### Moving a Drive to Another Host
+
+Everything a storage device needs is stored on the device itself, including the transactions it was working on. A
+drive can therefore be moved to another host. For a planned move, shut the device down first:
+
+```shell
+aspen shutdown-device ~/aspen/aspen-client-config.yaml <device-uuid>
+aspen show-device ~/aspen/aspen-client-config.yaml <device-uuid>    # Wait for the status to read Shutdown
+```
+
+The command is refused if it would leave any pool unable to accept writes. Once the status reads Shutdown, move
+the drive and mount it in the `storage-devices/` directory of the new host. That host finds it within about 10 seconds,
+takes ownership of it, and brings its DataStores back into service. To return a shut-down device to service in its
+original host, use `restart-device`.
+
+If a host dies, its drives can be moved the same way without being shut down first. Never let two hosts have access to
+the same drive at the same time.
+
+### Failed and Hung Devices
+
+Aspen does not decide on its own that a drive is dead. When a drive has failed and its data cannot be recovered, declare
+it failed:
+
+```shell
+aspen fail-storage-device ~/aspen/aspen-client-config.yaml <device-uuid>
+```
+
+Aspen then rebuilds each of its DataStores from the rest of its pool, on other devices in the pool's device set. The set needs
+enough free space to hold them. **This cannot be undone**, and unlike `shutdown-device` it does not check whether the pools
+can spare the device. Don't use it for a drive that could come back, such as one in a host that is down.
+To use a drive again after it was declared failed, wipe it and register it as a new device.
+
+`show-device` lists the state of each DataStore on a device. Those that are being rebuilt are shown as Rebuilding, on
+their new device, and become Active when they are complete. A rebuild retries objects that it cannot read and
+does not finish until it has them all. If some have been lost for good, because too many DataStores of the pool
+failed, the rebuild has to be told to finish without them:
+
+```shell
+aspen accept-rebuild-loss ~/aspen/aspen-client-config.yaml <pool-uuid>:<index>
+```
+
+Only use this when the remaining DataStores of the pool cannot be brought back. Read the warning the command
+prints, as older copies of the DataStore are deleted afterwards.
+
+Some drives don't fail outright but stop responding. Each host regularly writes to a small file on each of its
+devices. If the write gets stuck, the host logs a warning and the `Health` line of `show-device` changes from
+`Healthy` to `Hung`. With the default settings, this takes up to about 4 minutes. The device's DataStores are effectively
+offline, but the host's other devices are not affected. Aspen takes no further action. If the drive does not recover,
+replace it and declare it failed.
+
+### Log Messages to Watch For
+
+The following messages in a host's log deserve an operator's attention:
+
+| Message | Meaning |
+|---|---|
+| `FINALIZATION STALLED` | Transactions have committed but their FinalizationActions keep failing. Usually, a metadata pool is unavailable or the host is missing your application's jars |
+| `UNDECIDABLE TRANSACTION` | A transaction's outcome can't be determined, and its objects remain locked, because too many of the DataStores involved were lost |
+| `REBUILD OUT OF SPACE` | The device a DataStore is being rebuilt on is full |
+| `REBUILD CO-LOCATED` | A DataStore is being rebuilt on a device that already holds another DataStore of its pool. Add devices to the set |
+| `REBUILD ACCEPTED LOSS` | A rebuild finished without some objects after `accept-rebuild-loss` |
+
+### The System Event Log
+
+The system event log is a log of events that is stored in Aspen itself. Applications can record events in it and read them
+back from anywhere. Aspen does not record any events of its own yet. To display the log:
+
+```shell
+# One day of entries
+aspen event-log ~/aspen/aspen-client-config.yaml --since 2026-12-03T00:00:00Z --until 2026-12-04T00:00:00Z
+
+# At most 20 entries of one type
+aspen event-log ~/aspen/aspen-client-config.yaml --type <event-type-uuid> --limit 20
+```
+
+The command gives up after 60 seconds by default, which `--timeout <seconds>` changes. The log may be unreadable for a time
+if a host goes down in the middle of writing to it. `event-log-observers` lists the observers registered with the log. How
+to record events and write observers is described in the [Usage Guide](UsageGuide.md#system-event-log).

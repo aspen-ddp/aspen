@@ -23,7 +23,10 @@ so in a unique way that emphasizes flexibility in both application design and ru
   hashing or sharding.
 * **Flexible** - Provides unparalleled flexibility to both distributed system architects and
   runtime operators
+* **Resilient** - Missed updates are repaired automatically and lost data stores are rebuilt while the system is
+  running. Hosts may be killed at any time without losing committed data.
 * **AmoebaFS** - Provides a distributed file system that demonstrates Aspen's capabilities
+* **Amoeba Disks** - Provides virtual block devices that can be exported over iSCSI
 
 ## Motivation
 
@@ -111,7 +114,7 @@ are carried out through transactions that can update multiple objects simultaneo
 ACD semantics from the standard ACID model (Isolation support will be added in the future).
 
 Object data is stored in logical DataStores that support pluggable backend implementations,
-such as RocksDB and flat files. DataStores are not fixed in place and may be migrated 
+such as RocksDB and a flat file of fixed-size segments. DataStores are not fixed in place and may be migrated 
 between physical hosts and storage devices while the system is running. 
 
 StoragePools aggregate a collection of DataStores and define the replication or 
@@ -149,7 +152,7 @@ task type and a state object that contains the crash-proof state needed to carry
 the task. Each time a step in the task is completed, the state is updated to point to
 the next step in the process. Should the host running the durable task crash, another
 host can resume the task by using the UUID and state object. The resumed task will 
-simply pick up where the crash happened and restart te last operation. When an 
+simply pick up where the crash happened and restart the last operation. When an 
 exactly-once operation is needed, add the objects being modified to the transaction
 that updates the task state to the next step. It's as simple as that. Aspen is a 
 self-hosting system and makes use of this strategy to implement many of its internal
@@ -205,7 +208,7 @@ def deleteNode(ptr: KeyValueListPointer,
 ```
 
 # System Architecture
-The [Architecture](Architecture.md) document contains full description of how Aspen works and its design 
+The [Architecture](Architecture.md) document contains a full description of how Aspen works and its design 
 tradeoffs. Unlike SQL databases which are more or less interchangeable black boxes you can
 "just use", a solid understanding of how Aspen works is required to use it effectively. Its 
 design and implementation are the foundational structure supporting everything built on top 
@@ -233,6 +236,11 @@ currently being co-developed with it. AmoebaFS was created for a couple of reaso
 
 See the [AmoebaFS](Amoebafs.md) document for more information.
 
+# Amoeba Disks
+Amoeba disks are virtual block devices stored in Aspen. The `amoeba-disk` program manages them and serves them to the Linux
+kernel's iSCSI target. See [Virtual Disks](UsageGuide.md#virtual-disks) in the Usage Guide for an overview and
+[the setup guide](docs/amoeba-disk-tcmu-setup.md) for a complete walk-through.
+
 # AmoebaFS NFS Server Demo
 
 <p align="center">
@@ -240,16 +248,17 @@ See the [AmoebaFS](Amoebafs.md) document for more information.
 </p>
 
 ### Setup
-1. Ensure jdk17+ is installed and JAVA_HOME is set correctly
+1. Ensure jdk22+ is installed and JAVA_HOME is set correctly
 2. Install sbt (the Scala Build Tool)
-2. git submodule update --init --recursive # to pull in Backblaze's Reed-Solomon library
+3. Run `git submodule update --init --recursive` to pull in Backblaze's Reed-Solomon library
 4. Run `sbt compile`
 
 ### Execution
 Run the following command to create a new Aspen system under `/tmp/aspen-test`. The arguments
 are the bootstrap host's directory, its name, the address other hosts use to reach it, and then
-the bootstrap pool's IDA: type, read threshold, write threshold, and width. This creates `/tmp/aspen-test/bootstrap-host`, containing the host's configuration,
-its storage devices, and the three bootstrap data stores. The host name can be anything;
+the bootstrap pool's IDA: type, read threshold, write threshold, and width. This creates
+`/tmp/aspen-test/bootstrap-host`, containing the host's configuration, its storage device, and six data stores: three for
+the bootstrap pool and three for the pool that will track the content of any pools created later. The host name can be anything;
 `bootstrap-host` is just a descriptive choice for this walkthrough.
 ```
 mkdir -p /tmp/aspen-test

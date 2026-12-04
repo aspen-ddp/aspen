@@ -45,6 +45,10 @@ fails, another will pick it up and resume operation relatively quickly.
 metadata needed to define and operate an Aspen system is stored within the system itself. There are
 no external metadata servers or databases. It is entirely self-sufficient.
 
+**Key Concept:** Aspen prefers waiting over failing. If the hosts holding an object are unreachable, a read waits until
+they return, for as long as that takes, unless you ask for a [timeout](#timed-reads). Transactions are different. Each is
+decided within about 20 seconds or its [outcome is reported as unknown](#transaction-outcomes).
+
 One last item is the Radicle. This is the name for the root object in an Aspen system from which all
 other objects can be found. All Aspen systems are effectively a giant distributed graph structure and
 the Radicle is the root object from which all others can be found.
@@ -61,7 +65,7 @@ interact with along with some of the important concepts concerning their use.
 The AspenClient class is the primary interface to an Aspen system. It provides several essential
 functions.
 * Exposes an ExecutionContext for use with the Future API
-* read() methods for reading objects stored in the system
+* read() methods for reading objects stored in the system, including parts of objects
 * Creates new transactions via the newTransaction() method
 * Access to system metadata
 * Creates ObjectAllocator instances for allocating new objects from groups of StoragePools
@@ -70,13 +74,16 @@ functions.
 * Provides the ability to register DurableTasks
 * Provides a BackgroundTaskManager for scheduling polling operations and other periodic operations
 * Sends and receives [gossip](#gossip): small best-effort messages to every other client
+* Writes to and reads from the [system event log](#system-event-log)
 
 AspenClient also provides a few convenience mechanisms that continually retry operations in the
 event of failure. The retries employ and exponential backoff mechanism to prevent overloading the
 system. Two such methods are `transactUntilSuccessful` and `transactUntilSuccessfulWithRecovery`. The 
 first just continually retries transactions until they eventually succeed. The "WithRecovery" variant
 passes the Throwable that caused the transaction to fail to a handler mechanism that can take corrective
-action and/or abort the retry loop if it determines that success is impossible.
+action and/or abort the retry loop if it determines that success is impossible. Failing the handler's Future, or throwing,
+does not end the loop unless the error is a `StopRetrying`. `StopRetrying.unlessCollision` is a ready-made handler that
+retries only the failures that a retry can fix. See [Transaction outcomes](#transaction-outcomes).
 
 ### Timed reads
 By default a read never gives up. It keeps retrying until it restores the object or hits an error that retrying
@@ -120,6 +127,32 @@ certain data structures but they come at a cost. Their storage efficiency is poo
 significantly more overhead to use. Prefer using DataObjects and fall back to KeyValueObjects only as
 needed.
 
+Not every operation needs the whole object. `readKeys` and `readKeyRange` read some of the pairs in a KeyValueObject, and
+`readMetadata` reads no content at all. For DataObjects in pools that use the `Replication` or `RandomAccessReedSolomon` IDA,
+there are also byte-range operations that transfer little more than the bytes involved:
+
+```scala
+def appendRecord(ptr: DataObjectPointer, record: Array[Byte]): Future[Unit] =
+  client.readAppendPosition(ptr).flatMap: position =>
+    client.transact: tx =>
+      tx.append(position, record)
+      Future.unit
+
+def patch(ptr: DataObjectPointer, offset: Int, data: Array[Byte]): Future[Unit] =
+  val write = RangedWrite(offset, data)
+  client.readRangedWriteState(ptr, List(write)).flatMap: state =>
+    client.transact: tx =>
+      tx.rangedWrite(state, write)
+      Future.unit
+
+def readMiddle(ptr: DataObjectPointer): Future[Array[Byte]] =
+  client.readRange(ptr, 4096, Some(1024)).map(_.data.getByteArray)
+```
+
+Both writes require the revision that was read, so they abort if the object has changed in the meantime. `append` returns
+the next append position, which saves a read when appending repeatedly. In `ReedSolomon` pools, these operations fail with
+`AppendNotSupported`, `RangeWriteNotSupported` and `RangeReadNotSupported`.
+
 ### Transaction
 Transactions are used for all object allocations and updates. DataObjects support simple overwrite
 operations while KeyValue objects support more complex operations. Transactions also specify a list 
@@ -139,12 +172,78 @@ similar to how ExecutionContexts are implicitly passed for Future callback handl
 snippets below, note that the transactions are being used even though they aren't being explicitly passed
 to the functions that require them.
 
+#### Every transaction needs a pin
+Networks can deliver a message twice. To ensure that a transaction can never be applied twice, at least one of its writes
+must invalidate one of its own requirements. Such a write is called a *pin*. These are pins:
+
+* Overwriting, appending to, or range-writing a DataObject, all of which require the object's current revision
+* `bumpVersion`, which changes an object's revision and nothing else
+* Updating a KeyValueObject with a required object revision
+* Inserting or deleting a key with a `KeyRevision` requirement on that same key
+* Changing a reference count
+
+Allocations, revision locks, and `DoesNotExist` requirements are not. Most transactions contain a pin naturally. One that
+doesn't fails with `UnpinnedTransaction` when it is committed, and the message lists what was found. If applying the
+transaction twice would do no harm, say so with `tx.replaySafe("reason")`:
+
+```scala
+// Inserting a key that must not exist is not a pin. If the key was deleted in the meantime, a replay would insert it again
+def addTag(ptr: KeyValueObjectPointer, tag: Key): Future[Unit] =
+  client.transact: tx =>
+    tx.update(ptr, None, None, List(KeyValueUpdate.DoesNotExist(tag)), List(Insert(tag, Array.emptyByteArray)))
+    tx.replaySafe("tags are only hints, an extra one is harmless")
+    Future.unit
+```
+
+#### Blind updates are refused
+Updates to a KeyValueObject must say something about the state they're based on. Otherwise they fail with
+`BlindKeyValueWrite`:
+
+* An `Insert` needs a requirement on its key (`DoesNotExist`, `Exists`, `KeyRevision`, or one of the timestamp
+  requirements), a required object revision, or a `FullContentLock`
+* A `Delete` needs a `KeyRevision` on its key or a `FullContentLock`
+* Changing the object's minimum, maximum, left, or right value needs a required object revision
+
+New reference counts must be derived from the current one with `increment`, `decrement`, `setCount`, or `update`.
+
+#### Transaction outcomes
+`commit()` completes successfully once the transaction has committed. Otherwise it fails with one of the following:
+
+| Failure | Meaning |
+|---|---|
+| `TransactionAborted` | Final. The transaction did not commit and never will |
+| `TransactionOutcomeUnknown` | The outcome could not be learned within the [transaction horizon](Architecture.md#the-transaction-horizon), about 20 seconds. The transaction may or may not have committed, or may still be about to |
+| A `TransactionCreationError`, such as `UnpinnedTransaction` | The transaction is malformed and was never sent |
+
+`TransactionOutcomeUnknown` is rare. It usually means that too few of an object's DataStores were reachable. The important
+part is that it is not an abort. If the transaction did commit, simply running the same code again does the
+work twice, or fails because the work is already done. The retry helpers on `AspenClient` retry both failures, so **code
+that is retried must be able to recognize its own earlier success**. Work that isn't naturally idempotent can do this with
+an identifier that is chosen once, outside of the retried block:
+
+```scala
+def addOrder(orders: KeyValueObjectPointer, order: Array[Byte]): Future[Key] =
+  val orderId = Key(UUID.randomUUID()) // the same for every attempt
+  val retry = StopRetrying.collisionRetry()
+
+  client.transactUntilSuccessfulWithRecovery(retry.onFailure): tx =>
+    client.read(orders).map: kvos =>
+      // If an earlier attempt may have committed and the order is there, it did. An empty transaction always succeeds
+      if !(retry.mayHaveCommitted && kvos.contents.contains(orderId)) then
+        tx.update(orders, Some(kvos.revision), None, Nil, List(Insert(orderId, order)))
+      orderId
+```
+
+`StopRetrying.collisionRetry()` retries only `TransactionAborted` and `TransactionOutcomeUnknown`, and remembers whether the
+latter has occurred. DurableTasks don't need any of this as each step records its completion in the same transaction that
+does the work.
+
 ### RegisteredTypeFactory
 DurableTasks and a few other types that can be instantiated within the Aspen implementation use 
 RegisteredTypeFactory instances to look up a Factory instance to create class instances. The lookup
 is done by a UUID which is the single abstract variable exported by the class. Specifically for a
 DurableTask, you register the DurableTaskType UUID along with the initial task state. When Aspen
-launches the task, the factory is looked up via the registered UUID. When initializing the AspenSystem
+launches the task, the factory is looked up via the registered UUID. When initializing the AspenClient
 class, you can pass in a list of your custom RegisteredTypeFactory instances to make them available to
 the system.
 
@@ -158,6 +257,12 @@ This is a distributed B+ Tree provided by Aspen and is the workhorse underlying 
 implementation. It's a general-purpose data structure and may be used by end-user applications. Its key
 characteristic is that set() operations targeting different keys will not result in transaction
 contention. Thus it is well suited to concurrent updates.
+
+* Writes are checked by default: a `set()` or `delete()` aborts if another transaction changes the same key first.
+* An object may be updated only once per transaction, and keys that are close to one another share an object. To be safe, use
+  `prepareUpdates` to change multiple keys in a single transaction.
+* `DataObjectTKVL` is a variant that stores its nodes in DataObjects. It is more compact but transactions updating the same
+  node do conflict, even if the keys differ. Use it for trees that have a single writer or are rarely updated.
 
 ### Object Size Limits
 Pools, allocation groups and storage backends can cap the size of the slice any one DataStore holds for
@@ -180,19 +285,28 @@ for RandomAccessReedSolomon) admits no objects and is rejected.
 
 The limit is enforced twice. The client throws `ObjectSizeLimitExceeded` while building a transaction that
 would overwrite, append to, range-write or allocate a data object larger than `maxObjectSize`, or allocate a
-key-value object whose initial content would give a slice larger than the effective `maxSliceSize` (measured
+key-value object whose initial content would give a slice larger than the key-value limit described below (measured
 exactly as the stores measure it). Independently, each store votes to abort with `SliceSizeExceeded` if a slice
 would exceed its limit. The client's check is the exact inverse of the store's computation, so a transaction
 that passes it is never aborted for size alone. Updates that do not grow a slice that is already over the limit,
 such as shrinking or deleting the object, always pass the store's check. Later updates to key-value objects are
 checked only by the stores, since the client does not know the object's current content.
 
+Key-value objects have a lower limit than data objects. Transactions updating different keys of an object may commit on
+different sets of stores, so room is left in the slice for updates that a store hasn't seen yet. Their slices may only grow
+to about `writeThreshold / width` of the effective `maxSliceSize`, which is 2/3 of it for a `Replication(3, 2)` pool.
+
+Regardless of these limits, and even if there are none, keep each object's slice at or below **10 MiB**. Stores silently
+drop a transaction that is too large for their log. It can never commit, and the client sees it fail with
+`TransactionOutcomeUnknown` each time it is tried.
+
 How to set limits:
 * **Pool**: `createNewStoragePool(..., maxSliceSize, ...)`, or `--max-slice-size <bytes>` on `create-pool`.
 * **Allocation group**: `createAllocationGroup(name, level, maxSliceSize)`, or `--max-slice-size <bytes>` on
   `create-allocation-group`.
 * **Store**: each store's `aspen-store-config.yaml` holds `pool-max-slice-size` (copied from the pool) and
-  `backend.max-slice-size` (the backend's own limit, from the pool's `RocksDBConfig`). The store enforces the
+  `backend.max-slice-size` (the backend's own limit, from the pool's `RocksDBConfig`). For `fsif` pools, the backend's
+  limit is the segment size, which `create-pool` derives from `--max-object-size`. The store enforces the
   smaller of the two and never consults network state or the transaction for it.
 
 Pool and group limits are fixed at creation and cannot be changed. A group's limit is either explicit or
@@ -216,8 +330,9 @@ no IDA and accepts any member.
 
 A TKVL tier's `maxNodeSize` may never exceed what its allocator can store, and violating this fails loudly
 with `NodeSizeExceedsAllocatorLimit` naming the tier, requested size and limit. For a tier allocating from a
-pool the limit is `min(maxSliceSize, maxObjectSize)`. Key-value objects replicate their keys in every slice
-and IDA-slice only the values, so a KV object's effective limit is about `maxSliceSize` regardless of `k`.
+pool, the limit is the pool's key-value limit (see [Object Size Limits](#object-size-limits)) or its `maxObjectSize`,
+whichever is smaller. Key-value objects replicate their keys in every slice and IDA-slice only the values, so the limit
+does not increase with `k`. For a `DataObjectTKVL`, the limit is the pool's `maxObjectSize`.
 Tiers allocating from a group are checked against the group's current `maxObjectSize`, and again, in full,
 when each node is allocated in the pool that was chosen.
 
@@ -274,6 +389,42 @@ block for long, since the client's own reads and transactions run on the same fe
 client.
 
 This example runs as a test (`src/test/scala/org/aspen_ddp/aspen/examples/GossipSuite.scala`).
+
+### System Event Log
+Every Aspen system contains an event log that applications can write to and read from. An event consists of a timestamp,
+a type UUID, and a binary payload that only your application needs to understand. Unlike gossip, events are stored
+durably. They may also be part of a transaction, in which case the event is logged if and only if the transaction commits:
+
+```scala
+// One fixed random UUID per event type
+val UserRenamed = UUID.fromString("5b0f3c1e-8f0a-4d0c-9a53-5f7b5d0f6f11")
+
+// The rename and its event are committed together
+def rename(user: DataObjectPointer, revision: ObjectRevision, newName: String): Future[Unit] =
+  client.transact: t =>
+    given Transaction = t
+    t.overwrite(user, revision, newName.getBytes(UTF_8))
+    client.prepareSystemEventLogEntry(EventLogEntry(HLCTimestamp.now, UserRenamed, newName.getBytes(UTF_8)))
+
+def lastHour(): Future[Vector[EventLogEntry]] =
+  // The upper 48 bits of an HLCTimestamp are the wall clock time in milliseconds
+  val from = HLCTimestamp((System.currentTimeMillis() - 3600 * 1000) << 16)
+  client.readSystemEvents(from)
+```
+
+`logSystemEvent` logs an event in a transaction of its own. To log several events in one transaction, use
+`prepareSystemEventLogEntries`.
+
+* **Reads don't miss events but may repeat them.** Every event logged before the read began is returned, but some may
+  appear more than once. If that matters, include a unique identifier in the payload.
+* **Reads have a timeout.** It defaults to 60 seconds, after which the read fails with `SystemEventLogReadTimeout`. Partial
+  results are never returned.
+* **Events should be small.** One that is too large for the log's storage pool is replaced with a `DroppedEvent`.
+  `setSystemLogAllocator` moves the log to a different pool or allocation group.
+* **Observers are best-effort.** An `EventObserver` is called on a host as events are processed, shortly after they are
+  logged. It may miss events when a host fails. Observers are created by an `EventObserverFactory`, which
+  [every host needs to have](#loading-your-types-into-hosts), and are registered with `addSystemEventObserver`.
+* **Provide an `EventFactory`** for your types to have `decodeSystemEvent` turn entries into `Event` instances.
 
 ## Code examples
 ### A Guided Tour
@@ -416,13 +567,14 @@ These two helpers issue the same `Insert` operation. The only difference between
 requirement attached, and that difference is everything: `DoesNotExist` makes the first an
 insert-if-absent, while `KeyRevision` makes the second a compare-and-swap.
 
-Aspen has no separate "set" operation — `Insert` overwrites an existing key. An unguarded `Insert`
-is a blind clobber, so the requirement is the part you have to think about. (Stores order blind
-inserts of one key by transaction timestamp, so the latest one wins everywhere. A `Delete` gets no such
-help: one without the key's `KeyRevision` is refused with `BlindKeyValueWrite` when the transaction is built.)
+Aspen has no separate "set" operation — `Insert` overwrites an existing key. The
+requirement is the part you have to think about, and leaving it out is not an option: an `Insert` that nothing checks
+is refused with [`BlindKeyValueWrite`](#blind-updates-are-refused) when the transaction is built. So is a `Delete`
+without the key's `KeyRevision`.
 
 These also show the transaction being driven by hand, rather than through `transact`, so the commit
-is visible. `commit()` returns a Future that fails if the transaction aborts.
+is visible. `commit()` returns a Future that fails if the transaction aborts or its
+[outcome is unknown](#transaction-outcomes).
 
 ```scala
 def addBookmark(indexPtr: KeyValueObjectPointer, key: Key, url: String): Future[Unit] =
@@ -591,73 +743,66 @@ yield
 ### Initializing an AspenClient
 AspenClient accepts several parameters to tweak the timeouts for various internal components. Also,
 the networking backend for Aspen is pluggable. The following example builds the QUIC plugin,
-which needs the TLS credentials from the client config. Both the networking plugin and AspenClient are implemented in terms of each other so
-the initialization process is a touch awkward. The following excerpt is from the Aspen command line
-utility. The `BootstrapConfig.Config` is obtained by fetching the bootstrap yaml from a running host
-(`GET /bootstrap`), starting from the cached hosts in `aspen-client-config.yaml`; `onRefresh` is
-called whenever the network later receives a newer copy.
+which needs the TLS credentials from the client config. Both the networking plugin and AspenClient are implemented in
+terms of each other so the initialization process is a touch awkward. The following is condensed from `ClientSession`, which
+all of Aspen's command line programs use. The `BootstrapConfig.Config` is obtained by fetching the bootstrap yaml from a
+running host (`GET /bootstrap`), starting from the cached hosts in `aspen-client-config.yaml`; `onRefresh` is
+called whenever the network later receives a newer copy. `NetworkBridge` is a small class that passes the messages
+received by the network on to the client.
 ```scala
-  def createNetwork(bootstrapConfig: BootstrapConfig.Config,
-                    onRefresh: (String, BootstrapConfig.Config) => Unit,
-                    ohost: Option[(HostId, Int)],
-                    oclientId: Option[ClientId],
-                    tls: TlsCredentials): (NetworkBridge, NetworkPlugin) = {
-    val b = new NetworkBridge
+  def createAspenClient(clientConfig: ClientConfig.Config,
+                        bootstrapConfig: BootstrapConfig.Config,
+                        onRefresh: (String, BootstrapConfig.Config) => Unit,
+                        userTypeFactories: List[RegisteredTypeFactory]): (AspenClient, NetworkPlugin) =
+
+    val tls = TlsCredentials.fromPem(bootstrapConfig.caCertificate,
+                                     clientConfig.credentials.certificate,
+                                     clientConfig.credentials.privateKey)
 
     val heartbeatPeriod = Duration(10, SECONDS)
-    val net: NetworkPlugin = new QuicNet(bootstrapConfig, onRefresh, oclientId, ohost, heartbeatPeriod, b, tls)
-    onetwork = Some(net)
-    (b, net)
-  }
+    val bridge = new NetworkBridge
+    val network = new QuicNet(bootstrapConfig, onRefresh, None, None, heartbeatPeriod, bridge, tls,
+      QuicConfig(eventLoopThreads = 1), networkCache = NetworkCache.NoCache)
 
-  def createAspenClient(bootstrapConfig: BootstrapConfig.Config,
-                        onRefresh: (String, BootstrapConfig.Config) => Unit,
-                        tls: TlsCredentials,
-                        onnet: Option[(NetworkBridge, NetworkPlugin)] = None): (AspenClient, NetworkPlugin, KeyValueObjectPointer) = {
-
-    val (networkBridge, nnet) = onnet.getOrElse(createNetwork(bootstrapConfig, onRefresh, None, None, tls))
-
-    val txStatusCacheDuration = Duration(10, SECONDS)
-    val initialReadDelay = Duration(10, SECONDS)
+    // How long the client remembers the outcome of its transactions
+    val txStatusCacheDuration = FiniteDuration(30, SECONDS)
+    // How long reads wait before asking the stores again, and the most that delay grows to. These are not read timeouts
+    val initialReadDelay = Duration(2, SECONDS)
     val maxReadDelay = Duration(6, SECONDS)
     val txRetransmitDelay = Duration(1, SECONDS)
     val allocationRetransmitDelay = Duration(5, SECONDS)
 
     val sched = Executors.newScheduledThreadPool(3, DaemonThreads.factory("aspen-client"))
     val ec: ExecutionContext = ExecutionContext.fromExecutorService(sched)
-    val bootstrapIda = bootstrapConfig.bootstrapIDA
 
-    val ret = (new SimpleAspenClient(nnet.clientMessenger, nnet.clientId, ec, Radicle.pointer,
-      bootstrapIda,
+    val client = new SimpleAspenClient(network.clientMessenger, network.clientId, ec, Radicle.pointer,
+      bootstrapConfig.bootstrapIDA,
       txStatusCacheDuration,
       initialReadDelay,
       maxReadDelay,
       txRetransmitDelay,
-      allocationRetransmitDelay),  nnet, Radicle.pointer)
+      allocationRetransmitDelay,
+      userTypeFactories)
 
-    networkBridge.oclient = Some(ret._1)
+    bridge.oclient = Some(client)
+    network.startIoThread(client)
 
-    ret
-  }
+    (client, network)
 ```
 
 ### Initializing AmoebaFS
-The next excerpt is pulled from AmoebaFS and shows the steps needed to create and register a new 
-filesystem with Aspen.
+The next excerpt is condensed from AmoebaFS and shows the steps needed to create and register a new 
+filesystem with Aspen. Everything happens in a single transaction, so there is never a filesystem without a name or a name
+without a filesystem. The complete version, in `SimpleFileSystem.scala`, also allows the inodes, directories, and file
+content to be allocated from different pools.
 
 ```scala
-object SimpleFileSystem {
-
-  private val FileSystemUUIDKey    = Key(1)
-  private val TaskExecutorRootKey  = Key(2)
-  private val InodeTableRootKey    = Key(3)
-
   /** Create a new filesystem and register it under `fsName`.
    *
    *  Returns the new filesystem's UUID and the pointer to its root object. The name is
    *  registered in the namespaced registry under [[FileSystem.RegistryNamespace]] and the id
    *  is registered in the object registry against the root object, so that
-   *  `load(client, fsName, _)` finds it again on a later run -- and on a later process.
+   *  `load(client, fsName)` finds it again on a later run -- and on a later process.
    *
    *  Fails with KeyAlreadyExists if `fsName` is already taken. 
    */
@@ -669,20 +814,29 @@ object SimpleFileSystem {
 
     val fileSystemUUID: UUID = UUID.randomUUID()
 
-    val rootDirMode = FileMode.S_IFDIR | FileMode.S_IRWXU
-    
+    val rootDirMode = FileMode.S_IFDIR | FileMode.S_IRWXU | FileMode.S_IRGRP | FileMode.S_IXGRP |
+                      FileMode.S_IROTH | FileMode.S_IXOTH
+
+    val rootDirInode = DirectoryInode.init(SimpleImplementations.Directory.typeUUID, rootDirMode, 0, 0, None, Some(1),
+      SimpleImplementations.newTree(client, allocator, DirectoryKey.ordering, FileSystem.NamespaceNodeSize),
+      DirectorySettings(
+        inodeAllocator = Some(allocator.allocatorId),
+        directoryAllocator = Some(allocator.allocatorId),
+        dataAllocator = Some(allocator.allocatorId)))
+
     client.transact { t =>
       given tx: Transaction = t
 
       for
+        // Claim the name first. A name that is already taken aborts the transaction before anything is allocated
         _ <- client.prepareRegisterId(FileSystem.RegistryNamespace, fsName, fileSystemUUID)
         taskRoot <- allocator.allocateKeyValueObject(Map())
-        rootRoot = new Root(0, LexicalKeyOrdering, None, new SinglePoolNodeAllocator(client, taskRoot.poolId))
-        rootDirInode = DirectoryInode.init(rootDirMode, 0, 0, None, Some(1), rootRoot)
         rootDirectory <- allocator.allocateDataObject(rootDirInode.toArray)
         rootDirectoryPointer = new DirectoryPointer(1, rootDirectory)
-        inodeTableContentRoot <- allocator.allocateKeyValueObject(Map(Key(1) -> Value(rootDirectoryPointer.toArray)))
-        inodeTableRoot = new Root(0, IntegerKeyOrdering, Some(inodeTableContentRoot), new SinglePoolNodeAllocator(client, taskRoot.poolId) )
+        // An empty tree with the node size and allocator for the inode table
+        emptyTable = SimpleImplementations.newTree(client, allocator, IntegerKeyOrdering, FileSystem.NamespaceNodeSize)
+        inodeTableRoot <- Root.create(client, emptyTable.ordering, emptyTable.nodeAllocator,
+          Map(Key(1) -> Value(rootDirectoryPointer.toArray)))
         content = Map( FileSystemUUIDKey -> Value(uuid2byte(fileSystemUUID)),
           TaskExecutorRootKey -> Value(taskRoot.toArray),
           InodeTableRootKey -> Value(inodeTableRoot.encode()))
@@ -692,7 +846,6 @@ object SimpleFileSystem {
         (fileSystemUUID, fsRootPointer)
     }
   }
-}
 ```
 
 ### A Multi-Step Durable Task
@@ -903,14 +1056,17 @@ from, including when one of them is a built-in Aspen type. Every type's UUID mus
 never change once it has been used, since it is stored in Aspen objects.
 
 ## Virtual Disks
-A virtual disk is a block device stored in Aspen. Disks are managed with the CLI (all take the usual client
-config and `--bootstrap-host` options):
+A virtual disk is a block device stored in Aspen. Disks are managed with the `amoeba-disk` program (all commands also
+take the usual `--bootstrap-host` option):
 
 ```
-amoeba-disk create <disk-name> <size> --group <group-name> [--block-size 512|4096]
-amoeba-disk list
-amoeba-disk grow <disk-name> <new-size>
-amoeba-disk delete <disk-name>
+amoeba-disk create <client-config> <disk-name> <size> --group <group-name> [--block-size 512|4096]
+    [--write-cache write-through|write-back] [--access single|alua]
+amoeba-disk list <client-config>
+amoeba-disk grow <client-config> <disk-name> <new-size>
+amoeba-disk delete <client-config> <disk-name>
+amoeba-disk set-write-cache <client-config> <disk-name> write-through|write-back
+amoeba-disk set-access <client-config> <disk-name> single|alua
 ```
 
 Sizes are byte counts with an optional `K`, `M`, `G` or `T` binary suffix (`100G`). The size must be a multiple of
@@ -918,6 +1074,17 @@ the logical block size (4096 by default). The disk's objects, its block map incl
 allocation group, which must have a maximum slice size; a disk can then grow beyond any one pool by adding pools to
 the group. Disks can only grow. `amoeba-disk delete` removes the disk and
 all of its data.
+
+Two settings control how a disk behaves:
+
+* **Write cache**: with `write-through`, the default, a write completes once it has been committed to Aspen. With `write-back`,
+  it completes as soon as it is in the memory of the server and becomes durable when the disk is flushed. This is faster, but
+  if `amoeba-disk serve` restarts while a filesystem on the disk is mounted, the filesystem can be silently corrupted.
+* **Access**: a `single` disk, the default, is served by one host at a time. An `alua` disk may be added on several hosts,
+  which lets the initiator fail over from one to another with multipath. It cannot be combined with `write-back`.
+
+A changed setting takes effect once the disk's servers have been restarted. Read `docs/amoeba-disk-tcmu-setup.md` before
+changing either of them on a disk that is in use.
 
 ### Serving virtual disks
 `amoeba-disk serve` is a daemon that serves disks to the Linux kernel's TCMU target (LIO's `user:aspen` backstore), so

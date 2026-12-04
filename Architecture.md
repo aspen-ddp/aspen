@@ -28,11 +28,13 @@ in Aspen is built upon those four key pillars.
 As one might expect, DataStores are the logical component that actually stores the data and metadata
 associated with objects. There are two important aspects to DataStores from the system perspective. 
 First, the backend storage mechanism is pluggable. There is no silver-bullet storage backend that 
-provides ideal performance across all possible use cases. Sometimes a RocksDB backend will be best 
-suited to an application, sometimes a segmented flat-file will be best, and sometimes a system will
-need a mix of both or several other alternatives at the same time. Aspen provides the flexibility to
-tailor this to suit the application’s needs and even allows conversion from one backend to another 
-if needed.
+provides ideal performance across all possible use cases, so each StoragePool chooses the backend of
+its stores. Two are currently available:
+
+* **RocksDB**, the default, is the general-purpose choice. It suits KeyValueObjects and small objects.
+* **FSIF** (FixedSizeIndexedFile) is a flat file of fixed-size segments, each holding one object's slice.
+  It suits large numbers of similarly sized DataObjects, such as the content of files and virtual disks.
+  Appends and small writes into the middle of an object cost about the size of the change.
 
 The second key aspect of DataStores is that they are not fixed in place. They can be migrated between
 machines and physical storage devices while the system is running. This means that DataStores can be 
@@ -68,14 +70,22 @@ total of 16 slices of data to store. When it comes time to restore the original 
 just need any 10 slices, original or synthesized. In terms of the IDA numbers for erasure-coding, 
 the width is the total number of slices (which could be 16 in the previous example). The 
 read-threshold is the number of slices needed to restore the object (10 in the previous example). 
-And the write-threshold is the number beyond the read-threshold that must be achieved for a 
-successful write operation to succeed. It functions identically to the replication scenario and 
-provides a guard against failures for recently-written objects.
+And the write-threshold is the number of slices that must be written for a write operation to succeed.
+It functions identically to the replication scenario: its margin above the read-threshold is the guard
+against failures for recently-written objects.
 
-Back to the StorgePools, the IDA is the most important value the pool defines but it may also 
-optionally define a maximum object size for objects allocated from the pool. This is for certain
-backends that have limitations on the maximum size of the data they can store, such as a flat-file
-segmented into fixed-sized chunks. An additional point to note is that StoragePools constrain the 
+For every IDA, the read-threshold is a majority of the width, and the write-threshold is at least the
+read-threshold. That holds for replication too. Any one replica contains the whole object, but a majority
+of the stores must agree on the object's revision before we know which replica is the current one. An
+object held by fewer stores than its read-threshold is lost, so choose the thresholds with that in mind.
+
+There are three IDAs: Replication, ReedSolomon and RandomAccessReedSolomon. The last is erasure coding with
+the data laid out so that an object can be appended to, read in byte ranges, and partially overwritten
+without transferring the rest of it. Replication supports those operations too. ReedSolomon does not.
+
+Back to the StoragePools, the IDA is the most important value the pool defines but it may also 
+optionally define a maximum slice size, which limits how large the objects allocated from the pool may
+be. Some backends impose a limit of their own, such as the segment size of an FSIF pool. An additional point to note is that StoragePools constrain the 
 data dependencies. Object data is stored exclusively amongst the DataStores contained within the 
 pool and Objects cannot be moved between pools. Likewise, DataStores cannot be moved between pools. 
 Their physical location can migrate but not their logical location of belonging to the pool. In fact,
@@ -87,7 +97,8 @@ addition to their data, they each have an HLCTimestamp indicating the time of th
 Revision which changes with each update, and a ReferenceCount. Objects are deleted when a transaction 
 sets the reference count to zero.
 
-DataObjects are traditional binary blobs whereas KeyValueObjects are significantly more complex. As 
+DataObjects are traditional binary blobs. They can be overwritten as a whole and, if the pool's IDA
+supports it, appended to and partially overwritten. KeyValueObjects are significantly more complex. As 
 their name implies, KeyValueObjects contain key, value pairs and are implemented such that 
 transactions operating on disjoint sets of keys do not conflict with one another. Their storage 
 efficiency is poor and they require significantly more overhead to use but the non-conflicting 
@@ -107,10 +118,8 @@ linked list when adding a new node.
 
 Logically, ObjectPointers consist of three things: the UUID of the object, the UUID of the 
 StoragePool the object belongs to, and an optional array of bytes that can be used by the DataStore 
-backend to locate the object within the store. A potential use for this byte array would be to store 
-the index of the object within a flat-file segmented into fixed-sized chunks. Reading and writing 
-such an object would be extremely simple as the content could be found at offset segmentSize * 
-objectIndex. Due to the optional and variably-sized array, ObjectPointers do not have a fixed size.
+backend to locate the object within the store. The FSIF backend uses this byte array to hold the index
+of the object's segment. RocksDB looks objects up by UUID and leaves it empty. Due to the optional and variably-sized array, ObjectPointers do not have a fixed size.
 
 ## Transaction Model
 
@@ -154,26 +163,15 @@ than for the client. Abort is never learned from votes.
 The client completes `Aborted` only on the leader's message, after Paxos has chosen abort. Aborts are not the fast
 path, since the client retries them anyway.
 
-It's worth pointing out that the transaction recovery process is pessimistic. Its prepares prefer abort, since the
-DataStore driving the transaction does not have the full data for every object being modified and so cannot
-re-transmit Prepare messages with each store's local object updates. But no driver ever proposes abort unless its
-tally is abort-certain: some object has too few possible commit votes left to ever reach its write threshold.
-Otherwise it waits, or proposes a value its promise quorum already accepted. If enough stores voted commit, recovery
-commits. A transaction whose stores stay unreachable past the transaction horizon ends by expiry. The stores still
-holding it query every peer and decide from the replies (`ExpiryTally`, rules A-G): commit when the votes or an
-accepted commit prove it, discard when an accepted abort or the missing votes rule commit out, and otherwise hold,
-while a store is silent or too many are lost to tell. They never discard a transaction whose client may have been
-told it committed, except when its update fell below its read threshold (rule D: the data is lost, and the discard
-is logged as an error).
-
-Recovery and every other store-side driver send prefer-abort prepares: a DataStore that has not yet voted
-never checks the transaction's requirements on such a prepare. It proves the commit at once if an object it hosts
-already shows the transaction's update. Otherwise it waits (up to 5 seconds) for the client's own prepare, and
-votes abort if none arrives. Recovery therefore never gathers fresh commit votes, so it cannot commit a
-transaction that was already aborted and forgotten. Nor can a delayed duplicate of the client's own prepare: past
-the transaction horizon (20 s after the transaction started) no DataStore joins a transaction it does not already
-hold, and every DataStore remembers an outcome for longer than that, so no store ever rejoins a transaction it forgot.
-A client that cannot learn the outcome within the horizon fails the commit with `TransactionOutcomeUnknown`.
+It's worth pointing out that the transaction recovery process is pessimistic. The DataStore driving a recovery
+does not have the full data for every object being modified and so cannot re-transmit Prepare messages with each
+store's local object updates. Recovery and every other store-side driver therefore send prepares that prefer abort.
+On such a prepare, a DataStore that has not yet voted never checks the transaction's requirements. It proves the
+commit at once if an object it hosts already shows the transaction's update. Otherwise it waits (up to 5 seconds) for
+the client's own prepare, and votes abort if none arrives. Recovery therefore never gathers fresh commit votes. But no
+driver ever proposes abort unless its tally is abort-certain: some object has too few possible commit votes left to
+ever reach its write threshold. Otherwise it waits, or proposes a value its promise quorum already accepted. If enough
+stores voted commit, recovery commits.
 
 One reason transactions are intended to commit/abort as fast as possible is that once a DataStore 
 votes to commit a transaction, the objects it hosts are locked to that transaction until the 
@@ -196,7 +194,78 @@ A driver tallies the votes per object, against the `w` (width) and `t` (write th
 
 No timestamps are compared. Votes are immutable and only accumulate, so drivers that see the same votes propose the
 same value. An undecided tally never proposes abort, however long it waits; such a transaction ends by expiry
-(above). Contention is expensive to resolve, so applications should be designed to avoid it in the common case.
+(see the next section). Contention is expensive to resolve, so applications should be designed to avoid it in the common case.
+
+### The Transaction Horizon
+Messages can be delayed, duplicated and lost, and DataStores cannot remember every finished transaction forever. That
+combination is dangerous. If a store forgot a finished transaction and then received a delayed copy of its Prepare, it
+would take it for a new one. Aspen prevents this by bounding the lifetime of every transaction. The bound is the
+**transaction horizon**: 20 seconds, measured from the transaction's start timestamp.
+
+* **Joining.** Past the horizon, no DataStore joins a transaction it does not already hold. Every store remembers the
+  outcome of a transaction for longer than the horizon, so no store ever rejoins a transaction it forgot. A store that
+  has just been loaded, for example after its host restarted, no longer has that memory. It refuses every transaction
+  that it could have taken part in before it went down.
+* **The client.** The client re-transmits its Prepare messages until the horizon plus 2 seconds has passed. If it still
+  has no answer, the commit fails with `TransactionOutcomeUnknown`. This is not an abort: the transaction may have
+  committed. `TransactionAborted`, in contrast, is final. How applications should handle the two is described in the
+  [Usage Guide](UsageGuide.md#transaction-outcomes).
+* **The stores.** Most transactions still in progress at the horizon are simply finished by the DataStores that hold
+  them. One that remains unresolved or unfinalized about 8 seconds later **expires**. From then on its stores cast no
+  votes and accept no proposals for it, so their states are final. Each store that holds it asks all of the others for
+  their state and decides from the replies.
+
+Expiry has three possible results:
+
+1. **Commit**, when the votes or an accepted commit prove that commit is the only outcome the transaction can have had.
+2. **Discard**, when an accepted abort, or too few commit votes, rules a commit out.
+3. **Hold**, when the replies do not settle it, typically because a store is offline and could have cast the deciding
+   vote. The stores keep asking, and the transaction's objects stay locked until the missing store returns or is
+   replaced.
+
+A transaction is never discarded if its client may have been told that it committed. The one exception is when so many
+stores are lost that the update has fallen below its read threshold. The data is gone in that case, and the discard is
+logged as an error.
+
+The horizon compares a timestamp made by the client with the clocks of the storage hosts, so **all machines must keep
+their clocks synchronized**, with NTP for example. DataStores ignore a transaction whose start time is more than 2
+seconds ahead of their own clock until their clock catches up. A client whose clock is far behind starts transactions
+that are already too old to join.
+
+The horizon limits only how long a transaction may take to be *decided*. FinalizationActions may run for longer, and
+DurableTasks, which are sequences of transactions, have no limit at all.
+
+### Replay Safety
+As a second line of defence, every transaction is required to contain a **pin**: a write that invalidates one of the
+transaction's own requirements once it has been applied. Overwriting an object at a required revision is the typical
+example. The write changes the revision, so a replay of the same transaction fails its requirement and cannot commit a
+second time. Allocations, locks and "key must not exist" requirements are not pins. A transaction without a pin is
+refused, unless the application declares that repeating it would be harmless.
+
+For a related reason, most blind updates to KeyValueObjects are refused as well. Two DataStores may apply two
+transactions in opposite orders, so the updates must carry enough information for both to arrive at the same result.
+For example, deleting a key requires naming the revision of the key being deleted. The [Usage Guide](UsageGuide.md)
+lists the rules.
+
+### Reads
+To read an object, a client asks all of the DataStores in the object's pool and waits until a read-threshold of them
+agree on the object's current revision. DataStores that are slow or offline do not matter as long as the rest are
+sufficient. Reads take no locks and, as there is no Isolation support, reading several objects does not produce a
+snapshot of them. A client always sees the transactions it recently learned have committed. If a store has not applied
+one of those yet, the read waits for it.
+
+**By default, reads never time out.** The client keeps re-sending its request until it can restore the object or learns
+something that retrying cannot change, such as that the object was deleted. When a network partition or a set of downed
+hosts makes an object unreachable, the application simply pauses and carries on once the stores return. That removes an
+entire class of error handling. The cost is that a Future returned by a read may stay incomplete for hours.
+
+Where that is the wrong trade-off, a read timeout can be requested. `client.withReadTimeout(duration)` returns a reader
+with all of the client's read methods, whose reads fail with `ReadTimeout` once the time has passed. A `ReadTimeout`
+says nothing about the object. It may exist and be perfectly healthy, so never treat a timeout as a deletion. Aspen uses
+timed reads for its own background work: store repairs and rebuilds use them to step past an object that cannot
+currently be read and come back to it later. See [Timed reads](UsageGuide.md#timed-reads) for an example.
+
+Reads are also never used to repair stale stores. That is the job of the repair process described below.
 
 ### Finalization Actions
 In addition to the content mentioned in the previous section, TransactionDescriptions also carry a 
@@ -209,7 +278,7 @@ FinalizationActions are intended for short-duration activities only as they cons
 storage space and, if too many are left running at once, they could potentially clog up the 
 transaction system resulting in slowdowns or potentially even lockups in the extreme case.
 
-Two example use cases that Aspen uses internally is for recording DataStores that are suspected of 
+Two example use cases that Aspen uses internally are recording DataStores that are suspected of 
 having been offline during a successful transaction commit so the object can be later repaired and 
 inserting an ObjectPointer for a newly allocated node in a distributed B-Tree into the tier above it. 
 Both are idempotent, short-duration activities that are well suited to this lightweight mechanism.
@@ -249,32 +318,38 @@ being implemented as a FinalizationAction.
 The potential for downward pointers being missing or pointing to nodes that no longer exist 
 complicates the tree navigation logic a bit and may require some additional scanning but the result 
 is a scalable tree structure that can hold vast quantities of data and that has minimal potential for 
-transaction contention. KeyValueObjects are used for all nodes so individual insertions and removals 
-have little chance of running into conflicts.
+transaction contention. By default, KeyValueObjects are used for all nodes so individual insertions and
+removals have little chance of running into conflicts. 
+
+Trees may also be built from DataObjects. These are far more compact, particularly with erasure coding, but
+every update rewrites a whole node at its current revision. They're intended for trees with a single writer
+or very little contention. The block map of a virtual disk is one example.
 
 ### Recovering From Missed Transactions
-Each StoragePool has a “missed transactions tree”. This is a TKVL used to flag objects that are 
-likely in need of repair. When a transaction is finalized, the DataStore driving the transaction to 
-resolution looks through the messages received from all of the stores that participated in the 
-transaction. If there are missing responses from DataStores or the transaction driver has other 
-reasons to suspect that a store may not have updated its local state, the transaction driver makes a 
-note of it in the missed transactions tree for that store’s StoragePool.
+A transaction commits once a write-threshold of each object's DataStores has voted for it. The remaining stores
+may have been offline or may have missed the messages, and their copies of the objects are then out of date. To
+find and repair those copies, each StoragePool has two TKVLs:
 
-The key for the entry in the tree is the 1-byte index of the DataStore within the StoragePool 
-followed by the UUID of the object and the value is the optional array of bytes from the 
-ObjectPointer for the object. The 1-byte prefix is used to ensure that all of the key-value pairs for 
-a specific DataStore bunch together and, as the tree size grows, each store effectively gets its own 
-sub-tree within the overall TKVL.
+* The **error tree** lists objects that are likely in need of repair. When a transaction is finalized, the
+  DataStore driving it looks for stores that have not confirmed the update within a couple of seconds, or that
+  reported an error while applying it. It adds an entry for each object such a store hosts.
+* The **unacknowledged commits tree** lists transactions that a store voted to commit but did not confirm applying.
+  A store recovering from a crash uses it to learn that such a transaction did commit, even if every other
+  store has long since forgotten it.
 
-To repair the errors in the tree, background tasks constantly scan the missed transaction tree on 
-behalf of each online DataStore and, when entries are seen, it reads the current state of the object 
-suspected to have fallen behind and updates the DataStore’s state to the current value. The entry is 
-then removed from the missed transaction tree and the repair process continues on until every entry 
-in the tree is repaired. This process continues on indefinitely as missed transactions can happen at 
-any time.
+The keys in both trees begin with the 1-byte index of the DataStore within the StoragePool. An error tree key
+continues with the UUID of the object, and its value contains the time of the missed transaction and what is needed
+to rebuild the ObjectPointer. The 1-byte prefix ensures that all of the key-value pairs for a specific DataStore bunch
+together and, as the tree size grows, each store effectively gets its own sub-tree within the overall TKVL.
 
-One point to note is that transactions modifying the bootstrap pool's own missed transaction trees
-disable the usual FinalizationAction that updates the missed transaction tree when DataStores may not
+To repair the errors, each host periodically scans both trees on behalf of each of its online DataStores. A store is
+scanned every 30 seconds while there is work to do, backing off to every 15 minutes when there is none. For each
+entry, the repair process reads the current state of the object and brings the store's copy up to date. The
+entry is then removed. Objects that are locked by a transaction in progress, or that cannot be read at the moment,
+are left for a later scan. This process continues on indefinitely as missed transactions can happen at any time.
+
+One point to note is that transactions modifying the bootstrap pool's own error and
+unacknowledged commits trees disable the usual FinalizationAction that records missed updates when DataStores may not
 have successfully handled the transaction. This prevents an infinite loop from forming when the
 DataStores hosting those trees are unavailable. Elsewhere tracking stays on, entry deletions included:
 an entry about one pool lives in a tree one level closer to the bootstrap pool, so the chain of entries
@@ -283,15 +358,30 @@ service's periodic sweep of those trees on each store of the bootstrap pool, whi
 store's copy of every node against the other stores.
 
 ### Recovering Lost DataStores
-In addition to a missed transaction tree, each StorgePool also has an “allocation tree”. When objects 
-are allocated, the allocating transaction has a FinalizationAction to insert a pointer to the newly 
-allocated object into the allocation tree. If a store is lost due to the failure of its underlying 
-storage media, it can be recovered by simply creating an empty DataStore backend of the appropriate 
-type and then by walking the allocation tree from left to right. As each object is read, the local 
-store’s state is written to the DataStore. Once the local state for all objects is reconstructed, the 
-rebuild process is complete. The local state for some objects may have fallen behind while the 
-rebuild process was being conducted but the missed transaction tree will be used to bring everything 
-back into sync.
+In addition to the trees above, each StoragePool also has an “allocation tree”. When objects are allocated, the
+allocating transaction has a FinalizationAction to insert a pointer to the newly allocated object into the
+allocation tree. If a store is lost due to the failure of its underlying storage media, it is rebuilt on another
+device. An empty DataStore backend of the appropriate type is created and the allocation tree is walked from left to
+right. As each object is read, the lost store's slice of it is computed and written to the new DataStore.
+
+A rebuild can take a long time, so it must cope with whatever happens in the meantime:
+
+* Progress is saved periodically. If the host restarts, the rebuild resumes from where it left off.
+* Objects may be modified after the rebuild has passed them. Those updates are recorded in the error tree, just as they
+  are for a store that is offline, and are repaired once the rebuilt store is in service.
+* Objects allocated recently may not be in the allocation tree yet. Before the walk, the rebuild asks the other stores
+  in the pool for the allocations they have in progress and restores those objects as well.
+* An object that cannot be read is retried. If it remains unreadable, the rebuild does not finish, as finishing would
+  silently lose that store's slice. An operator who knows the object is lost for good can tell the rebuild to
+  proceed without it.
+
+A rebuilt store has lost more than its objects. It also lost its memory of the transactions it was voting on. It
+therefore takes no part in transactions that started before its rebuild finished, or within a few seconds afterwards,
+so it can never contradict a vote cast by its former self.
+
+Rebuilds are started by the operator's declaration that a device has failed, or by a host that finds that a store on
+one of its devices is missing or damaged. A host going offline never starts one. Its stores are expected to return, and
+repair brings them up to date when they do.
 
 ## Self Hosting
 Much of Aspen’s functionality is implemented in terms of itself. All the metadata needed to define 
@@ -312,13 +402,21 @@ One point to note is that the primary identifier for all metadata entries is a U
 also have human readable names for convenience but, internally, everything is implemented in terms of 
 UUIDs.
 
+Bootstrapping also creates a second pool, “aspen-initial-storage-pool-metadata”, and an Allocation Group
+containing it, “aspen-default-storage-pool-metadata”. They hold the trees that track the content of all the other
+pools. See Metadata Pools below.
+
 #### Host Machines
 Storing the list of hosts that comprise the system within the system itself does lead to a 
 bootstrapping issue when bringing the system up. To support this, all applications connecting to an 
 Aspen system, including the Aspen command-line utility and the storage hosts themselves, must use a 
-bootstrapping configuration file that lists the network connection information for the machines 
+bootstrapping configuration that lists the network connection information for the machines 
 hosting the DataStores that belong to the “aspen-bootstrap” StoragePool. Once an application has 
 access to this pool, it can look up the connection information for all other host machines.
+
+Each host keeps a copy of the bootstrapping configuration, updates it as those DataStores move, and serves it over HTTP.
+Clients start with a small client configuration file that holds their credentials and a list of hosts to fetch
+the current bootstrapping configuration from.
 
 In addition to network connection information, the host metadata also includes a list of all 
 StorageDevices it contains.
@@ -330,15 +428,24 @@ also refer to more exotic setups like RAID arrays or LVM volumes in the (unlikel
 sense to do so.
 
 The data tracked for each StorageDevice is:
-* Host Machine Id the store belongs to
-* Storage Device Set Id the store belongs go
+* Host Machine Id the device belongs to
+* Storage Device Set Id the device belongs to
+* Status: Operational, ShuttingDown, Shutdown, or Failed
+* Health, as observed by its host: Healthy or Hung
 * Total size in bytes
 * Approximate current usage in bytes
-* The list of Data Store Ids assigned to this store and their associated state which is one of: 
-  Initializing, Active, TransferringIn, TransferringOut, Rebuilding
+* The list of Data Store Ids assigned to this device and their associated state which is one of: 
+  Initializing, Active, TransferringIn, TransferringOut, Rebuilding, Offline
 
 When a StorageDevice fails, it is always considered a total loss and all DataStores it was hosting 
-are considered lost as well.
+are considered lost as well. Declaring a device failed is a decision made by the operator and it cannot be
+undone. Aspen then rebuilds each of the device's DataStores on another device from the same Storage Device Set
+as the store's pool.
+
+Drives don't always fail cleanly. Some simply stop responding, leaving every operation on them stuck. To detect this,
+each host periodically writes and syncs a small file on each of its devices. A device whose probe has been stuck for too
+long is marked Hung, and it returns to Healthy if the probe ever completes. This is for information only at present:
+nothing is moved off of a Hung device automatically.
 
 #### Storage Pools
 The metadata entries for StoragePools contain the following items:
@@ -349,8 +456,8 @@ The metadata entries for StoragePools contain the following items:
 * Approximate current usage in bytes
 * List of Allocation Group Ids the pool is a member of
 * Array of StoreEntries with one entry per DataStore
-* Allocation Tree ObjectPointer
-* Error Tree ObjectPointer
+* Roots of the Allocation, Error, and Unacknowledged Commits Trees
+* Backend configuration for the pool's DataStores
 
 The maximum slice size is the most any one DataStore will hold for a single object. The pool's backend
 configuration may carry its own limit, and the smaller of the two is the pool's effective limit. How much object
@@ -383,6 +490,16 @@ complications like missed transactions that add, delta, and change the size of o
 This skews the values between stores so an average is the best we can do. Another complication is 
 that not all backends can report an accurate number. RocksDB, for example, doesn’t immediately clean 
 up deleted data so it may report much higher usage than necessary.
+
+##### Metadata Pools
+A pool's allocation, error, and unacknowledged commits trees grow along with the pool. If the trees of every pool were
+kept in the bootstrap pool, it would grow with the total size of the system. Instead, they are stored in **metadata
+pools**. These are StoragePools dedicated to the purpose. Their own trees are stored in the bootstrap pool, and so are
+the bootstrap pool's.
+
+Metadata pools are organized into metadata Allocation Groups, which accept only metadata pools and other metadata
+groups. When a pool is created, the trees are allocated from the default metadata group unless another is specified. As
+the system grows, metadata capacity is added by creating another metadata pool and adding it to the group.
 
 #### Storage Device Sets
 Storage Device Sets aggregate StorageDevices and other StorageDeviceSets into logical groups of 
@@ -446,7 +563,8 @@ host sees that the timestamp for a service has expired, it will attempt to claim
 service. If it succeeds, it uses the ServiceTypeUUID to look up a factory for creating the 
 DurableService instance and invokes it.
 
-Presently there are two DurableServices: the SystemTaskExecutorService and the RebalancingService.
+Presently there are four DurableServices: the SystemTaskExecutorService, the RebalancingService, the
+NetworkCachingService, and the EventLogDurableService.
 
 #### SystemTaskExecutorService
 This service periodically scans a global TKVL where DurableTasks can be registered that need to be 
@@ -458,15 +576,35 @@ completion, the entry for that task in the global TKVL is deleted and the servic
 existed.
 
 To ensure timely action to newly registered tasks, a nudge message is sent to the service to cause it 
-to immediately re-scan the global TKVL. Thus if the CLI creates a DurableTask to transfer a DataStore 
-transfer to a new device, it will send the nudge to the service so it picks the task up immediately 
+to immediately re-scan the global TKVL. Thus if the CLI creates a DurableTask to rebuild the DataStores
+of a failed device, it will send the nudge to the service so it picks the task up immediately 
 rather than waiting for the next polling cycle to notice it.
 
 #### RebalancingService
 As the name implies, this is a service that periodically scans the usage of StorageDevices in level-0 
 StorageDeviceSets and initiates DataStore transfers to balance the usage across the set members. By 
 default, this is done every 8 hours but the Aspen CLI may be used to trigger an immediate rebalance. 
-A motivator for doing so would be after adding a few new StorageDevices to an almost-full set.
+A motivator for doing so would be after adding a few new StorageDevices to an almost-full set. The CLI
+can also change the interval or disable automatic rebalancing.
+
+A DataStore is offline while it is being transferred, so a transfer is only started if enough of its pool's
+other DataStores are online. As long as that is the case, multiple transfers run at once.
+
+#### NetworkCachingService
+Hosts and clients cache the network location of the hosts and DataStores they communicate with, and learn of changes
+through gossip. A node that was offline may miss some of those messages. Once a day, this service writes a snapshot
+of all host addresses and DataStore locations. Hosts and clients read the snapshot to catch up on what they missed.
+
+#### EventLogDurableService
+The system event log is a time-ordered log of events, stored in Aspen objects. An event has a timestamp, a type UUID, and
+a binary payload defined by the application. Any client may log one, either by itself or as part of a larger transaction.
+In the latter case, the event is logged if and only if the transaction commits.
+
+Logging an event inserts it into a TKVL so that clients logging events do not conflict with one another. This service
+then moves the events from that tree into large, compressed objects sorted by time. It also passes each event to the
+observers that have been registered with the log. Observers are best-effort and may miss events.
+
+Reading a range of time returns every event logged before the read began, but may return an event more than once.
 
 ### The Radicle
 If you’ve ever seen a grove of Aspen trees, you probably didn’t realize you were looking at a single 
@@ -504,7 +642,13 @@ load these types from user-supplied jar files (`aspen host --load-jars=<version>
 and Java's ServiceLoader. See "Loading Your Types into Hosts" in UsageGuide.md.
 
 Another point to note is that Aspen’s networking subsystem is pluggable. The initial implementation 
-was built on top of ZeroMQ for simplicity and has since been replaced by one based on Netty & QUIC.
+was built on top of ZeroMQ for simplicity and has since been replaced by one based on Netty & QUIC. All
+connections use mutual TLS, with certificates issued by a certificate authority that is created when the
+system is bootstrapped.
+
+Hosts use a gossip protocol to track which of them are online and to spread news such as a DataStore having moved.
+Applications may use it to send small, best-effort messages to all other clients, to invalidate caches for example. See
+“Gossip” in the [Usage Guide](UsageGuide.md#gossip).
 
 Most people that have spent much time with real-world, large-scale distributed systems realize that 
 you can’t rely on direct communication with network endpoints for correctness. Machines go offline, 
@@ -516,13 +660,19 @@ rather than waiting for the next timeout to expire. This has the same effect as 
 direct message but it’s guaranteed to be reliable even if the nudge message is lost because the 
 polling operation will eventually pick it up.
 
-An important note about polling operations in Aspen though is that, because reads do not time out, 
+An important note about polling operations in Aspen though is that, because reads do not time out by default,
 all polling operations need to be protected against pileups. If a network partition occurs that cuts 
 off communication, potentially hundreds or thousands of read operations could be initiated and all of 
 them will flood the system when communication is restored. The BackgroundTaskManager class has a 
 scheduleNonConcurrentPollingTask() for this purpose that only invokes the supplied function if the 
-previous call has completed. Adding a read method that supports timeouts would be another potential 
-solution but hasn’t been implemented yet.
+previous call has completed. If a poll should give up and try again later rather than wait, read with a timeout as
+described in [Reads](#reads). A timed-out read stops re-sending its request, so it leaves nothing behind
+to pile up.
+
+Hosts are designed so that a problem with one device or DataStore stays there. Each DataStore is owned by a single
+thread at a time and shares no state with the others, so the code that processes transactions needs almost no locks. All
+disk operations run on threads that belong to the device in question. Consequently, a drive that stops responding
+stalls only its own DataStores while the rest of the host carries on.
 
 In terms of operational safety, Aspen uses a crash-only architecture. There is no clean shutdown 
 process and it’s safe to kill -9 a process at any time.
@@ -559,6 +709,12 @@ shut-down drive left in, or returned to, its original host stays offline until `
 used. A drive is adopted only when its CRL is on it.
 
 Aspen is currently being co-developed with the distributed file system [AmoebaFS](Amoebafs.md) which is 
-Aspen's first real-world use case. AmoebaFS and designed both validate and demonstrate most of 
+Aspen's first real-world use case. AmoebaFS is designed to both validate and demonstrate most of 
 Aspen's capabilities. It's still in the early stages of development but the core functionality is in 
 place and it serves as a good demonstration of how to use Aspen's feature set.
+
+A second application is included as well. Amoeba disks are virtual block devices stored in Aspen that can be exported
+as iSCSI LUNs. They are covered in [Virtual Disks](UsageGuide.md#virtual-disks).
+
+For those interested in the details, the `docs/safety` directory contains specifications of the guarantees provided by
+the transaction, recovery, repair, and rebuild processes along with the reasoning behind them.

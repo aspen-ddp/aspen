@@ -13,8 +13,8 @@ The implementation of AmoebaFS takes maximum advantage of what Aspen is capable
 of and serves to both test and demonstrate its capabilities.
 
 Presently, AmoebaFS consists of a very simple and straight-forward implementation
-of a traditional POSIX file system that is exported to the outside world via the
-dCache NFS library. In the future though, it could be extended to support all
+of a traditional POSIX file system that is exported to the outside world as NFSv4.1
+via the dCache NFS library. In the future though, it could be extended to support all
 kinds of features. To name a few:
 
 * UnionFS style system. Read-only root w/ CopyOnWrite to writable layers
@@ -29,7 +29,7 @@ kinds of features. To name a few:
 
 Currently, AmoebaFS is very much in the experimental stage. The core
 functionality is implemented but it has seen little practical testing. It
-consists of about 3k lines of code and is a good example of how to use
+consists of about 6k lines of code and is a good example of how to use
 Aspen. Please refer to the [Readme](README.md) and 
 [Architecture](Architecture.md) documents for additional information.
 

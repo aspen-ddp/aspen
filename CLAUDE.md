@@ -30,7 +30,7 @@ or spans modules, Read the relevant guides below explicitly.**
 | `server/rebuild/CLAUDE.md` | Store rebuilds, acceptor-since |
 | `amoebadisk/CLAUDE.md` | Virtual block devices and the TCMU frontend |
 
-Further design docs: `docs/superpowers/specs/` (dated designs), `docs/safety`, `Architecture.md`,
+Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/safety`, `Architecture.md`,
 `amoebadisk/DESIGN.md`, `server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
 
 ## Key Architectural Components

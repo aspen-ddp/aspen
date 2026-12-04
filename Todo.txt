@@ -1,7 +1,5 @@
 TODO
 ====
 
-amoeba-disk: run scripts/amoeba-disk-e2e/alua-failover.sh on two VMs
-
 AmoebaFS: Add optimizations to SimpleFile writes when the data segments are backed by RandomAccessReedSolomon objects.
 Use ranged writes when appropriate and optimize writes to tail to use append operations.

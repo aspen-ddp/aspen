@@ -6,6 +6,8 @@ Backlog
 
 --- Mid Term ---
 
+amoeba-disk: run scripts/amoeba-disk-e2e/alua-failover.sh on two VMs
+
 Slow-device detection (follow-up to Todo.txt "Hung devices" project 2, which detects hangs only; 2026-11-24)
   - Goal: notice a device that still completes I/O but has become slow enough to matter (ailing hardware: retries,
     remapped sectors, a failing controller), and report it in the device's health state alongside a hang.

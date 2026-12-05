@@ -2,10 +2,10 @@ package io.github.aspen_ddp.aspen.client.tkvl
 
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
-import io.github.aspen_ddp.aspen.client.{TransactionAborted, UnpinnedTransaction}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction, TransactionAborted, UnpinnedTransaction}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyOrdering, ObjectPointer, Value}
 
 import scala.collection.immutable.TreeMap
 import scala.concurrent.Future
@@ -480,6 +480,165 @@ class TKVLBatchRequirementSuite extends TKVLBatchSuiteSupport:
                using client.newTransaction()).failed
     yield
       assert(err.isInstanceOf[UnsupportedRequirement])
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Batches on an empty tree (no root node): requirements are kept, never dropped
+
+  atest("KeyValueObjects: on an empty tree an AtRevision put fails with KeyNotAtRevision, writing nothing"):
+    val rev = io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      tx = client.newTransaction()
+      err <- t.prepareUpdates(inserts(List(Key(1))) :+ TKVLInsert(Key(2), value(2), requiredRevision = Some(rev)),
+               Nil)(using tx).failed
+      aborted <- tx.result.failed
+      root <- rm.getRoot()
+    yield
+      assert(err == KeyNotAtRevision(Key(2), rev))
+      assert(aborted == err)
+      assert(root.orootObject.isEmpty)
+
+  atest("KeyValueObjects: on an empty tree a delete at a revision fails with KeyNotAtRevision"):
+    val rev = io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      tx = client.newTransaction()
+      err <- t.prepareUpdates(inserts(List(Key(1))), Nil, deletesAtRevision = List(Key(2) -> rev))(using tx).failed
+      aborted <- tx.result.failed
+      root <- rm.getRoot()
+    yield
+      assert(err == KeyNotAtRevision(Key(2), rev))
+      assert(aborted == err)
+      assert(root.orootObject.isEmpty)
+
+  atest("KeyValueObjects: on an empty tree a requireAbsent batch without puts aborts when another transaction creates the first node holding the key"):
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      raced = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(Nil, List(Key(7)), requireAbsent = List(Key(4)))(using raced)
+      staged = !raced.isEmpty
+      _ <- inTransaction(tx => t.set(Key(4), value(4))(using tx))
+      racedErr <- raced.commit().failed
+      held <- t.get(Key(4))
+    yield
+      assert(staged)
+      assert(racedErr.isInstanceOf[TransactionAborted])
+      assert(held.map(_.value.bytes.toList) == Some(value(4).bytes.toList))
+
+  atest("KeyValueObjects: on an empty tree a requireAbsent batch without puts commits while the tree stays empty, and is no pin"):
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      marked = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(Nil, Nil, requireAbsent = List(Key(4)))(using marked)
+      _ <- marked.commit()
+      unmarked = client.newTransaction()
+      _ <- t.prepareUpdates(Nil, Nil, requireAbsent = List(Key(4)))(using unmarked)
+      err <- unmarked.commit().failed
+      root <- rm.getRoot()
+    yield
+      assert(err.isInstanceOf[UnpinnedTransaction])
+      assert(root.orootObject.isEmpty)
+
+  atest("KeyValueObjects: a requireAbsent batch without puts that finds the tree no longer empty is planned against its node"):
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      _ <- inTransaction(tx => t.set(Key(1), value(1))(using tx))
+      // The batch's descent sees the tree as it was before the first insert
+      stale = new StaleEmptyRootManager(rm)
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      err <- new TierEngine(client, stale).prepareUpdates(List(BatchOp.Require(Key(1), None)))(using tx).failed
+      tx2 = TestTransactions.replaySafe(client.newTransaction())
+      _ <- new TierEngine(client, new StaleEmptyRootManager(rm)).prepareUpdates(
+             List(BatchOp.Require(Key(4), None)))(using tx2)
+      _ <- tx2.commit()
+    yield
+      assert(err == KeyNotAbsent(Key(1)))
+
+  for kind <- TreeKind.values do
+    atest(s"$kind: of two batches creating the first node of an empty tree, exactly one commits"):
+      for
+        (tree, _) <- newTree(kind)
+        tx1 = TestTransactions.replaySafe(client.newTransaction())
+        tx2 = TestTransactions.replaySafe(client.newTransaction())
+        _ <- tree.prepareUpdates(inserts(List(Key(1))), Nil)(using tx1)
+        _ <- tree.prepareUpdates(inserts(List(Key(2))), Nil)(using tx2)
+        _ <- tx1.commit()
+        err <- tx2.commit().failed
+        entries <- tree.entries()
+      yield
+        assert(err.isInstanceOf[TransactionAborted])
+        assert(entries == expectedEntries(List(Key(1))))
+
+  atest("DataObjects: on an empty tree a requirement, a delete at a revision or an AtRevision put fails with UnsupportedRequirement"):
+    val rev = io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null
+    for
+      (_, rm) <- newTree(TreeKind.DataObjects)
+      engine = new TierEngine(client, rm)
+      tx = client.newTransaction()
+      absent <- engine.prepareUpdates(List(BatchOp.Require(Key(4), None)))(using tx).failed
+      atRev <- engine.prepareUpdates(List(BatchOp.Require(Key(4), Some(rev))))(using tx).failed
+      remove <- engine.prepareUpdates(List(BatchOp.Remove(Key(4), Some(rev))))(using tx).failed
+      put <- engine.prepareUpdates(List(BatchOp.Put(Key(4), value(4), PutRequirement.AtRevision(rev))))(using tx)
+               .failed
+    yield
+      assert(List(absent, atRev, remove, put).forall(_.isInstanceOf[UnsupportedRequirement]))
+      assert(tx.isEmpty)
+
+  test("planEmptyTree keeps every requirement of a batch on an empty tree"):
+    import ListBatch.EmptyTreePlan
+    val rev = io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null
+    val kv = TreeKind.KeyValueObjects
+    // Value compares by identity, so the plans' contents are compared against these instances
+    val (v1, v2) = (value(1), value(2))
+    val put = BatchOp.Put(Key(1), v1, PutRequirement.Checked)
+    val newPut = BatchOp.Put(Key(2), v2, PutRequirement.MustNotExist)
+    val plan = ListBatch.planEmptyTree
+    assert(plan(kv, List(put, newPut, BatchOp.Remove(Key(3)), BatchOp.Require(Key(4), None))) ==
+      EmptyTreePlan.CreateInitialNode(Map(Key(1) -> v1, Key(2) -> v2)))
+    assert(plan(kv, List(put, BatchOp.Put(Key(5), value(5), PutRequirement.AtRevision(rev)))) ==
+      EmptyTreePlan.Fail(KeyNotAtRevision(Key(5), rev)))
+    assert(plan(kv, List(put, BatchOp.Remove(Key(5), Some(rev)))) == EmptyTreePlan.Fail(KeyNotAtRevision(Key(5), rev)))
+    assert(plan(kv, List(BatchOp.Require(Key(5), Some(rev)))) == EmptyTreePlan.Fail(KeyNotAtRevision(Key(5), rev)))
+    assert(plan(kv, List(BatchOp.Remove(Key(3)), BatchOp.Require(Key(4), None))) == EmptyTreePlan.RequireEmpty)
+    assert(plan(kv, List(BatchOp.Require(Key(4), None))) == EmptyTreePlan.RequireEmpty)
+    assert(plan(kv, List(BatchOp.Remove(Key(3)))) == EmptyTreePlan.Unchanged)
+    for op <- List(BatchOp.Require(Key(4), None), BatchOp.Require(Key(4), Some(rev)), BatchOp.Remove(Key(4), Some(rev)),
+                   BatchOp.Put(Key(4), value(4), PutRequirement.AtRevision(rev))) do
+      plan(TreeKind.DataObjects, List(put, op)) match
+        case EmptyTreePlan.Fail(_: UnsupportedRequirement) =>
+        case other => fail(s"$op on an empty DataObjects tree planned as $other")
+    assert(plan(TreeKind.DataObjects, List(put, newPut)) ==
+      EmptyTreePlan.CreateInitialNode(Map(Key(1) -> v1, Key(2) -> v2)))
+
+  /** `real`, except that the first root node read for a write reports an empty tree, as a read from before the
+    * tree's first insert would
+    */
+  private class StaleEmptyRootManager(real: RootManager) extends RootManager:
+    private var served = false
+    def cache: TierCache = NoCache
+    def getRoot(): Future[Root] = real.getRoot()
+    def getRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = getFreshRootNode()
+    def getFreshRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] =
+      if served then
+        real.getFreshRootNode()
+      else
+        served = true
+        real.getRoot().map(r => (0, r.ordering, None))
+    def readStoredRoot(): Future[Root] = real.readStoredRoot()
+    def createInitialNode(contents: Map[Key, Value])(using tx: Transaction): Future[Unit] =
+      real.createInitialNode(contents)
+    override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] = real.prepareRequireEmpty()
+    def getAllocatorForTier(tier: Int): Future[ObjectAllocator] = real.getAllocatorForTier(tier)
+    def getMaxNodeSize(tier: Int): Future[Int] = real.getMaxNodeSize(tier)
+    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+      real.prepareRootUpdate(newTier, onewRoot)
+    def encode(): Array[Byte] = real.encode()
+    def typeId: RootManagerTypeId = real.typeId
 
   atest("DataObjects: a batch after a change to the same node in the transaction fails with NodeAlreadyModified"):
     for

@@ -103,6 +103,18 @@ class KVObjectRootManager(val client: AspenClient,
     }
   }
 
+  /** A requirement-only update of the host requiring the tree key's revision as read: the first node's creation, like
+    * every root change, rewrites the key
+    */
+  override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] =
+    getRData(fresh = true).map: rd =>
+      if rd.node.isDefined then
+        false
+      else
+        RootManager.updateInitialRoot(pointer, tx):
+          tx.update(pointer, None, None, KeyValueUpdate.KeyRevision(treeKey, rd.revision) :: Nil, Nil)
+        true
+
   def createInitialNode(contents: Map[Key,Value])(using tx: Transaction): Future[Unit] = {
     def onSplit(newMinimum: Key, newNode: ObjectPointer): Future[Unit] = {
       SplitFinalizationAction.addToTransaction(this, 1, newMinimum, newNode, tx)

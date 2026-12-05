@@ -53,6 +53,14 @@ class BrokenTree extends KeyValueError
 class UnsupportedRequirement(val kind: TreeKind) extends KeyValueError:
   override def getMessage: String = s"Revision requirements are not supported by $kind trees"
 
+/** A batch on an empty tree needs to require, writing nothing, that the tree stays empty
+  * (`RootManager.prepareRequireEmpty`), which root managers of type `typeId` cannot express. The batch fails, staging
+  * nothing, rather than leave the requirement unchecked.
+  */
+final case class RequireEmptyUnsupported(typeId: RootManagerTypeId) extends KeyValueError:
+  override def getMessage: String =
+    s"Root manager type ${typeId.uuid} cannot require a TKVL tree to stay empty"
+
 /** A DataObject-tree update would modify `pointer`, a node the same transaction already modifies. DataObject nodes
   * are rewritten whole, so one transaction can change a node only once.
   */

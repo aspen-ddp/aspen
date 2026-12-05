@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
 import io.github.aspen_ddp.aspen.client.{AbortAfterCommit, ObjectAllocator, ObjectReader, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectPointer, ObjectRevision, Value}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
@@ -60,6 +60,57 @@ private[tkvl] object ListBatch:
         Future.failed(new BelowMinimumError(start.minimum, op.key))
       case _ =>
         Future.delegate(scan(start, ops, Nil, Nil))
+
+  /** What a batch does to a tree with no root node (`planEmptyTree`) */
+  sealed abstract class EmptyTreePlan
+
+  object EmptyTreePlan:
+    /** The batch cannot hold on an empty tree: fail with `err`, staging nothing */
+    final case class Fail(err: KeyValueError) extends EmptyTreePlan
+
+    /** Create the initial node(s) holding `contents` (`RootManager.createInitialNode`). That write commits only if the
+      * tree is still empty, which holds every put's requirement of absence and every `Require(_, None)` of the batch
+      */
+    final case class CreateInitialNode(contents: Map[Key, Value]) extends EmptyTreePlan
+
+    /** Write nothing, but require at commit that the tree is still empty (`RootManager.prepareRequireEmpty`), which
+      * holds every `Require(_, None)` of the batch
+      */
+    case object RequireEmpty extends EmptyTreePlan
+
+    /** Nothing to stage: the batch only removes keys, which an empty tree does not hold */
+    case object Unchanged extends EmptyTreePlan
+
+  /** Plans `ops`, at most one per key, on an empty tree of `kind`, keeping every requirement. On a DataObjects tree a
+    * requirement op, a remove at a revision and an `AtRevision` put fail with `UnsupportedRequirement`, as on a
+    * non-empty one. Otherwise an op requiring a key at a revision (`AtRevision` put, `Remove(k, Some(rev))`,
+    * `Require(k, Some(rev))`) fails with `KeyNotAtRevision`, as on a node that lacks the key. Puts create the initial
+    * node; without puts, a requirement of absence requires the tree to stay empty; plain removes alone change nothing.
+    */
+  def planEmptyTree(kind: TreeKind, ops: List[BatchOp]): EmptyTreePlan =
+    def requiredRevision(op: BatchOp): Option[ObjectRevision] = op match
+      case BatchOp.Put(_, _, PutRequirement.AtRevision(rev), _) => Some(rev)
+      case BatchOp.Remove(_, Some(rev)) => Some(rev)
+      case BatchOp.Require(_, Some(rev)) => Some(rev)
+      case _ => None
+
+    val unsupported = kind == TreeKind.DataObjects &&
+      ops.exists(op => op.isInstanceOf[BatchOp.Require] || requiredRevision(op).isDefined)
+    val notAtRevision = ops.iterator.flatMap(op => requiredRevision(op).map(KeyNotAtRevision(op.key, _))).nextOption()
+    val puts = ops.collect { case p: BatchOp.Put => p.key -> p.value }
+
+    if unsupported then
+      EmptyTreePlan.Fail(new UnsupportedRequirement(kind))
+    else
+      notAtRevision match
+        case Some(err) => EmptyTreePlan.Fail(err)
+        case None =>
+          if puts.nonEmpty then
+            EmptyTreePlan.CreateInitialNode(puts.toMap)
+          else if ops.exists(_.isInstanceOf[BatchOp.Require]) then
+            EmptyTreePlan.RequireEmpty
+          else
+            EmptyTreePlan.Unchanged
 
   /** True if `ops` delete every entry of `node`, which holds some, and put nothing. Requirements neither remove nor
     * put: a node whose removes empty it still empties.

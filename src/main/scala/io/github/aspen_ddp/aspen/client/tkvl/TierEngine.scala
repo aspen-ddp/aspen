@@ -299,9 +299,11 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * the subtrees are descended in parallel, then each tier-0 node's ops are applied by `ListBatch`. A failure once an
     * earlier node is staged aborts `t`.
     *
-    * An empty tree gets its initial node holding the puts. Their requirements are dropped and deletes have nothing to
-    * delete: createInitialNode only commits if the tree is still empty, in which case no key can exist. That also
-    * holds every requirement of absence; a requirement of a revision fails with `KeyNotAtRevision`.
+    * An empty tree (no root node) is planned by `ListBatch.planEmptyTree`, keeping every requirement: a revision
+    * requirement fails with `KeyNotAtRevision`; puts create the initial node, which commits only if the tree is still
+    * empty and so holds every requirement of absence; a batch without puts that requires keys absent requires the tree
+    * to stay empty (`RootManager.prepareRequireEmpty`). If the tree has a root node by then, the batch starts over,
+    * at most `RootManager.MaxRootRereads` times.
     */
   private[tkvl] def prepareUpdates(ops: List[BatchOp])(using t: Transaction): Future[Unit] =
 
@@ -313,13 +315,22 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
       JoinFinalizationAction.addToTransaction(rootManager, 1, delMinimum, delNode, t)
       Future.unit
 
-    def empty(): Future[Unit] =
-      ops.collectFirst { case BatchOp.Require(k, Some(rev)) => t.abortAndThrow(KeyNotAtRevision(k, rev)) }
-      val puts = ops.collect { case p: BatchOp.Put => p.key -> p.value }
-      if puts.isEmpty then
-        Future.unit
-      else
-        writeRoot.createInitialNode(puts.toMap)
+    def empty(rereads: Int): Future[Unit] =
+      import ListBatch.EmptyTreePlan
+      writeRoot.getRoot().flatMap: root =>
+        ListBatch.planEmptyTree(root.kind, ops) match
+          case EmptyTreePlan.Fail(err: KeyNotAtRevision) => t.abortAndThrow(err)
+          case EmptyTreePlan.Fail(err) => Future.failed(err)
+          case EmptyTreePlan.CreateInitialNode(contents) => writeRoot.createInitialNode(contents)
+          case EmptyTreePlan.Unchanged => Future.unit
+          case EmptyTreePlan.RequireEmpty =>
+            writeRoot.prepareRequireEmpty().flatMap:
+              case true => Future.unit
+              case false =>
+                if rereads < RootManager.MaxRootRereads then
+                  run(rereads + 1)
+                else
+                  t.abortAndThrow(new Exception("TKVL tree kept gaining a root node while read as empty"))
 
     // Every read of the batch. A racing join can delete a node read along the way, which fails the read with
     // InvalidObject. Nothing is staged yet, so the batch restarts from the root. Nothing is staged by any attempt,
@@ -340,11 +351,10 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
             fetched.recoverWith:
               case _: InvalidObject if restarts < MaxJoinRaceRestarts => locateTargets(cache, getRoot, restarts + 1)
 
-    if ops.isEmpty then
-      Future.unit
-    else
+    // `rereads`: how many times the tree was read as empty and then found to have a root node
+    def run(rereads: Int): Future[Unit] =
       navigate(write = true)((cache, getRoot) => locateTargets(cache, getRoot, 0)).flatMap:
-        case None => empty()
+        case None => empty(rereads)
         case Some(targets) =>
           for
             alloc <- writeRoot.getAllocatorForTier(0)
@@ -352,6 +362,11 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
             emptied <- ListBatch.stage(targets, maxNodeSize, alloc, onSplit, onJoin)
           yield
             emptied.foreach(node => prepareEmptyNodeRemoval(rootManager, 0, node))
+
+    if ops.isEmpty then
+      Future.unit
+    else
+      run(0)
 
   /** Finds the tier-0 node holding each of `ops`, ascending and all at or above `node`'s minimum, descending from
     * `node` on `tier`. On an upper tier, each op goes to the greatest entry at or below its key and each entry's ops

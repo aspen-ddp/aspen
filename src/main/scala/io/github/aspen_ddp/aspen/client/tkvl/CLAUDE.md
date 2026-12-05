@@ -120,10 +120,25 @@
   stops a split from moving an absent key's range to a new node that could then take it. Planning fails at once with
   `KeyNotAtRevision` / `KeyNotAbsent` when the node read contradicts one. A key is in at most one op of a batch
   (`BatchOp.from` throws `IllegalArgumentException`). Requirements neither put nor remove, so a node whose removes
-  empty it still empties (`ListBatch.empties`). No pin. On an empty tree a revision requirement fails
-  `KeyNotAtRevision`; an absence requirement is held only by the initial node the batch's inserts create, so without
-  inserts the caller must require the root's host object, as for `prepareRequireEmpty`. DataObject planning rejects
-  them with `UnsupportedRequirement` (and `DataObjectTKVL.prepareUpdates` does not take them).
+  empty it still empties (`ListBatch.empties`). No pin. DataObject planning rejects them with
+  `UnsupportedRequirement` (and `DataObjectTKVL.prepareUpdates` does not take them).
+- A batch on an empty tree (no root node) keeps every requirement, planned by the pure `ListBatch.planEmptyTree`:
+  DataObject trees reject requirement ops, deletes at a revision and `AtRevision` puts with `UnsupportedRequirement`;
+  on KV trees each of them that names a revision fails `KeyNotAtRevision`, aborting the transaction, as on a node
+  lacking the key. Puts create the initial node (`createInitialNode`), whose host write requires the root as read
+  (`KVObjectRootManager`: `KeyRevision` of the tree key; AmoebaFS: the inode's revision), so of two concurrent
+  creators one aborts and the creation holds every absence requirement. Without puts, an absence requirement stages
+  `RootManager.prepareRequireEmpty`: a requirement-only update of the host at the root as read fresh, aborted by any
+  commit that creates the first node; no pin. If that read finds a root node, the batch starts over (at most
+  `MaxRootRereads` times). Plain deletes alone stage nothing. The trait's default `prepareRequireEmpty` fails such a
+  batch with `RequireEmptyUnsupported`: only `KVObjectRootManager` overrides it (AmoebaFS's managers keep the
+  default; nothing there requires keys absent). It shares `updateInitialRoot`'s `RootAlreadyModified` when the
+  transaction already updates the host.
+- Splits and joins move keys with new revisions: a split allocates the new node with `Insert`s of the moved entries
+  and a join `Insert`s the absorbed entries into the survivor, and every applied `Insert` takes the writing
+  transaction's revision (`RequirementsApplyer`), so a `KeyRevision` check (`requireAtRevision`, `AtRevision`,
+  `deletesAtRevision`, `prepareRequireRevisions`) of a moved key fails although its value never changed: a false
+  conflict that the caller's retry, re-reading the key, resolves.
 - `TieredKeyValueList.prepareRequireEmpty` (KV only) binds "the tree is empty" to a commit: a requirement-only update
   with an empty `FullContentLock` on every tier-0 node, read fresh. An insert into any node fails it (a key insert
   moves no object revision, so a revision requirement or lock would not), and new tier-0 nodes come only from splits

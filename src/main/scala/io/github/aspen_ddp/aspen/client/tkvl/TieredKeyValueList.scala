@@ -90,9 +90,10 @@ class TieredKeyValueList(val client: AspenClient,
     * batch's writes; a node holding only requirements gets a requirement-only update. A node read that already
     * contradicts one aborts the transaction with `KeyNotAtRevision` or `KeyNotAbsent`. A key may appear in only one of
     * the five lists. Requirements are no pin: a batch made only of them needs `replaySafe`. On an empty tree a key
-    * required at a revision fails with `KeyNotAtRevision`; a key required absent is guarded only by the initial node
-    * the batch's inserts create (with no inserts, nothing is staged, and as for `prepareRequireEmpty` the caller must
-    * require the root's host object).
+    * required at a revision (an `AtRevision` insert, `deletesAtRevision`, `requireAtRevision`) fails with
+    * `KeyNotAtRevision`, aborting the transaction; a key required absent is held by the creation of the initial node
+    * from the batch's inserts, which commits only while the tree is still empty, or, with no inserts, by a
+    * requirement-only check that the tree stays empty (`RootManager.prepareRequireEmpty`).
     */
   def prepareUpdates(inserts: List[TKVLInsert],
                      deletes: List[Key],

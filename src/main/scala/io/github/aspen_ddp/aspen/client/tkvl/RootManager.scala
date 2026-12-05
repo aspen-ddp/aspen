@@ -51,6 +51,19 @@ trait RootManager {
    */
   def createInitialNode(contents: Map[Key,Value])(using tx: Transaction): Future[Unit]
 
+  /** Requires, at commit, that the tree still has no root node, writing nothing: a requirement-only check of the
+   *  root's host object at the root as read fresh, so that any transaction creating the first node (or otherwise
+   *  changing the root) commits only after this one or aborts it. Yields false, staging nothing, if the fresh read
+   *  finds a root node. Fails with RootAlreadyModified, aborting the transaction, if the transaction already updates
+   *  the host object. Not a pin.
+   *
+   *  `TierEngine.prepareUpdates` relies on it for a batch on an empty tree that requires keys absent but puts
+   *  nothing. A root manager that cannot express it keeps this default, which fails with `RequireEmptyUnsupported`
+   *  rather than leave the requirement unchecked.
+   */
+  def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] =
+    Future.failed(RequireEmptyUnsupported(typeId))
+
   def getAllocatorForTier(tier: Int): Future[ObjectAllocator]
 
   def getMaxNodeSize(tier: Int): Future[Int]
@@ -131,10 +144,10 @@ object RootManager:
             rs
         if fresh then fill() else cache.missRead(() => fill())
 
-  /** Runs `update`, a `createInitialNode` write of `host`, the object holding the tree's root. The transaction
-    * rejects it if it already updates `host`, as when an earlier update of the same transaction already created the
-    * initial node. The new node is staged by then, so this aborts the transaction with `RootAlreadyModified` rather
-    * than leave the node unreferenced.
+  /** Runs `update`, a `createInitialNode` write (or a `prepareRequireEmpty` requirement) of `host`, the object
+    * holding the tree's root. The transaction rejects it if it already updates `host`, as when an earlier update of
+    * the same transaction already created the initial node. A new node is staged by then, so this aborts the
+    * transaction with `RootAlreadyModified` rather than leave the node unreferenced.
     */
   def updateInitialRoot(host: ObjectPointer, tx: Transaction)(update: => Unit): Unit =
     try

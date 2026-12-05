@@ -53,12 +53,19 @@ class KeyValueObjectStoreState(
                                 refcount: ObjectRefcount,
                                 timestamp: HLCTimestamp,
                                 readTimestamp: HLCTimestamp,
-                                objectData: Option[DataBuffer],
-                                val lockedWriteTransactions: Set[TransactionId]) extends StoreState(storeId, revision, refcount, timestamp, readTimestamp) {
+                                val rawData: Option[DataBuffer],
+                                val lockedWriteTransactions: Set[TransactionId],
+                                shared: Option[KeyValueObjectStoreState] = None) extends StoreState(storeId, revision, refcount, timestamp, readTimestamp) {
 
-  val kvoss: KeyValueObjectStoreState.StoreKeyValueObjectContent = objectData match {
-    case None => new KeyValueObjectStoreState.StoreKeyValueObjectContent(None, None, None, None, Map())
-    case Some(db) => KeyValueObjectStoreState.StoreKeyValueObjectContent(db)
+  /** Decoded from `rawData`, or taken from `shared`, a state whose rawData is byte for byte the same (the decoding
+    * depends on nothing else, so Replication's identical replies decode once)
+    */
+  val kvoss: KeyValueObjectStoreState.StoreKeyValueObjectContent = shared match {
+    case Some(other) => other.kvoss
+    case None => rawData match {
+      case None => new KeyValueObjectStoreState.StoreKeyValueObjectContent(None, None, None, None, Map())
+      case Some(db) => KeyValueObjectStoreState.StoreKeyValueObjectContent(db)
+    }
   }
 
   def lastUpdateTimestamp: HLCTimestamp = {

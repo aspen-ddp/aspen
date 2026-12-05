@@ -4,7 +4,7 @@ import java.util.UUID
 
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ObjectState}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.ida.IDA
+import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.network.ReadResponse
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRefcount, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -25,8 +25,38 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
   import KeyValueObjectReader._
 
   override protected def createObjectState(storeId:StoreId, readTime: HLCTimestamp, cs: ReadResponse.CurrentState): KeyValueObjectStoreState = {
-    new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData, cs.lockedWriteTransactions)
+    // Identical bodies decode identically whatever object revision their stores report, so a repeat of an earlier
+    // reply's bytes reuses its decoding. A reply that fails to decode never reaches here as a sharer: the first one
+    // to carry such bytes throws, so no earlier state holds them
+    val shared = cs.objectData.flatMap { db =>
+      responses.valuesIterator.collectFirst {
+        case Right(ss) if ss.rawData.exists(o => o.size == db.size && o.compareTo(db) == 0) => ss
+      }
+    }
+    new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData,
+      cs.lockedWriteTransactions, shared)
   }
+
+  /** The decoded contents when every reply that carries data is one shared decoding of a Replication object and
+    * there are at least `threshold` of them. Then every key sits in all of those replies with one segment each (same
+    * revision, timestamp and value) and so reaches the threshold, whatever the replies without data and the object
+    * revisions say, and the general merge would return exactly these value states
+    */
+  private def sharedContents(states: List[KeyValueObjectStoreState]): Option[Map[Key, KeyValueObjectState.ValueState]] =
+    if !ida.isInstanceOf[Replication] then
+      None
+    else
+      var first: KeyValueObjectStoreState = null
+      var n = 0
+      var same = true
+      val it = states.iterator
+      while same && it.hasNext do
+        val ss = it.next()
+        if ss.rawData.nonEmpty then
+          if first == null then first = ss
+          else if ss.kvoss ne first.kvoss then same = false
+          n += 1
+      if same && first != null && n >= threshold then Some(first.kvoss.contents) else None
 
   override protected def restoreObject(revision:ObjectRevision, refcount: ObjectRefcount, timestamp:HLCTimestamp,
                                        readTime: HLCTimestamp, matchingStoreStates: List[KeyValueObjectStoreState],
@@ -76,6 +106,17 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     if (debug)
       println(s"DEBUG KV Restore Object pre kv")
 
+    sharedContents(storeStates) match
+      case Some(contents) =>
+        new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial)
+      case None =>
+        restoreMerged(revision, refcount, timestamp, readTime, storeStates, min, max, left, right, debug)
+  }
+
+  private def restoreMerged(revision: ObjectRevision, refcount: ObjectRefcount, timestamp: HLCTimestamp,
+                            readTime: HLCTimestamp, storeStates: List[KeyValueObjectStoreState],
+                            min: Option[Key], max: Option[Key], left: Option[Value], right: Option[Value],
+                            debug: Boolean): ObjectState = {
     // One pass: each key collects one slot per store reply (null where that store lacks the key)
     val nStores = storeStates.size
     val perKey = new java.util.HashMap[Key, Array[Segment]](

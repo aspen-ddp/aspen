@@ -320,3 +320,25 @@ spread in parentheses). KVReadBenchmark full; `rep` get-full pinned with `taskse
 | rep get-full, pinned | 562.04 us (23.48) | 393.68 us (70.75) |
 
 Kept: merge-resolve improves ~50% (spread well under the gain) and pinned get-full ~30%.
+
+### After Task 5 (shared decode of identical replies, Replication fast path)
+
+Same session, back-to-back, base `85ae9883` vs the change (medians, spread in parentheses). KVReadBenchmark full;
+`rep` get-full pinned with `taskset -c 0-3`.
+
+| Row | before | after |
+|---|---|---|
+| Replication(3,2) small restore-total | 294.43 us (9.92) | 56.79 us (3.50) |
+| Replication(3,2) small reply-decode (one standalone decode per reply; no sharing in this stage) | 113.61 us (5.59) | 110.52 us (2.61) |
+| Replication(3,2) large restore-total | 22.62 us (1.44) | 8.86 us (0.75) |
+| RS(5,3,4) small restore-total | 434.12 us (17.78) | 437.53 us (22.17) |
+| RARS(5,3,4) small restore-total | 443.15 us (20.80) | 433.98 us (10.94) |
+| rep get-full, pinned | 378.93 us (130.81) | 176.00 us (40.34) |
+| rep latency get-full, pinned, p50 | 364.31 us | 168.03 us |
+
+The benchmark's `reply-decode` stage times a standalone decode of every reply it uses and so cannot show the
+sharing; its `merge-resolve` is computed as restore-total minus reply-decode and goes negative for Replication
+(-56 us), which only says restore-total now holds one decode (~55 us) instead of two plus the merge. Read
+restore-total. RS and RARS do not change (their replies never repeat; the fast path is Replication-only).
+
+Kept: Replication small restore-total improves 81% and pinned get-full 54%, both far above their spreads.

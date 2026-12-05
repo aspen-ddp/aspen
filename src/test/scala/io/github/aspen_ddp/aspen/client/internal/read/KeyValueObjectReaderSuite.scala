@@ -5,7 +5,7 @@ import java.util.UUID
 
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ReadLocks}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.network.{ClientId, ReadResponse}
 import io.github.aspen_ddp.aspen.common.objects._
@@ -95,6 +95,26 @@ object KeyValueObjectReaderSuite {
 
   class TestReader(override val ida: IDA) extends KeyValueObjectReader(
     false, KeyValueObjectPointer(ObjectId(objUUID), pool, Array[Byte]()), ida, new UUID(0,0)) {
+
+    /** Every response handed to the reader, in order, for replaying through the frozen oracle */
+    var sent: List[ReadResponse] = Nil
+
+    override def receiveReadResponse(response: ReadResponse): Option[Either[io.github.aspen_ddp.aspen.client.ReadError, io.github.aspen_ddp.aspen.client.ObjectState]] = {
+      sent = sent :+ response
+      super.receiveReadResponse(response)
+    }
+
+    def storeState(store: Int): KeyValueObjectStoreState = responses(StoreId(pool, store.toByte)).toOption.get
+
+    def storeError(store: Int): ReadError.Value = responses(StoreId(pool, store.toByte)).left.toOption.get
+
+    /** A reply whose body is exactly `body` */
+    def rawBody(store: Int, oversion: (ObjectRevision, HLCTimestamp), body: Array[Byte]): Unit = {
+      val data = Some(DataBuffer(body))
+      val cs = ReadResponse.CurrentState(oversion._1, ObjectRefcount(0, 1), oversion._2, body.length, data,
+        Set(), Set(), false)
+      receiveReadResponse(ReadResponse(client, StoreId(pool, store.toByte), this.readUUID, HLCTimestamp.Zero, Right(cs)))
+    }
 
     def err(store: Int, e: ReadError.Value): Unit = {
       receiveReadResponse(ReadResponse(client, StoreId(pool, store.toByte), this.readUUID, HLCTimestamp.Zero, Left(e)))
@@ -421,5 +441,98 @@ class KeyValueObjectReaderSuite extends AnyFunSuite with Matchers {
     tdeletedWithLock(a0)
   }
 
+  // ---- Task 5: identical replies are decoded once ----------------------------------------------------------------
+
+  test("identical Replication replies decode once and restore the same contents") {
+    val r = TestReader(ida5)
+    r.ok(0, v1, Set(), a1, b1)
+    r.ok(1, v1, Set(), a1, b1)
+    r.storeState(1).kvoss should be theSameInstanceAs r.storeState(0).kvoss
+    r.result should be (None)
+    r.ok(2, v1, Set(), a1, b1)
+    r.storeState(2).kvoss should be theSameInstanceAs r.storeState(0).kvoss
+    val st = r.result.get.toOption.get.asInstanceOf[KeyValueObjectState]
+    st.contents should be (Map(ka -> ValueState(bar, r1, t1), kb -> ValueState(bar, r1, t1)))
+    oracleDone(ida5, r.sent).state.contents.map((k, v) => k -> ValueState(v.value, v.revision, v.timestamp)) should be (st.contents)
+  }
+
+  test("differing replies are not shared") {
+    val r = TestReader(ida3)
+    r.ok(0, v1, Set(), a1)
+    r.ok(1, v1, Set(), a2)
+    r.storeState(1).kvoss should not be theSameInstanceAs (r.storeState(0).kvoss)
+  }
+
+  test("a corrupt reply after an identical pair is still CorruptedObject for that store") {
+    val r = TestReader(ida5)
+    r.ok(0, v1, Set(), a1)
+    r.ok(1, v1, Set(), a1)
+    r.rawBody(2, v1, Array[Byte](1))
+    r.storeError(2) should be (ReadError.CorruptedObject)
+    r.storeState(1).kvoss should be theSameInstanceAs r.storeState(0).kvoss
+  }
+
+  test("a Replication store lagging on one key does not take the fast path") {
+    // the laggard replies first, so all three replies are in play and they do not share one decoding
+    val r2 = TestReader(ida3)
+    r2.ok(2, v1, Set(), a0, b1)
+    r2.ok(0, v1, Set(), a1, b1)
+    r2.ok(1, v1, Set(), a1, b1)
+    val st = r2.result.get.toOption.get.asInstanceOf[KeyValueObjectState]
+    st.contents should be (Map(ka -> ValueState(bar, r1, t1), kb -> ValueState(bar, r1, t1)))
+    compareToOracle(ida3, r2.sent, r2.result)
+  }
+
+  /** The oracle's Done outcome over all of the responses */
+  private def oracleDone(ida: IDA, sent: List[ReadResponse]): KeyValueRestoreOracle.Done =
+    KeyValueRestoreOracle.outcome(ida, sent.map(KeyValueRestoreOracle.decodeReply)) match
+      case d: KeyValueRestoreOracle.Done => d
+      case other => fail(s"oracle did not finish: $other")
+
+  private def compareToOracle(ida: IDA, sent: List[ReadResponse],
+                              got: Option[Either[io.github.aspen_ddp.aspen.client.ReadError, io.github.aspen_ddp.aspen.client.ObjectState]]): Unit = {
+    val d = oracleDone(ida, sent)
+    val st = got.get.toOption.get.asInstanceOf[KeyValueObjectState]
+    st.revision should be (d.revision)
+    st.timestamp should be (d.timestamp)
+    st.contents.map((k, v) => k -> (v.value.bytes.toList, v.revision, v.timestamp)) should be (
+      d.state.contents.map((k, v) => k -> (v.value.bytes.toList, v.revision, v.timestamp)))
+  }
+
+  private def identicalBodiesDifferentRevisions(ida: IDA, replies: List[(Int, (ObjectRevision, HLCTimestamp), KVOp)]): Unit = {
+    val r = TestReader(ida)
+    var oracleSeen = List[ReadResponse]()
+    replies.foreach { (store, v, op) =>
+      r.ok(store, v, Set(), op)
+      val expected = KeyValueRestoreOracle.outcome(ida, r.sent.map(KeyValueRestoreOracle.decodeReply))
+      (expected, r.result) match
+        case (KeyValueRestoreOracle.Waiting, None) =>
+        case (_: KeyValueRestoreOracle.Done, Some(Right(_))) => compareToOracle(ida, r.sent, r.result)
+        case other => fail(s"reader and oracle disagree after store $store: $other")
+    }
+  }
+
+  test("identical bodies at different object revisions, plus a third store, Replication(3,2)") {
+    // stores 0 and 1 share a body but are at r0 and r1; store 2 joins r1 with a different body
+    identicalBodiesDifferentRevisions(ida3, List((0, v0, a1), (1, v1, a1), (2, v1, a2)))
+    identicalBodiesDifferentRevisions(ida3, List((0, v0, a1), (1, v1, a1), (2, v0, a1)))
+    identicalBodiesDifferentRevisions(ida3, List((1, v1, a1), (0, v0, a1), (2, v1, a1)))
+    identicalBodiesDifferentRevisions(ida3, List((0, v1, a1), (1, v0, a1), (2, v1, a0)))
+  }
+
+  test("identical bodies at different object revisions, plus a third store, Replication(5,3)") {
+    identicalBodiesDifferentRevisions(ida5, List((0, v0, a1), (1, v1, a1), (2, v1, a2), (3, v1, a2), (4, v0, a1)))
+    identicalBodiesDifferentRevisions(ida5, List((0, v0, a1), (1, v1, a1), (2, v0, a1), (3, v1, a1), (4, v1, a1)))
+    identicalBodiesDifferentRevisions(ida5, List((2, v1, a2), (0, v0, a1), (1, v1, a1), (3, v1, a1), (4, v1, a1)))
+  }
+
+  test("a None-data reply among identical replies is handled as the oracle does") {
+    val r = TestReader(ida5)
+    r.ok(0, v1, Set(), a1)
+    r.ok(1, v1, Set())
+    r.ok(2, v1, Set(), a1)
+    r.ok(3, v1, Set(), a1)
+    compareToOracle(ida5, r.sent, r.result)
+  }
 
 }

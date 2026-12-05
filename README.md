@@ -71,9 +71,10 @@ handling growing and shrinking hardware footprints in a way that maximizes flexi
 
 Like all systems, the design choices underpinning Aspen make it better suited to some applications
 than others. Rather than try to optimize for ideal performance in a narrow range of use cases, 
-Aspen instead aims to provide "good" performance across a wide range of application domains. The
-primary goal of Aspen is to provide distributed system architects with a new set of tools with
-which to address problems.
+Aspen instead aims to provide "good" performance across a wide range of application domains. In addition
+to this, Aspen's unique architecture provides distributed system architects with a completely new set of 
+tools with which to address problems. This will enable the development of solutions that are difficult
+to achieve with existing systems.
 
 In addition to opening the door for system designers to go off in new directions, Aspen can also 
 be used to build the kinds of systems we already use today. You can use it to build a traditional
@@ -222,8 +223,7 @@ Aspen codebases that demonstrate the use of Aspen's API.
 
 # Operating an Aspen Deployment
 The [Operation](docs/Operation.md) document describes how to bootstrap and operate an Aspen
-system. At least, to some degree. Given the early-development stage Aspen is currently in, much
-of the practical knowledge and experience to effectively operate the system has yet to be developed.
+system. 
 
 # Applications built on Aspen
 These are separate projects that use Aspen as a library. Both are being co-developed with it.

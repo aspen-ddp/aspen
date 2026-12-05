@@ -1,0 +1,157 @@
+package io.github.aspen_ddp.aspen.client.internal.read
+
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.ida.IDA
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.common.transaction.TransactionId
+
+/** FROZEN REFERENCE COPY of KeyValueObjectReader.restoreObject and KeyValueObjectReader.resolve (plus the
+  * matching-store selection and refcount/timestamp choice of BaseObjectReader.attemptRestore) as they were at the base
+  * commit of the kv-read-path-performance work. KeyValueRestoreEquivalenceSuite compares the production reader against
+  * it. It is deliberately unoptimised and must NOT be "fixed" or edited to follow the production code: if the
+  * production reader's behaviour changes, the suite is meant to fail and the change must be justified on its own.
+  */
+object KeyValueRestoreOracle {
+
+  /** Stands for BaseObjectReader.NotRestorable */
+  final case class NotRestorable(reason: String) extends Throwable
+
+  private case class Segment(revision: ObjectRevision, timestamp: HLCTimestamp, storeID: StoreId, data: Value)
+
+  private case class Restorable(revision: ObjectRevision, timestamp: HLCTimestamp, slices: List[(Byte, Value)])
+
+  final case class Restored(min: Option[Key], max: Option[Key], left: Option[Value], right: Option[Value],
+                            contents: Map[Key, KeyValueObjectState.ValueState])
+
+  /** Left means NotRestorable */
+  def restore(ida: IDA, threshold: Int, width: Int,
+              matching: List[KeyValueObjectStoreState],
+              all: List[KeyValueObjectStoreState]): Either[String, Restored] =
+    try Right(restoreObject(ida, threshold, width, matching, all))
+    catch case NotRestorable(reason) => Left(reason)
+
+  private def restoreObject(ida: IDA, threshold: Int, width: Int,
+                            matchingStoreStates: List[KeyValueObjectStoreState],
+                            allStoreStates: List[KeyValueObjectStoreState]): Restored = {
+    val storeStates = allStoreStates
+
+    val min = if (matchingStoreStates.count(_.kvoss.minimum.nonEmpty) >= threshold)
+      matchingStoreStates.find(_.kvoss.minimum.nonEmpty).flatMap(_.kvoss.minimum)
+    else
+      None
+
+    val max = if (matchingStoreStates.count(_.kvoss.maximum.nonEmpty) >= threshold)
+      matchingStoreStates.find(_.kvoss.maximum.nonEmpty).flatMap(_.kvoss.maximum)
+    else
+      None
+
+    val left = if (matchingStoreStates.head.kvoss.left.nonEmpty) {
+      val lleft = matchingStoreStates.flatMap { ss => ss.kvoss.left.map(v => ss.storeId.poolIndex -> v.bytes) }
+
+      if (lleft.size < threshold)
+        throw NotRestorable(s"KVObject left object attribute is below threshold")
+      else
+        Some(Value(ida.restoreArray(lleft)))
+    } else {
+      None
+    }
+
+    val right = if (matchingStoreStates.head.kvoss.right.nonEmpty) {
+      val lright = matchingStoreStates.flatMap { ss => ss.kvoss.right.map(v => ss.storeId.poolIndex -> v.bytes) }
+
+      if (lright.size < threshold)
+        throw NotRestorable(s"KVObject right object attribute is below threshold")
+      else {
+        Some(Value(ida.restoreArray(lright)))
+      }
+    } else {
+      None
+    }
+
+    val kvrestores = storeStates.foldLeft(Map[Key, List[Segment]]()) { (m, ss) =>
+      ss.kvoss.contents.iterator.foldLeft(m) { (subm, v) =>
+        val x = subm.get(v._1) match {
+          case None => Segment(v._2.revision, v._2.timestamp, ss.storeId, v._2.value) :: Nil
+          case Some(l) => Segment(v._2.revision, v._2.timestamp, ss.storeId, v._2.value) :: l
+        }
+        subm + (v._1 -> x)
+      }
+    }.map(t => t._1 -> resolve(t._1, threshold, width, storeStates, t._2))
+
+    val contents = kvrestores.foldLeft(Map[Key,KeyValueObjectState.ValueState]()) { (m, t) => t._2 match {
+      case None => m
+      case Some(r) =>
+        val v = Value(ida.restoreArray(r.slices.map(t => t._1 -> t._2.bytes)))
+        m + (t._1 -> KeyValueObjectState.ValueState(v, r.revision, r.timestamp))
+    }}
+
+    Restored(min, max, left, right, contents)
+  }
+
+  private def anyStoreHasLocked(rev: ObjectRevision, storeStates: List[KeyValueObjectStoreState]): Boolean = {
+    storeStates.exists(_.lockedWriteTransactions.contains(TransactionId(rev.lastUpdateTxUUID)))
+  }
+
+  private def resolve(key: Key, threshold: Int, width: Int,
+                      storeStates: List[KeyValueObjectStoreState],
+                      segments: List[Segment]): Option[Restorable] = if (segments.isEmpty) None else {
+
+    val byRevision = segments.groupBy(_.revision)
+
+    byRevision.valuesIterator.find(_.size >= threshold) match
+      case Some(matches) =>
+        Some(Restorable(matches.head.revision, matches.head.timestamp, matches.map(s => s.storeID.poolIndex -> s.data)))
+
+      case None =>
+        val potential = width - storeStates.size
+        val largest = byRevision.valuesIterator.map(_.size).max
+
+        if largest + potential >= threshold || byRevision.keysIterator.exists(anyStoreHasLocked(_, storeStates)) then
+          throw NotRestorable(s"KVObject $key is below threshold")
+        else
+          None // Item deleted
+  }
+
+  /** The outcome BaseObjectReader.restore/attemptRestore reaches over the replies received so far (readTime, which is
+    * wall-clock, is not modelled).
+    */
+  sealed trait Outcome
+  case object Waiting extends Outcome
+  case class Invalid(provesDeletion: Boolean) extends Outcome
+  case object Corrupted extends Outcome
+  case class Done(revision: ObjectRevision, refcount: ObjectRefcount, timestamp: HLCTimestamp, state: Restored,
+                  readLockKeys: Set[Key], readLockObjectLevel: Boolean) extends Outcome
+
+  /** `responses`: Left(true) is ObjectNotFound/ObjectMismatch, Left(false) is CorruptedObject */
+  def outcome(ida: IDA, responses: Iterable[Either[Boolean, KeyValueObjectStoreState]]): Outcome = {
+    val width = ida.width
+    val threshold = ida.consistentRestoreThreshold
+    if responses.size < threshold then
+      Waiting
+    else
+      val numErrors = responses.count(_.isLeft)
+      if numErrors > width - threshold then
+        val invalid = responses.count(r => r == Left(true))
+        val corrupt = responses.count(r => r == Left(false))
+        if invalid >= corrupt then Invalid(invalid > width - ida.writeThreshold) else Corrupted
+      else
+        val all = responses.collect { case Right(ss) => ss }.toList
+        val matching = all.groupBy(_.revision).valuesIterator.find(_.size >= threshold).getOrElse(Nil)
+        if matching.size < threshold then
+          Waiting
+        else
+          val refcount = matching.foldLeft(ObjectRefcount(-1, 0))((ref, ss) =>
+            if ss.refcount.updateSerial > ref.updateSerial then ss.refcount else ref)
+          val timestamp = matching.map(_.timestamp).max
+          restore(ida, threshold, width, matching, all) match
+            case Left(_) => Waiting
+            case Right(state) =>
+              if refcount.count > 0 then
+                Done(matching.head.revision, refcount, timestamp, state,
+                  all.flatMap(_.readLocks.keys).toSet, all.exists(_.readLocks.objectLevel))
+              else
+                Invalid(true)
+  }
+}

@@ -466,12 +466,15 @@ object KeyValueListNode extends Logging {
     val sizes = keys.iterator.map { k =>
       (k, KVObjectState.idaEncodedPairSize(shape.ida, k, fullContent(k).value))
     }.toList
+    // prefix(i): the pairs of keys(0 until i), so that each split point is sized in constant time
+    val prefix = sizes.iterator.map(_._2).scanLeft(0)(_ + _).toArray
+    val total = prefix(keys.length)
 
     // Both nodes must fit with the split at `index`: the left node keeps keys(0 until index)
     def fits(index: Int): Boolean = {
       val newMinimum = keys(index)
-      val leftPairs = sizes.iterator.take(index).map(_._2).sum
-      val rightPairs = sizes.iterator.drop(index).map(_._2).sum
+      val leftPairs = prefix(index)
+      val rightPairs = total - prefix(index)
       // The new node's pointer is not known yet. This node's is the same size for a node of the same pool
       val rightPtr = KeyValueListPointer(newMinimum, shape.pointer)
       val leftOverhead = nodeOverhead(shape.ida, shape.minimum, Some(newMinimum), Some(rightPtr), index)
@@ -484,7 +487,10 @@ object KeyValueListNode extends Logging {
     if (keys.length > 1 && preferred >= 1 && fits(preferred))
       keys.iterator.drop(preferred).toList
     else {
-      val candidates = (1 until keys.length).filter(fits)
+      // Pairs filling more than two nodes cannot be split in two: SplitMany's case, so the batch's common one
+      val candidates =
+        if total > 2 * maxNodeSize then IndexedSeq.empty
+        else (1 until keys.length).filter(fits)
 
       if (candidates.isEmpty)
         throw new NodeSizeExceeded

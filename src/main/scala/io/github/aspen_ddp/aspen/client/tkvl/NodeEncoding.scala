@@ -161,14 +161,22 @@ object SplitPlan:
     // nodes(i): fewest nodes holding entries i until n, if any division fits. Only the counts are kept: the ends of
     // every start would take memory of entries times entries per node (a batch of tens of thousands of small
     // entries ran out of heap), and choose asks again for the ends of the starts it picks only.
+    // `fits`, which sizes a node, is asked only of an end that would lower the count found so far. The farthest ends
+    // come first: they tend to need the fewest nodes, so the counts alone settle most of the others, and `fits` is
+    // asked of a few ends per start rather than of entries per node (100,000 small entries took ~30 s).
     val nodes = new Array[Int](n + 1)
     java.util.Arrays.fill(nodes, -1)
     nodes(n) = 0
+    var farthest = n
     for i <- (n - 1) to 0 by -1 do
-      nodes(i) = ends(i).foldLeft(-1)((fewest, j) =>
-        if nodes(j) < 0 then fewest
-        else if fewest < 0 then nodes(j) + 1
-        else math.min(fewest, nodes(j) + 1))
+      while pairs(i, farthest) > maxNodeSize do farthest -= 1
+      var fewest = -1
+      var j = farthest
+      while j > i do
+        if !(i == 0 && j == n) && nodes(j) >= 0 && (fewest < 0 || nodes(j) + 1 < fewest) && fits(i, j) then
+          fewest = nodes(j) + 1
+        j -= 1
+      nodes(i) = fewest
 
     if nodes(0) < 0 then
       None

@@ -55,3 +55,53 @@ class SplitPlanSuite extends AnyFunSuite:
     val prefix = sizes.scanLeft(0)(_ + _)
     assert(SplitPlan.runs(sizes, 500, (i, j) => prefix(j) - prefix(i) <= 500)
       .contains((0 until 400000 by 500).toList))
+
+  test("runs size few of a start's possible runs"):
+    // 400,000 entries, 500 to a node: every start's every end, 200 million fits calls, took ~30 s for a 100,000 entry
+    // batch of small entries
+    val sizes = IndexedSeq.fill(400000)(1)
+    val prefix = sizes.scanLeft(0)(_ + _)
+    var calls = 0L
+    assert(SplitPlan.runs(sizes, 500, (i, j) => { calls += 1; prefix(j) - prefix(i) <= 500 })
+      .contains((0 until 400000 by 500).toList))
+    assert(calls < 3L * sizes.size, s"$calls fits calls")
+
+  /** runs as it was before it skipped the ends that cannot lower a start's count: asks `fits` of every end */
+  private def everyEndRuns(sizes: IndexedSeq[Int], maxNodeSize: Int, fits: (Int, Int) => Boolean): Option[List[Int]] =
+    val n = sizes.size
+    val prefix = sizes.scanLeft(0)(_ + _)
+    def pairs(i: Int, j: Int): Int = prefix(j) - prefix(i)
+    def ends(i: Int): Iterator[Int] =
+      Iterator.range(i + 1, n + 1).takeWhile(j => pairs(i, j) <= maxNodeSize).filter(j => !(i == 0 && j == n))
+        .filter(j => fits(i, j))
+    val nodes = new Array[Int](n + 1)
+    java.util.Arrays.fill(nodes, -1)
+    nodes(n) = 0
+    for i <- (n - 1) to 0 by -1 do
+      nodes(i) = ends(i).foldLeft(-1)((fewest, j) =>
+        if nodes(j) < 0 then fewest
+        else if fewest < 0 then nodes(j) + 1
+        else math.min(fewest, nodes(j) + 1))
+    if nodes(0) < 0 then None
+    else
+      def choose(i: Int): List[Int] =
+        if i == n then Nil
+        else
+          val target = pairs(i, n) / nodes(i)
+          val j = ends(i).filter(j => nodes(j) == nodes(i) - 1).minBy(j => math.abs(pairs(i, j) - target))
+          i :: choose(j)
+      Some(choose(0))
+
+  test("runs plan as asking fits of every end does, whatever fits refuses"):
+    // Random sizes, and a fits that also refuses some runs at random (as a long key's overhead can), so the counts
+    // are not monotone in the end
+    val random = new scala.util.Random(7)
+    for round <- 0 until 300 do
+      val n = 2 + random.nextInt(60)
+      val sizes = IndexedSeq.fill(n)(1 + random.nextInt(20))
+      val maxNodeSize = 20 + random.nextInt(80)
+      val refused = Set.fill(random.nextInt(n * 3))((random.nextInt(n), 1 + random.nextInt(n)))
+      val prefix = sizes.scanLeft(0)(_ + _)
+      val fits = (i: Int, j: Int) => prefix(j) - prefix(i) <= maxNodeSize && !refused.contains((i, j))
+      assert(SplitPlan.runs(sizes, maxNodeSize, fits) == everyEndRuns(sizes, maxNodeSize, fits),
+        s"round $round: sizes $sizes, maxNodeSize $maxNodeSize, refused $refused")

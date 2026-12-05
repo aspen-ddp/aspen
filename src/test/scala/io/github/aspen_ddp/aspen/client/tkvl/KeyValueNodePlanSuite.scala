@@ -268,6 +268,21 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     intercept[NodeSizeExceeded](tier.insert(key(1), value(400)))
     assert(tier.entries.isEmpty)
 
+  test("a batch of many small entries into one node is planned in time linear in its entries"):
+    // 100,000 entries of ~16 bytes, ~4,000 to a 64 KiB node: no split into two fits, which planSplit found by
+    // summing every candidate split's pairs anew, ~10 billion steps, before planMultiSplit's SplitMany
+    val shape = NodeShape(new KeyValueObjectPointer(ObjectId(new UUID(1, 1)), PoolId(new UUID(2, 0)), new Array[Byte](40)),
+      Replication(3, 2), ordering, Key.AbsoluteMinimum, None, None, Map())
+    val ops = (0 until 100000).toList.map: i =>
+      BatchOp.Put(Key(BigInt(i).toByteArray.reverse.padTo(4, 0.toByte).reverse), value(4), PutRequirement.Checked)
+    val start = System.nanoTime()
+    val plan = planBatch(shape, ops, 64 * 1024)
+    val seconds = (System.nanoTime() - start) / 1e9
+    plan match
+      case Change(SplitMany(_, newNodes, _, _)) => assert(newNodes.size > 20)
+      case other => fail(s"Not a SplitMany: $other")
+    assert(seconds < 20, s"planning took $seconds s")
+
   test("a node that cannot be split into two fitting nodes is rejected and left alone"):
     // Two pairs that each fit alone but cannot share a node, and a long key that makes the left node's maximum
     // and right pointer too large to leave room for either

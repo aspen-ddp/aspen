@@ -302,3 +302,21 @@ arithmetic.
   attributed). Young pauses were 1-13 ms, every 0.2-1.4 s.
 - KVGetBenchmark's setup commits 1-3 transactions that abort (the first ones, competing with the bootstrap's own
   writes) and retries them.
+
+### After Task 4 (one-pass merge)
+
+Same session, back-to-back, base `1d31a5b5` vs the one-pass merge in `KeyValueObjectReader.restoreObject` (medians,
+spread in parentheses). KVReadBenchmark full; `rep` get-full pinned with `taskset -c 0-3`.
+
+| Row | before | after |
+|---|---|---|
+| Replication(3,2) small merge-resolve | 378.46 us (25.03) | 189.07 us (18.06) |
+| Replication(3,2) small restore-total | 493.83 us (20.56) | 320.96 us (11.61) |
+| RS(5,3,4) small merge-resolve | 511.38 us (19.04) | 269.75 us (40.20) |
+| RS(5,3,4) small restore-total | 695.36 us (12.24) | 476.47 us (26.20) |
+| RARS(5,3,4) small merge-resolve | 502.80 us (38.46) | 268.03 us (39.99) |
+| RARS(5,3,4) small restore-total | 692.12 us (28.95) | 477.96 us (27.02) |
+| Replication(3,2) large merge-resolve | 17.75 us (2.96) | 8.75 us (2.21) |
+| rep get-full, pinned | 562.04 us (23.48) | 393.68 us (70.75) |
+
+Kept: merge-resolve improves ~50% (spread well under the gain) and pinned get-full ~30%.

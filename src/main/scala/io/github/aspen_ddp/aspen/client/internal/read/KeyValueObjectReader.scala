@@ -76,24 +76,37 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     if (debug)
       println(s"DEBUG KV Restore Object pre kv")
 
-    val kvrestores = storeStates.foldLeft(Map[Key, List[Segment]]()) { (m, ss) =>
-      ss.kvoss.contents.iterator.foldLeft(m) { (subm, v) =>
-        val x = subm.get(v._1) match {
-          case None => Segment(v._2.revision, v._2.timestamp, ss.storeId, v._2.value) :: Nil
-          case Some(l) => Segment(v._2.revision, v._2.timestamp, ss.storeId, v._2.value) :: l
-        }
-        subm + (v._1 -> x)
-      }
-    }.map(t => t._1 -> resolve(t._1, storeStates, t._2, debug))
+    // One pass: each key collects one slot per store reply (null where that store lacks the key)
+    val nStores = storeStates.size
+    val perKey = new java.util.HashMap[Key, Array[Segment]](
+      math.max(16, (storeStates.headOption.map(_.kvoss.contents.size).getOrElse(0) * 4) / 3 + 1))
 
-    val contents = kvrestores.foldLeft(Map[Key,KeyValueObjectState.ValueState]()) { (m, t) => t._2 match {
-      case None => m
-      case Some(r) =>
-        if (debug)
-          println(s"Creating value state for key ${t._1}.")
-        val v = Value(ida.restoreArray(r.slices.map(t => t._1 -> t._2.bytes)))
-        m + (t._1 -> KeyValueObjectState.ValueState(v, r.revision, r.timestamp))
-    }}
+    var storeIdx = 0
+    storeStates.foreach { ss =>
+      val idx = storeIdx
+      ss.kvoss.contents.iterator.foreach { (key, vs) =>
+        var slots = perKey.get(key)
+        if slots == null then
+          slots = new Array[Segment](nStores)
+          perKey.put(key, slots)
+        slots(idx) = Segment(vs.revision, vs.timestamp, ss.storeId, vs.value)
+      }
+      storeIdx += 1
+    }
+
+    val builder = Map.newBuilder[Key, KeyValueObjectState.ValueState]
+    val it = perKey.entrySet().iterator()
+    while it.hasNext do
+      val e = it.next()
+      resolve(e.getKey, storeStates, e.getValue, debug) match
+        case None =>
+        case Some(r) =>
+          if (debug)
+            println(s"Creating value state for key ${e.getKey}.")
+          val v = Value(ida.restoreArray(r.slices.map(t => t._1 -> t._2.bytes)))
+          builder += (e.getKey -> KeyValueObjectState.ValueState(v, r.revision, r.timestamp))
+
+    val contents = builder.result()
 
     if (debug)
       println(s"Restored Contents: $contents")
@@ -106,33 +119,42 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     storeStates.exists(_.lockedWriteTransactions.contains(TransactionId(rev.lastUpdateTxUUID)))
   }
 
-  private def resolve[T](key: Key,
-                         storeStates: List[KeyValueObjectStoreState],
-                         segments: List[Segment],
-                         debug: Boolean): Option[Restorable] = if (segments.isEmpty) None else {
+  private def resolve(key: Key,
+                      storeStates: List[KeyValueObjectStoreState],
+                      slots: Array[Segment],
+                      debug: Boolean): Option[Restorable] = {
 
     // Blind writes of a key need not commit in timestamp order, so the revision is chosen by count alone: at most one
     // reaches the threshold, which is a majority (see BaseObjectReader.getStoreStates)
-    val byRevision = segments.groupBy(_.revision)
+    var largest = 0
+    var i = 0
+    while i < slots.length do
+      val s = slots(i)
+      if s != null then
+        var count = 0
+        var j = 0
+        while j < slots.length do
+          val o = slots(j)
+          if o != null && o.revision == s.revision then count += 1
+          j += 1
+        if count >= threshold then
+          val matches = slots.iterator.filter(o => o != null && o.revision == s.revision).toList
+          return Some(Restorable(s.revision, s.timestamp, matches.map(m => m.storeID.poolIndex -> m.data)))
+        if count > largest then largest = count
+      i += 1
 
-    byRevision.valuesIterator.find(_.size >= threshold) match
-      case Some(matches) =>
-        Some(Restorable(matches.head.revision, matches.head.timestamp, matches.map(s => s.storeID.poolIndex -> s.data)))
+    // If we cannot restore even though we have a threshold number of responses, we need to determine whether
+    // the item has been deleted or we need to wait for more responses. It is deleted only if no revision could
+    // still reach the threshold from the stores yet to answer, and no store holds the lock of a transaction that
+    // wrote one of its revisions (an allocation or write in progress)
+    val potential = width - storeStates.size
 
-      case None =>
-        // If we cannot restore even though we have a threshold number of responses, we need to determine whether
-        // the item has been deleted or we need to wait for more responses. It is deleted only if no revision could
-        // still reach the threshold from the stores yet to answer, and no store holds the lock of a transaction that
-        // wrote one of its revisions (an allocation or write in progress)
-        val potential = width - storeStates.size
-        val largest = byRevision.valuesIterator.map(_.size).max
+    if debug then
+      println(s"Restoring key $key. largest match: $largest thresh: $threshold")
 
-        if debug then
-          println(s"Restoring key $key. largest match: $largest thresh: $threshold")
-
-        if largest + potential >= threshold || byRevision.keysIterator.exists(anyStoreHasLocked(_, storeStates)) then
-          throw BaseObjectReader.NotRestorable(s"KVObject $key is below threshold")
-        else
-          None // Item deleted
+    if largest + potential >= threshold || slots.exists(s => s != null && anyStoreHasLocked(s.revision, storeStates)) then
+      throw BaseObjectReader.NotRestorable(s"KVObject $key is below threshold")
+    else
+      None // Item deleted
   }
 }

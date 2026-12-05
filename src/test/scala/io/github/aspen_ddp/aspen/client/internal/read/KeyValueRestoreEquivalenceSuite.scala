@@ -63,7 +63,7 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
 
   private class Tally {
     var done = 0; var doneEmpty = 0; var doneKeys = 0; var waitingAtThreshold = 0; var invalid = 0; var corrupt = 0
-    var deletedKey = 0; var threw = 0
+    var deletedKey = 0; var keyWaiting = 0; var threw = 0
   }
 
   // ---- generator -----------------------------------------------------------------------------------------------
@@ -96,11 +96,20 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
     def keyTs(i: Int, ver: Int) = HLCTimestamp(1000L * ver + (if shared(i) then 0 else i))
     def keyVal(i: Int, ver: Int) = Value(bytesFor(seed, "k" + i, ver, ida))
 
+    // Reachable states only: stores at one object revision agree on min/max/left/right (those change only with the
+    // revision), so the attributes are a function of the object revision, and a refcount count is a function of its
+    // updateSerial. Only the key contents (blind writes) and lock/None/error state vary within a revision.
     val baseMin = if r.nextBoolean() && nKeys > 0 then Some(keys(0)) else None
     val baseMax = if r.nextBoolean() && nKeys > 0 then Some(keys.last) else None
     val baseLeft = if r.nextBoolean() then Some(Value(bytesFor(seed, "left", 0, ida))) else None
     val baseRight = if r.nextBoolean() then Some(Value(bytesFor(seed, "right", 0, ida))) else None
     val extraKey = Key("extra".getBytes)
+    val oldNone = r.nextBoolean()
+    val oldMin = if oldNone then None else Some(Key("oldmin".getBytes))
+    val oldMax = if oldNone then None else Some(Key("oldmax".getBytes))
+    val oldLeft = if oldNone then None else Some(Value(bytesFor(seed, "left", 1, ida)))
+    val oldRight = if oldNone || r.nextBoolean() then None else Some(Value(bytesFor(seed, "right", 1, ida)))
+    val countOf = Array(1, if r.nextBoolean() then 1 else 0, if r.nextBoolean() then 1 else 0)
 
     val order = r.shuffle((0 until width).toList).take(1 + r.nextInt(width))
     // Locks name a revision of some key (or the object): a lock on a revision that is not present anywhere is also tried
@@ -128,24 +137,20 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
         if r.nextDouble() < k.pExtra then
           content += extraKey -> new StoreValueState(Value(bytesFor(seed, "x", 1, ida)), objRev(3), HLCTimestamp(5), None)
 
-        def attr[T](v: Option[T], alt: Option[T]): Option[T] =
-          if r.nextDouble() < k.pAttr then (if r.nextBoolean() then None else alt) else v
-        val altKey = Some(Key("altkey".getBytes))
-        val min = attr(baseMin, altKey)
-        val max = attr(baseMax, altKey)
-        val left = attr(baseLeft, Some(Value(bytesFor(seed, "left", 1, ida))))
-        val right = attr(baseRight, Some(Value(bytesFor(seed, "right", 1, ida))))
-
         val objVer = if r.nextDouble() < k.pObjOld then 1 else 2
-        val refcount =
-          if r.nextDouble() < k.pRefcount then ObjectRefcount(r.nextInt(3), r.nextInt(2)) else ObjectRefcount(0, 1)
+        val (min, max, left, right) =
+          if objVer == 2 then (baseMin, baseMax, baseLeft, baseRight) else (oldMin, oldMax, oldLeft, oldRight)
+        val attrsEmpty = min.isEmpty && max.isEmpty && left.isEmpty && right.isEmpty
+        val serial = if r.nextDouble() < k.pRefcount then r.nextInt(3) else 0
+        val refcount = ObjectRefcount(serial, countOf(serial))
         val locks: Set[TransactionId] =
           if r.nextDouble() < k.pLock then (0 to r.nextInt(2)).map(_ => lockCandidate()).toSet else Set()
         val lockedKeys: Set[Key] = if nKeys > 0 && r.nextInt(5) == 0 then Set(keys(r.nextInt(nKeys))) else Set()
         val objectLocked = r.nextInt(8) == 0
 
         val data: Option[DataBuffer] =
-          if r.nextDouble() < k.pNone then None
+          // A store with no data holds no attributes either, so at a revision that has attributes it cannot be there
+          if attrsEmpty && r.nextDouble() < k.pNone then None
           else if r.nextDouble() < k.pCorrupt then Some(DataBuffer(Array[Byte](1)))
           else Some(KVObjectState.encodeIDA(ida, min, max, left, right, content)(store))
         val cs = ReadResponse.CurrentState(objRev(objVer), refcount, HLCTimestamp(100L * objVer + r.nextInt(3)),
@@ -162,24 +167,29 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
   /** Feeds the replies to a fresh production reader and to the oracle one at a time and compares after each */
   private def compare(ida: IDA, replies: List[Reply], label: String, tally: Tally): Unit =
     val reader = TestReader(ida)
-    var oracleResponses = Map[StoreId, Either[Boolean, KeyValueObjectStoreState]]()
+    var oracleResponses = List[Either[Boolean, OracleStoreState]]()
     var finished = false
     replies.foreach { rep =>
       if !finished then
         val got = threw(summarize(reader.receiveReadResponse(rep.response)))
-        rep.response.result match
-          case Left(_) => oracleResponses += rep.response.fromStore -> Left(rep.error.get)
-          case Right(cs) =>
-            // The reader decodes the same bytes; a decode failure is a Corrupted reply
-            try
-              val ss = new KeyValueObjectStoreState(rep.response.fromStore, cs.revision, cs.refcount, cs.timestamp,
-                rep.response.readTime, cs.objectData, cs.lockedWriteTransactions)
-              ss.readLocks = io.github.aspen_ddp.aspen.client.ReadLocks(cs.lockedKeys, cs.objectLocked)
-              oracleResponses += rep.response.fromStore -> Right(ss)
-            catch case _: io.github.aspen_ddp.aspen.client.internal.read.ObjectEncodingError =>
-              oracleResponses += rep.response.fromStore -> Left(false)
-        val expected = threw(summarize(outcome(ida, oracleResponses.values)))
-        assert(got == expected, s"$label after ${oracleResponses.size} replies (stores ${oracleResponses.keys.toList})")
+        oracleResponses = oracleResponses :+ decodeReply(rep.response)
+        val expected = threw(summarize(outcome(ida, oracleResponses)))
+        // The oracle must not depend on the order it is fed: states the generator reaches are order independent
+        val shuffler = new Random(label.hashCode + oracleResponses.size)
+        (0 until 3).foreach { _ =>
+          assert(threw(summarize(outcome(ida, shuffler.shuffle(oracleResponses)))) == expected,
+            s"$label oracle is order dependent after ${oracleResponses.size} replies")
+        }
+        assert(got == expected, s"$label after ${oracleResponses.size} replies (stores ${oracleResponses.map(_.toOption.map(_.storeId.poolIndex))})")
+        val states = oracleResponses.collect { case Right(ss) => ss }
+        val matchingExists = states.groupBy(_.revision).valuesIterator.exists(_.size >= ida.consistentRestoreThreshold)
+        if got.exists(_._1 == "waiting") && matchingExists then tally.keyWaiting += 1
+        got.foreach { s =>
+          if s._1 == "done" then
+            val restoredKeys = s._2.asInstanceOf[Product].productElement(3).asInstanceOf[Obs]._5.keySet
+            if states.exists(_.kvoss.contents.keysIterator.exists(k => !restoredKeys.contains(k.bytes.toList))) then
+              tally.deletedKey += 1
+        }
         got match
           case Left(_) => tally.threw += 1; finished = true
           case Right(s) =>
@@ -216,12 +226,16 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
       assert(t.done > nSeeds / 5, s"generator too weak: ${t.done} restores")
       assert(t.doneKeys > nSeeds / 10, "generator too weak: few restores with keys")
       assert(t.waitingAtThreshold > 0, "never saw a read wait at threshold")
+      assert(t.keyWaiting > 0, "never saw a read wait on a key below threshold")
+      assert(t.deletedKey > 0, "never saw a key resolved as deleted")
     }
 
     test(s"$name: heavy perturbations, error and corrupt replies match the oracle") {
       val t = runSeeds(ida, heavy, 50000)
       assert(t.done > nSeeds / 10, s"generator too weak: ${t.done} restores")
       assert(t.waitingAtThreshold > 0, "never saw a read wait at threshold")
+      assert(t.keyWaiting > 0, "never saw a read wait on a key below threshold")
+      assert(t.deletedKey > 0, "never saw a key resolved as deleted")
       assert(t.invalid + t.corrupt > 0, "never saw an error outcome")
     }
 
@@ -248,6 +262,20 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
       assert(keyValues(r) == Map("foo" -> "bar"), s"order $order")
       val st = r.result.get.toOption.get.asInstanceOf[KeyValueObjectState]
       assert(st.contents(ka).revision == r1 && st.contents(ka).timestamp == t1)
+    }
+  }
+
+  test("Review focus 2: Replication(5,3), one store lagging on a key, waits then restores the current revision") {
+    List(List(3, 0, 1, 2, 4), List(0, 1, 2, 3, 4), List(0, 3, 4, 1, 2)).foreach { order =>
+      val r = TestReader(ida5)
+      order.foreach { s =>
+        if r.result.isEmpty then
+          if s == 3 then r.ok(s, v1, Set(), a0) else r.ok(s, v1, Set(), a1)
+          // the key cannot be decided until three stores hold r1: the lagging one never counts
+          val n = order.indexOf(s) + 1
+          if n < 3 || (n == 3 && order.take(3).contains(3)) then assert(r.result.isEmpty, s"order $order n=$n")
+      }
+      assert(keyValues(r) == Map("foo" -> "bar"), s"order $order")
     }
   }
 

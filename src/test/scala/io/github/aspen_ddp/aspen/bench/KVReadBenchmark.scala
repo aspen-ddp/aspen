@@ -127,6 +127,15 @@ object KVReadBenchmark:
 
   def main(args: Array[String]): Unit =
     val quick = args.contains("quick")
+    // JVM warmup: without it the first stage measured (Replication/small reply-decode) ran before the decode and
+    // restore paths were compiled, and its spread was about its median. Full restores of every IDA's small node
+    // compile both paths; the per-stage warmup in `trials` then only has to settle its own loop
+    if !quick then
+      idas.foreach: (_, ida) =>
+        val f = fixture(ida, shapes.head._2)
+        val end = System.nanoTime() + 2_000_000_000L
+        while System.nanoTime() < end do
+          sink += readAll(f).contents.size
     println(f"${"ida"}%-17s ${"shape"}%-6s ${"stage"}%-14s ${"median/op"}%12s   spread (max-min)")
     for (idaName, ida) <- idas; (shapeName, valueLen) <- shapes do
       val f = fixture(ida, valueLen)

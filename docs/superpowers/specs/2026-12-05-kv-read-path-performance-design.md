@@ -160,21 +160,24 @@ All rows are the median of 7 trials with the spread (max - min) of the 7.
 
 `sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVReadBenchmark'`. One node filled
 to 64 KiB; `small` = 16-byte keys and 40-byte values, `large` = 16-byte keys and 1000-byte values. Single-threaded, on
-captured replies.
+captured replies. Since the fix below, a full run first restores every IDA's small node for 2 s (JVM warmup).
 
 | IDA | shape | reply-decode | merge-resolve (computed) | ida-restore | restore-total | node-build | codec (1 reply) |
 |---|---|---|---|---|---|---|---|
-| Replication(3,2) | small | 137.47 us ±168.94 | 432.42 us ±755.06 | 1.94 us ±0.42 | 571.83 us ±585.71 | 5 ns | 29.11 us ±3.23 (65,646 B) |
-| Replication(3,2) | large | 17.96 us ±1.78 | 20.51 us ±4.91 | 131 ns ±5 | 38.60 us ±3.13 | 6 ns | 28.61 us ±3.52 (65,754 B) |
-| RS(5,3,4) | small | 191.61 us ±31.26 | 568.15 us ±70.56 | 20.65 us ±0.91 | 780.41 us ±38.40 | 6 ns | 19.60 us ±1.95 (44,846 B) |
-| RS(5,3,4) | large | 16.68 us ±2.67 | 25.91 us ±6.29 | 6.68 us ±1.09 | 49.27 us ±2.53 | 6 ns | 9.92 us ±0.58 (23,796 B) |
-| RARS(5,3,4) | small | 192.52 us ±14.74 | 558.84 us ±46.37 | 23.51 us ±0.79 | 774.87 us ±30.84 | 6 ns | 20.49 us ±0.97 (46,446 B) |
-| RARS(5,3,4) | large | 17.25 us ±2.67 | 28.14 us ±8.13 | 11.25 us ±0.53 | 56.64 us ±4.93 | 6 ns | 9.93 us ±0.33 (23,922 B) |
+| Replication(3,2) | small | 113.71 us ±2.80 | 382.56 us ±19.73 | 2.74 us ±0.04 | 499.00 us ±16.90 | 5 ns | 24.09 us ±1.97 (65,646 B) |
+| Replication(3,2) | large | 14.51 us ±4.14 | 18.27 us ±7.95 | 125 ns ±4 | 32.90 us ±3.81 | 5 ns | 23.61 us ±1.62 (65,754 B) |
+| RS(5,3,4) | small | 166.68 us ±13.33 | 502.27 us ±38.29 | 18.78 us ±1.06 | 687.73 us ±23.90 | 5 ns | 16.19 us ±1.15 (44,846 B) |
+| RS(5,3,4) | large | 13.65 us ±1.21 | 22.65 us ±3.72 | 5.40 us ±0.54 | 41.70 us ±1.97 | 5 ns | 8.24 us ±0.46 (23,796 B) |
+| RARS(5,3,4) | small | 167.07 us ±8.61 | 505.75 us ±46.04 | 22.23 us ±0.75 | 695.05 us ±36.68 | 5 ns | 16.63 us ±0.70 (46,446 B) |
+| RARS(5,3,4) | large | 13.47 us ±0.20 | 25.61 us ±2.90 | 10.59 us ±0.58 | 49.67 us ±2.12 | 6 ns | 8.10 us ±0.11 (23,922 B) |
 
-(± is the spread.) Two reruns agree on the stable rows. The Replication/small row is the first stage the JVM runs and
-its reply-decode spread is about its median in all three runs (137 / 134 / 163 us medians; the reruns gave
-restore-total 558 us ±270 and, pinned to CPUs 2-3, 599 us ±34). Use it with that caveat. Cost scales with the entry
-count, not the bytes: the small node (~600 entries) costs 12-16x the large one (~60 entries).
+(± is the spread.) Before the warmup was added, the Replication/small row was the first stage the JVM ran and its
+spread was about its median in three runs (reply-decode medians 134-163 us, spreads 131-169 us; restore-total spreads
+34-586 us); with the warmup its spreads are 2-4% of the median. This run is 10-15% faster on every row than the three
+earlier runs of the same code (e.g. RS/small restore-total 688 us here, 777-791 us before, each with a spread under
+40 us): run-to-run drift on this desktop exceeds the in-run spread, so before/after comparisons must come from the same
+session. Cost scales with the entry count, not the bytes: the small node (~600 entries) costs 14-17x the large one
+(~60 entries). Reply decode is ~55-57 us per reply (two replies under Replication, three under RS/RARS).
 
 ### End to end (KVGetBenchmark)
 
@@ -205,19 +208,27 @@ slower. Per-CPU `scaling_cur_freq` sampled every 50 ms during the run sits mostl
 spikes. Probable cause: the read's work hops between the 8 client threads and 3 store threads on many lightly loaded
 cores, which the governor clocks down (cache migration may add to it; not separated). Pinning the JVM to 4 CPUs
 (`taskset -c 0-3`) makes it unimodal; 8 CPUs (`0-7` or `0-15:2`) do not. Single-threaded KVReadBenchmark stages keep
-one core busy and are not affected. The janusgraph figure is most likely inflated the same way.
+one core busy and show no such modes. CPUs 0-3 are 2 physical P-cores and their HT siblings, so the pinned runs also
+change core sharing, not only the number of cores. The governor was not varied (no `performance`-governor run), so
+frequency scaling is the probable cause, not a demonstrated one. Hypothesis, not measured: the janusgraph figure is
+inflated the same way.
 
-**Unattributed gap** (`get-full` - `restore-total` - `codec`, small shape; codec is one reply's):
+**Unattributed gap** (`get-full` - `restore-total` - `codec`, small shape; codec is one reply's), with the Task 1
+medians of the table above:
 
 | IDA | as specified | `taskset -c 0-3` |
 |---|---|---|
-| rep | 2.28 ms - 571.83 - 29.11 us = 1.68 ms | 609.73 - 571.83 - 29.11 = 8.8 us |
-| rs | 2.57 ms - 780.41 - 19.60 us = 1.77 ms | 875.87 - 780.41 - 19.60 = 75.9 us |
-| rars | 3.47 ms - 774.87 - 20.49 us = 2.67 ms | 891.64 - 774.87 - 20.49 = 96.3 us |
+| rep | 2.28 ms - 499 - 24 us = ~1.76 ms | 610 - 499 - 24 us = ~0.09 ms |
+| rs | 2.57 ms - 688 - 16 us = ~1.87 ms | 876 - 688 - 16 us = ~0.17 ms |
+| rars | 3.47 ms - 695 - 17 us = ~2.76 ms | 892 - 695 - 17 us = ~0.18 ms |
 
-Pinned, the end-to-end get is the client's restore plus well under 0.1 ms: store-side reads and reply encoding run on
-store threads alongside the client's decoding, and the tree descent (cached upper tier) adds ~35-65 us
-(`get-full` - `read-full`). Unpinned, the gap is the clock/placement effect above.
+The subtraction mixes conditions: the stage medians come from a single-threaded run on one busy core, the end-to-end
+ones from 12 threads sharing 4 CPUs (pinned) or spread over all 24 (unpinned), and the stage medians alone drift by
+10-20% between runs (rep/small restore-total 499-599 us across four runs). So the pinned gap is only known to be small,
+roughly 0.1-0.2 ms (14-20% of the get), not to the microsecond. It covers the store-side read and reply encoding (on
+store threads, partly overlapping the client's decoding), the hand-offs, the tree descent through the cached upper tier
+(`get-full` - `read-full`: ~35-65 us) and whatever the shared CPUs cost the client's restore. Unpinned, most of the
+gap is probably the clock/placement effect above.
 
 ### JFR profile (rep, as specified)
 
@@ -261,21 +272,23 @@ Where it lands in our code (first `io.github.aspen_ddp` frame, with line):
 
 ### How big a factor is erasure decoding
 
-Under Replication it is nil: `restoreArray` returns the first copy, 1.94 us of a 572 us restore (0.3%), and none of
+Under Replication it is nil: `restoreArray` returns the first copy, 2.74 us of a 499 us restore (0.5%), and none of
 janusgraph's time. Under RS/RARS it is secondary. With the threshold's replies being the data slices (stores 0-2, as
-KVReadBenchmark feeds them), `ida-restore` is 20.65 us of 780 us (2.6%) for RS and 23.51 of 775 us (3.0%) for RARS on
-small entries, 13.6% (RS) and 19.9% (RARS) on large ones. But a get restores from the first replies to arrive, which
-often include a parity slice, and then every value pays a decode-matrix inversion (`ReedSolomon.recoverDataShards` ->
-`decodeMissing`, `Matrix.gaussianElimination`): a probe of `restoreArray` over one node's values measured 135-152 us
-(RS) and 131-146 us (RARS) per small node with any of stores 3-4 among the three, against 14-18 us with stores 0-2;
-43-53 us against 5-11 us per large node. That would be ~17-19% of restore-total (small) and up to about half (large)
-in the worst case. The end-to-end JFR for `rs` puts 7.8% of samples in `ReedSolomon.restoreArray` (6.9% in
-`recoverDataShards`). The RS/RARS end-to-end premium over Replication (pinned: +266 us / +282 us) is mostly the third
-reply to decode and merge (restore-total +203-209 us), not the Reed-Solomon arithmetic.
+KVReadBenchmark feeds them), `ida-restore` is 18.78 us of 688 us (2.7%) for RS and 22.23 of 695 us (3.2%) for RARS on
+small entries, 12.9% (RS) and 21.3% (RARS) on large ones. When a parity slice is among the slices restored, every value
+pays a decode-matrix inversion (`ReedSolomon.recoverDataShards` -> `decodeMissing`, `Matrix.gaussianElimination`): a
+throwaway probe of `restoreArray` over one node's values (not committed) measured 135-152 us (RS) and 131-146 us (RARS)
+per small node with any of stores 3-4 among the three, against 14-18 us with stores 0-2, and 43-53 us against 5-11 us
+per large node. That puts the upper bound at about a fifth of the restore for small entries and about half for large
+ones, when every restore uses a parity slice. How often a real get restores from a parity slice depends on which
+stores answer first and was not measured. The real-world estimate is the end-to-end JFR for `rs`: 7.8% of samples in
+`ReedSolomon.restoreArray` (6.9% in `recoverDataShards`). The RS/RARS end-to-end premium over Replication (pinned:
++266 us / +282 us) is mostly the third reply to decode and merge (restore-total +189 / +196 us), not the Reed-Solomon
+arithmetic.
 
 ### Caveats
 
-- Unpinned `get-full` / `read-full` carry spreads of 16-54% of the median (clock scaling, above), too wide to show a 5%
+- Unpinned `get-full` / `read-full` carry spreads of 16-54% of the median (probably clock scaling, above), too wide to show a 5%
   end-to-end gain. Pinned (`taskset -c 0-3`) spreads are 14-21% for `get-full`, 3-5% for `read-full`, 1-4% for
   `get-readKeys`. Pinned, 4 CPUs serve 3 store threads, 8 client threads and the caller, so `get-readKeys` is slower
   pinned (199 vs 163 us).

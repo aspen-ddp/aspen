@@ -94,9 +94,11 @@
   upper-tier node's down pointers and descends in parallel, falling back left like the single-key descent; groups
   landing on the same tier-0 node are merged. `ListBatch` then reads everything first (so an `InvalidObject` from a
   racing join restarts the batch with nothing staged) and stages each node once, aborting the transaction if a later
-  node fails. A node can split into several (`SplitMany`, `planMultiSplit` over `SplitPlan.runs`); an empty tree
-  gets a list of nodes (`allocateChain`). A node the batch empties absorbs its right neighbor only if the batch leaves
-  the neighbor alone; otherwise it is left empty for `TailRemovalFinalizationAction`.
+  node fails. A node can split into several (`SplitMany`, `planMultiSplit` over `SplitPlan.runs`, which keeps only a
+  node count per start, so its memory is linear in the entries, though it asks `fits` of entries times
+  entries-per-node ranges); an empty tree gets a list of nodes (`allocateChain`). A node the batch empties absorbs its
+  right neighbor only if the batch leaves the neighbor alone; otherwise it is left empty for
+  `TailRemovalFinalizationAction`.
 - Every write is checked by default (`PutRequirement.Checked`). On KV trees the planners derive per-key requirements
   from the node as read (`KeyValueListNode.putRequirements`/`deleteRequirements`): a put of a held key requires its
   `KeyRevision`, of an absent key `DoesNotExist`; a delete (single, batch, rename's old key, `deleteInGroups`)

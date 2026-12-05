@@ -158,15 +158,17 @@ object SplitPlan:
       Iterator.range(i + 1, n + 1).takeWhile(j => pairs(i, j) <= maxNodeSize).filter(j => !(i == 0 && j == n))
         .filter(j => fits(i, j))
 
-    // nodes(i): fewest nodes holding entries i until n, if any division fits
+    // nodes(i): fewest nodes holding entries i until n, if any division fits. Only the counts are kept: the ends of
+    // every start would take memory of entries times entries per node (a batch of tens of thousands of small
+    // entries ran out of heap), and choose asks again for the ends of the starts it picks only.
     val nodes = new Array[Int](n + 1)
     java.util.Arrays.fill(nodes, -1)
     nodes(n) = 0
-    val fitting = Array.fill(n)(List.empty[Int])
     for i <- (n - 1) to 0 by -1 do
-      fitting(i) = ends(i).filter(j => nodes(j) >= 0).toList
-      if fitting(i).nonEmpty then
-        nodes(i) = fitting(i).map(nodes(_)).min + 1
+      nodes(i) = ends(i).foldLeft(-1)((fewest, j) =>
+        if nodes(j) < 0 then fewest
+        else if fewest < 0 then nodes(j) + 1
+        else math.min(fewest, nodes(j) + 1))
 
     if nodes(0) < 0 then
       None
@@ -176,6 +178,6 @@ object SplitPlan:
           Nil
         else
           val target = pairs(i, n) / nodes(i)
-          val j = fitting(i).filter(j => nodes(j) == nodes(i) - 1).minBy(j => math.abs(pairs(i, j) - target))
+          val j = ends(i).filter(j => nodes(j) == nodes(i) - 1).minBy(j => math.abs(pairs(i, j) - target))
           i :: choose(j)
       Some(choose(0))

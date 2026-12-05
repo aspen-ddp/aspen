@@ -142,12 +142,16 @@ object KVReadBenchmark:
         val t = trials(quick)(op)
         (t(t.length / 2), t.last - t.head)
 
-      val decode = stat("reply-decode")(() => decodeReplies())
+      val decode = stat("reply-decode"): () =>
+        sink += decodeReplies().map(_.kvoss.contents.size).sum
+        1
       val ida_ = stat("ida-restore"): () =>
         f.keySlices.foreach(s => sink += ida.restoreArray(s).length)
         1
       val total = stat("restore-total")(() => readAll(f))
-      val build = stat("node-build")(() => KeyValueListNode(stubReader, node, ByteArrayKeyOrdering, kvos))
+      val build = stat("node-build"): () =>
+        sink += KeyValueListNode(stubReader, node, ByteArrayKeyOrdering, kvos).contents.size
+        1
       val cod = stat("codec"): () =>
         val m = codec.ReadResponse.parseFrom(Codec.encode(f.replies.head).toByteArray)
         Codec.decode(m)

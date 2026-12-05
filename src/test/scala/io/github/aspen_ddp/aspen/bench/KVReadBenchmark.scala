@@ -95,8 +95,12 @@ object KVReadBenchmark:
       result = reader.receiveReadResponse(it.next())
     result.get.asInstanceOf[Right[?, KeyValueObjectState]].value
 
-  /** Sorted ns/op of each trial, after a warmup */
-  private def trials(quick: Boolean)(f: () => Any): Array[Double] =
+  /** Sorted ns/op of each trial, after a warmup. Full runs: a warmup of `warmupNanos`, then 7 trials of `trialNanos`.
+    * `quick` runs 1 warmup and 3 trials of 20 ms. KVGetBenchmark passes longer trials for its millisecond operations
+    */
+  private[bench] def trials(quick: Boolean,
+                            warmupNanos: Long = 400_000_000L,
+                            trialNanos: Long = 120_000_000L)(f: () => Any): Array[Double] =
     def trial(minNanos: Long): Double =
       var ops = 0L
       val start = System.nanoTime()
@@ -115,8 +119,8 @@ object KVReadBenchmark:
       trial(20_000_000L)
       Array.fill(3)(trial(20_000_000L)).sorted
     else
-      trial(400_000_000L)
-      Array.fill(7)(trial(120_000_000L)).sorted
+      trial(warmupNanos)
+      Array.fill(7)(trial(trialNanos)).sorted
 
   private def row(ida: String, shape: String, stage: String, median: Double, spread: Double, note: String = ""): Unit =
     println(f"$ida%-17s $shape%-6s $stage%-14s ${fmt(median)}%12s   spread ${fmt(spread)}%12s$note")

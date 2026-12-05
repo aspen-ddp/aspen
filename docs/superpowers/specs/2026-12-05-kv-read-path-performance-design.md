@@ -148,3 +148,144 @@ machine differs.
   public API).
 - Order of the cheap wins, guided by the profile.
 - Remove the Todo item, or reduce it to the format-change follow-up, when Part 3 lands.
+
+## Findings (baseline, 0e27ff07)
+
+Measured 2026-12-05 on commit `0e27ff07` (read path unchanged; the benchmarks are the only addition). Machine: Intel
+i9-12900K (8 P-cores with HT, CPUs 0-15, plus 8 E-cores, CPUs 16-23), 62 GiB, Linux 7.3, `powersave` governor
+(intel_pstate, `balance_performance`), OpenJDK 25.0.5.1, default G1 heap. Desktop load average 1.5-4.5 during the runs.
+All rows are the median of 7 trials with the spread (max - min) of the 7.
+
+### Per-stage timings (KVReadBenchmark, full run)
+
+`sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVReadBenchmark'`. One node filled
+to 64 KiB; `small` = 16-byte keys and 40-byte values, `large` = 16-byte keys and 1000-byte values. Single-threaded, on
+captured replies.
+
+| IDA | shape | reply-decode | merge-resolve (computed) | ida-restore | restore-total | node-build | codec (1 reply) |
+|---|---|---|---|---|---|---|---|
+| Replication(3,2) | small | 137.47 us ±168.94 | 432.42 us ±755.06 | 1.94 us ±0.42 | 571.83 us ±585.71 | 5 ns | 29.11 us ±3.23 (65,646 B) |
+| Replication(3,2) | large | 17.96 us ±1.78 | 20.51 us ±4.91 | 131 ns ±5 | 38.60 us ±3.13 | 6 ns | 28.61 us ±3.52 (65,754 B) |
+| RS(5,3,4) | small | 191.61 us ±31.26 | 568.15 us ±70.56 | 20.65 us ±0.91 | 780.41 us ±38.40 | 6 ns | 19.60 us ±1.95 (44,846 B) |
+| RS(5,3,4) | large | 16.68 us ±2.67 | 25.91 us ±6.29 | 6.68 us ±1.09 | 49.27 us ±2.53 | 6 ns | 9.92 us ±0.58 (23,796 B) |
+| RARS(5,3,4) | small | 192.52 us ±14.74 | 558.84 us ±46.37 | 23.51 us ±0.79 | 774.87 us ±30.84 | 6 ns | 20.49 us ±0.97 (46,446 B) |
+| RARS(5,3,4) | large | 17.25 us ±2.67 | 28.14 us ±8.13 | 11.25 us ±0.53 | 56.64 us ±4.93 | 6 ns | 9.93 us ±0.33 (23,922 B) |
+
+(± is the spread.) Two reruns agree on the stable rows. The Replication/small row is the first stage the JVM runs and
+its reply-decode spread is about its median in all three runs (137 / 134 / 163 us medians; the reruns gave
+restore-total 558 us ±270 and, pinned to CPUs 2-3, 599 us ±34). Use it with that caveat. Cost scales with the entry
+count, not the bytes: the small node (~600 entries) costs 12-16x the large one (~60 entries).
+
+### End to end (KVGetBenchmark)
+
+`sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark <rep|rs|rars>'`.
+TestNetwork in janusgraph's InProcessAspenProvider configuration (StoreThreadPool(maxThreads = 3), clientStatusCache,
+heartbeat every second, 8-thread fixed pool as the client's ExecutionContext), one caller thread, 2,400 small entries
+in 64 KiB nodes, root at tier 1 (tier-0 nodes of 585-607 entries). Trials of 1 s after a 3 s warmup. `get-full` is
+`tree.get` of a random key; `read-full` is `client.read` of one tier-0 node; `get-readKeys` is `client.readKeys` of one
+key of that node.
+
+| IDA | get-full | read-full | get-readKeys | get-full latency p10 / p50 / p90 / p99 |
+|---|---|---|---|---|
+| rep, as specified | 2.28 ms ±0.37 | 2.04 ms ±0.90 | 163.25 us ±3.02 | 0.60 / 2.57 / 3.41 / 4.00 ms |
+| rs, as specified | 2.57 ms ±1.31 | 2.49 ms ±0.99 | 190.76 us ±4.59 | 0.85 / 3.52 / 5.23 / 6.10 ms |
+| rars, as specified | 3.47 ms ±1.74 | 2.01 ms ±1.08 | 188.22 us ±18.87 | 0.89 / 3.86 / 5.27 / 5.96 ms |
+| rep, `taskset -c 0-3` | 609.73 us ±118.39 | 572.95 us ±28.67 | 198.98 us ±7.85 | 0.53 / 0.58 / 0.64 / 0.74 ms |
+| rs, `taskset -c 0-3` | 875.87 us ±187.02 | 824.25 us ±26.22 | 253.52 us ±4.53 | 0.75 / 0.82 / 0.99 / 1.25 ms |
+| rars, `taskset -c 0-3` | 891.64 us ±125.54 | 825.69 us ±39.88 | 248.05 us ±3.08 | 0.75 / 0.82 / 0.99 / 1.09 ms |
+
+`get-full` for `rep` (2.28 ms) is within an order of magnitude of FINDINGS.md's ~4.8 ms (957 ms / 200 `getSlice`s).
+
+**Bimodal latency, unpinned.** Unpinned, a full read takes either ~0.55 ms or ~3.3 ms. In sequence the latencies ramp
+from ~0.6 ms to ~3.3 ms over a few dozen reads, stay there for 0.1-0.4 s and drop back abruptly; the drops do not line
+up with GC pauses or deoptimizations (none during the phase), and the checker thread per read (below) is not the
+cause (replacing it changed nothing here). JFR samples split by the latency of the read in flight show the same
+profile in both modes but ~0.5 ms of sampled CPU per fast read against ~3.2 ms per slow one: the same work runs ~6x
+slower. Per-CPU `scaling_cur_freq` sampled every 50 ms during the run sits mostly at 0.7-2 GHz with brief 4.9 GHz
+spikes. Probable cause: the read's work hops between the 8 client threads and 3 store threads on many lightly loaded
+cores, which the governor clocks down (cache migration may add to it; not separated). Pinning the JVM to 4 CPUs
+(`taskset -c 0-3`) makes it unimodal; 8 CPUs (`0-7` or `0-15:2`) do not. Single-threaded KVReadBenchmark stages keep
+one core busy and are not affected. The janusgraph figure is most likely inflated the same way.
+
+**Unattributed gap** (`get-full` - `restore-total` - `codec`, small shape; codec is one reply's):
+
+| IDA | as specified | `taskset -c 0-3` |
+|---|---|---|
+| rep | 2.28 ms - 571.83 - 29.11 us = 1.68 ms | 609.73 - 571.83 - 29.11 = 8.8 us |
+| rs | 2.57 ms - 780.41 - 19.60 us = 1.77 ms | 875.87 - 780.41 - 19.60 = 75.9 us |
+| rars | 3.47 ms - 774.87 - 20.49 us = 2.67 ms | 891.64 - 774.87 - 20.49 = 96.3 us |
+
+Pinned, the end-to-end get is the client's restore plus well under 0.1 ms: store-side reads and reply encoding run on
+store threads alongside the client's decoding, and the tree descent (cached upper tier) adds ~35-65 us
+(`get-full` - `read-full`). Unpinned, the gap is the clock/placement effect above.
+
+### JFR profile (rep, as specified)
+
+`-XX:StartFlightRecording=...,settings=profile`, `jdk.ExecutionSample` cut to the `get-full` trials after warmup
+(7.1 s, 631 samples; aggregated by a scratch script over `jfr print --events jdk.ExecutionSample`). 93% of samples are
+on the client's ExecutionContext threads, 6% on store threads. A second window (the latency phase, 823 samples) gives
+the same ranking.
+
+Top frames (self):
+
+| # | frame | samples |
+|---|---|---|
+| 1 | scala.runtime.BoxesRunTime.equals2 | 16.8% |
+| 2 | scala.collection.immutable.HashMap.updated | 9.0% |
+| 3 | jdk.internal.util.ArraysSupport.hashCode | 8.7% |
+| 4 | scala.runtime.Statics.anyHash | 7.6% |
+| 5 | scala.collection.immutable.ChampBaseIterator.searchNextValueNode | 5.1% |
+| 6 | KeyValueObjectStoreState$StoreKeyValueObjectContent$.apply$$anonfun$1 | 4.9% |
+| 7 | scala.collection.immutable.BitmapIndexedMapNode.copyAndMigrateFromInlineToNode | 4.4% |
+| 8 | scala.collection.immutable.BitmapIndexedMapNode.updated | 4.0% |
+| 9 | scala.collection.immutable.HashMapBuilder.update | 3.7% |
+| 10 | scala.collection.immutable.ChampBaseIterator.hasNext | 3.2% |
+| 11 | scala.collection.immutable.BitmapIndexedMapNode.copyAndInsertValue | 2.9% |
+| 12 | scala.collection.immutable.List.map | 1.7% |
+| 13 | scala.collection.mutable.HashMap$HashMapIterator.hasNext | 1.6% |
+| 14 | scala.collection.immutable.HashMapBuilder.insertValue | 1.6% |
+| 15 | scala.collection.IterableOnceOps.foldLeft | 1.6% |
+
+Where it lands in our code (first `io.github.aspen_ddp` frame, with line):
+
+- 26.2% `StoreState.scala:145`, `content += getContent`: each reply decoded into an immutable `Map` (reply-decode).
+  Inclusive, `createObjectState` is 29.5%.
+- 11.6% `KeyValueObjectReader.scala:85` and 3.8% + 3.3% at lines 80-81: the fold into `Map[Key, List[Segment]]`.
+- 8.1% line 87 (`.map(... resolve ...)`) and 6.2% + 1.3% in `resolve` (lines 116-118, `groupBy` by revision).
+- 8.4% + 1.3% lines 94-95: the third map, of restored values.
+- 8.7% `Key.hashCode` (`Key.scala:16`): `Arrays.hashCode` recomputed on every map operation; `Key` does not cache it.
+  The 16.8% in `BoxesRunTime.equals2` is presumably the maps' key equality (`==` on `Any`, which calls `Key.equals`).
+- Inclusive, `restoreObject` is 55.9% and `BaseReadDriver.receiveReadResponse` (synchronized: a read's replies decode
+  one after another, on whichever client thread delivers them) 88.6%.
+- Store side ~6%: `Frontend.readObjectForNetwork`, mostly `ObjectState.lockedKeys` / `lockedWriteTransactions` (3.3%).
+
+### How big a factor is erasure decoding
+
+Under Replication it is nil: `restoreArray` returns the first copy, 1.94 us of a 572 us restore (0.3%), and none of
+janusgraph's time. Under RS/RARS it is secondary. With the threshold's replies being the data slices (stores 0-2, as
+KVReadBenchmark feeds them), `ida-restore` is 20.65 us of 780 us (2.6%) for RS and 23.51 of 775 us (3.0%) for RARS on
+small entries, 13.6% (RS) and 19.9% (RARS) on large ones. But a get restores from the first replies to arrive, which
+often include a parity slice, and then every value pays a decode-matrix inversion (`ReedSolomon.recoverDataShards` ->
+`decodeMissing`, `Matrix.gaussianElimination`): a probe of `restoreArray` over one node's values measured 135-152 us
+(RS) and 131-146 us (RARS) per small node with any of stores 3-4 among the three, against 14-18 us with stores 0-2;
+43-53 us against 5-11 us per large node. That would be ~17-19% of restore-total (small) and up to about half (large)
+in the worst case. The end-to-end JFR for `rs` puts 7.8% of samples in `ReedSolomon.restoreArray` (6.9% in
+`recoverDataShards`). The RS/RARS end-to-end premium over Replication (pinned: +266 us / +282 us) is mostly the third
+reply to decode and merge (restore-total +203-209 us), not the Reed-Solomon arithmetic.
+
+### Caveats
+
+- Unpinned `get-full` / `read-full` carry spreads of 16-54% of the median (clock scaling, above), too wide to show a 5%
+  end-to-end gain. Pinned (`taskset -c 0-3`) spreads are 14-21% for `get-full`, 3-5% for `read-full`, 1-4% for
+  `get-readKeys`. Pinned, 4 CPUs serve 3 store threads, 8 client threads and the caller, so `get-readKeys` is slower
+  pinned (199 vs 163 us).
+- TestNetwork's client uses `BaseReadDriver.noErrorRecoveryReadDriver`, which starts a thread per read (it sleeps
+  100 ms and exits). Replacing it, as an uncommitted experiment, with a shared scheduler cut `get-readKeys` from
+  ~146 to ~112 us and left `get-full` unchanged within noise. Production clients use `SimpleReadDriver`, so about
+  35 us of every TestNetwork read (about a fifth of `get-readKeys`) is test-harness cost. The janusgraph in-process
+  setup pays it too.
+- Garbage: the GC log of one run shows ~1 GB/s allocated during `get-full` (~2 MB per get) and ~6.8 GB/s during
+  `get-readKeys` (~1 MB per partial read, presumably the stores' decode and re-encode in `PartialRead`; not
+  attributed). Young pauses were 1-13 ms, every 0.2-1.4 s.
+- KVGetBenchmark's setup commits 1-3 transactions that abort (the first ones, competing with the bootstrap's own
+  writes) and retries them.

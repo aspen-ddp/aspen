@@ -358,7 +358,7 @@ A storage pool is where objects are actually stored. Each pool has:
 * **A backend**: how the DataStores keep the objects on disk. `rocksdb` is the default and suits most pools.
   `fsif` is meant for large numbers of similarly sized data objects. See [FSIF Pools](#fsif-pools).
 
-Choosing the right IDA requires a good understanding of the IDAs TODO(Add IDA document) and the
+Choosing the right IDA requires a good understanding of the [IDAs](IDA.md) and the
 application's design. The chosen IDA doesn't have to be ideally matched to the initial runtime
 environment. Everything will work just fine on the bootstrap host with a single storage device.
 If in doubt, a good general-purpose IDA is ReedSolomon with a read-threshold of 10, a write-threshold 
@@ -384,7 +384,7 @@ environment considerations. Just because the chosen IDA provides random-access-r
 application won't automatically be able to take advantage of the random-access capabilities of the
 pool unless it is designed to do so. And, conversely, using a random-access-reed-solomon IDA for
 pools that will host large numbers of small objects, and KeyValue objects in particular, will almost
-always be a mistake. Make sure to read the TODO(IDA guide) to understand the tradeoffs involved.
+always be a mistake. Make sure to read the [IDA guide](IDA.md) to understand the tradeoffs involved.
 
 Options:
 

@@ -81,7 +81,8 @@ object held by fewer stores than its read-threshold is lost, so choose the thres
 
 There are three IDAs: Replication, ReedSolomon and RandomAccessReedSolomon. The last is erasure coding with
 the data laid out so that an object can be appended to, read in byte ranges, and partially overwritten
-without transferring the rest of it. Replication supports those operations too. ReedSolomon does not.
+without transferring the rest of it. Replication supports those operations too. ReedSolomon does not. The
+[IDA guide](IDA.md) compares them and explains how each encodes objects.
 
 Back to the StoragePools, the IDA is the most important value the pool defines but it may also 
 optionally define a maximum slice size, which limits how large the objects allocated from the pool may

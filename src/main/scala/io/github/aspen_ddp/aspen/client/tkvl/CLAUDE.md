@@ -142,7 +142,8 @@
   and a join `Insert`s the absorbed entries into the survivor, and every applied `Insert` takes the writing
   transaction's revision (`RequirementsApplyer`), so a `KeyRevision` check (`requireAtRevision`, `AtRevision`,
   `deletesAtRevision`, `prepareRequireRevisions`) of a moved key fails although its value never changed: a false
-  conflict that the caller's retry, re-reading the key, resolves.
+  conflict. A caller that re-reads the key may retry; a lock-style check, whose revision was recorded earlier,
+  surfaces the conflict as a failure.
 - `TieredKeyValueList.prepareRequireEmpty` (KV only) binds "the tree is empty" to a commit: a requirement-only update
   with an empty `FullContentLock` on every tier-0 node, read fresh. An insert into any node fails it (a key insert
   moves no object revision, so a revision requirement or lock would not), and new tier-0 nodes come only from splits

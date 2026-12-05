@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.client.tkvl
 
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
-import io.github.aspen_ddp.aspen.client.TransactionAborted
+import io.github.aspen_ddp.aspen.client.{TransactionAborted, UnpinnedTransaction}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectPointer, Value}
@@ -385,6 +385,101 @@ class TKVLBatchRequirementSuite extends TKVLBatchSuiteSupport:
       assert(after.revision == vs1.revision)
       assert(racedFailed)
       assert(err.isInstanceOf[KeyNotAtRevision])
+
+  /** A KeyValue-object tree holding keys 1 to 3, all in one node */
+  private def kvTreeOf123(): Future[TieredKeyValueList] =
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      _ <- inTransaction(tx => t.prepareUpdates(inserts(keys(1 to 3)), Nil)(using tx))
+    yield
+      t
+
+  atest("KeyValueObjects: a batch requiring a key at a revision commits, with writes to its node, while it is unchanged"):
+    for
+      t <- kvTreeOf123()
+      vs2 <- t.get(Key(2)).map(_.get)
+      _ <- inTransaction(tx => t.prepareUpdates(inserts(List(Key(5))), Nil,
+             requireAtRevision = List(Key(2) -> vs2.revision))(using tx))
+      added <- t.get(Key(5))
+      after <- t.get(Key(2)).map(_.get)
+    yield
+      assert(added.map(_.value.bytes.toList) == Some(value(5).bytes.toList))
+      assert(after.revision == vs2.revision)
+
+  atest("KeyValueObjects: a batch requiring a key at a revision fails after a competing write of the key"):
+    for
+      t <- kvTreeOf123()
+      vs2 <- t.get(Key(2)).map(_.get)
+      // Written between the check and its commit: the commit fails
+      raced = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(inserts(List(Key(5))), Nil, requireAtRevision = List(Key(2) -> vs2.revision))(using raced)
+      _ <- inTransaction(tx => t.set(Key(2), value(22))(using tx))
+      racedErr <- raced.commit().failed
+      // Written before the check: fails at once
+      stale = client.newTransaction()
+      staleErr <- t.prepareUpdates(inserts(List(Key(6))), Nil,
+                    requireAtRevision = List(Key(2) -> vs2.revision))(using stale).failed
+      staleAborted <- stale.result.failed
+      left <- Future.sequence(List(Key(5), Key(6)).map(t.get))
+    yield
+      assert(racedErr.isInstanceOf[TransactionAborted])
+      assert(staleErr == KeyNotAtRevision(Key(2), vs2.revision))
+      assert(staleAborted == KeyNotAtRevision(Key(2), vs2.revision))
+      assert(left == List(None, None))
+
+  atest("KeyValueObjects: a batch requiring a key absent fails when the key appears"):
+    for
+      t <- kvTreeOf123()
+      raced = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(inserts(List(Key(5))), Nil, requireAbsent = List(Key(4)))(using raced)
+      _ <- inTransaction(tx => t.set(Key(4), value(4))(using tx))
+      racedErr <- raced.commit().failed
+      stale = client.newTransaction()
+      staleErr <- t.prepareUpdates(inserts(List(Key(5))), Nil, requireAbsent = List(Key(4)))(using stale).failed
+      added <- t.get(Key(5))
+    yield
+      assert(racedErr.isInstanceOf[TransactionAborted])
+      assert(staleErr == KeyNotAbsent(Key(4)))
+      assert(added.isEmpty)
+
+  atest("KeyValueObjects: a batch of requirements only is no pin and commits only when marked replay-safe"):
+    for
+      t <- kvTreeOf123()
+      vs1 <- t.get(Key(1)).map(_.get)
+      marked = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(Nil, Nil, requireAtRevision = List(Key(1) -> vs1.revision),
+             requireAbsent = List(Key(4)))(using marked)
+      _ <- marked.commit()
+      unmarked = client.newTransaction()
+      _ <- t.prepareUpdates(Nil, Nil, requireAtRevision = List(Key(1) -> vs1.revision),
+             requireAbsent = List(Key(4)))(using unmarked)
+      err <- unmarked.commit().failed
+      after <- t.get(Key(1)).map(_.get)
+    yield
+      assert(err.isInstanceOf[UnpinnedTransaction])
+      assert(after.revision == vs1.revision)
+
+  atest("KeyValueObjects: on an empty tree a key required at a revision fails with KeyNotAtRevision"):
+    val rev = io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      err <- t.prepareUpdates(inserts(List(Key(1))), Nil, requireAtRevision = List(Key(2) -> rev))(
+               using client.newTransaction()).failed
+      entries <- t.get(Key(1))
+    yield
+      assert(err == KeyNotAtRevision(Key(2), rev))
+      assert(entries.isEmpty)
+
+  atest("DataObjects: a batch requirement fails with UnsupportedRequirement"):
+    for
+      (tree, rm) <- newTree(TreeKind.DataObjects)
+      _ <- batch(tree, inserts(keys(1 to 3)), Nil)
+      err <- new TierEngine(client, rm).prepareUpdates(List(BatchOp.Require(Key(4), None)))(
+               using client.newTransaction()).failed
+    yield
+      assert(err.isInstanceOf[UnsupportedRequirement])
 
   atest("DataObjects: a batch after a change to the same node in the transaction fails with NodeAlreadyModified"):
     for

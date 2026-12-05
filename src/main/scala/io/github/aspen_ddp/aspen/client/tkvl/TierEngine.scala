@@ -300,7 +300,8 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * earlier node is staged aborts `t`.
     *
     * An empty tree gets its initial node holding the puts. Their requirements are dropped and deletes have nothing to
-    * delete: createInitialNode only commits if the tree is still empty, in which case no key can exist.
+    * delete: createInitialNode only commits if the tree is still empty, in which case no key can exist. That also
+    * holds every requirement of absence; a requirement of a revision fails with `KeyNotAtRevision`.
     */
   private[tkvl] def prepareUpdates(ops: List[BatchOp])(using t: Transaction): Future[Unit] =
 
@@ -313,6 +314,7 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
       Future.unit
 
     def empty(): Future[Unit] =
+      ops.collectFirst { case BatchOp.Require(k, Some(rev)) => t.abortAndThrow(KeyNotAtRevision(k, rev)) }
       val puts = ops.collect { case p: BatchOp.Put => p.key -> p.value }
       if puts.isEmpty then
         Future.unit

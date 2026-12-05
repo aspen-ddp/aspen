@@ -238,6 +238,7 @@ class DataObjectNodePlanSuite extends AnyFunSuite:
           model = ops.foldLeft(model):
             case (m, p: BatchOp.Put) => m + (p.key.bytes.toList -> p.value.bytes.toList)
             case (m, BatchOp.Remove(k, _)) => m - k.bytes.toList
+            case (m, _: BatchOp.Require) => m
           applied += 1
         catch
           case _: NodeSizeExceeded => assert(asBytes(tier.entries) == before, s"step $step")
@@ -255,6 +256,13 @@ class DataObjectNodePlanSuite extends AnyFunSuite:
     intercept[UnsupportedRequirement](
       planBatch(ptr, content, ordering, List(BatchOp.Put(key(2), value(2), PutRequirement.AtRevision(io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null))), 1024))
     assert(planBatch(ptr, content, ordering, List(put(key(2), value(2), mustNotExist = true)), 1024).isDefined)
+
+  test("a requirement op is unsupported"):
+    val ptr = pointer(1)
+    val content = NodeContent(Key.AbsoluteMinimum, None, List(key(1) -> value(1)))
+    intercept[UnsupportedRequirement](planBatch(ptr, content, ordering, List(BatchOp.Require(key(2), None)), 1024))
+    intercept[UnsupportedRequirement](planBatch(ptr, content, ordering,
+      List(BatchOp.Require(key(1), Some(io.github.aspen_ddp.aspen.common.objects.ObjectRevision.Null))), 1024))
 
   for seed <- 1 to 5 do
     test(s"a batch of one op plans what the single-key plan functions do (seed $seed)"):

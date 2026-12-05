@@ -126,7 +126,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
         // Right to left, so that the indices of the nodes still to change stay valid
         plans.sortBy(-_._1).foreach: (i, plan) =>
           plan match
-            case Unchanged =>
+            case Unchanged | RequirementsOnly(_) =>
             case Change(change) => applyPlan(i, change)
             case Empties(_, removed) =>
               val n = nodes(i)
@@ -480,6 +480,74 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     assertThrows[KeyNotAtRevision](planBatch(shape, List(BatchOp.Remove(key(2), Some(rev1))), 1024))
     assertThrows[KeyNotAtRevision](planBatch(shape, List(BatchOp.Remove(key(3), Some(rev1))), 1024))
 
+  test("requireAtRevision only plans a requirement-only update"):
+    val rev = new ObjectRevision(UUID.randomUUID())
+    val shape = shapeHolding(key(1) -> rev)
+    assert(planBatch(shape, List(BatchOp.Require(key(1), Some(rev))), 1024) ==
+      RequirementsOnly(List(KeyValueUpdate.KeyRevision(key(1), rev))))
+
+  test("requireAbsent only plans a requirement-only update that also keeps the key in the node's range"):
+    val shape = shapeHolding(key(1) -> new ObjectRevision(UUID.randomUUID()))
+    // WithinRange: a split moving the key's range to a new node, which may then take the key, fails the check
+    assert(planBatch(shape, List(BatchOp.Require(key(2), None)), 1024) ==
+      RequirementsOnly(List(KeyValueUpdate.WithinRange(key(2), ordering), KeyValueUpdate.DoesNotExist(key(2)))))
+
+  test("a requirement the node as read already contradicts fails at once"):
+    val rev = new ObjectRevision(UUID.randomUUID())
+    val other = new ObjectRevision(UUID.randomUUID())
+    val shape = shapeHolding(key(1) -> rev)
+    assert(intercept[KeyNotAtRevision](planBatch(shape, List(BatchOp.Require(key(1), Some(other))), 1024)) ==
+      KeyNotAtRevision(key(1), other))
+    assert(intercept[KeyNotAtRevision](planBatch(shape, List(BatchOp.Require(key(2), Some(other))), 1024)) ==
+      KeyNotAtRevision(key(2), other))
+    assert(intercept[KeyNotAbsent](planBatch(shape, List(BatchOp.Require(key(1), None)), 1024)) ==
+      KeyNotAbsent(key(1)))
+
+  test("a requirement rides with the node's writes"):
+    val rb = new ObjectRevision(UUID.randomUUID())
+    val shape = shapeHolding(key(2) -> rb)
+    planBatch(shape, List(put(key(1), value(10)), BatchOp.Require(key(2), Some(rb))), 1024) match
+      case Change(InPlace(reqs, ops)) =>
+        assert(reqs.contains(KeyValueUpdate.KeyRevision(key(2), rb)))
+        assert(ops.map { case i: Insert => (i.key, i.value.toList); case o => o } ==
+          List((key(1), value(10).bytes.toList)))
+      case other => fail(s"Expected an in-place change, got $other")
+
+  test("a requirement survives a split of its node, whichever side its key lands on"):
+    val rb = new ObjectRevision(UUID.randomUUID())
+    for b <- List(key(1), key(200)) do
+      val shape = shapeHolding(b -> rb)
+      val ops = BatchOp.sorted(BatchOp.Require(b, Some(rb)) :: (10 to 19).toList.map(i => put(key(i), value(150))),
+        ordering)
+      planBatch(shape, ops, 1024) match
+        case Change(Split(reqs, _, _, _, _)) => assert(reqs.contains(KeyValueUpdate.KeyRevision(b, rb)))
+        case Change(SplitMany(reqs, _, _, _)) => assert(reqs.contains(KeyValueUpdate.KeyRevision(b, rb)))
+        case other => fail(s"Expected a split, got $other")
+
+  test("a requirement is kept when the batch empties its node"):
+    val rev1 = new ObjectRevision(UUID.randomUUID())
+    val rev2 = new ObjectRevision(UUID.randomUUID())
+    val shape = shapeHolding(key(1) -> rev1, key(2) -> rev2)
+    val ops = List(BatchOp.Remove(key(1)), BatchOp.Remove(key(2)), BatchOp.Require(key(3), None))
+    planBatch(shape, ops, 1024) match
+      case Empties(reqs, removed) =>
+        assert(reqs.contains(KeyValueUpdate.DoesNotExist(key(3))))
+        assert(removed == List(key(1), key(2)))
+      case other => fail(s"Expected Empties, got $other")
+
+  test("a batch names each key at most once, requirements included"):
+    val rev = new ObjectRevision(UUID.randomUUID())
+    val ins = List(TKVLInsert(key(1), value(1)))
+    assertThrows[IllegalArgumentException](BatchOp.from(ins, Nil, requireAbsent = List(key(1))))
+    assertThrows[IllegalArgumentException](BatchOp.from(Nil, List(key(1)), requireAtRevision = List(key(1) -> rev)))
+    assertThrows[IllegalArgumentException](BatchOp.from(Nil, Nil, List(key(1) -> rev), requireAbsent = List(key(1))))
+    assertThrows[IllegalArgumentException](
+      BatchOp.from(Nil, Nil, requireAtRevision = List(key(1) -> rev), requireAbsent = List(key(1))))
+    assertThrows[IllegalArgumentException](BatchOp.from(Nil, Nil,
+      requireAtRevision = List(key(1) -> rev, key(1) -> new ObjectRevision(UUID.randomUUID()))))
+    assert(BatchOp.from(Nil, Nil, requireAtRevision = List(key(1) -> rev), requireAbsent = List(key(2))) ==
+      List(BatchOp.Require(key(1), Some(rev)), BatchOp.Require(key(2), None)))
+
   test("rename requires KeyRevision on the old key and KeyRevision or DoesNotExist on the new key"):
     val rev1 = new ObjectRevision(UUID.randomUUID())
     val rev2 = new ObjectRevision(UUID.randomUUID())
@@ -517,6 +585,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     ops.foldLeft(model):
       case (m, p: BatchOp.Put) => m + (p.key.bytes.toList -> p.value.bytes.toList)
       case (m, BatchOp.Remove(k, _)) => m - k.bytes.toList
+      case (m, _: BatchOp.Require) => m
 
   for (idaName, ida) <- idas; limit <- List(400, 1024, 4096); seed <- 1 to 3 do
     test(s"random batches keep every node within the limit and match the model ($idaName, limit $limit, seed $seed)"):

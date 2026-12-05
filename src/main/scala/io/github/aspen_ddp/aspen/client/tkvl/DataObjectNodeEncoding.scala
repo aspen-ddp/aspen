@@ -217,8 +217,9 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
     * changes nothing (it only deletes keys the node does not hold). Generalizes `planInsert` and `planDelete`: each
     * put is accepted as `planInsert` accepts an entry, and the result is the node's new entries, which are empty when
     * the batch deletes every entry (the caller then considers a join as for `ConsiderJoin`). Throws
-    * `NodeSizeExceeded` for an entry that is not accepted, and `KeyAlreadyExists` or `UnsupportedRequirement` for a
-    * put's requirement.
+    * `NodeSizeExceeded` for an entry that is not accepted, `KeyAlreadyExists` or `UnsupportedRequirement` for a
+    * put's requirement, and `UnsupportedRequirement` for a delete at a revision or a requirement op
+    * (`BatchOp.Require`).
     */
   def planBatch(pointer: DataObjectPointer,
                 content: NodeContent,
@@ -226,7 +227,7 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
                 ops: List[BatchOp],
                 maxNodeSize: Int): Option[RewritePlan] =
     val puts = ops.collect { case p: BatchOp.Put => p }
-    if ops.exists { case BatchOp.Remove(_, Some(_)) => true; case _ => false } then
+    if ops.exists { case BatchOp.Remove(_, Some(_)) | _: BatchOp.Require => true; case _ => false } then
       throw new UnsupportedRequirement(kind)
     val removes = ops.collect { case BatchOp.Remove(k, _) => k }.toSet
 

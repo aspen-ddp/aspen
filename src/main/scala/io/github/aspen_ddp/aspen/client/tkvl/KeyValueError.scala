@@ -29,6 +29,12 @@ class KeyDoesNotExist(val key: Key) extends KeyValueError
 final case class KeyNotAtRevision(key: Key, revision: ObjectRevision) extends KeyValueError:
   override def getMessage: String = s"TKVL key is not held at revision $revision"
 
+/** A batch requiring `key` to be absent (`TieredKeyValueList.prepareUpdates`' `requireAbsent`) found the node read
+  * holding it. The transaction is aborted; a retry reads afresh.
+  */
+final case class KeyNotAbsent(key: Key) extends KeyValueError:
+  override def getMessage: String = "TKVL key required to be absent is present"
+
 /** `cause` carries the underlying decode failure when the root could not be read out of an
   * inode. Without it the original traceback is lost entirely. */
 class InvalidRoot(cause: Throwable = null) extends KeyValueError(cause)

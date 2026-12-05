@@ -83,11 +83,24 @@ class TieredKeyValueList(val client: AspenClient,
     * `KeyRevision`. Otherwise (a concurrent write changed or removed it since the caller read it) the transaction is
     * aborted with `KeyNotAtRevision`, so a caller that derived other writes from the key's value as it read it never
     * commits them against a different value.
+    *
+    * `requireAtRevision` and `requireAbsent` check keys without writing them: each requires, at commit, that its key
+    * is still held at the given revision, or still absent. The requirement joins the update of the node holding the
+    * key, alongside the batch's writes to that node, so unlike `prepareRequireRevisions` it may share nodes with the
+    * batch's writes; a node holding only requirements gets a requirement-only update. A node read that already
+    * contradicts one aborts the transaction with `KeyNotAtRevision` or `KeyNotAbsent`. A key may appear in only one of
+    * the five lists. Requirements are no pin: a batch made only of them needs `replaySafe`. On an empty tree a key
+    * required at a revision fails with `KeyNotAtRevision`; a key required absent is guarded only by the initial node
+    * the batch's inserts create (with no inserts, nothing is staged, and as for `prepareRequireEmpty` the caller must
+    * require the root's host object).
     */
   def prepareUpdates(inserts: List[TKVLInsert],
                      deletes: List[Key],
-                     deletesAtRevision: List[(Key, ObjectRevision)] = Nil)(using t: Transaction): Future[Unit] =
-    Future.delegate(engine.prepareUpdates(BatchOp.from(inserts, deletes, deletesAtRevision)))
+                     deletesAtRevision: List[(Key, ObjectRevision)] = Nil,
+                     requireAtRevision: List[(Key, ObjectRevision)] = Nil,
+                     requireAbsent: List[Key] = Nil)(using t: Transaction): Future[Unit] =
+    Future.delegate(engine.prepareUpdates(
+      BatchOp.from(inserts, deletes, deletesAtRevision, requireAtRevision, requireAbsent)))
 
   /** Requires, at commit, that each key is still held at its revision as given, writing nothing: one
     * requirement-only update of each containing node. Fails with `KeyNotAtRevision`, aborting the transaction, if a

@@ -112,6 +112,18 @@
   containing node, `KeyNotAtRevision` at once if a node read differs. It is no pin, so a transaction made only of it
   needs `replaySafe` (harmless: it writes nothing). Used for decisions that change nothing, such as amoebafs rename
   between two links of one file.
+- `prepareUpdates`' `requireAtRevision` / `requireAbsent` (KV only; `BatchOp.Require`, `None` = absent) are the
+  batch form of that check. Unlike `prepareRequireRevisions`, whose requirement-only updates may not share a node
+  with other writes of the transaction (one update per object), they may share nodes with the batch's writes: each
+  adds `KeyRevision`, or `WithinRange` + `DoesNotExist`, to the update of the node holding its key (`InPlace`, splits,
+  `Empties`), and a node holding only requirements gets a requirement-only update (`RequirementsOnly`). `WithinRange`
+  stops a split from moving an absent key's range to a new node that could then take it. Planning fails at once with
+  `KeyNotAtRevision` / `KeyNotAbsent` when the node read contradicts one. A key is in at most one op of a batch
+  (`BatchOp.from` throws `IllegalArgumentException`). Requirements neither put nor remove, so a node whose removes
+  empty it still empties (`ListBatch.empties`). No pin. On an empty tree a revision requirement fails
+  `KeyNotAtRevision`; an absence requirement is held only by the initial node the batch's inserts create, so without
+  inserts the caller must require the root's host object, as for `prepareRequireEmpty`. DataObject planning rejects
+  them with `UnsupportedRequirement` (and `DataObjectTKVL.prepareUpdates` does not take them).
 - `TieredKeyValueList.prepareRequireEmpty` (KV only) binds "the tree is empty" to a commit: a requirement-only update
   with an empty `FullContentLock` on every tier-0 node, read fresh. An insert into any node fails it (a key insert
   moves no object revision, so a revision requirement or lock would not), and new tier-0 nodes come only from splits

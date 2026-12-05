@@ -516,6 +516,22 @@ object KeyValueListNode extends Logging {
   def deleteRequirements(shape: NodeShape, key: Key): List[KeyRequirement] =
     shape.contents.get(key).map(vs => KeyRevision(key, vs.revision)).toList
 
+  /** The key requirements of `require` on the node `shape` was read from: the key's `KeyRevision` at the given
+    * revision, or that it does not exist. An absent key is also kept within the node's range: a split could otherwise
+    * move the range to a new node, which might then take the key while this node still lacks it. Throws
+    * `KeyNotAtRevision` / `KeyNotAbsent` if the node as read already contradicts the requirement.
+    */
+  def requireRequirements(shape: NodeShape, require: BatchOp.Require): List[KeyRequirement] =
+    require.revision match
+      case Some(rev) =>
+        if !shape.contents.get(require.key).exists(_.revision == rev) then
+          throw KeyNotAtRevision(require.key, rev)
+        KeyRevision(require.key, rev) :: Nil
+      case None =>
+        if shape.contents.contains(require.key) then
+          throw KeyNotAbsent(require.key)
+        WithinRange(require.key, shape.ordering) :: DoesNotExist(require.key) :: Nil
+
   /** Plans an insert of `key`/`value`. Throws NodeSizeExceeded if the pair cannot fit in any node and
     * KeyAlreadyExists if `requirement` demands the key be new and it is not
     */
@@ -607,8 +623,13 @@ object KeyValueListNode extends Logging {
   /** The outcome of planning a batch of changes to one node */
   sealed abstract class BatchPlan
 
-  /** Nothing in the batch changes the node: it only deletes keys the node does not hold */
+  /** Nothing in the batch changes or checks the node: it only deletes keys the node does not hold */
   case object Unchanged extends BatchPlan
+
+  /** Nothing in the batch changes the node, but its requirement ops (`BatchOp.Require`) check keys of it: a
+    * requirement-only update. Not a pin.
+    */
+  final case class RequirementsOnly(requirements: List[KeyRequirement]) extends BatchPlan
 
   /** The node keeps at least one entry */
   final case class Change(plan: ChangePlan) extends BatchPlan
@@ -621,9 +642,11 @@ object KeyValueListNode extends Logging {
   /** Plans a batch of `ops`, ascending and at most one per key, all within the node's range. Generalizes
     * `planInsert` and `planDelete`: a batch of one op plans exactly what they do, except that a node no single split
     * can hold is split into more (`SplitMany`) rather than rejected. Every put gets the `WithinRange` and requirement
-    * `planInsert` would give it and every deleted key its `KeyRevision` as read, as `delete` does. Throws
-    * NodeSizeExceeded if a pair cannot fit in any node, KeyAlreadyExists if a put demands its key be new and it
-    * is not, and KeyNotAtRevision if a delete at a revision finds its key absent or at another revision.
+    * `planInsert` would give it and every deleted key its `KeyRevision` as read, as `delete` does. A requirement op
+    * adds `requireRequirements` to whatever the node's update is, or makes a `RequirementsOnly` update of a node the
+    * batch does not otherwise change. Throws NodeSizeExceeded if a pair cannot fit in any node, KeyAlreadyExists if a
+    * put demands its key be new and it is not, KeyNotAtRevision if a delete or requirement at a revision finds its key
+    * absent or at another revision, and KeyNotAbsent if a requirement of absence finds its key held.
     */
   def planBatch(shape: NodeShape, ops: List[BatchOp], maxNodeSize: Int): BatchPlan = {
     val maxPairSize = maxNodeSize - nodeOverhead(shape.ida, shape.minimum, shape.maximum, shape.tail, shape.contents.size)
@@ -645,6 +668,9 @@ object KeyValueListNode extends Logging {
     val removed = ops.collect { case BatchOp.Remove(k, _) if shape.contents.contains(k) => k }
     val putReqs = puts.map(p => p -> putRequirements(p)).toMap
     val removeReqs: List[KeyRequirement] = removed.flatMap(deleteRequirements(shape, _))
+    // Checked with the node's writes, whatever the node's update turns out to be
+    val checkReqs: List[KeyRequirement] =
+      ops.collect { case r: BatchOp.Require => r }.flatMap(requireRequirements(shape, _))
 
     val newContents = shape.contents -- removed ++ puts.map(p => p.key -> pendingEntry(p.value))
 
@@ -655,18 +681,19 @@ object KeyValueListNode extends Logging {
     }
 
     if (puts.isEmpty && removed.isEmpty)
-      Unchanged
+      if (checkReqs.isEmpty) Unchanged else RequirementsOnly(checkReqs)
     else if (newContents.isEmpty)
-      Empties(removeReqs, removed)
+      Empties(removeReqs ++ checkReqs, removed)
     else {
       // As planInsert: sized for one more entry than the node held before a single insert
       val maxSize = maxNodeSize - nodeOverhead(shape.ida, shape.minimum, shape.maximum, shape.tail,
         math.max(shape.contents.size, newContents.size - 1))
 
       if (puts.isEmpty || pairsSize(shape.ida, newContents) < maxSize)
-        Change(InPlace(puts.flatMap(p => WithinRange(p.key, shape.ordering) :: putReqs(p)) ++ removeReqs, nodeOps))
+        Change(InPlace(puts.flatMap(p => WithinRange(p.key, shape.ordering) :: putReqs(p)) ++ removeReqs ++ checkReqs,
+          nodeOps))
       else {
-        val reqs = puts.flatMap(putReqs) ++ removeReqs
+        val reqs = puts.flatMap(putReqs) ++ removeReqs ++ checkReqs
 
         def unmoved(moved: Set[Key]): List[KeyValueOperation] = nodeOps.filter {
           case i: Insert => !moved.contains(i.key)
@@ -891,9 +918,14 @@ object KeyValueListNode extends Logging {
       catch
         case e: KeyAlreadyExists => tx.abortAndThrow(e)
         case e: KeyNotAtRevision => tx.abortAndThrow(e)
+        case e: KeyNotAbsent => tx.abortAndThrow(e)
 
     plan match {
       case Unchanged => Future.successful(false)
+
+      case RequirementsOnly(reqs) =>
+        tx.update(node.pointer, None, None, reqs, Nil)
+        Future.successful(false)
 
       case Change(change) => applyChange(node, change, allocator, prepareForSplit).map(_ => false)
 

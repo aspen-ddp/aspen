@@ -61,10 +61,12 @@ private[tkvl] object ListBatch:
       case _ =>
         Future.delegate(scan(start, ops, Nil, Nil))
 
-  /** True if `ops` delete every entry of `node`, which holds some, and put nothing */
+  /** True if `ops` delete every entry of `node`, which holds some, and put nothing. Requirements neither remove nor
+    * put: a node whose removes empty it still empties.
+    */
   def empties(node: ListNode, ops: List[BatchOp]): Boolean =
-    node.size > 0 && ops.forall(_.isInstanceOf[BatchOp.Remove]) && {
-      val removed = ops.iterator.map(_.key).toSet
+    node.size > 0 && !ops.exists(_.isInstanceOf[BatchOp.Put]) && {
+      val removed = ops.iterator.collect { case r: BatchOp.Remove => r.key }.toSet
       node.entries.forall(e => removed.contains(e._1))
     }
 

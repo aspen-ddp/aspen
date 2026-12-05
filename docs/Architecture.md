@@ -267,6 +267,34 @@ currently be read and come back to it later. See [Timed reads](UsageGuide.md#tim
 
 Reads are also never used to repair stale stores. That is the job of the repair process described below.
 
+#### Settled Reads
+An ordinary read promises less than it may seem to. It reflects every transaction the client knows has committed, but
+a client can learn of a commit without being told directly. Suppose transaction T updates objects A and B, which are in
+different pools. A client reads A and sees T applied, so T has committed. When it then reads B, the stores of B that
+have applied T may be slow to answer. Others voted to commit T and still hold its lock on B, but have not applied it
+yet. A read-threshold of those stores can agree on B's old revision, and the read returns B as it was before T. The
+client has seen T's effect on A and then the state T replaced on B.
+
+Most applications never notice. Their data structures are designed so that a stale read leads to a failed transaction
+requirement and a retry, not a wrong answer. Some algorithms rely on the order of their reads to prove that nothing was
+missed, though. The system event log reader is one: it reads an object to learn that an entry has moved, then reads
+the object the entry was moved to. If the second read could return the state from before the move, the entry would
+appear in neither place.
+
+For these, `client.settledReader` returns a reader whose results reflect every transaction that committed before the
+read began, whether or not the client knows of it. It works because a store that voted to commit a transaction keeps
+the transaction's locks until it applies it. A committed transaction has a write-threshold of such stores. The stores
+that neither applied it nor hold its lock are too few to reach the read threshold on their own. A settled read
+therefore uses no reply from a store until that store has released every write lock its first reply held. Locks taken
+after the first reply are not waited for, so a stream of new transactions on a busy object cannot hold the read back.
+
+The price is waiting. Each of those transactions must resolve at the store holding its lock, which normally takes a few
+milliseconds. When the transaction cannot yet be decided, because one of its stores is silent and the outcome depends
+on that store's vote, the wait can last for hours. Returning early would break the guarantee, so a settled read never
+does. Callers that must not wait forever use `client.settledReaderBy(deadline)`, whose reads fail with `ReadTimeout` at
+the deadline. All of this cost falls on the settled reader alone. Ordinary reads and transactions are unaffected, and
+that is why settled reads are not the default.
+
 ### Finalization Actions
 In addition to the content mentioned in the previous section, TransactionDescriptions also carry a 
 list of FinalizationActions. These are cleanup activities that must be successfully completed before 
@@ -492,14 +520,41 @@ that not all backends can report an accurate number. RocksDB, for example, doesn
 up deleted data so it may report much higher usage than necessary.
 
 ##### Metadata Pools
-A pool's allocation, error, and unacknowledged commits trees grow along with the pool. If the trees of every pool were
-kept in the bootstrap pool, it would grow with the total size of the system. Instead, they are stored in **metadata
-pools**. These are StoragePools dedicated to the purpose. Their own trees are stored in the bootstrap pool, and so are
-the bootstrap pool's.
+Every pool has an allocation tree, an error tree and an unacknowledged commits tree, and these grow along with the
+pool. Aspen keeps them in **metadata pools**, StoragePools that hold nothing else. A pool's own state object stays in
+the bootstrap pool, because it is small and every client needs it to find anything. The trees it points to live
+elsewhere:
 
-Metadata pools are organized into metadata Allocation Groups, which accept only metadata pools and other metadata
-groups. When a pool is created, the trees are allocated from the default metadata group unless another is specified. As
-the system grows, metadata capacity is added by creating another metadata pool and adding it to the group.
+| Pool           | Where its trees live                              |
+|----------------|---------------------------------------------------|
+| Ordinary pool  | A metadata pool, reached through a metadata group |
+| Metadata pool  | The bootstrap pool                                |
+| Bootstrap pool | The bootstrap pool itself                         |
+
+There are three reasons for this arrangement.
+
+* **Keeping the bootstrap pool small and quiet.** Every client and host must reach the bootstrap pool before it can do
+  anything else, so it should stay small and lightly loaded. Every allocation in the system writes an allocation tree,
+  and every missed update writes an error tree. If those trees lived in the bootstrap pool, its size and its write
+  traffic would grow with the size of the whole system.
+* **Scaling and placing metadata independently.** Metadata pools are organized into metadata Allocation Groups, which
+  accept only metadata pools and other metadata groups. When a pool is created, its trees are allocated from the
+  default metadata group unless another is specified. As the system grows, metadata capacity is added by creating
+  another metadata pool and adding it to the group. Metadata pools can be placed on faster devices than the data they
+  describe, since they take a write for every allocation. A separate group can also keep a site's metadata at that
+  site.
+* **Ending missed-update chains.** Recording a missed update is itself a transaction, and that transaction can miss a
+  store too. The layout is a strict hierarchy, so an error tree entry about a pool is always written one level closer
+  to the bootstrap pool. A chain of missed updates therefore walks downward and ends at the bootstrap pool. Only there
+  does a pool's tree live in the pool itself, so only there is missed-update tracking turned off (see
+  [Recovering From Missed Transactions](#recovering-from-missed-transactions)). Allowing a pool's trees in the same pool,
+  or in a cycle of pools, could produce an endless chain of entries. Every path that could build such a layout is
+  refused: whether a pool or group is for metadata is fixed when it is created, and a pool or group may join only a
+  group of the same kind.
+
+Metadata pools are as critical as the pools that depend on them. Without its metadata, a pool cannot record new
+allocations or rebuild a lost DataStore, so metadata pools should be protected at least as well as the data they
+describe.
 
 #### Storage Device Sets
 Storage Device Sets aggregate StorageDevices and other StorageDeviceSets into logical groups of 

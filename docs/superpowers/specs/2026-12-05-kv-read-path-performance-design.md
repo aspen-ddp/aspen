@@ -342,3 +342,35 @@ sharing; its `merge-resolve` is computed as restore-total minus reply-decode and
 restore-total. RS and RARS do not change (their replies never repeat; the fast path is Replication-only).
 
 Kept: Replication small restore-total improves 81% and pinned get-full 54%, both far above their spreads.
+
+### After Task 6 (profile-driven decode trims)
+
+Re-profile (rep, `taskset -c 0-3`, JFR `settings=profile`, `get-full` trials after warmup, 733 samples) on `468290e0`:
+`StoreKeyValueObjectContent.apply` is 63% inclusive (the `Map` built entry by entry). Top self frames:
+`BitmapIndexedMapNode.updated` 18.3%, `StoreKeyValueObjectContent.apply$$anonfun$1` 15.0%, `ChampBaseIterator.hasNext` 7.5%,
+`copyAndInsertValue` 7.4%, `Statics.anyHash` 7.1%, `searchNextValueNode` 4.8%, `HashMap.updated` 4.8%,
+`copyAndMigrateFromInlineToNode` 4.4%, `ArraysSupport.hashCode` 4.0% (`Key.hashCode` 4.0% first-frame), `BoxesRunTime.equals2`
+0.4%. Candidates at >= 5%: the immutable-`Map` build and tuple (kept below), Key hashing (anyHash + ArraysSupport, ~11%;
+tried below). `equals2` fell from 16.8% to 0.4% after Tasks 4-5 (the merge maps are gone): skipped, 0.4%. `HLCTimestamp` and
+revision `UUID` construction do not show as frames of their own: skipped, under 5%.
+
+Same session, back-to-back, KVReadBenchmark full; `rep` get-full pinned with `taskset -c 0-3` (medians, spread):
+
+| Candidate | Row | before | after | outcome |
+|---|---|---|---|---|
+| HashMap builder, no per-entry tuple (`4eeeb696`) | Rep small reply-decode | 112.44 us (5.06) | 76.19 us (2.08) | kept (-32%) |
+| | Rep small restore-total | 57.44 us (2.60) | 39.45 us (2.03) | |
+| | RS small reply-decode | 159.61 us (7.21) | 110.09 us (14.33) | |
+| | RS small restore-total | 438.79 us (10.95) | 347.65 us (4.49) | |
+| | RARS small restore-total | 438.88 us (25.79) | 350.24 us (20.88) | |
+| | rep get-full, pinned | 178.02 us (37.29) | 147.04 us (17.07) | -17%, within spread; kept on the stage rule |
+| Cache `Key.hashCode` in a private field | Rep small reply-decode | 89.34 us (3.98) | 89.09 us (7.11) | dropped |
+| | Rep small restore-total | 46.35 us (2.73) | 46.30 us (1.61) | |
+| | rep get-full, pinned | 151.03 us (27.43) | 153.52 us (39.84) | |
+
+The cache does not help because each decoded `Key` is a fresh object hashed once on insertion; there is no repeated
+hashing of the same instance now that the merge maps are gone. Reverted, `Key` unchanged. Re-profile after the builder
+(604 samples): the `HashMapBuilder` operations (`addOne`/`update`/`insertValue`/`migrateFromInlineToNodeInPlace`) are
+~49% self and `Key` hashing 8.5%; what remains is the cost of building a CHAMP `Map` per reply, which only a different
+`contents` type would remove (a public-API-adjacent change, not done here). The sized-builder item has no effect to
+measure: `HashMapBuilder` has no size hint.

@@ -482,6 +482,33 @@ class TestNetwork(executionContext: ExecutionContext,
       val counts = stop()
       result.map(t => (t, counts))
 
+  // The state the message paths read is declared before the client and the stores exist: a field declared further
+  // down is still null while the constructor runs, and a threaded store sends and answers messages from the moment it
+  // is loaded (a store's Read hit readSilencedObjects while it was still null)
+
+  var otestThreadId: Option[Long] = None
+
+  /** Stores whose ReadResponses are dropped on the floor, simulating unavailability at the
+   *  network layer. Transaction traffic is deliberately left alone, so a silenced store still
+   *  participates in commits -- this exists to exercise reads that must be restored from fewer
+   *  than `width` slices, not to model a genuinely dead store.
+   *
+   *  Dropping responses rather than deleting objects out of the MapBackends is what makes this
+   *  work at all: Frontend.readObjectForNetwork consults the host's object cache before
+   *  the backend, so a deleted object would keep being served from cache.
+   */
+  @volatile var readSilencedStores: Set[StoreId] = Set()
+
+  /** Objects whose reads never complete: every ReadResponse to a Read of one of them is dropped, whatever store sends
+   *  it. Unlike readSilencedStores this leaves every other object of the pool readable (the allocation tree, say) */
+  @volatile var readSilencedObjects: Set[ObjectId] = Set()
+
+  /** readUUIDs of the Reads sent for readSilencedObjects */
+  private var silencedReadIds: Set[UUID] = Set()
+
+  /** Client responses to drop, as a test chooses (a client never hearing a transaction's outcome, say) */
+  @volatile var dropClientResponse: ClientResponse => Boolean = _ => false
+
   val cliMessenger = new ClientMessenger {
 
     def sendClientRequest(msg: ClientRequest): Unit = {
@@ -868,8 +895,6 @@ class TestNetwork(executionContext: ExecutionContext,
 
   // -------------------------------------------------------------------------------
 
-  var otestThreadId: Option[Long] = None
-
   /** Drains every lockstep host's events. A host on any other threading runs its own, so it is left alone. */
   def handleEvents(): Unit =
     // Each live host keeps its join ceiling ahead, as its background renewal does (JoinCeiling.renew)
@@ -891,17 +916,6 @@ class TestNetwork(executionContext: ExecutionContext,
 
   // ---- Degraded-read helpers ----------------------------------------------------
 
-  /** Stores whose ReadResponses are dropped on the floor, simulating unavailability at the
-   *  network layer. Transaction traffic is deliberately left alone, so a silenced store still
-   *  participates in commits -- this exists to exercise reads that must be restored from fewer
-   *  than `width` slices, not to model a genuinely dead store.
-   *
-   *  Dropping responses rather than deleting objects out of the MapBackends is what makes this
-   *  work at all: Frontend.readObjectForNetwork consults the host's object cache before
-   *  the backend, so a deleted object would keep being served from cache.
-   */
-  @volatile var readSilencedStores: Set[StoreId] = Set()
-
   /** Runs `f` with the given stores' ReadResponses suppressed, restoring the previous set
    *  whether `f` succeeds or fails. */
   def withReadSilenced[T](silenced: Set[StoreId])(f: => Future[T]): Future[T] =
@@ -911,13 +925,6 @@ class TestNetwork(executionContext: ExecutionContext,
     f.transform: result =>
       readSilencedStores = previous
       result
-
-  /** Objects whose reads never complete: every ReadResponse to a Read of one of them is dropped, whatever store sends
-   *  it. Unlike readSilencedStores this leaves every other object of the pool readable (the allocation tree, say) */
-  @volatile var readSilencedObjects: Set[ObjectId] = Set()
-
-  /** readUUIDs of the Reads sent for readSilencedObjects */
-  private var silencedReadIds: Set[UUID] = Set()
 
   private def noteSilencedObjectRead(r: Read): Unit =
     if readSilencedObjects.contains(r.objectPointer.id) then
@@ -936,9 +943,6 @@ class TestNetwork(executionContext: ExecutionContext,
       result
 
   // -------------------------------------------------------------------------------
-
-  /** Client responses to drop, as a test chooses (a client never hearing a transaction's outcome, say) */
-  @volatile var dropClientResponse: ClientResponse => Boolean = _ => false
 
   override def sendClientResponse(msg: ClientResponse): Unit = msg match {
     case rr: ReadResponse if readSilencedStores.contains(rr.fromStore) || isSilencedObjectRead(rr) =>

@@ -126,7 +126,9 @@ object KeyValueObjectStoreState {
       def getKey: Key = Key(getBytes)
       def getValue: Value = Value(getBytes)
 
-      def getContent: (Key, ValueState) = {
+      val builder = scala.collection.immutable.HashMap.newBuilder[Key, ValueState]
+
+      def getContent(): Unit = {
         if (bb.limit() < 16 + 8)
           throw ObjectEncodingError()
         val msb = bb.getLong
@@ -135,7 +137,7 @@ object KeyValueObjectStoreState {
         val timestamp = HLCTimestamp(bb.getLong)
         val key = getKey
         val value = getValue
-        key -> ValueState(value, revision, timestamp)
+        builder.addOne(key, ValueState(value, revision, timestamp))
       }
       val mask = bb.get()
 
@@ -146,13 +148,12 @@ object KeyValueObjectStoreState {
 
       val ncontents = Varint.getUnsignedInt(bb)
 
-      var content: Map[Key, ValueState] = Map()
+      var i = 0
+      while i < ncontents do
+        getContent()
+        i += 1
 
-      for (_ <- 0 until ncontents) {
-        content += getContent
-      }
-
-      new StoreKeyValueObjectContent(min, max, left, right, content)
+      new StoreKeyValueObjectContent(min, max, left, right, builder.result())
     }
   }
 }

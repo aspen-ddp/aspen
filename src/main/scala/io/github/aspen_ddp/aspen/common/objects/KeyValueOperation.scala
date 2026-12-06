@@ -10,14 +10,22 @@ sealed abstract class KeyValueOperation {
 
   val opcode: Byte
 
+  /** Bytes carried between the opcode byte and the data length. Only an Insert with a carried revision has any */
+  protected def carriedLength: Int = 0
+
+  /** The opcode byte as written, including any mask bits */
+  protected def opcodeByte: Byte = opcode
+
+  protected def putCarried(bb: ByteBuffer): Unit = {}
+
   final def encodedLength(ida: IDA): Int = {
     val dataLen = dataLength(ida)
-    1 + Varint.getUnsignedIntEncodingLength(dataLen) + dataLen
+    1 + carriedLength + Varint.getUnsignedIntEncodingLength(dataLen) + dataLen
   }
 
   final def encodedLength: Int = {
     val dataLen = dataLength
-    1 + Varint.getUnsignedIntEncodingLength(dataLen) + dataLen
+    1 + carriedLength + Varint.getUnsignedIntEncodingLength(dataLen) + dataLen
   }
 
   protected def dataLength(ida: IDA): Int
@@ -31,7 +39,8 @@ sealed abstract class KeyValueOperation {
     val dataLen = dataLength(ida)
 
     for (bb <- bbArray) {
-      bb.put( opcode.toByte )
+      bb.put( opcodeByte )
+      putCarried(bb)
       Varint.putUnsignedInt(bb, dataLen)
     }
 
@@ -41,7 +50,8 @@ sealed abstract class KeyValueOperation {
   final protected def encodeReplicated(bb: ByteBuffer): Unit = {
     val dataLen = dataLength
 
-    bb.put( opcode.toByte )
+    bb.put( opcodeByte )
+    putCarried(bb)
     Varint.putUnsignedInt(bb, dataLen)
     putData(bb)
   }
@@ -49,10 +59,12 @@ sealed abstract class KeyValueOperation {
 
 /**
   * Encoding Format:
-  *    Sequence of: <code>[16-byte object-revision][8-byte timestamp]<varint-data-len><data>
+  *    Sequence of: <code>[16-byte object-revision]<varint-data-len><data>
   *
-  *    <code> is a bitmask with the highest bit being "Has Revision" and second highest being "Has Timestamp". The
-  *           remainder is the kind of encoded entry.
+  *    <code> is a bitmask with the highest bit being "Has Revision". The remainder is the kind of encoded entry.
+  *           Only an Insert may carry a revision (the key's revision, kept when a tree split or join moves it);
+  *           the revision bytes are replicated into every IDA slice. The second highest bit, "Has Timestamp", is
+  *           unused and refused on decode.
   */
 object KeyValueOperation {
   val HasRevisionMask: Byte  = (1 << 7).toByte
@@ -86,7 +98,15 @@ object KeyValueOperation {
     while (bb.remaining() != 0) {
       val mask = bb.get()
 
+      if ((mask & HasTimestampMask) != 0)
+        throw new KeyValueEncodingError("KeyValue opcode has the unsupported timestamp bit set")
+
       val code = mask & CodeMask
+      val hasRevision = (mask & HasRevisionMask) != 0
+      if (hasRevision && code != InsertCode)
+        throw new KeyValueEncodingError(s"KeyValue opcode $code cannot carry a revision")
+
+      val carried = if (hasRevision) Some(ObjectRevision(bb)) else None
       val dataLen = Varint.getUnsignedInt(bb)
 
       val op = code match {
@@ -94,7 +114,7 @@ object KeyValueOperation {
         case SetMaxCode      => SetMax.decode(bb, dataLen)
         case SetLeftCode     => SetLeft.decode(bb, dataLen)
         case SetRightCode    => SetRight.decode(bb, dataLen)
-        case InsertCode      => Insert.decode(bb, dataLen)
+        case InsertCode      => Insert.decode(bb, dataLen, carried)
         case DeleteCode      => Delete.decode(bb, dataLen)
         case DeleteMinCode   => DeleteMin.decode(bb, dataLen)
         case DeleteMaxCode   => DeleteMax.decode(bb, dataLen)
@@ -223,12 +243,21 @@ object Delete {
   }
 }
 
-class Insert(val key: Key, val value: Array[Byte]) extends KeyValueOperation {
+class Insert(val key: Key, val value: Array[Byte], val revision: Option[ObjectRevision]) extends KeyValueOperation {
+
+  def this(key: Key, value: Array[Byte]) = this(key, value, None)
 
   val opcode: Byte = KeyValueOperation.InsertCode
 
   def timestamp: Option[HLCTimestamp] = None
-  def revision: Option[ObjectRevision] = None
+
+  override protected def carriedLength: Int = if (revision.isEmpty) 0 else 16
+  override protected def opcodeByte: Byte =
+    if (revision.isEmpty) opcode else (opcode | KeyValueOperation.HasRevisionMask).toByte
+  override protected def putCarried(bb: ByteBuffer): Unit = revision match {
+    case Some(r) => r.encodeInto(bb)
+    case None =>
+  }
 
   protected def dataLength(ida: IDA): Int = Varint.getUnsignedIntEncodingLength(key.bytes.length) + key.bytes.length + ida.calculateEncodedSegmentLength(value.length)
   protected def putData(ida: IDA, bbArray: Array[ByteBuffer]): Unit = {
@@ -250,13 +279,14 @@ class Insert(val key: Key, val value: Array[Byte]) extends KeyValueOperation {
 }
 object Insert {
   def apply(key: Key, value: Array[Byte]) = new Insert(key, value)
+  def apply(key: Key, value: Array[Byte], revision: Option[ObjectRevision]) = new Insert(key, value, revision)
 
-  def decode(bb: ByteBuffer, dataLen: Int): KeyValueOperation = {
+  def decode(bb: ByteBuffer, dataLen: Int, revision: Option[ObjectRevision]): KeyValueOperation = {
     val keyLen = Varint.getUnsignedInt(bb)
     val valLen = dataLen - Varint.getUnsignedIntEncodingLength(keyLen) - keyLen
     val key = Key(KeyValueOperation.getArray(bb, keyLen))
     val value = KeyValueOperation.getArray(bb, valLen)
-    new Insert(key, value)
+    new Insert(key, value, revision)
   }
 }
 

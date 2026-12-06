@@ -142,12 +142,18 @@
   batch with `RequireEmptyUnsupported`: only `KVObjectRootManager` overrides it (AmoebaFS's managers keep the
   default; nothing there requires keys absent). It shares `updateInitialRoot`'s `RootAlreadyModified` when the
   transaction already updates the host.
-- Splits and joins move keys with new revisions: a split allocates the new node with `Insert`s of the moved entries
-  and a join `Insert`s the absorbed entries into the survivor, and every applied `Insert` takes the writing
-  transaction's revision (`RequirementsApplyer`), so a `KeyRevision` check (`requireAtRevision`, `AtRevision`,
-  `deletesAtRevision`, `prepareRequireRevisions`) of a moved key fails although its value never changed: a false
-  conflict. A caller that re-reads the key may retry; a lock-style check, whose revision was recorded earlier,
-  surfaces the conflict as a failure.
+- Moves keep key revisions: a key's revision changes only when its value is written. A split, multi-split, batch
+  join, `splitTree` (`splitAt`) and the splits `planRelink` (tail-removal relink) makes carry each moved entry's
+  revision as read (`Insert.revision`, the `HasRevisionMask` encoding), so `requireAtRevision`, `AtRevision`,
+  `deletesAtRevision` and `prepareRequireRevisions` still hold across the move. A key the batch writes (a put, the
+  inserted or renamed key, even one that already existed) carries nothing and gets the writing transaction's revision.
+  The moved entry's timestamp is the moving transaction's. Every carry is proven in the same transaction: the move's
+  source is updated under a `FullContentLock` (`rightContentLock` for a join's absorbed node), which states the
+  carried (key, revision) on a different object; the builder and stores refuse an unproven carry
+  (`UnprovenCarriedRevision` / `CarriedRevisionRefused`), and a carry also needs an update with a required revision or
+  an allocation (client/internal/transaction CLAUDE.md). Every move site calls `tx.ensureHappensAfter` on the carried
+  entries' timestamps, so the start timestamp is strictly later than them (`appliedBy`'s argument, server/store
+  CLAUDE.md). `allocateChain`, `createInitialNode` and `SplitFinalizationAction` write new content: no carry
 - `TieredKeyValueList.prepareRequireEmpty` (KV only) binds "the tree is empty" to a commit: a requirement-only update
   with an empty `FullContentLock` on every tier-0 node, read fresh. An insert into any node fails it (a key insert
   moves no object revision, so a revision requirement or lock would not), and new tier-0 nodes come only from splits

@@ -130,7 +130,7 @@ rejects a key written later, and the client's HLC places it after the state it r
 carry no timestamp, so they cannot be ordered this way; that is why unchecked ones are refused (section 2.5).
 
 Traces (`appliedBy`): object revision == txid for `DataUpdate`, `VersionBump` and a KV update with a required
-revision; for a KV update without one, any current key carrying revision txid; an allocated object (`allocatedOver`)
+revision; for a KV update without one, any current key whose entry carries revision txid at the transaction's start timestamp (2.6); an allocated object (`allocatedOver`)
 at revision txid. Traceless: `RefcountUpdate`, the locks, a KV update without a required revision whose operations
 are all key Deletes, and one whose Inserts were all superseded (an object-level change always carries a required
 revision outside an allocation's initial content, 2.5, so it leaves the revision as its trace). The UnackedCommits fallback does not depend on traces: the
@@ -221,6 +221,44 @@ gets `KeyRevision(k, rev)` for a key the node read holds and `DoesNotExist(k)` o
 default), or exactly `DoesNotExist` (`MustNotExist`) or `KeyRevision(k, rev)` (`AtRevision`); a delete gets the key's
 `KeyRevision`. There is no unchecked put. `MissedUpdateMarker` writes conditional checked inserts
 (`TKVLInsert.replaces`).
+
+### 2.6 Carried key revisions: moves keep a key's revision
+
+**Revision invariant.** A KeyValue entry's revision changes only when its value is written. A TKVL split, multi-split,
+batch join, `splitTree` or tail-removal relink moves entries by `Insert`ing them into another object; such an `Insert`
+may carry the entry's revision (`Insert.revision`, encoded with `HasRevisionMask`), and the applied entry then holds the
+carried revision instead of the transaction's, with the transaction's timestamp. An ordinary Insert, and a key the
+transaction writes, takes the transaction's revision. Last-writer-wins (`insertWins`) is unchanged: it orders by
+transaction timestamp, then revision.
+
+**Proof rule.** A carried Insert is accepted (`RequirementsChecker.refuseUnprovenCarries`, the one rule in
+`common/transaction/CarriedRevisions`, shared with `TransactionBuilder`; vote and apply re-check) only when (a) its update
+has a required revision or the transaction allocates its object, so `appliedBy`'s object-revision test decides for every
+update that carries revisions and 2.5's blind-write rule holds, and (b) for each carried (key K, revision r) a requirement
+on a *different* object of the same description states `KeyRevision(K, r)`, in a key requirement or a `FullContentLock`.
+The proofs are taken from the whole description, since a move's source may live in another pool. Every move already holds
+this on its source (`fullContentLock`, `rightContentLock` for a join's absorbed node), and the source's stores enforce
+it when they vote, so a committed carry was the key's revision at commit. A requirement on the carried object itself never
+proves its own carry. Values are not verified (a malicious client is outside the trust model); the rule stops buggy or
+stale clients giving a key a revision it did not hold.
+
+**`appliedBy` is still sound.** For a KV update without a required revision, `appliedBy` takes an entry as the trace only
+if it holds the transaction's revision r *and* r's start timestamp. A carried entry can hold r in an object that r wrote
+blindly and one store missed; without the timestamp test that store would skip r's write on recovery. The carried entry's
+timestamp is its mover's, which is strictly later than r's: each move site calls `tx.ensureHappensAfter` on every
+carried entry's timestamp (as read from the node), `TransactionBuilder.buildTransaction` takes the start timestamp from
+`HLCTimestamp.now` after those updates, and `happensAfter` is strictly later than every observed timestamp. So the pair
+(revision, timestamp) is r's only for r's own write, whichever read path loaded the node.
+
+**One name per (key, revision).** Once every store has applied an object's committed updates, a (key, revision) pair of
+that object names one value at every store: a TKVL move never lands on a key the destination holds (the destination is
+new, or a join survivor whose range excluded the key, serialized by the locks above), so the pair is fresh there. A
+non-TKVL user moving a key onto one its object holds gets last-writer-wins: the carried entry's later timestamp wins at
+every store, and a late apply of the older write loses `insertWins`.
+
+**Repair.** `RepairSnapshot` compares per-key revisions only, so a store that missed the carrying update and holds the older
+value under the same revision would look equal key by key. It is still found, because the carrying update has a
+required revision (or is an allocation), so it moved the object's revision, which that store lacks (R6, repair-process.md).
 
 ## 3. Lock classes
 

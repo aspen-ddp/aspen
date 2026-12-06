@@ -1,5 +1,2 @@
 TODO
 ====
-
-A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
-changed. Fixing it would need a store-level change

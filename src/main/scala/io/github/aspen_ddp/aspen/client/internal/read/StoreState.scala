@@ -55,21 +55,68 @@ class KeyValueObjectStoreState(
                                 readTimestamp: HLCTimestamp,
                                 val rawData: Option[DataBuffer],
                                 val lockedWriteTransactions: Set[TransactionId],
-                                shared: Option[KeyValueObjectStoreState] = None) extends StoreState(storeId, revision, refcount, timestamp, readTimestamp) {
+                                shared: Option[KeyValueObjectStoreState] = None,
+                                alignmentBase: Option[KeyValueObjectStoreState] = None) extends StoreState(storeId, revision, refcount, timestamp, readTimestamp) {
+
+  import KeyValueObjectStoreState.Layout
+
+  /** This reply's bytes, copied once. Read by the positional restore (KeyValueObjectReader.alignedContents) */
+  private[read] lazy val bytes: Array[Byte] = rawData.fold(Array.emptyByteArray)(_.getByteArray)
+
+  /** Where the fields of this reply lie in `bytes`. Only a state whose reply decoded (kvoss) asks for it */
+  private[read] lazy val layout: Layout = Layout(bytes)
+
+  /** `alignmentBase` when this reply has the same bytes as it everywhere outside the values (left, right and every
+    * entry's value): the same header, entry count and entries, in the same order, with the same keys, revisions,
+    * timestamps and value lengths. Only the value bytes, this store's IDA segments, may differ. Such a reply decodes
+    * exactly as the base does but for its values, so it is not decoded on arrival: its keys, revisions and timestamps
+    * are the base's, and its values are read by position. Stores holding the same entries encode them in the same
+    * order (the iteration order of an immutable HashMap is a function of its key set, but for keys of equal hash), so
+    * under ReedSolomon every up-to-date reply aligns with the first one
+    */
+  val alignedTo: Option[KeyValueObjectStoreState] = alignmentBase.filter: base =>
+    rawData.exists(_.size == base.bytes.length) && Layout.sameOutsideValues(base.bytes, bytes, base.layout)
+
+  /** This state can be an alignment base: its reply carries data and was decoded on its own */
+  private[read] def isAlignmentBase: Boolean =
+    shared.isEmpty && alignedTo.isEmpty && rawData.exists(_.size > 0)
 
   /** Decoded from `rawData`, or taken from `shared`, a state whose rawData is byte for byte the same (the decoding
-    * depends on nothing else, so Replication's identical replies decode once)
+    * depends on nothing else, so Replication's identical replies decode once). Decoded on arrival (a reply that fails
+    * to decode is a corrupt reply) unless the reply is aligned, whose decoding is the base's but for its values: it is
+    * decoded only if the general merge needs it
     */
-  val kvoss: KeyValueObjectStoreState.StoreKeyValueObjectContent = shared match {
+  lazy val kvoss: KeyValueObjectStoreState.StoreKeyValueObjectContent = shared match {
     case Some(other) => other.kvoss
     case None => rawData match {
       case None => new KeyValueObjectStoreState.StoreKeyValueObjectContent(None, None, None, None, Map())
       case Some(db) => KeyValueObjectStoreState.StoreKeyValueObjectContent(db)
     }
   }
+  if alignedTo.isEmpty then kvoss
+
+  /** A decoding with this reply's keys, revisions, timestamps, minimum and maximum: its own, or its base's */
+  private def skeleton: KeyValueObjectStoreState.StoreKeyValueObjectContent = alignedTo.fold(kvoss)(_.kvoss)
+
+  def minimum: Option[Key] = skeleton.minimum
+  def maximum: Option[Key] = skeleton.maximum
+
+  def left: Option[Value] = alignedTo match
+    case None => kvoss.left
+    case Some(base) => base.layout.left.map(range)
+
+  def right: Option[Value] = alignedTo match
+    case None => kvoss.right
+    case Some(base) => base.layout.right.map(range)
+
+  private def range(r: (Int, Int)): Value = Value(java.util.Arrays.copyOfRange(bytes, r._1, r._1 + r._2))
+
+  /** This reply's segment of the value of entry `i` of `layout` (its own, or its base's when aligned) */
+  private[read] def segment(l: Layout, i: Int): Array[Byte] =
+    java.util.Arrays.copyOfRange(bytes, l.valueStart(i), l.valueStart(i) + l.valueLength(i))
 
   def lastUpdateTimestamp: HLCTimestamp = {
-    val i = kvoss.contents.iterator.map(_._2.timestamp)
+    val i = skeleton.contents.iterator.map(_._2.timestamp)
 
     val maxContentTs = i.foldLeft(timestamp)( (maxts, ts) =>  if (ts > maxts) ts else maxts)
 
@@ -78,11 +125,11 @@ class KeyValueObjectStoreState(
 
   /** A blind insert leaves the object's revision unchanged and shows only in its key's revision */
   lazy val appliedTransactions: Set[UUID] =
-    kvoss.contents.valuesIterator.map(_.revision.lastUpdateTxUUID).toSet + revision.lastUpdateTxUUID
+    skeleton.contents.valuesIterator.map(_.revision.lastUpdateTxUUID).toSet + revision.lastUpdateTxUUID
 
   def debugLogStatus(log: String => Unit): Unit = {
     log(s"  KVOSS ${storeId.poolIndex} Rev $revision Ref $refcount TS $timestamp")
-    kvoss.contents.foreach { t =>
+    skeleton.contents.foreach { t =>
       val (key, vs) = t
       log(s"    $key revision ${vs.revision} ${vs.timestamp}")
     }
@@ -91,6 +138,72 @@ class KeyValueObjectStoreState(
 }
 
 object KeyValueObjectStoreState {
+
+  /** Positions in an encoded reply (format: server.store.KVObjectState.encode) of its left and right values (start,
+    * length) and of each entry's start, key and value, in stored order. Built from a reply that decodes
+    */
+  final class Layout(val left: Option[(Int, Int)],
+                     val right: Option[(Int, Int)],
+                     val count: Int,
+                     val entryStart: Array[Int],
+                     val keyStart: Array[Int],
+                     val keyLength: Array[Int],
+                     val valueStart: Array[Int],
+                     val valueLength: Array[Int])
+
+  object Layout {
+    def apply(b: Array[Byte]): Layout =
+      val bb = java.nio.ByteBuffer.wrap(b)
+      def field(): (Int, Int) =
+        val len = Varint.getUnsignedInt(bb)
+        val start = bb.position()
+        bb.position(start + len)
+        (start, len)
+      val mask = bb.get()
+      if (mask & 1 << 0) != 0 then field()
+      if (mask & 1 << 1) != 0 then field()
+      val left = if (mask & 1 << 2) != 0 then Some(field()) else None
+      val right = if (mask & 1 << 3) != 0 then Some(field()) else None
+      val count = Varint.getUnsignedInt(bb)
+      val entryStart = new Array[Int](count)
+      val keyStart = new Array[Int](count)
+      val keyLength = new Array[Int](count)
+      val valueStart = new Array[Int](count)
+      val valueLength = new Array[Int](count)
+      var i = 0
+      while i < count do
+        entryStart(i) = bb.position()
+        bb.position(bb.position() + 16 + 8)
+        val (ks, kl) = field()
+        keyStart(i) = ks
+        keyLength(i) = kl
+        val (vs, vl) = field()
+        valueStart(i) = vs
+        valueLength(i) = vl
+        i += 1
+      new Layout(left, right, count, entryStart, keyStart, keyLength, valueStart, valueLength)
+
+    /** `a` and `b` have the same length and the same bytes everywhere but in the values `l` (the layout of `a`)
+      * places: left, right and each entry's value
+      */
+    def sameOutsideValues(a: Array[Byte], b: Array[Byte], l: Layout): Boolean =
+      if a.length != b.length then
+        false
+      else
+        var pos = 0
+        var same = true
+        def upTo(end: Int, next: Int): Unit =
+          same = same && java.util.Arrays.equals(a, pos, end, b, pos, end)
+          pos = next
+        l.left.foreach((s, n) => upTo(s, s + n))
+        l.right.foreach((s, n) => upTo(s, s + n))
+        var i = 0
+        while same && i < l.count do
+          upTo(l.valueStart(i), l.valueStart(i) + l.valueLength(i))
+          i += 1
+        upTo(a.length, a.length)
+        same
+  }
   class StoreKeyValueObjectContent(val minimum: Option[Key],
                                    val maximum: Option[Key],
                                    val left: Option[Value],

@@ -247,3 +247,37 @@ The branch is `kv-split-layout`, from main after step 2. Each phase ends with a 
   - Run the janusgraph `AspenFixedLengthKCVSTest`.
   - Add a Findings section with before and after.
 - **Merge:** only on your approval, after Phase 3.
+
+## Step 2 result: positional merge (C')
+
+Built on main as described in C': non-Replication replies that match the first decoded reply outside their values
+are aligned with it and restored by position; anything else takes the general merge. Tests: `AlignedRepliesSuite`
+(when a reply aligns, what an aligned reply exposes, restores from every threshold subset and arrival order for RS and
+RARS) and RandomAccessReedSolomon(5,3,4) added to `KeyValueRestoreEquivalenceSuite`; full `sbt test` 4782 passed.
+
+Same session, back-to-back, pinned (`taskset -c 0-3`): before = `e192df85`, after = the change. Medians of 7 trials,
+spread in parentheses.
+
+| Row | before | after | change |
+|---|---|---|---|
+| RS small restore-total (KVReadBenchmark) | 362.94 us (3.39) | 150.23 us (4.31) | -59% |
+| RARS small restore-total | 367.55 us (14.16) | 153.58 us (5.02) | -58% |
+| RS large restore-total | 28.73 us (0.49) | 25.00 us (6.38) | -13% |
+| RARS large restore-total | 36.77 us (1.23) | 30.11 us (1.78) | -18% |
+| Replication small / large restore-total | 42.43 / 8.13 us | 43.24 / 8.35 us | unchanged (path untouched) |
+| rs read-full (KVGetBenchmark) | 496.22 us (145.55) | 338.85 us (56.23) | -32% |
+| rars read-full | 499.18 us (100.47) | 329.91 us (49.04) | -34% |
+| rep read-full | 122.38 us (28.70) | 120.94 us (44.51) | unchanged |
+| rs / rars / rep get-full | 98.27 / 96.36 / 88.42 us | 97.87 / 93.60 / 87.18 us | unchanged (one-key replies) |
+
+Kept: the stage it targets improves 58-59% and end-to-end full reads 32-34%, all beyond the spreads.
+
+The step 3 condition, read literally, holds: pinned RS `read-full` is still 2.8x Replication's (339 vs 121 us). But the
+split layout (C) would not close that gap. C' already restores RS from one decode plus value segments, which is what
+C was for; C could save only the skeleton comparison, a few us. The restore stages now differ from Replication's by
+~107 us (150 vs 43 us small restore-total), and that is the per-value IDA restore (18-22 us), segment copies and
+building the result map from positions. The remaining ~110 us of the end-to-end gap is outside the client restore
+and not yet attributed: an RS read goes to 5 stores against 3, every RS store reads and sends its slice, and the restore waits for the third
+of five replies to match. No slice format change touches those. Recommendation: drop C. The next step for RS full reads, if wanted, is a profile of `read-full` rs to divide
+that ~110 us between store work, messaging and waiting for the replies.
+

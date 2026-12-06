@@ -28,14 +28,48 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     // Identical bodies decode identically whatever object revision their stores report, so a repeat of an earlier
     // reply's bytes reuses its decoding. A reply that fails to decode never reaches here as a sharer: the first one
     // to carry such bytes throws, so no earlier state holds them
-    val shared = cs.objectData.flatMap { db =>
-      responses.valuesIterator.collectFirst {
-        case Right(ss) if ss.rawData.exists(o => o.size == db.size && o.compareTo(db) == 0) => ss
+    //
+    // Other IDAs' replies differ in their value segments, so they are never shared. A reply that matches the first
+    // decoded one outside its values is aligned with it instead (KeyValueObjectStoreState.alignedTo) and restored by
+    // position (alignedContents)
+    if ida.isInstanceOf[Replication] then
+      val shared = cs.objectData.flatMap { db =>
+        responses.valuesIterator.collectFirst {
+          case Right(ss) if ss.rawData.exists(o => o.size == db.size && o.compareTo(db) == 0) => ss
+        }
       }
-    }
-    new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData,
-      cs.lockedWriteTransactions, shared)
+      new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData,
+        cs.lockedWriteTransactions, shared)
+    else
+      val base = responses.valuesIterator.collectFirst { case Right(ss) if ss.isAlignmentBase => ss }
+      new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData,
+        cs.lockedWriteTransactions, alignmentBase = base)
   }
+
+  /** The restored contents when every reply that carries data is one alignment base or aligned with it
+    * (KeyValueObjectStoreState.alignedTo) and there are at least `threshold` of them. Then every entry of the base
+    * sits at the same position in all of those replies with the same key, revision and timestamp, and so reaches the
+    * threshold whatever the replies without data and the object revisions say: the general merge would restore each
+    * key from exactly these segments. The values are restored by position, without decoding the aligned replies
+    */
+  private def alignedContents(states: List[KeyValueObjectStoreState]): Option[Map[Key, KeyValueObjectState.ValueState]] =
+    val withData = states.filter(_.rawData.nonEmpty)
+    withData.find(_.isAlignmentBase) match
+      case Some(base) if withData.size >= threshold && withData.forall(s => (s eq base) || s.alignedTo.exists(_ eq base)) =>
+        val l = base.layout
+        val bb = java.nio.ByteBuffer.wrap(base.bytes)
+        val builder = scala.collection.immutable.HashMap.newBuilder[Key, KeyValueObjectState.ValueState]
+        var i = 0
+        while i < l.count do
+          val e = l.entryStart(i)
+          val revision = ObjectRevision(TransactionId(new UUID(bb.getLong(e), bb.getLong(e + 8))))
+          val timestamp = HLCTimestamp(bb.getLong(e + 16))
+          val key = Key(java.util.Arrays.copyOfRange(base.bytes, l.keyStart(i), l.keyStart(i) + l.keyLength(i)))
+          val value = Value(ida.restoreArray(withData.map(s => s.storeId.poolIndex -> s.segment(l, i))))
+          builder.addOne(key, KeyValueObjectState.ValueState(value, revision, timestamp))
+          i += 1
+        Some(builder.result())
+      case _ => None
 
   /** The decoded contents when every reply that carries data is one shared decoding of a Replication object and
     * there are at least `threshold` of them. Then every key sits in all of those replies with one segment each (same
@@ -67,18 +101,18 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
 
     val storeStates = allStoreStates
 
-    val min = if (matchingStoreStates.count(_.kvoss.minimum.nonEmpty) >= threshold)
-      matchingStoreStates.find(_.kvoss.minimum.nonEmpty).flatMap(_.kvoss.minimum)
+    val min = if (matchingStoreStates.count(_.minimum.nonEmpty) >= threshold)
+      matchingStoreStates.find(_.minimum.nonEmpty).flatMap(_.minimum)
     else
       None
 
-    val max = if (matchingStoreStates.count(_.kvoss.maximum.nonEmpty) >= threshold)
-      matchingStoreStates.find(_.kvoss.maximum.nonEmpty).flatMap(_.kvoss.maximum)
+    val max = if (matchingStoreStates.count(_.maximum.nonEmpty) >= threshold)
+      matchingStoreStates.find(_.maximum.nonEmpty).flatMap(_.maximum)
     else
       None
 
-    val left = if (matchingStoreStates.head.kvoss.left.nonEmpty) {
-      val lleft = matchingStoreStates.flatMap { ss => ss.kvoss.left.map(v => ss.storeId.poolIndex -> v.bytes) }
+    val left = if (matchingStoreStates.head.left.nonEmpty) {
+      val lleft = matchingStoreStates.flatMap { ss => ss.left.map(v => ss.storeId.poolIndex -> v.bytes) }
 
       if (lleft.size < threshold)
         throw BaseObjectReader.NotRestorable(s"KVObject left object attribute is below threshold")
@@ -91,8 +125,8 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     if (debug)
       println(s"DEBUG KV Restore Object pre max")
 
-    val right = if (matchingStoreStates.head.kvoss.right.nonEmpty) {
-      val lright = matchingStoreStates.flatMap { ss => ss.kvoss.right.map(v => ss.storeId.poolIndex -> v.bytes) }
+    val right = if (matchingStoreStates.head.right.nonEmpty) {
+      val lright = matchingStoreStates.flatMap { ss => ss.right.map(v => ss.storeId.poolIndex -> v.bytes) }
 
       if (lright.size < threshold)
         throw BaseObjectReader.NotRestorable(s"KVObject right object attribute is below threshold")
@@ -106,7 +140,7 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     if (debug)
       println(s"DEBUG KV Restore Object pre kv")
 
-    sharedContents(storeStates) match
+    sharedContents(storeStates).orElse(alignedContents(storeStates)) match
       case Some(contents) =>
         if (debug)
           println(s"Restored Contents: $contents")

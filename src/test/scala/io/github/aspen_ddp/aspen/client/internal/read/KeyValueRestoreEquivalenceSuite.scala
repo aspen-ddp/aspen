@@ -6,7 +6,7 @@ import java.util.UUID
 import io.github.aspen_ddp.aspen.client.{CorruptedObject, InvalidObject, KeyValueObjectState, ObjectState}
 import io.github.aspen_ddp.aspen.client.internal.read.KeyValueObjectReaderSuite.*
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
-import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon, Replication}
+import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.network.ReadResponse
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRefcount, ObjectRevision, ReadError, Value}
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -218,7 +218,7 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
 
   private val idas: List[(String, IDA)] =
     List("Replication(3,2)" -> Replication(3, 2), "Replication(5,3)" -> Replication(5, 3),
-      "ReedSolomon(5,3,4)" -> ReedSolomon(5, 3, 4))
+      "ReedSolomon(5,3,4)" -> ReedSolomon(5, 3, 4), "RandomAccessReedSolomon(5,3,4)" -> RandomAccessReedSolomon(5, 3, 4))
 
   for (name, ida) <- idas do
     test(s"$name: moderate perturbations match the oracle") {

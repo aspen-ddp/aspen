@@ -13,8 +13,9 @@ CPUs matter. Unpinned single-caller Replication get became bimodal again (median
 mode 73-95 us) from the clock/placement effect; not investigated. Format changes: see
 docs/superpowers/specs/2026-12-05-kv-format-change-proposal.md, which finds none justified yet and recommends, in
 order, answering readKeys from the store's decoded kvState (done: get -7..-10%, throughput +4..+11% pinned), a
-client positional merge for RS/RARS full-node reads (read-full rs ~510 us vs rep ~155 us), and the split-layout
-format on a branch only if RS read-full stays above 1.5x Replication's.
+client positional merge for RS/RARS full-node reads (done: read-full rs 496 -> 339 us, rars 499 -> 330 us; rep 121 us),
+and the split-layout format on a branch only if RS read-full stays above 1.5x Replication's. It does (2.8x), but the
+rest of the gap is outside the slice decode (see the proposal's Step 2 result): profile rs read-full before more work.
 
 A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
 changed. Fixing it would need a store-level change

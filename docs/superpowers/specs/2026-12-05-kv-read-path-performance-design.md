@@ -374,3 +374,32 @@ hashing of the same instance now that the merge maps are gone. Reverted, `Key` u
 ~49% self and `Key` hashing 8.5%; what remains is the cost of building a CHAMP `Map` per reply, which only a different
 `contents` type would remove (a public-API-adjacent change, not done here). The sized-builder item has no effect to
 measure: `HashMapBuilder` has no size hint.
+
+### Task 7: partial reads for get — dropped by pre-measurement
+
+Before writing any code, KVGetBenchmark ran at `c2b04d32` (after Tasks 4-6), `taskset -c 0-3`, one session, rep then rs
+then rars (medians of 7 trials, spread in parentheses; percentiles from 4,000 single ops):
+
+| IDA | get-full | read-full | get-readKeys | get-full p10 / p50 / p90 / p99 | get-readKeys p10 / p50 / p90 / p99 |
+|---|---|---|---|---|---|
+| rep, pinned | 150.25 us (22.36) | 132.59 us (16.54) | 186.88 us (2.02) | 127 / 141 / 176 / 264 us | 169 / 179 / 215 / 291 us |
+| rs, pinned | 494.05 us (115.95) | 482.16 us (20.64) | 250.64 us (3.13) | 390 / 430 / 619 / 676 us | 212 / 246 / 291 / 386 us |
+| rars, pinned | 486.13 us (64.89) | 455.26 us (23.63) | 224.65 us (2.33) | 370 / 413 / 584 / 636 us | 194 / 218 / 267 / 340 us |
+| rep, unpinned, run 1 | 514.99 us (76.48) | 477.93 us (67.68) | 141.23 us (5.10) | 128 / 608 / 813 / 1010 us | 123 / 133 / 172 / 260 us |
+| rep, unpinned, run 2 | 512.63 us (288.89) | 450.73 us (192.58) | 138.99 us (3.01) | 135 / 654 / 811 / 1030 us | 123 / 135 / 177 / 527 us |
+
+`get-readKeys` is `client.readKeys` of one key of a fixed tier-0 node: it leaves out the tree descent that a partial
+`get` would still pay (`get-full` - `read-full`: ~15-40 us), so it is an upper bound on what Task 7 could gain.
+
+Dropped: under the end-to-end keep rule, measured pinned for Replication, a partial `get` would be at best ~24% slower
+than today's `get-full` (187 vs 150 us). Tasks 4-6 cut the client's full-node restore so far that the stores' cost of
+a partial read (each decodes the node and re-encodes the matching key in `server/store/PartialRead`, ~1 MB of garbage per
+read in the Task 2 GC log) now exceeds what it saves. Nothing was implemented.
+
+Not covered by the pinned rule, and left on the table:
+- RS and RARS, pinned: the bound is about half of `get-full` (251 vs 494 us, 225 vs 486 us), far beyond the spreads.
+  Their full restore still decodes and merges three distinct replies (Task 5's shared decode is Replication-only).
+- Replication, unpinned (janusgraph's configuration): `get-readKeys` stays unimodal (~139 us, spread 3-5 us) while
+  `get-full` keeps its bimodal latency (p10 ~130 us, p50 ~610-650 us), giving a bound of ~73% faster in both runs. Its
+  fast mode matches the pinned one; the slow mode is the clock/placement effect described above, which the larger
+  read appears to trigger and the partial read does not. Not investigated further.

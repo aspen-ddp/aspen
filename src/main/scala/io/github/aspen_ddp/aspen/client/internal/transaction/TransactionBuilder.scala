@@ -329,18 +329,19 @@ class TransactionBuilder(
     * object. The proofs are gathered only if some update carries a revision
     */
   private def refuseUnprovenCarries(): Unit =
-    lazy val proofs = CarriedRevisions.proofs(
-      keyValueUpdates.values.map(kvu => (kvu.pointer.id, kvu.contentLock, kvu.requirements)))
-    keyValueUpdates.valuesIterator.foreach: kvu =>
-      val allocated = allocatingObjects.exists(_.id == kvu.pointer.id)
-      CarriedRevisions.violation(kvu.pointer.id, kvu.requiredRevision, allocated, kvu.operations, proofs).foreach:
-        case CarriedRevisions.Violation.NotRevisionMoving(key) =>
-          throw UnprovenCarriedRevision(kvu.pointer, s"Insert of $key carries a revision in an update with neither " +
-            "a required revision nor an allocation of the object. Add the object's revision as read")
-        case CarriedRevisions.Violation.Unproven(key, revision) =>
-          throw UnprovenCarriedRevision(kvu.pointer, s"Insert of $key carries revision $revision, which no " +
-            s"requirement on another object states. Add KeyRevision($key, $revision) or a content lock holding it " +
-            "to the update of the object the key is moved from")
+    if keyValueUpdates.valuesIterator.exists(kvu => CarriedRevisions.carries(kvu.operations)) then
+      val proofs = CarriedRevisions.proofs(
+        keyValueUpdates.values.map(kvu => (kvu.pointer.id, kvu.contentLock, kvu.requirements)))
+      keyValueUpdates.valuesIterator.foreach: kvu =>
+        val allocated = allocatingObjects.exists(_.id == kvu.pointer.id)
+        CarriedRevisions.violation(kvu.pointer.id, kvu.requiredRevision, allocated, kvu.operations, proofs).foreach:
+          case CarriedRevisions.Violation.NotRevisionMoving(key) =>
+            throw UnprovenCarriedRevision(kvu.pointer, s"Insert of $key carries a revision in an update with neither " +
+              "a required revision nor an allocation of the object. Add the object's revision as read")
+          case CarriedRevisions.Violation.Unproven(key, revision) =>
+            throw UnprovenCarriedRevision(kvu.pointer, s"Insert of $key carries revision $revision, which no " +
+              s"requirement on another object states. Add KeyRevision($key, $revision) or a content lock holding it " +
+              "to the update of the object the key is moved from")
 
   def update(
               pointer: KeyValueObjectPointer,

@@ -80,7 +80,10 @@
   at vote and apply re-check (`RequirementsChecker.refuseUnprovenCarries`, the one rule in
   `common.transaction.CarriedRevisions`) unless the update has a required revision or the transaction allocates the
   object, and another object's `KeyRevision` or `FullContentLock` entry in the same description states the carried
-  (key, revision). The proofs map is built only when some update carries a revision, once per check
+  (key, revision). The proofs come from the whole description, not the store's hosted requirements (a move's source
+  may be in another pool): `Tx` implements `CarriedRevisions.Proofs` from `txd.requirements` and passes itself to
+  `check` and `RequirementsApplyer.apply`; its map is built only when an update hosted here carries a revision, once
+  per Tx
 - Allocations (transaction-requirements 9.4): an object in `txd.allocatingObjects` is loaded like any other (cache,
   `deleting`, backend read). Only a backend miss gives the fresh `Allocating` state (`Tx.allocationLoaded`). An
   existing state goes into `Tx.allocatedOver`, and every requirement on it fails with `ObjectExists`, at vote and at

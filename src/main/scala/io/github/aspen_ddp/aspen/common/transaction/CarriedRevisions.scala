@@ -19,6 +19,21 @@ object CarriedRevisions:
     case NotRevisionMoving(key: Key)
     case Unproven(key: Key, revision: ObjectRevision)
 
+  /** A transaction's proofs, built at most once and only when asked. A store's Tx supplies them from its whole
+    * description (`txd.requirements`): the requirements a store checks are only those on objects it hosts, which
+    * need not include a move's source (it may be in another pool)
+    */
+  trait Proofs:
+    def carryProofs: Map[(Key, ObjectRevision), Set[ObjectId]]
+
+  object Proofs:
+    def of(requirements: List[TransactionRequirement]): Proofs = new Proofs:
+      lazy val carryProofs = CarriedRevisions.proofs(requirements)
+
+  /** The proofs that `requirements` (a whole transaction description) state */
+  def proofs(requirements: List[TransactionRequirement]): Map[(Key, ObjectRevision), Set[ObjectId]] =
+    proofs(requirements.collect { case kv: KeyValueUpdate => (kv.objectPointer.id, kv.contentLock, kv.requirements) })
+
   /** Each (key, revision) a KeyRevision or FullContentLock entry states, with the objects stating it */
   def proofs(updates: Iterable[(ObjectId, Option[FullContentLock], List[KeyRequirement])])
       : Map[(Key, ObjectRevision), Set[ObjectId]] =

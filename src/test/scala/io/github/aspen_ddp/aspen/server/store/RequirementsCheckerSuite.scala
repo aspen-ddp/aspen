@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, SetMax, SetRight, KeyValueOperation, KeyValueObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
-import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, AppendMismatch, VersionBump, WithinRangeError}
+import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, CarriedRevisions, AppendMismatch, VersionBump, WithinRangeError}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -1611,11 +1611,12 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     emptyKVObject() + (oid2 -> src)
 
   /** The destination moves to a new revision and carries kk1's rev1; `source` is the source's update, if any */
+  private val carryDest = KeyValueUpdate(kp1, Some(rev1), None, Nil)
+  private val carryData = kvData(List(Insert(kk1, Array[Byte](7), Some(rev1))))
+
   private def checkCarry(source: Option[KeyValueUpdate], applying: Boolean) =
-    val dest = KeyValueUpdate(kp1, Some(rev1), None, Nil)
-    val updates = Map(oid1 -> kvData(List(Insert(kk1, Array[Byte](7), Some(rev1))))) ++
-      source.map(_ => oid2 -> DataBuffer.Empty)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, dest :: source.toList, carryObjects(), updates,
+    val updates = Map(oid1 -> carryData) ++ source.map(_ => oid2 -> DataBuffer.Empty)
+    RequirementsChecker.check(tx1, HLCTimestamp.now, carryDest :: source.toList, carryObjects(), updates,
       applying = applying)._1
 
   test("a carried Insert without a proof votes CarriedRevisionRefused") {
@@ -1630,6 +1631,22 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val source = KeyValueUpdate(kp2, None, Some(FullContentLock(List(KeyRevision(kk1, rev1)))), Nil)
     for applying <- List(false, true) do
       checkCarry(Some(source), applying) shouldBe Map()
+  }
+
+  test("a carried Insert is proven by a source this store does not host, through the description's proofs") {
+    // The store checks only its own objects (Tx.requirements); the source, in another pool, is only in the description
+    val source = KeyValueUpdate(kp2, None, Some(FullContentLock(List(KeyRevision(kk1, rev1)))), Nil)
+    val description = CarriedRevisions.Proofs.of(List(carryDest, source))
+    val objects = emptyKVObject()
+    for applying <- List(false, true) do
+      RequirementsChecker.check(tx1, HLCTimestamp.now, List(carryDest), objects, Map(oid1 -> carryData),
+        applying = applying)._1 shouldBe Map(oid1 -> CarriedRevisionRefused())
+      RequirementsChecker.check(tx1, HLCTimestamp.now, List(carryDest), objects, Map(oid1 -> carryData),
+        applying = applying, carryProofs = description)._1 shouldBe Map()
+    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(carryDest), objects, Map(oid1 -> carryData),
+      carryProofs = description)
+    result.uncommittable shouldBe empty
+    objects(oid1).kvState.get.content.keySet shouldBe Set(kk1)
   }
 
   test("every requirement on an allocated object the store already holds fails with ObjectExists (Req F11)") {

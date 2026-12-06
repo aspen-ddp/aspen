@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxAcceptResponse, TxC
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueOperation, Metadata, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ReadError}
 import io.github.aspen_ddp.aspen.common.paxos.{Accept, Acceptor, PersistentState, Prepare, ProposalId}
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
+import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, CarriedRevisions, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.network.Messenger
 import io.github.aspen_ddp.aspen.server.store.backend.{CommitError, CommitState, UpdateForm}
@@ -53,7 +53,7 @@ class Tx( trs: TransactionRecoveryState,
             * object shows its update, or forgotten with no promise, vote, accept or CRL save. Never set for a recovered
             * transaction
             */
-          val muted: Boolean = false) extends Logging {
+          val muted: Boolean = false) extends Logging with CarriedRevisions.Proofs {
 
   val transactionId: TransactionId = txd.transactionId
 
@@ -70,6 +70,11 @@ class Tx( trs: TransactionRecoveryState,
   private val requirements: List[TransactionRequirement] = txd.requirements.filter:
     case tor: TransactionObjectRequirement => pointersById.contains(tor.objectPointer.id)
     case _ => true
+
+  /** The proofs of carried key revisions, from the whole description: `requirements` may lack a move's source, which
+    * can be in another pool (RequirementsChecker.check). Built only if an update hosted here carries a revision
+    */
+  lazy val carryProofs: Map[(Key, ObjectRevision), Set[ObjectId]] = CarriedRevisions.proofs(txd.requirements)
 
   private def pointerOf(objectId: ObjectId): ObjectPointer = pointersById(objectId)
   private var disposition = trs.disposition
@@ -1104,7 +1109,7 @@ class Tx( trs: TransactionRecoveryState,
 
       val (checked, l) = RequirementsChecker.check(transactionId, txd.startTimestamp, requirements, objects, ou,
         frontend.maxSliceSize, frontend.maxKVSliceSize, allocatedOver = allocatedOver,
-        allocating = txd.allocatingObjects)
+        allocating = txd.allocatingObjects, carryProofs = this)
       // Only on a rebuilt store that may lack a committed growth its lost incarnation voted for (Frontend, Inherited
       // growth; cross-document-review.md 2.3): no growing update of such an object is admitted until it is repaired
       val m =
@@ -1266,7 +1271,8 @@ class Tx( trs: TransactionRecoveryState,
     val reinserts = blindReinsertObjects(ou, failedHere)
 
     val result = RequirementsApplyer.apply(transactionId, txd.startTimestamp, requirements,
-      objects -- failedHere, ou, frontend.maxSliceSize, frontend.maxKVSliceSize, allocatedOver, txd.allocatingObjects)
+      objects -- failedHere, ou, frontend.maxSliceSize, frontend.maxKVSliceSize, allocatedOver, txd.allocatingObjects,
+      carryProofs = this)
 
     // Objects that threw partway through their update hold partially-applied, potentially
     // corrupt state. Drop them from the cache so the next access reloads the last durable

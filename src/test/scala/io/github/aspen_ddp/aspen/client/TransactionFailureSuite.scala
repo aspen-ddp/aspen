@@ -155,6 +155,22 @@ class TransactionFailureSuite extends IntegrationTestSuite:
       err shouldBe a[UnprovenCarriedRevision]
       after.revision should be(before.revision)
 
+  atest("transactUntilSuccessful fails at once with UnprovenCarriedRevision instead of retrying"):
+    given ExecutionContext = executionContext
+    import io.github.aspen_ddp.aspen.common.objects.{Insert, Key}
+    var attempts = 0
+    for
+      before <- client.read(radicle)
+      err <- client.transactUntilSuccessful: tx =>
+        attempts += 1
+        tx.update(radicle, Some(before.revision), None, Nil,
+          List(Insert(Key(Array[Byte](99)), Array[Byte](1), Some(before.revision))))
+        Future.successful(())
+      .failed
+    yield
+      err shouldBe a[UnprovenCarriedRevision]
+      attempts should be(1)
+
   atest("transactUntilSuccessfulWithRecovery fails at once with UnpinnedTransaction"):
     given ExecutionContext = executionContext
     var attempts = 0

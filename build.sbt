@@ -5,7 +5,7 @@ lazy val root = (project in file(".")).
   settings(
 
     name         := "aspen",
-    version      := "0.1-SNAPSHOT",
+    version      := "0.6-SNAPSHOT",
     scalaVersion := "3.7.3",
     organization := "io.github.aspen-ddp",
     homepage     := Some(url("https://github.com/aspen-ddp/aspen")),

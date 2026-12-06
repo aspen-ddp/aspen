@@ -241,7 +241,7 @@ but the third is currently just a proof-of-concept.
   provides a proof-of-concept implementation of Aspen serving as the backend for a graph database
 
 To build an application of your own, run `sbt publishLocal` and depend on
-`"io.github.aspen-ddp" %% "aspen" % "0.1-SNAPSHOT"`. Aspen is not published to a public repository yet. Its test fixtures,
+`"io.github.aspen-ddp" %% "aspen" % "0.6-SNAPSHOT"`. Aspen is not published to a public repository yet. Its test fixtures,
 which run a whole Aspen system in memory, are published too (`% "compile->compile;test->test"`).
 
 # Running an Aspen System

@@ -609,3 +609,64 @@ inclusive (was 73.6%; `PartialRead.skip` 6.2% of it). The store floor is now `Ob
 one-pass scan is not dominant, so this does not by itself call for the offset-indexed format proposal.
 
 Commands: `[taskset -c 0-3] sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark <rep|rs|rars> [conc]'`.
+
+### Store lock listing
+
+Change (`3ce295f0`). A present key's exclusive lock moved from its `server/store/ValueState` entry into
+`KVObjectState.keyLocks`, beside `absentKeyLocks`, so `ObjectState.lockedKeys` and `lockedWriteTransactions`, which
+every read computes for its reply, cost the locks held rather than a walk of every entry of the node. Semantics are
+unchanged: `keyLocks` holds only present keys (taking a Key slot of an absent key takes nothing, an applied Delete
+drops the key's lock with its entry, an Insert keeps it), and `KeyLocksSuite` checks a per-step lock-state digest of
+300 random lock/unlock/apply sequences against the one computed before the change.
+
+Method. KVGetBenchmark, one session, back-to-back: before = `ba6a584b` (a force-removed git worktree), after = the
+change. Medians of 7 trials, spread (max-min) in parentheses. Pinned = `taskset -c 0-3`; "P-cores" = `taskset -c 0-15`
+(the 8 hyperthreaded performance cores of this i9-12900K; CPUs 16-23 are efficiency cores); unpinned = all 24 CPUs.
+
+Single caller, `get-full`:
+
+| Run | before | after | change | p10 / p50 / p90 before | after |
+|---|---|---|---|---|---|
+| rep, pinned | 112.92 us (8.87) | 95.95 us (3.40) | -15% | 87 / 100 / 180 us | 62 / 75 / 167 us |
+| rs, pinned | 131.19 us (5.41) | 103.80 us (12.08) | -21% | 93 / 119 / 178 us | 71 / 90 / 173 us |
+| rars, pinned | 130.43 us (8.60) | 103.88 us (9.92) | -20% | 99 / 128 / 190 us | 71 / 89 / 171 us |
+| rep, P-cores | 98.29 us (9.12) | 105.76 us (43.81) | +8% | 78 / 106 / 173 us | 62 / 131 / 240 us |
+| rs, P-cores | 84.79 us (0.68) | 96.52 us (8.45) | +14% | 67 / 78 / 127 us | 64 / 82 / 159 us |
+| rars, P-cores | 86.19 us (4.01) | 99.55 us (13.99) | +16% | 69 / 79 / 128 us | 70 / 92 / 163 us |
+| rep, unpinned (3 pairs) | 152.92 / 245.72 / 151.04 us | 242.56 / 250.84 / 194.26 us | bimodal | | |
+| rs, unpinned (3 pairs) | 124.16 / 110.68 / 114.10 us | 223.05 / 178.88 / 192.99 us | bimodal | | |
+| rars, unpinned (3 pairs) | 107.88 / 124.05 / 116.21 us | 221.82 / 255.99 / 222.09 us | bimodal | | |
+
+Concurrent gets/s, 4 / 8 callers:
+
+| IDA | CPUs | before | after | change |
+|---|---|---|---|---|
+| rep | pinned | 11862 (344) / 11860 (2399) | 13164 (515) / 14246 (1158) | +11% / +20% |
+| rs | pinned | 9915 (141) / 10717 (688) | 12129 (329) / 12499 (994) | +22% / +17% |
+| rars | pinned | 9916 (183) / 10797 (235) | 11631 (934) / 13206 (946) | +17% / +22% |
+| rep | P-cores | 15605 (552) / 16599 (1145) | 15465 (666) / 17390 (1846) | -1% / +5% |
+| rs | P-cores | 15420 (762) / 16197 (797) | 15678 (546) / 17690 (1266) | +2% / +9% |
+| rars | P-cores | 15134 (937) / 16024 (1142) | 15515 (728) / 17503 (1888) | +3% / +9% |
+| rep | unpinned, 4 pairs | 11803 / 11717 / 11690 / 11408 ; 11819 / 12144 / 11651 / 11724 | 10379 / 8080 / 8517 / 8833 ; 6295 / 6119 / 7629 / 9374 | -11..-31% ; -20..-50% |
+| rs | unpinned, 4 pairs | 11705 / 11639 / 11544 / 11460 ; 11750 / 11811 / 11822 / 11788 | 10256 / 10316 / 10115 / 10015 ; 9536 / 9658 / 9444 / 9855 | -12..-13% ; -16..-20% |
+| rars | unpinned, 4 pairs | 11368 / 11525 / 11866 / 11625 ; 11602 / 11628 / 11791 / 11790 | 10518 / 10369 / 10162 / 10178 ; 10269 / 9834 / 10078 / 9766 | -7..-14% ; -11..-17% |
+
+Reading.
+- Pinned, where the keep rule is measured, every row improves beyond its spread: single-caller `get` -15 to -21%,
+  throughput +11 to +22%. Pinned single-caller Replication `get` is now 96 us (Option 1: 107-113 us).
+- Unpinned on all 24 CPUs, throughput falls, reproducibly over four alternating before/after pairs (rep 8 callers
+  from ~11.8k to 6.1-9.4k gets/s). Restricted to the 16 performance-core CPUs, the same runs are much faster on both
+  sides (15-17.7k) and the change is neutral to +9%. The change only removes work from store threads, so this is
+  consistent with the scheduler placing the now lighter store threads on efficiency cores (and with the powersave
+  clock effect of the earlier Findings), not with added work. Not investigated further: it is a property of this
+  hybrid desktop's scheduling, but it is what an unpinned deployment on such a CPU would see.
+- Single-caller medians off the 4 pinned CPUs are bimodal on both sides (spreads up to 128 us): the fast mode is
+  faster after (min 60 -> 44-48 us, p10 lower), the slow mode is larger. Same clock/placement effect as Option 1.
+
+Profile after the change (rep get-full pinned, JFR `settings=profile`, get-full phase; that run's get-full 109.14 us):
+182 samples in 10 s (Option 1: 357). Store threads 40.1% (was 70.3%), client threads 58.2%. `lockedKeys` and
+`lockedWriteTransactions` are ~3% together (were 34.7% + 22.4%). The store's read is now mostly
+`PartialRead.filter` (31.9% of all samples, ~80% of store samples: `keySetMatcher` 18.1%, `skip` 7.7%, varints 5%);
+the rest of a get is the client (read driver setup, reply delivery, TierEngine descent) and thread hand-offs.
+
+Commands: as above, plus `taskset -c 0-15` for the P-core rows.

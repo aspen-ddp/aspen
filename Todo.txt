@@ -1,10 +1,12 @@
 TODO
 ====
 
-The store-side PartialRead.reduce decodes the whole 64 KiB KeyValue node to return one key; a lookup that seeks the
-key without a full decode would likely recover the pinned Replication get regression (147 -> 208 us) and cut the
-floor of every partial read (see Findings, After Task 7 and Part 4 condition in
-docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md).
+TKVL get is now dominated store-side: a JFR of the partial get (rep) put 74% of samples in PartialRead.reduce, 62% in
+KVObjectState.decode of the whole 64 KiB node to return one key, ~9% in lockedKeys. First try a format-free one-pass
+decode-and-filter (no Map, locked keys only for the requested keys). Seeking without scanning needs an offset-indexed
+node encoding, i.e. a format change (see Part 4 of docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md);
+write that proposal if the one-pass scan stays dominant. Recovering pinned Replication get (147 -> 208 us after the
+partial read) is unmeasured, and pinned rep (4 shared CPUs) is the least representative configuration.
 
 A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
 changed. Fixing it would need a store-level change

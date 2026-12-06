@@ -466,3 +466,36 @@ rep unpinned), and `get-full` is only ~20-35 us above it. That floor is store-si
 client decode of one entry; none of it is in the three stages. No measurement shows decode/merge/restore at >= 50% of
 `get`, so the condition is judged not to hold and no format proposal is warranted. It is a judgment from the control
 rows, not a measured stage share: a per-stage profile of the partial `get` was not taken.
+
+### Part 4 condition, restated with a profile of the partial get (Task 8 fix)
+
+Scope. The condition above was evaluated for `get` only (the TKVL lookup, which is what janusgraph's `getSlice` pays).
+Full-node reads remain on other paths (root and upper tiers, writes, restarts, range walks, `read` of a whole node) and
+their cost is unchanged by Task 7: full-node restore-total is rep 39 us, rs 348 us, rars 350 us (After Task 6 session),
+so for RS/RARS a full-node read is still dominated by reply-decode + merge-resolve + ida-restore. Not evaluating those
+paths is a scoping choice (the plan's goal is the lookup), not a finding that they are cheap.
+
+Profile. KVGetBenchmark rep at HEAD `1a95172f` (code of `8ec81900`), `taskset -c 0-3`, JFR `settings=profile`, the
+`get-full` phase only (10 s, 1,464 `jdk.ExecutionSample`s, aggregated with the scratch `jfrtop.py`). That run's medians:
+get-full 224.96 us, get-readKeys 200.50 us (session drift versus the 207.85 us above). Samples by thread: 91.9% store
+threads (`aspen-store`), 8.0% client ExecutionContext threads, 0.1% heartbeat. Inclusive: `PartialRead.reduce`/`filter`
+73.6%, of which `KVObjectState.decode` 61.9% (the whole node decoded into a `Map`: top self frames
+`BitmapIndexedMapNode.updated` 17.3%, `Statics.anyHash` 7.6%, `copyAndInsertValue` 6.2%, `ArraysSupport.hashCode` 4.6%),
+the filter itself (`BitmapIndexedMapNode.filterImpl` 10.9%) and `getContent` 9.0%; `ObjectState.lockedKeys` /
+`lockedWriteTransactions` 9.4% (computed over the whole node's keys on a read). Client-side reply decode, merge and
+restore of the one-key reply are in the 8%; `KVObjectState.encode` is 0.2-0.3%. Hand-offs and messaging cost CPU samples
+only where they run on a thread, and do not stand out (`AbstractQueuedSynchronizer` 0.7%); time spent waiting between
+threads is not sampled, so latency outside CPU (the part of get-full not on a CPU) is not attributed by this profile.
+
+Verdict. The literal condition (client-side reply-decode + merge-resolve + ida-restore >= 50% of get-full) does not hold:
+those are ~8% of samples. But the profile contradicts the earlier attribution: the get floor is not mostly messaging, it
+is the store-side full decode of the 64 KiB node (62%) to return one key. That is now the dominant remaining cost of
+`get`, and the natural next step. Part of it needs no format change: decode-and-filter in one pass over the bytes
+without building the node's `Map`, and computing locked keys only for the requested keys. Seeking to a key without
+scanning the node would need an offset-indexed node encoding, which is a format change and overlaps Part 4's candidates
+(sorted offset-indexed encoding). Recommended: try the format-free one-pass filter first; write the format-change
+proposal (Task 9) only if a one-pass scan remains dominant after that. Not measured: how much of get-full the one-pass
+filter would remove.
+
+Commands: `taskset -c 0-3 sbt 'set Test / run / fork := true' 'set Test / run / javaOptions ++= Seq("-XX:StartFlightRecording=filename=<scratchpad>/final.jfr,settings=profile")' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark rep'`,
+then `jfrtop.py final.jfr <get-full phase start> <read-full phase start>`.

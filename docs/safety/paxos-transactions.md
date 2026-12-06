@@ -250,12 +250,15 @@ may then become durable after its `TxFinalized`; the ordering holds for the firs
 repair scan allows for the rest.
 
 **P15 Proof of commit is sound.** If an object a store hosts shows revision `ObjectRevision(txid)` (or, for a
-KeyValueUpdate without a required revision, some key carries it), T committed, because only an applied commit writes
-it (`server/store/RequirementsApplyer.appliedBy`). A Tx on the abort path whose acceptor is memoryless
+KeyValueUpdate without a required revision, some entry holds both T's revision and T's start timestamp), T committed,
+because only an applied commit writes it (`server/store/RequirementsApplyer.appliedBy`). The timestamp is needed
+because a TKVL move carries a key's revision into another object at the mover's strictly later timestamp
+(transaction-requirements 2.6). A Tx on the abort path whose acceptor is memoryless
 (`Tx.mayProve`: nothing accepted and no Paxos state recovered) and whose objects show the update sends its proposer a
 `TxResolved(committed, late = false, proof = true)` instead of a vote (`Tx.proveCommitted`). The proof is not an
 outcome: the driver stops proposing abort and starts a post-proof round (10.5); stores ignore proofs. A proof is not
-available for traceless changes (refcount-only, key deletions) or when later transactions overwrote the revision.
+available for traceless changes (refcount-only, key deletions, a KeyValue allocation whose entries are all carried)
+or when later transactions overwrote the revision.
 
 **P16 Pin rule.** Every client transaction carries a pin, a write that invalidates its own requirement once applied,
 or is marked `Transaction.replaySafe(reason)`; `TransactionBuilder` fails one without with `UnpinnedTransaction`

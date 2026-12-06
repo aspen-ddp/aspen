@@ -30,6 +30,12 @@ class CarriedRevisionsSuite extends AnyFunSuite with Matchers:
     CarriedRevisions.violation(dest, None, false, ops, throw new AssertionError("proofs evaluated")) shouldBe None
   }
 
+  test("only an Insert with a revision is carried") {
+    CarriedRevisions.carried(Insert(k, Array[Byte](7), Some(r))) shouldBe true
+    CarriedRevisions.carried(Insert(k, Array[Byte](7))) shouldBe false
+    CarriedRevisions.carried(Delete(k)) shouldBe false
+  }
+
   test("a carry in an update with neither a required revision nor an allocation is refused") {
     val proofs = CarriedRevisions.proofs(List((source, None, List(KeyRevision(k, r)))))
     violation(carry(r), proofs, requiredRevision = None) shouldBe Some(Violation.NotRevisionMoving(k))

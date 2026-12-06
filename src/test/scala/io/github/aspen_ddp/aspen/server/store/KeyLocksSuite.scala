@@ -59,7 +59,7 @@ class KeyLocksSuite extends AnyFunSuite with Matchers:
     val payload = KeyValueOperation.encode(ops, ida)(0)
     val deletes = ops.exists(_.isInstanceOf[Delete])
     val update = KeyValueUpdate(ptr, None, None, checks, deletesKeys = deletes)
-    val result = RequirementsApplyer.apply(t, ts, List(update), Map(oid -> os), Map(oid -> payload))
+    val result = RequirementsTesting.apply(t, ts, List(update), Map(oid -> os), Map(oid -> payload))
     withClue(s"apply of $ops by $t: ")(result.skippedReasons shouldBe Map())
     result.failed shouldBe Set()
 

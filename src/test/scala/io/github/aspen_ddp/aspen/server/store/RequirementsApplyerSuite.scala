@@ -46,7 +46,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     // An Insert needs a check on its key unless it has a required revision (refuseBlindWrites)
     val keyChecks = if requiredRevision.isEmpty then List(KeyValueUpdate.DoesNotExist(Key(Array[Byte](1)))) else Nil
     val req = KeyValueUpdate(kp1, requiredRevision, None, keyChecks)
-    val result = RequirementsApplyer.apply(tx1, timestamp, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload))
+    val result = RequirementsTesting.apply(tx1, timestamp, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload))
     assert(result.skipped.isEmpty)
     assert(result.failed.isEmpty)
     o
@@ -77,7 +77,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
 
     val req = DataUpdate(p1, rev1, DataUpdateOperation.Overwrite)
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(result.skipped.isEmpty)
     assert(result.failed.isEmpty)
@@ -98,7 +98,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     // rev2 does not match the object's rev1
     val req = DataUpdate(p1, rev2, DataUpdateOperation.Overwrite)
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(result.skipped == Set(oid1))
     assert(result.skippedReasons(oid1).isInstanceOf[RevisionMismatch])
@@ -121,10 +121,10 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     val req = KeyValueUpdate(kp1, Some(rev1), None, Nil)
 
     // The check decodes the operations, so the update cannot pass it and then fail partway through application
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)._1 shouldBe
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)._1 shouldBe
       Map(oid1 -> RequirementCheckFailure())
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(result.skipped == Set(oid1))
     assert(result.failed.isEmpty)
@@ -136,7 +136,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     val badUpdate = KeyValueUpdate(kp1, Some(rev1), None, Nil)
     val refcountUpdate = RefcountUpdate(kp1, ref1, ObjectRefcount(2, 2))
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now,
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now,
       List(badUpdate, refcountUpdate), objects, updates)
 
     assert(result.skipped == Set(oid1))
@@ -155,7 +155,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
         ida.encode(DataBuffer(content))(i))
       val delta = ida.appendDeltas(content.length, more)(i)
 
-      val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.Append)),
+      val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.Append)),
         HashMap(oid1 -> o), HashMap(oid1 -> delta.encode))
 
       assert(result.uncommittable.isEmpty)
@@ -171,7 +171,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     // Delta computed for a different current length
     val delta = ida.appendDeltas(content.length + 40, Array[Byte](1, 2, 3))(0)
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.Append)),
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.Append)),
       HashMap(oid1 -> o), HashMap(oid1 -> delta.encode))
 
     assert(result.uncommittable == Set(oid1))
@@ -184,7 +184,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     val o = new ObjectState(oid1, Metadata(rev1, ref1, ts1), ObjectType.Data, slice)
     val delta = AppendDelta(16, 16, List(XorRegion(4, Array[Byte](1, 2, 3))), None)
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.WriteRange)),
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.WriteRange)),
       HashMap(oid1 -> o), HashMap(oid1 -> delta.encode))
 
     val expected = Array.tabulate[Byte](16)(_.toByte)
@@ -201,7 +201,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     val o = new ObjectState(oid1, Metadata(rev1, ref1, ts1), ObjectType.Data, slice)
     val delta = AppendDelta(24, 24, List(XorRegion(4, Array[Byte](1, 2, 3))), None)
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.WriteRange)),
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(DataUpdate(p1, rev1, DataUpdateOperation.WriteRange)),
       HashMap(oid1 -> o), HashMap(oid1 -> delta.encode))
 
     assert(result.uncommittable == Set(oid1))
@@ -213,7 +213,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     val o = mkDataObject()
     val req = DataUpdate(p1, rev1, DataUpdateOperation.Overwrite)
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o),
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o),
       HashMap(oid1 -> DataBuffer(new Array[Byte](5))), maxSliceSize = Some(4))
 
     assert(result.skipped == Set(oid1))
@@ -250,7 +250,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
   private def applyBlindInsert(o: ObjectState, txid: TransactionId, ts: HLCTimestamp, value: Array[Byte],
                                maxSliceSize: Option[Long] = None): RequirementsApplyer.Result =
     val payload = KeyValueOperation.encode(List(Insert(blindKey, value)), Replication(3, 2))(0)
-    RequirementsApplyer.apply(txid, ts, List(KeyValueUpdate(kp1, None, None, List(KeyValueUpdate.Exists(blindKey)))),
+    RequirementsTesting.apply(txid, ts, List(KeyValueUpdate(kp1, None, None, List(KeyValueUpdate.Exists(blindKey)))),
       HashMap(oid1 -> o), HashMap(oid1 -> payload), maxSliceSize)
 
   private def blindValue(o: ObjectState): (Seq[Byte], ObjectRevision, HLCTimestamp) =
@@ -307,7 +307,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
 
     val d = mkDataObject()
     d.metadata = d.metadata.copy(timestamp = wall(500))
-    val result = RequirementsApplyer.apply(txA, wall(300), List(RefcountUpdate(p1, ref1, ObjectRefcount(2, 2))),
+    val result = RequirementsTesting.apply(txA, wall(300), List(RefcountUpdate(p1, ref1, ObjectRefcount(2, 2))),
       HashMap(oid1 -> d), HashMap())
     assert(result.uncommittable.isEmpty)
     assert(d.metadata.refcount == ObjectRefcount(2, 2))
@@ -401,5 +401,40 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
   test("appliedBy still counts a blind write's entry") {
     val o = kvObjectWithEntry(ObjectRevision(tx1), HLCTimestamp(100))
     RequirementsApplyer.appliedBy(tx1, HLCTimestamp(100), blindUpdate, HashMap(oid1 -> o)) shouldBe Set(oid1)
+  }
+
+  // A KeyValue allocation moves no revision: the allocated state keeps ObjectRevision.Allocating (Tx.allocationLoaded)
+
+  /** A fresh allocated KeyValue object, as a backend miss gives it */
+  private def allocatedKVObject(): ObjectState =
+    val kvos = new KVObjectState
+    val o = new ObjectState(oid1, Metadata(ObjectRevision.Allocating, ObjectRefcount.Allocating, ts1),
+      ObjectType.KeyValue, kvos.encode())
+    o.kvState = Some(kvos)
+    o
+
+  /** Applies tx1's allocation of oid1 with `ops` as its initial content; the source oid2 proves carriedKey at rev2 */
+  private def allocateWith(o: ObjectState, ts: HLCTimestamp, ops: List[KeyValueOperation]): List[KeyValueUpdate] =
+    val dest = KeyValueUpdate(kp1, None, None, Nil)
+    val source = KeyValueUpdate(kp2, None, Some(FullContentLock(List(KeyRevision(carriedKey, rev2)))), Nil)
+    val payload = KeyValueOperation.encode(ops, Replication(3, 2))(0)
+    RequirementsApplyer.apply(tx1, ts, List(dest), HashMap(oid1 -> o), HashMap(oid1 -> payload),
+      allocating = Set(oid1), carryProofs = CarriedRevisions.Proofs.of(List(dest, source))).uncommittable shouldBe empty
+    List(dest)
+
+  test("appliedBy finds no trace of an allocation whose entries all carry other revisions") {
+    // Tolerated: the move's source update, at a required revision, still shows tx1, and proofs are best-effort
+    val o = allocatedKVObject()
+    val reqs = allocateWith(o, wall(100), List(Insert(carriedKey, Array[Byte](5), Some(rev2))))
+    o.metadata.revision shouldBe ObjectRevision.Allocating
+    RequirementsApplyer.appliedBy(tx1, wall(100), reqs, HashMap(oid1 -> o)) shouldBe empty
+  }
+
+  test("appliedBy counts an allocation with an entry written at the transaction's revision and timestamp") {
+    val o = allocatedKVObject()
+    val reqs = allocateWith(o, wall(100),
+      List(Insert(carriedKey, Array[Byte](5), Some(rev2)), Insert(blindKey, Array[Byte](6))))
+    o.metadata.revision shouldBe ObjectRevision.Allocating
+    RequirementsApplyer.appliedBy(tx1, wall(100), reqs, HashMap(oid1 -> o)) shouldBe Set(oid1)
   }
 }

@@ -253,3 +253,31 @@ class ReconcileSuite extends AnyFunSuite with Matchers:
     val locked = plan(missing, missing, kvRead(Map(k1 -> rev(2))), ReadLocks(Set(), objectLevel = true))
     locked.changesNothing shouldBe true
     locked.result.complete shouldBe false
+
+  // A TKVL move carries a key's revision (transaction-requirements 2.6, Repair)
+
+  /** The read of a node a move updated at `revision`: each key `n` holds value(n) at its revision and timestamp */
+  private def movedRead(keys: Map[Key, (ObjectRevision, HLCTimestamp)], revision: ObjectRevision): KeyValueObjectState =
+    val contents = keys.map { case (k, (r, t)) => k -> ClientValueState(value(k.bytes(0)), r, t) }
+    new KeyValueObjectState(kvPtr, revision, ObjectRefcount(1, 1), ts(20), ts(20), ida, None, None, None, None,
+      contents)
+
+  test("a store that missed a carrying update is found by repair and installs the carried revision"):
+    // The move at rev(5), ts(20), carried k1's rev(2) into this node; the lagging store never applied it
+    val lagging = kvStore(Map(k0 -> rev(1)))
+    val p = plan(lagging, lagging, movedRead(Map(k0 -> (rev(1), ts(5)), k1 -> (rev(2), ts(20))), rev(5)))
+    p.changesNothing shouldBe false
+    p.revision shouldBe Some(rev(5))
+    p.installs shouldBe Map(k1 -> ClientValueState(slice(value(1)), rev(2), ts(20)))
+    p.result.complete shouldBe true
+
+  test("a lagging store already holding the carried (key, revision) is found by the object revision alone"):
+    // It missed the move (and the split that moved k1 out before it), so it holds k1 at rev(2) from before: the same
+    // value. Keys are compared by revision only, so the key is kept and only its entry timestamp stays older
+    val lagging = kvStore(Map(k0 -> rev(1), k1 -> rev(2)))
+    val p = plan(lagging, lagging, movedRead(Map(k0 -> (rev(1), ts(5)), k1 -> (rev(2), ts(20))), rev(5)))
+    p.changesNothing shouldBe false
+    p.revision shouldBe Some(rev(5))
+    p.installs shouldBe empty
+    p.timestamp shouldBe Some(ts(20))
+    p.result.complete shouldBe true

@@ -81,9 +81,10 @@ transaction timestamp first, and the revision only on a timestamp tie.
 carried Insert unless both hold:
 
 - **Revision-moving or allocating.** The update has a `requiredRevision`, or the transaction allocates the object.
-  This keeps `appliedBy`'s object-revision test the one that decides for every update that carries revisions, and
-  matches what every TKVL move already does (`stageJoin`, `applyChange` for `Split`/`SplitMany`, `splitAt`,
-  allocations).
+  This keeps 2.5's blind-write rule, and matches what every TKVL move already does (`stageJoin`, `applyChange` for
+  `Split`/`SplitMany`, `splitAt`, allocations). (Correction after review: a KeyValue allocation moves no revision, so
+  an allocated node whose entries are all carried shows `appliedBy` no trace; tolerated, see transaction-requirements
+  2.6.)
 - **Proven.** For each carried `(key K, revision r)`, a requirement on a *different* object in the same transaction
   description states `KeyRevision(K, r)`: in a KeyValueUpdate's key requirements or in its `FullContentLock`. The
   carried update's own object never proves its own carry. Any other object counts (no attempt to identify "the"
@@ -125,6 +126,9 @@ user moving a key onto one its object holds gets last-writer-wins: the carried e
 store and a late apply of the older write loses `insertWins`. Repair compares per-key revisions only
 (`RepairSnapshot`), so a store holding the older value under the same revision would look equal per key; it is still
 found because the carrying update moved the object's revision (the first check above), which that store lacks.
+(Correction after review: a missed allocation is found because the store lacks the object; a key already held at the
+carried revision keeps its older entry timestamp; carrying onto a key the destination holds is unsupported. See
+transaction-requirements 2.6, Repair.)
 
 ### Client: TKVL move sites
 

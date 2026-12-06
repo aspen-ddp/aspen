@@ -54,7 +54,9 @@ object RequirementsApplyer extends Logging {
     * entry may hold revision r without r's transaction having written it there, even in an object r wrote blindly
     * that this store missed. The carried entry's timestamp is its mover's, strictly later than r's: every move site
     * calls `ensureHappensAfter` on each entry it carries, as read, before the builder takes the start timestamp from
-    * `HLCTimestamp.now`. So only r's own write has r's timestamp.
+    * `HLCTimestamp.now`. So only r's own write has r's timestamp. A KeyValue allocation moves no revision, so an
+    * allocated node whose entries are all carried shows no trace either; the move's source update, at a required
+    * revision, still does (transaction-requirements 2.6).
     */
   def appliedBy(transactionId: TransactionId,
                 timestamp: HLCTimestamp,
@@ -84,7 +86,7 @@ object RequirementsApplyer extends Logging {
             maxKVSliceSize: Option[Long] = None,
             allocatedOver: Set[ObjectId] = Set(),
             allocating: Set[ObjectId] = Set(),
-            carryProofs: CarriedRevisions.Proofs = null): Result = {
+            carryProofs: CarriedRevisions.Proofs): Result = {
 
     // Get a list of all objects that are unfit for accepting the changes in this transaction
     val skippedReasons = RequirementsChecker.check(transactionId, timestamp, requirements, objects, objectUpdates,

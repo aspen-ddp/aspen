@@ -8,8 +8,12 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentL
   * vote and at the apply re-check, so a client that bypasses the builder cannot issue one).
   *
   * An Insert that carries a key's revision (a TKVL split or join moving the key) is accepted only when both hold:
-  *  - the update has a required revision or the transaction allocates the object, so the object-revision test of
-  *    RequirementsApplyer.appliedBy decides for every update that carries revisions;
+  *  - the update has a required revision or the transaction allocates the object, as 2.5's blind-write rule needs.
+  *    With a required revision the update moves the object's revision, which RequirementsApplyer.appliedBy tests and
+  *    repair compares. A KeyValue allocation does not move it (the object keeps ObjectRevision.Allocating, and a store
+  *    that missed the allocation lacks the object), so an allocated node whose entries are all carried shows appliedBy
+  *    no trace of the transaction. That is tolerated: every move also updates its source at a required revision, which
+  *    does show it, and a proof of commit is best-effort (paxos-transactions P15; UnackedCommits covers the rest);
   *  - a requirement on a different object of the same transaction states KeyRevision(key, revision), in its key
   *    requirements or its FullContentLock. The source's stores enforce it when they vote, so a committed carried
   *    revision was the key's revision at commit. The carrying object never proves its own carry.
@@ -45,30 +49,29 @@ object CarriedRevisions:
       }
     }
 
-  /** True if some Insert of `ops` carries a revision: the only updates the rule concerns */
-  def carries(ops: List[KeyValueOperation]): Boolean =
-    ops.exists:
-      case i: Insert => i.revision.nonEmpty
-      case _ => false
+  /** True if `op` is an Insert that carries a revision: the only operations the rule concerns. Callers test it in a
+    * pass over the operations they already make (KVWrites.of, TransactionBuilder's operation scan), so an update that
+    * carries nothing pays for no extra pass
+    */
+  def carried(op: KeyValueOperation): Boolean = op match
+    case i: Insert => i.revision.nonEmpty
+    case _ => false
 
-  /** The first carried Insert of `ops` (an update of `objectId`) the rule refuses. `proofs` is evaluated only when
-    * `ops` hold a carried Insert (only an Insert carries a revision), and then once
+  /** The first carried Insert of `ops` (an update of `objectId`) the rule refuses. Callers ask only for updates that
+    * carry a revision (see `carried`). `proofs` is evaluated at the first carried Insert, and then once
     */
   def violation(objectId: ObjectId, requiredRevision: Option[ObjectRevision], allocated: Boolean,
                 ops: List[KeyValueOperation],
                 proofs: => Map[(Key, ObjectRevision), Set[ObjectId]]): Option[Violation] =
-    if !carries(ops) then
-      None
-    else
-      val stated = proofs
-      ops.iterator.flatMap {
-        case i: Insert if i.revision.nonEmpty =>
-          val r = i.revision.get
-          if requiredRevision.isEmpty && !allocated then
-            Some(Violation.NotRevisionMoving(i.key))
-          else if !stated.get((i.key, r)).exists(_.exists(_ != objectId)) then
-            Some(Violation.Unproven(i.key, r))
-          else
-            None
-        case _ => None
-      }.nextOption()
+    lazy val stated = proofs
+    ops.iterator.flatMap {
+      case i: Insert if i.revision.nonEmpty =>
+        val r = i.revision.get
+        if requiredRevision.isEmpty && !allocated then
+          Some(Violation.NotRevisionMoving(i.key))
+        else if !stated.get((i.key, r)).exists(_.exists(_ != objectId)) then
+          Some(Violation.Unproven(i.key, r))
+        else
+          None
+      case _ => None
+    }.nextOption()

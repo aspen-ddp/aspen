@@ -11,8 +11,10 @@ import scribe.Logging
   *
   * @param keys        Keys named by an Insert or Delete
   * @param objectLevel Whether any operation changes the object's minimum, maximum, left or right
+  * @param carries     Whether any Insert carries a key's revision (CarriedRevisions): noted in this pass so the
+  *                    carried-revision rule costs an update that carries nothing no pass of its own
   */
-final case class KVWrites(keys: Set[Key], objectLevel: Boolean)
+final case class KVWrites(keys: Set[Key], objectLevel: Boolean, carries: Boolean = false)
 
 object KVWrites extends Logging {
 
@@ -22,12 +24,15 @@ object KVWrites extends Logging {
   def of(ops: List[KeyValueOperation]): KVWrites =
     var keys = Set[Key]()
     var objectLevel = false
+    var carries = false
     ops.foreach {
-      case o: Insert => keys += o.key
+      case o: Insert =>
+        keys += o.key
+        if o.revision.nonEmpty then carries = true
       case o: Delete => keys += o.key
       case _ => objectLevel = true
     }
-    KVWrites(keys, objectLevel)
+    KVWrites(keys, objectLevel, carries)
 
   def decode(data: DataBuffer): KVWrites = of(KeyValueOperation.decode(data.asReadOnlyBuffer(), decodeRevision, HLCTimestamp(0)))
 

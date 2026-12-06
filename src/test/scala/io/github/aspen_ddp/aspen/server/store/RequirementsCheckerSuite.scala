@@ -79,7 +79,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -99,7 +99,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     o.lockedToTransaction = Some(tx1)
     val req = DataUpdate(p1, reqRev, op)
     val updates = payload.map(p => HashMap[ObjectId, DataBuffer](oid1 -> p)).getOrElse(HashMap[ObjectId, DataBuffer]())
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), updates)
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), updates)
   }
 
   test("Append with matching revision and delta passes") {
@@ -190,7 +190,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1,HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1,HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -214,7 +214,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -230,7 +230,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       o.kvState = Some(new KVObjectState)
       HashMap(oid1 -> o)
     val kvReq = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.DoesNotExist(Key(Array[Byte](1)))))
-    val (kvErrs, kvNonObject) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(kvReq), kvObjects(), updates)
+    val (kvErrs, kvNonObject) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(kvReq), kvObjects(), updates)
     kvErrs shouldBe Map(oid1 -> MissingObject())
     kvNonObject shouldBe empty
 
@@ -241,7 +241,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
            DataUpdate(p1, rev1, DataUpdateOperation.Overwrite),
            RefcountUpdate(p1, deleted, ObjectRefcount(3, 1)))
     do
-      val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects(), updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects(), updates)
       withClue(req.toString) {
         oerrs shouldBe Map(oid1 -> MissingObject())
         errs shouldBe empty
@@ -256,7 +256,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
   test("SharedRevisionLock okay") {
     val objects = sharedLockFixture()
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)),
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)),
       objects, Map())
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -265,7 +265,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   test("two SharedRevisionLocks on one object both pass") {
     val objects = sharedLockFixture()
     RequirementsLocker.lock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
-    val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)),
+    val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)),
       objects, Map())
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -278,14 +278,14 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   /** Locks tx1 shared, then checks a tx2 DataUpdate on the same object at time `now` */
   private def collideWithSharedLock(objects: Map[ObjectId, ObjectState]): Map[ObjectId, RequirementError] =
     RequirementsLocker.lock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
-    val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now,
+    val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now,
       List(DataUpdate(p1, rev1, DataUpdateOperation.Overwrite)), objects, Map(oid1 -> DataBuffer.Empty),
       nanoTime = () => now)
     assert(errs.isEmpty)
     oerrs
 
   private def checkSharedAt(objects: Map[ObjectId, ObjectState], time: Long) =
-    RequirementsChecker.check(tx3, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)), objects, Map(),
+    RequirementsTesting.check(tx3, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)), objects, Map(),
       nanoTime = () => time)
 
   test("DataUpdate collides with a held SharedRevisionLock") {
@@ -299,7 +299,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   test("a writer at a stale revision reports the mismatch and opens no exclusive preference window") {
     val objects = sharedLockFixture()
     RequirementsLocker.lock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
-    val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now,
+    val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now,
       List(DataUpdate(p1, rev2, DataUpdateOperation.Overwrite)), objects, Map(oid1 -> DataBuffer.Empty),
       nanoTime = () => now)
     assert(oerrs == Map(oid1 -> RevisionMismatch()))
@@ -314,7 +314,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val objects = sharedLockFixture() ++ Map(oid2 -> mkobjs()._2)
     RequirementsLocker.lock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
     val reqs = List(DataUpdate(p1, rev1, DataUpdateOperation.Overwrite), VersionBump(p2, rev1))
-    val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, reqs, objects,
+    val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, reqs, objects,
       Map(oid1 -> DataBuffer.Empty), nanoTime = () => now)
     assert(oerrs == Map(oid1 -> TransactionCollision(tx1), oid2 -> RevisionMismatch()))
     assert(errs.isEmpty)
@@ -326,7 +326,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     RequirementsLocker.lock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
     val reqs = List(DataUpdate(p1, rev1, DataUpdateOperation.Overwrite),
       LocalTimeRequirement(HLCTimestamp(1), LocalTimeRequirement.Requirement.LessThan))
-    val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, reqs, objects,
+    val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, reqs, objects,
       Map(oid1 -> DataBuffer.Empty), nanoTime = () => now)
     assert(oerrs == Map(oid1 -> TransactionCollision(tx1)))
     assert(errs == List(LocalTimeError()))
@@ -357,10 +357,10 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val reqs = List(DataUpdate(p1, rev1, DataUpdateOperation.Overwrite))
     val updates = Map(oid1 -> DataBuffer.Empty)
 
-    RequirementsChecker.check(tx2, HLCTimestamp.now, reqs, objects, updates)._1.keySet shouldBe Set(oid1)
+    RequirementsTesting.check(tx2, HLCTimestamp.now, reqs, objects, updates)._1.keySet shouldBe Set(oid1)
     objects(oid1).exclusiveWaitUntil = 0
 
-    val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, reqs, objects, updates, applying = true)
+    val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, reqs, objects, updates, applying = true)
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
     // Applying takes no locks, so it does not hold off shared lockers either
@@ -379,13 +379,13 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     collideWithSharedLock(objects)
     // Tx unlocks before applying, so the re-check at apply time must not be refused by the window
     RequirementsLocker.unlock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)), objects, Map())
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, List(SharedRevisionLock(p1, rev1)), objects, Map())
     assert(result.uncommittable.isEmpty)
   }
 
   test("SharedRevisionLock fails on revision mismatch") {
     val objects = sharedLockFixture()
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(SharedRevisionLock(p1, rev2)),
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(SharedRevisionLock(p1, rev2)),
       objects, Map())
     assert(oerrs == Map(oid1 -> RevisionMismatch()))
     assert(errs.isEmpty)
@@ -397,7 +397,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     assert(objects(oid1).lockHolders == Set(tx1))
     RequirementsLocker.unlock(tx1, List(SharedRevisionLock(p1, rev1)), objects, Map())
     assert(objects(oid1).sharedLocks.isEmpty)
-    val (oerrs, _) = RequirementsChecker.check(tx2, HLCTimestamp.now,
+    val (oerrs, _) = RequirementsTesting.check(tx2, HLCTimestamp.now,
       List(DataUpdate(p1, rev1, DataUpdateOperation.Overwrite)), objects, Map(oid1 -> DataBuffer.Empty))
     assert(oerrs.isEmpty)
   }
@@ -421,7 +421,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> TransactionCollision(tx2))
     assert(oerrs == expected)
@@ -447,7 +447,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> TransactionCollision(tx2))
     assert(oerrs == expected)
@@ -471,7 +471,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> RevisionMismatch())
     assert(oerrs == expected)
@@ -481,7 +481,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   // A deleted object has no ObjectState on its stores, so a replay that pins it cannot pass there
   test("a revision requirement on an object absent from the store fails") {
     for req <- List(ExclusiveRevisionLock(p1, rev1), DataUpdate(p1, rev1, DataUpdateOperation.Overwrite)) do
-      val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), HashMap[ObjectId, ObjectState](),
+      val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), HashMap[ObjectId, ObjectState](),
         HashMap[ObjectId, DataBuffer](oid1 -> DataBuffer.Empty))
       withClue(s"$req: ") {
         oerrs shouldBe Map(oid1 -> MissingObject())
@@ -506,7 +506,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> RevisionMismatch())
     assert(oerrs == expected)
@@ -531,7 +531,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -557,7 +557,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     o.lockedToTransaction = Some(tx1)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -581,7 +581,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     objects += (o.objectId -> o)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> MissingObjectUpdate())
     assert(oerrs == expected)
@@ -609,7 +609,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     o.lockedToTransaction = Some(tx2)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> TransactionCollision(tx2))
     assert(oerrs == expected)
@@ -635,7 +635,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> RevisionMismatch())
     assert(oerrs == expected)
@@ -661,7 +661,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects += (o.objectId -> o)
     updates += (o.objectId -> DataBuffer.Empty)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     expected += (o.objectId -> RefcountMismatch())
     assert(oerrs == expected)
@@ -683,7 +683,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     var objects: HashMap[ObjectId, ObjectState] = new HashMap
     var updates: HashMap[ObjectId, DataBuffer] = new HashMap
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -705,7 +705,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     var updates: HashMap[ObjectId, DataBuffer] = new HashMap
     var expected: HashMap[ObjectId, RequirementError] = new HashMap
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs == List(LocalTimeError()))
@@ -767,7 +767,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       val lst = List(KeyRevision(k1, rev1), KeyRevision(k2, rev1))
       val req = KeyValueUpdate(kp1, Some(rev1), Some(FullContentLock(lst)), List())
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -777,7 +777,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       val lst = List(KeyRevision(k1, rev1), KeyRevision(k2, rev1))
       val req = KeyValueUpdate(kp1, Some(rev1), Some(FullContentLock(lst)), List())
 
-      val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> TransactionCollision(tx2))
@@ -790,7 +790,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       val req = KeyValueUpdate(kp1, Some(rev1), Some(FullContentLock(lst)), List())
 
       // Checked as tx2, which holds k2's lock: for any other transaction the lock collision is reported first
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> ContentMismatch())
@@ -802,7 +802,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       val lst = List(KeyRevision(k1, rev1))
       val req = KeyValueUpdate(kp1, Some(rev1), Some(FullContentLock(lst)), List())
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> ContentMismatch())
@@ -814,7 +814,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       val lst = List(KeyRevision(k1, rev2), KeyRevision(k2, rev1), KeyRevision(k3, rev1))
       val req = KeyValueUpdate(kp1, Some(rev1), Some(FullContentLock(lst)), List())
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> ContentMismatch())
@@ -825,7 +825,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.KeyRevision(k1, rev1)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -834,7 +834,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.KeyRevision(k1, rev2)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> RevisionMismatch())
@@ -846,7 +846,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.contentLocked = Some(tx2)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.Exists(k1)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> TransactionCollision(tx2))
@@ -858,7 +858,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.Exists(k1)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -867,7 +867,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.MayExist(k1)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -876,7 +876,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.MayExist(k4)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -885,7 +885,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.DoesNotExist(k1)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> KeyExistenceError())
@@ -896,7 +896,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.DoesNotExist(k4)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -905,7 +905,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.Exists(k2)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> TransactionCollision(tx2))
@@ -916,7 +916,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.TimestampEquals(k1, ts1)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -925,7 +925,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     // k1 and k2 hold timestamp ts1. Each comparison holds exactly as named: the key's timestamp against the given one
     def timestampCheck(kreq: KeyValueUpdate.KeyRequirement): Map[ObjectId, RequirementError] =
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(kreq))
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
       assert(errs.isEmpty)
       oerrs
 
@@ -941,7 +941,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     {
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k2, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -951,7 +951,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.min = Some(k1)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k2, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -962,7 +962,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.max = Some(k3)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k2, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -974,7 +974,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.max = Some(k3)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k2, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       assert(oerrs.isEmpty)
       assert(errs.isEmpty)
@@ -986,7 +986,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.min = Some(k3)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k2, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> WithinRangeError())
@@ -1000,7 +1000,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.max = Some(k4)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k1, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> WithinRangeError())
@@ -1015,7 +1015,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       kvos.max = Some(k3)
       val req = KeyValueUpdate(kp1, Some(rev1), None, List(KeyValueUpdate.WithinRange(k4, ByteArrayKeyOrdering)))
 
-      val (oerrs, errs) = RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)
+      val (oerrs, errs) = RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)
 
       var expected: HashMap[ObjectId, RequirementError] = new HashMap
       expected += (o.objectId -> WithinRangeError())
@@ -1048,7 +1048,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     val req = KeyValueUpdate(kp1, Some(rev1), None, List(null))
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     var expected: HashMap[ObjectId, RequirementError] = new HashMap
     expected += (o.objectId -> RequirementCheckFailure())
@@ -1068,7 +1068,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     val req = LocalTimeRequirement(ts1, null)
 
-    val (oerrs, errs) = RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates)
+    val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates)
 
     assert(oerrs.isEmpty)
     assert(errs == List(RequirementCheckFailure()))
@@ -1080,7 +1080,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
                          maxSliceSize: Option[Long]) =
     val o = new ObjectState(oid1, Metadata(rev1, ref1, ts1), ObjectType.Data, current)
     val req = DataUpdate(p1, rev1, op)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload),
       maxSliceSize)
 
   test("Overwrite exactly at the max slice size passes") {
@@ -1152,7 +1152,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val req = KeyValueUpdate(kp1, Some(rev1), None, deleteRevisions(kvos, ops),
       deletesKeys = ops.exists(_.isInstanceOf[Delete]))
     val payload = KeyValueOperation.encode(ops, Replication(3, 2))(0)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload),
       maxSliceSize)
 
   test("KeyValue insert that pushes the serialized size over the max slice size fails") {
@@ -1209,7 +1209,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val req = KeyValueUpdate(kp1, Some(rev1), None, deleteRevisions(kvos, ops),
       deletesKeys = ops.exists(_.isInstanceOf[Delete]))
     val payload = KeyValueOperation.encode(ops, Replication(3, 2))(0)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), HashMap(oid1 -> o), HashMap(oid1 -> payload),
       Some(limit), applying = applying)._1
 
   private def kvWith(n: Int, valueSize: Int = 1): KVObjectState =
@@ -1308,12 +1308,12 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     RequirementsLocker.lock(tx1, List(req), objects, Map())
 
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates) shouldBe (Map(), Nil)
-    RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)._1 shouldBe
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates) shouldBe (Map(), Nil)
+    RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)._1 shouldBe
       Map(oid1 -> TransactionCollision(tx1))
 
     RequirementsLocker.unlock(tx1, List(req), objects, Map())
-    RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates) shouldBe (Map(), Nil)
+    RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates) shouldBe (Map(), Nil)
   }
 
   test("a full content lock on an empty object collides with another transaction's content lock") {
@@ -1323,9 +1323,9 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     RequirementsLocker.lock(tx1, List(req), objects, Map())
 
-    RequirementsChecker.check(tx2, HLCTimestamp.now, List(req), objects, updates)._1 shouldBe
+    RequirementsTesting.check(tx2, HLCTimestamp.now, List(req), objects, updates)._1 shouldBe
       Map(oid1 -> TransactionCollision(tx1))
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(req), objects, updates) shouldBe (Map(), Nil)
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects, updates) shouldBe (Map(), Nil)
   }
 
   // ---- Object-level requirements and key-level locks collide in both arrival orders ----
@@ -1353,10 +1353,10 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   private def lockThenCheck(first: TransactionRequirement, second: TransactionRequirement) =
     val objects = kvObjectWithKey()
     val updates = Map(oid1 -> DataBuffer.Empty)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(first), objects, updates, nanoTime = () => 0L) shouldBe
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(first), objects, updates, nanoTime = () => 0L) shouldBe
       (Map(), Nil)
     RequirementsLocker.lock(tx1, List(first), objects, Map())
-    RequirementsChecker.check(tx2, HLCTimestamp.now, List(second), objects, updates, nanoTime = () => 0L)._1
+    RequirementsTesting.check(tx2, HLCTimestamp.now, List(second), objects, updates, nanoTime = () => 0L)._1
 
   private val conflicting: List[(String, TransactionRequirement, TransactionRequirement)] = List(
     ("a required object revision", objectRevision, keyLevel),
@@ -1385,9 +1385,9 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val objects = kvObjectWithKey()
     objects(oid1).reloadRequired = true
     for applying <- List(false, true) do
-      RequirementsChecker.check(tx1, HLCTimestamp.now, List(keyLevel), objects, Map(oid1 -> DataBuffer.Empty),
+      RequirementsTesting.check(tx1, HLCTimestamp.now, List(keyLevel), objects, Map(oid1 -> DataBuffer.Empty),
         applying = applying)._1 shouldBe Map(oid1 -> StaleObjectState())
-      RequirementsChecker.check(tx1, HLCTimestamp.now, List(shared), objects, Map(), applying = applying)._1 shouldBe
+      RequirementsTesting.check(tx1, HLCTimestamp.now, List(shared), objects, Map(), applying = applying)._1 shouldBe
         Map(oid1 -> StaleObjectState())
   }
 
@@ -1403,7 +1403,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val updates: Map[ObjectId, DataBuffer] = Map(oid1 -> kvData(ops))
     def writes: Map[ObjectId, KVWrites] = KVWrites.from(requirements, updates)
     def check(objects: Map[ObjectId, ObjectState], applying: Boolean = false): Map[ObjectId, RequirementError] =
-      RequirementsChecker.check(txid, HLCTimestamp.now, requirements, objects, updates, applying = applying,
+      RequirementsTesting.check(txid, HLCTimestamp.now, requirements, objects, updates, applying = applying,
         nanoTime = () => 0L)._1
     def lock(objects: Map[ObjectId, ObjectState]): Unit = RequirementsLocker.lock(txid, requirements, objects, writes)
     def unlock(objects: Map[ObjectId, ObjectState]): Unit =
@@ -1477,14 +1477,14 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   }
 
   test("a key Delete without deletesKeys is rejected") {
-    val (objErrors, _) = RequirementsChecker.check(tx1, HLCTimestamp.now,
+    val (objErrors, _) = RequirementsTesting.check(tx1, HLCTimestamp.now,
       List(KeyValueUpdate(kp1, None, None, Nil, deletesKeys = false)), kvObjectWithKey(),
       Map(oid1 -> kvData(List(Delete(kk1)))))
     objErrors(oid1) shouldBe UnflaggedDelete()
   }
 
   test("a flagged key Delete passes") {
-    val (objErrors, _) = RequirementsChecker.check(tx1, HLCTimestamp.now,
+    val (objErrors, _) = RequirementsTesting.check(tx1, HLCTimestamp.now,
       List(KeyValueUpdate(kp1, None, None, List(KeyRevision(kk1, rev1)), deletesKeys = true)), kvObjectWithKey(),
       Map(oid1 -> kvData(List(Delete(kk1)))))
     objErrors shouldBe empty
@@ -1538,7 +1538,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       KVTx(tx1, List(req), List(insert(kk1))).check(kvObjectWithKey()) shouldBe Map()
     KVTx(tx1, Nil, List(insert(kk9)), requiredRevision = Some(rev1)).check(kvObjectWithKey()) shouldBe Map()
     val locked = KeyValueUpdate(kp1, None, Some(KeyValueUpdate.FullContentLock(List(KeyRevision(kk1, rev1)))), Nil)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(locked), kvObjectWithKey(),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(locked), kvObjectWithKey(),
       Map(oid1 -> kvData(List(insert(kk9)))), nanoTime = () => 0L)._1 shouldBe Map()
   }
 
@@ -1547,7 +1547,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     KVTx(tx1, Nil, List(SetMax(kk9))).check(kvObjectWithKey()) shouldBe Map(oid1 -> BlindWrite())
     // A content lock does not move the revision a repair proof locks
     val locked = KeyValueUpdate(kp1, None, Some(KeyValueUpdate.FullContentLock(List(KeyRevision(kk1, rev1)))), Nil)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(locked), kvObjectWithKey(),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(locked), kvObjectWithKey(),
       Map(oid1 -> kvData(List(SetMax(kk9)))), nanoTime = () => 0L)._1 shouldBe Map(oid1 -> BlindWrite())
   }
 
@@ -1558,14 +1558,14 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     val locked = KeyValueUpdate(kp1, None, Some(KeyValueUpdate.FullContentLock(List(KeyRevision(kk1, rev1)))), Nil,
       deletesKeys = true)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(locked), kvObjectWithKey(),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(locked), kvObjectWithKey(),
       Map(oid1 -> kvData(List(Delete(kk1)))), nanoTime = () => 0L)._1 shouldBe Map()
 
     // The initial content of an object the transaction allocates
     val initial = KeyValueUpdate(kp1, None, None, Nil, deletesKeys = true)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(initial), kvObjectWithKey(), Map(oid1 -> kvData(ops)),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(initial), kvObjectWithKey(), Map(oid1 -> kvData(ops)),
       nanoTime = () => 0L, allocating = Set(oid1))._1 shouldBe Map()
-    RequirementsChecker.check(tx1, HLCTimestamp.now, List(initial), kvObjectWithKey(), Map(oid1 -> kvData(ops)),
+    RequirementsTesting.check(tx1, HLCTimestamp.now, List(initial), kvObjectWithKey(), Map(oid1 -> kvData(ops)),
       nanoTime = () => 0L)._1 shouldBe Map(oid1 -> BlindWrite())
   }
 
@@ -1616,7 +1616,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
   private def checkCarry(source: Option[KeyValueUpdate], applying: Boolean) =
     val updates = Map(oid1 -> carryData) ++ source.map(_ => oid2 -> DataBuffer.Empty)
-    RequirementsChecker.check(tx1, HLCTimestamp.now, carryDest :: source.toList, carryObjects(), updates,
+    RequirementsTesting.check(tx1, HLCTimestamp.now, carryDest :: source.toList, carryObjects(), updates,
       applying = applying)._1
 
   test("a carried Insert without a proof votes CarriedRevisionRefused") {
@@ -1639,7 +1639,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val description = CarriedRevisions.Proofs.of(List(carryDest, source))
     val objects = emptyKVObject()
     for applying <- List(false, true) do
-      RequirementsChecker.check(tx1, HLCTimestamp.now, List(carryDest), objects, Map(oid1 -> carryData),
+      RequirementsTesting.check(tx1, HLCTimestamp.now, List(carryDest), objects, Map(oid1 -> carryData),
         applying = applying)._1 shouldBe Map(oid1 -> CarriedRevisionRefused())
       RequirementsChecker.check(tx1, HLCTimestamp.now, List(carryDest), objects, Map(oid1 -> carryData),
         applying = applying, carryProofs = description)._1 shouldBe Map()
@@ -1647,6 +1647,21 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       carryProofs = description)
     result.uncommittable shouldBe empty
     objects(oid1).kvState.get.content.keySet shouldBe Set(kk1)
+  }
+
+  test("an update that carries no revision never asks for the proofs") {
+    val unasked = new CarriedRevisions.Proofs:
+      def carryProofs = throw new AssertionError("proofs asked for")
+    val plain = KeyValueUpdate(kp1, Some(rev1), None, Nil)
+    for applying <- List(false, true) do
+      RequirementsChecker.check(tx1, HLCTimestamp.now, List(plain), emptyKVObject(),
+        Map(oid1 -> kvData(List(Insert(kk1, Array[Byte](7))))), applying = applying,
+        carryProofs = unasked)._1 shouldBe Map()
+  }
+
+  test("KVWrites notes whether an update carries a revision") {
+    KVWrites.of(List(Insert(kk1, Array[Byte](7)))).carries shouldBe false
+    KVWrites.of(List(Insert(kk1, Array[Byte](7)), Insert(kk1, Array[Byte](7), Some(rev1)))).carries shouldBe true
   }
 
   test("every requirement on an allocated object the store already holds fails with ObjectExists (Req F11)") {
@@ -1659,11 +1674,11 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       DataUpdate(p2, rev2, DataUpdateOperation.Overwrite))
     val objects = HashMap(oid1 -> o1, oid2 -> o2)
     val updates = HashMap(oid1 -> DataBuffer(Array[Byte](1)), oid2 -> DataBuffer(Array[Byte](2)))
-    RequirementsChecker.check(tx1, HLCTimestamp.now, reqs, objects, updates)._1 shouldBe empty
-    RequirementsChecker.check(tx1, HLCTimestamp.now, reqs, objects, updates, allocatedOver = Set(oid1))._1 shouldBe
+    RequirementsTesting.check(tx1, HLCTimestamp.now, reqs, objects, updates)._1 shouldBe empty
+    RequirementsTesting.check(tx1, HLCTimestamp.now, reqs, objects, updates, allocatedOver = Set(oid1))._1 shouldBe
       Map(oid1 -> ObjectExists())
 
-    val result = RequirementsApplyer.apply(tx1, HLCTimestamp.now, reqs, objects, updates, allocatedOver = Set(oid1))
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp.now, reqs, objects, updates, allocatedOver = Set(oid1))
     result.uncommittable shouldBe Set(oid1)
     o1.metadata.revision shouldBe ObjectRevision.Allocating
     o2.metadata.revision shouldBe ObjectRevision(tx1)

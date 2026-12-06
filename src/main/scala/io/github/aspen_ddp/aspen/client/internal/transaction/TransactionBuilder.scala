@@ -121,7 +121,10 @@ class TransactionBuilder(
           keyValueUpdates += (kvptr -> KVUpdate(kvptr, None, None, Nil, Nil))
 
     keyValueUpdates.valuesIterator.foreach(refuseBlindWrites)
-    refuseUnprovenCarries()
+    // One pass over each update's operations: whether it deletes a key (its deletesKeys flag) and whether it carries a
+    // key's revision (only those are checked against the carried-revision rule)
+    val scanned = keyValueUpdates.valuesIterator.map(kvu => (kvu, scanOperations(kvu.operations))).toList
+    refuseUnprovenCarries(scanned.collect { case (kvu, (_, true)) => kvu })
 
     // Checked here, not in setRefcount, since the object may be marked allocating after its refcount is set
     requirements.foreach:
@@ -129,9 +132,9 @@ class TransactionBuilder(
         throw RefcountSerialNotAdvanced(ru.objectPointer, ru.requiredRefcount, ru.newRefcount)
       case _ =>
 
-    keyValueUpdates.valuesIterator.foreach: kvu =>
+    scanned.foreach: (kvu, scan) =>
       val kv = KeyValueUpdate(kvu.pointer, kvu.requiredRevision, kvu.contentLock, kvu.requirements,
-        deletesKeys = kvu.operations.exists(_.isInstanceOf[Delete]))
+        deletesKeys = scan._1)
       requirements = kv.copy(pinned = Pins.writesCheckedKey(kv, kvu.operations)) :: requirements
 
     // Ensure the transaction has at least one requirement
@@ -307,6 +310,15 @@ class TransactionBuilder(
     * first, and is superseded (a no-op) at one that applied a later write of it, so the two orders diverge unreported
     * (transaction-requirements R15, 9.3). Stores refuse the same writes (RequirementsChecker, BlindWrite).
     */
+  /** Whether `ops` delete a key, and whether they carry a key's revision (CarriedRevisions.carried) */
+  private def scanOperations(ops: List[KeyValueOperation]): (Boolean, Boolean) =
+    var deletes = false
+    var carries = false
+    ops.foreach: op =>
+      if op.isInstanceOf[Delete] then deletes = true
+      else if CarriedRevisions.carried(op) then carries = true
+    (deletes, carries)
+
   private def refuseBlindWrites(kvu: KVUpdate): Unit =
     if !allocatingObjects.exists(_.id == kvu.pointer.id) then
       BlindWrites.violation(kvu.requiredRevision, kvu.contentLock, kvu.requirements, kvu.operations).foreach:
@@ -326,13 +338,13 @@ class TransactionBuilder(
   /** The carried-revision rule (common.transaction.CarriedRevisions), mirroring the stores (RequirementsChecker,
     * CarriedRevisionRefused): an Insert carrying a key's revision needs an update that requires a revision or
     * allocates the object, and a KeyRevision or content-lock entry stating the carried (key, revision) on another
-    * object. The proofs are gathered only if some update carries a revision
+    * object. `carrying` are the updates whose operations carry a revision; the proofs are gathered only if there are any
     */
-  private def refuseUnprovenCarries(): Unit =
-    if keyValueUpdates.valuesIterator.exists(kvu => CarriedRevisions.carries(kvu.operations)) then
+  private def refuseUnprovenCarries(carrying: List[KVUpdate]): Unit =
+    if carrying.nonEmpty then
       val proofs = CarriedRevisions.proofs(
         keyValueUpdates.values.map(kvu => (kvu.pointer.id, kvu.contentLock, kvu.requirements)))
-      keyValueUpdates.valuesIterator.foreach: kvu =>
+      carrying.foreach: kvu =>
         val allocated = allocatingObjects.exists(_.id == kvu.pointer.id)
         CarriedRevisions.violation(kvu.pointer.id, kvu.requiredRevision, allocated, kvu.operations, proofs).foreach:
           case CarriedRevisions.Violation.NotRevisionMoving(key) =>

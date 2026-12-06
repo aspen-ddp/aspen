@@ -233,8 +233,7 @@ transaction timestamp, then revision.
 
 **Proof rule.** A carried Insert is accepted (`RequirementsChecker.refuseUnprovenCarries`, the one rule in
 `common/transaction/CarriedRevisions`, shared with `TransactionBuilder`; vote and apply re-check) only when (a) its update
-has a required revision or the transaction allocates its object, so `appliedBy`'s object-revision test decides for every
-update that carries revisions and 2.5's blind-write rule holds, and (b) for each carried (key K, revision r) a requirement
+has a required revision or the transaction allocates its object, so 2.5's blind-write rule holds, and (b) for each carried (key K, revision r) a requirement
 on a *different* object of the same description states `KeyRevision(K, r)`, in a key requirement or a `FullContentLock`.
 The proofs are taken from the whole description, since a move's source may live in another pool. Every move already holds
 this on its source (`fullContentLock`, `rightContentLock` for a join's absorbed node), and the source's stores enforce
@@ -250,15 +249,29 @@ carried entry's timestamp (as read from the node), `TransactionBuilder.buildTran
 `HLCTimestamp.now` after those updates, and `happensAfter` is strictly later than every observed timestamp. So the pair
 (revision, timestamp) is r's only for r's own write, whichever read path loaded the node.
 
+A carrying update with a required revision moves its object's revision, which `appliedBy` tests. A KeyValue
+allocation does not: the allocated state keeps `ObjectRevision.Allocating` (the allocation stages no required revision),
+so an allocated node whose entries are all carried holds no entry with T's revision and shows `appliedBy` no trace of T.
+That is tolerated, not a gap: every move also updates its source at a required revision, which does show T, and a proof
+of commit is best-effort (paxos-transactions P15: none is available for traceless changes; a commit voter that cannot
+prove it falls back on its UnackedCommits entry).
+
 **One name per (key, revision).** Once every store has applied an object's committed updates, a (key, revision) pair of
 that object names one value at every store: a TKVL move never lands on a key the destination holds (the destination is
-new, or a join survivor whose range excluded the key, serialized by the locks above), so the pair is fresh there. A
-non-TKVL user moving a key onto one its object holds gets last-writer-wins: the carried entry's later timestamp wins at
-every store, and a late apply of the older write loses `insertWins`.
+new, or a join survivor whose range excluded the key, serialized by the locks above), so the pair is fresh there.
+Carrying onto a key the destination object already holds is unsupported; TKVL never does it, and the stores do not
+refuse it. At apply such an entry would compete by last-writer-wins (`insertWins`), but repair (below) would not
+reconcile a store that kept an older value under the same revision.
 
-**Repair.** `RepairSnapshot` compares per-key revisions only, so a store that missed the carrying update and holds the older
-value under the same revision would look equal key by key. It is still found, because the carrying update has a
-required revision (or is an allocation), so it moved the object's revision, which that store lacks (R6, repair-process.md).
+**Repair.** `RepairSnapshot` and `Reconcile` compare per-key revisions only: a key whose revision a store already holds
+is left as it is, entry timestamp included. A store that missed a carrying update is found as follows:
+- It missed an update with a required revision: the update moved the object's revision, which that store lacks, so
+  reconcile installs the revision and every key whose revision differs. A key it already holds at the carried revision
+  is kept. In TKVL that happens only when the key was in this node before (a store that missed both a split moving the
+  key out and a later join moving it back): the value is the same, the key having kept its revision, and only the entry
+  timestamp stays the older one.
+- It missed an allocation: it lacks the object, and reconcile creates it from the read.
+(`ReconcileSuite`: a store that missed a carrying update is found by repair.)
 
 ## 3. Lock classes
 

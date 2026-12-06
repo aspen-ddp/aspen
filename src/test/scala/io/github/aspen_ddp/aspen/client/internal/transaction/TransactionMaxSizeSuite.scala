@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key,
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RequirementError, SliceSizeExceeded, TransactionId}
-import io.github.aspen_ddp.aspen.server.store.{KVObjectState, ObjectState, RequirementsChecker}
+import io.github.aspen_ddp.aspen.server.store.{KVObjectState, ObjectState, RequirementsChecker, RequirementsTesting}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -127,7 +127,7 @@ class TransactionMaxSizeSuite extends AnyFunSuite with Matchers {
           val payload = updates(StoreId(pool, i.toByte)).localUpdates.find(_.objectId == kp.id).get.data
           val os = new ObjectState(kp.id, Metadata(ObjectRevision.Allocating, ObjectRefcount.Allocating,
             txd.startTimestamp), ObjectType.KeyValue, DataBuffer.Empty)
-          val (oerrs, _) = RequirementsChecker.check(txd.transactionId, txd.startTimestamp, reqs,
+          val (oerrs, _) = RequirementsTesting.check(txd.transactionId, txd.startTimestamp, reqs,
             Map(kp.id -> os), Map(kp.id -> payload), Some(sliceLimit.toLong), Some(kvLimit.toLong),
             allocating = txd.allocatingObjects)
           oerrs.get(kp.id)

@@ -12,13 +12,19 @@ object RequirementsLocker extends Logging {
   private def holder(state: ObjectState, slot: LockSlot): Option[TransactionId] = slot match
     case LockSlot.Object => state.lockedToTransaction
     case LockSlot.Content => state.kvState.flatMap(_.contentLocked)
-    case LockSlot.Key(k) => state.kvState.flatMap(_.content.get(k)).flatMap(_.lockedToTransaction)
+    case LockSlot.Key(k) => state.kvState.flatMap(_.keyLocks.get(k))
     case LockSlot.AbsentKey(k) => state.kvState.flatMap(_.absentKeyLocks.get(k))
 
   private def setHolder(state: ObjectState, slot: LockSlot, h: Option[TransactionId]): Unit = slot match
     case LockSlot.Object => state.lockedToTransaction = h
     case LockSlot.Content => state.kvState.foreach(_.contentLocked = h)
-    case LockSlot.Key(k) => state.kvState.flatMap(_.content.get(k)).foreach(_.lockedToTransaction = h)
+    // Only a present key's slot has a holder: on an absent key this does nothing (KVObjectState.keyLocks)
+    case LockSlot.Key(k) => state.kvState.foreach { kvs =>
+      if kvs.content.contains(k) then
+        h match
+          case Some(t) => kvs.keyLocks += (k -> t)
+          case None => kvs.keyLocks -= k
+    }
     case LockSlot.AbsentKey(k) => state.kvState.foreach { kvs =>
       h match
         case Some(t) => kvs.absentKeyLocks += (k -> t)
@@ -161,7 +167,7 @@ object RequirementsLocker extends Logging {
   /** Releases the locks taken by lock(), and the slice growth reserved with them. Only locks still held by this transaction are released, and a slot it
     * took from another holder goes back to that holder (`give`). A committed transaction is applied regardless of
     * other transactions' locks, and its Delete removes a key with the lock on it, so another transaction may since
-    * have locked the key. An applied Insert keeps the replaced ValueState's lock (RequirementsApplyer.apply).
+    * have locked the key. An applied Insert keeps the key's lock (RequirementsApplyer.apply).
     */
   def unlock(transactionId: TransactionId,
              requirements: List[TransactionRequirement],

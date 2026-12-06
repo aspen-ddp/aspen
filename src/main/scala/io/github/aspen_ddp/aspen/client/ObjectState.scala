@@ -314,7 +314,7 @@ class KeyValueObjectState(
       contents.foreach { t =>
         val (key, vs) = t
         val idaEncodedValue = Value(ida.encode(vs.value.bytes)(idaIndex))
-        storeContent += (key -> new ValueState(idaEncodedValue, vs.revision, vs.timestamp, None))
+        storeContent += (key -> new ValueState(idaEncodedValue, vs.revision, vs.timestamp))
       }
       // left & right are IDA-encoded on the write path (SetLeft/SetRight are SingleEncodedValues)
       // so the rebuild data must be encoded to match

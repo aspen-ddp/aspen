@@ -22,7 +22,7 @@ object PartialReadSuite {
   val right = Value(Array[Byte](8, 8))
 
   val contents: Map[Key, ValueState] = (1 to 5).map { n =>
-    k(n) -> new ValueState(Value(Array[Byte](n.toByte, 0)), rev, HLCTimestamp(n.toLong), None)
+    k(n) -> new ValueState(Value(Array[Byte](n.toByte, 0)), rev, HLCTimestamp(n.toLong))
   }.toMap
 
   val data = KVObjectState.encode(Some(min), Some(max), Some(left), Some(right), contents)
@@ -183,7 +183,7 @@ class PartialReadSuite extends AnyFunSuite with Matchers {
     def bk(bytes: Int*): Key = Key(bytes.map(_.toByte).toArray)
     val keys = List(bk(1), bk(2), bk(3), bk(1, 0), bk(1, 1))
     val mixed = KVObjectState.encode(None, None, None, None,
-      keys.map(key => key -> new ValueState(Value(Array[Byte](0)), rev, HLCTimestamp(1), None)).toMap)
+      keys.map(key => key -> new ValueState(Value(Array[Byte](0)), rev, HLCTimestamp(1))).toMap)
 
     val r = KVObjectState.decode(filtered(ObjectType.KeyValue, mixed, KeyRange(bk(2), bk(1, 0), IntegerKeyOrdering)))
     r.content.keySet shouldBe Set(bk(2), bk(3), bk(1, 0))
@@ -193,7 +193,7 @@ class PartialReadSuite extends AnyFunSuite with Matchers {
     def bk(bytes: Int*): Key = Key(bytes.map(_.toByte).toArray)
     val keys = List(bk(1), bk(2), bk(2, 0), bk(2, 5), bk(3), bk(3, 0))
     val mixed = KVObjectState.encode(None, None, None, None,
-      keys.map(key => key -> new ValueState(Value(Array[Byte](0)), rev, HLCTimestamp(1), None)).toMap)
+      keys.map(key => key -> new ValueState(Value(Array[Byte](0)), rev, HLCTimestamp(1))).toMap)
 
     val r = KVObjectState.decode(filtered(ObjectType.KeyValue, mixed, KeyRange(bk(2, 0), bk(3), ByteArrayKeyOrdering)))
     r.content.keySet shouldBe Set(bk(2, 0), bk(2, 5), bk(3))
@@ -226,7 +226,7 @@ class PartialReadSuite extends AnyFunSuite with Matchers {
     val keys = Vector.fill(n)(Key(randomBytes(rnd, if rnd.nextInt(4) == 0 then 40 else 4))).distinct
     val content = keys.map { key =>
       key -> new ValueState(Value(randomBytes(rnd, if rnd.nextInt(8) == 0 then 300 else 20)),
-        ObjectRevision(TransactionId(new UUID(rnd.nextLong(), rnd.nextLong()))), HLCTimestamp(rnd.nextLong()), None)
+        ObjectRevision(TransactionId(new UUID(rnd.nextLong(), rnd.nextLong()))), HLCTimestamp(rnd.nextLong()))
     }.toMap
     val node = KVObjectState.encode(opt(Key(randomBytes(rnd, 8))), opt(Key(randomBytes(rnd, 8))),
       opt(Value(randomBytes(rnd, 30))), opt(Value(randomBytes(rnd, 30))), content)

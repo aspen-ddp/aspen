@@ -206,7 +206,7 @@ class BaseReadDriverSuite  extends AsyncFunSuite with Matchers {
 
   def kvData(rev: ObjectRevision, ts: HLCTimestamp): Option[DataBuffer] =
     Some(KVObjectState.encode(None, None, None, None,
-      Map(kvKey -> new StoreValueState(Value(Array[Byte](1)), rev, ts, None))))
+      Map(kvKey -> new StoreValueState(Value(Array[Byte](1)), rev, ts))))
 
   /** ds1 replies stale first; ds0 and ds2 then complete the read; ds1 replies stale again.
     * Stores send no object data for metadata-only reads */

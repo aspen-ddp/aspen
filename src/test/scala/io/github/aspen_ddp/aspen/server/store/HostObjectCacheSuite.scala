@@ -148,7 +148,7 @@ class HostObjectCacheSuite extends AnyFunSuite with Matchers {
     val emptySize = HostObjectCache.estimateSize(kv)
 
     kv.kvState.get.content += Key(Array[Byte](1, 2, 3)) ->
-      new ValueState(Value(new Array[Byte](10)), o.metadata.revision, HLCTimestamp(1), None)
+      new ValueState(Value(new Array[Byte](10)), o.metadata.revision, HLCTimestamp(1))
 
     HostObjectCache.estimateSize(kv) should be(emptySize + 3 + 10 + HostObjectCache.KeyValueEntryOverhead)
   }

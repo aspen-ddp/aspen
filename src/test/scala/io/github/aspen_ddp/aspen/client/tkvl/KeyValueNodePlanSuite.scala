@@ -70,7 +70,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
         case Split(_, newMinimum, newContent, newTail, leftOps) =>
           val newPtr = newPointer()
           val rightNode = Stored(newPtr, newMinimum, None, newTail,
-            newContent.map((k, v) => k -> new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero, None)))
+            newContent.map((k, v) => k -> new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero)))
           val rightPtr = KeyValueListPointer(newMinimum, newPtr)
           val left = apply(n, SetMax(newMinimum) :: SetRight(rightPtr.toArray) :: leftOps)
           nodes = nodes.patch(index, Vector(left, rightNode), 1)
@@ -82,7 +82,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
             val nn = newNodes(j)
             val next = newNodes.lift(j + 1).map(m => KeyValueListPointer(m.minimum, ptrs(j + 1)))
             Stored(ptrs(j), nn.minimum, next.map(_.minimum), next.map(p => Value(p.toArray)).orElse(newTail),
-              nn.content.map((k, v) => k -> new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero, None)))
+              nn.content.map((k, v) => k -> new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero)))
           val first = KeyValueListPointer(newNodes.head.minimum, ptrs.head)
           val left = apply(n, SetMax(first.minimum) :: SetRight(first.toArray) :: leftOps)
           nodes = nodes.patch(index, left +: stored, 1)
@@ -294,7 +294,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     assert(tier.entries.map(_._1) == List(key(1)))
     tier.checkInvariants("rejected split")
 
-  private def entry(v: Value) = new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero, None)
+  private def entry(v: Value) = new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero)
 
   private def linkTo(minimum: Key, pointer: KeyValueObjectPointer): Option[Value] =
     Some(Value(KeyValueListPointer(minimum, pointer).toArray))

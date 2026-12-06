@@ -104,7 +104,7 @@ trait NodeFillBehaviour:
       inserted <- fill(alloc, ptr, 0)
       kvos <- client.read(ptr)
     yield
-      val contents = kvos.contents.map((k, vs) => k -> new ValueState(vs.value, vs.revision, vs.timestamp, None))
+      val contents = kvos.contents.map((k, vs) => k -> new ValueState(vs.value, vs.revision, vs.timestamp))
       val storedSlice = KVObjectState.encodedSizeIDA(kvos.ida, kvos.minimum, kvos.maximum, kvos.left, kvos.right,
         contents)
       inserted should be > 1
@@ -428,7 +428,7 @@ class NodeOverheadSuite extends AnyFunSuite with Matchers:
         val capacity = maxNodeSize - KeyValueListNode.nodeOverhead(ida, minimum, tail.map(_.minimum), tail,
           contents.size)
         if used + pair < capacity then
-          contents += key -> new ValueState(value, ObjectRevision.Null, HLCTimestamp.Zero, None)
+          contents += key -> new ValueState(value, ObjectRevision.Null, HLCTimestamp.Zero)
           used += pair
           i += 1
         else

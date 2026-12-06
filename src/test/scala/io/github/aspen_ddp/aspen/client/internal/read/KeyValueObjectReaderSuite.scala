@@ -143,7 +143,7 @@ object KeyValueObjectReaderSuite {
         case o: SetMax => max = Some(o.value)
         case o: SetLeft => left = Some(Value(o.value))
         case o: SetRight => right = Some(Value(o.value))
-        case o: Insert => contents += o.key -> new StoreValueState(Value(o.value), o.revision.get, o.timestamp.get, None)
+        case o: Insert => contents += o.key -> new StoreValueState(Value(o.value), o.revision.get, o.timestamp.get)
       }
 
       val odata = if (ops.isEmpty) None else {

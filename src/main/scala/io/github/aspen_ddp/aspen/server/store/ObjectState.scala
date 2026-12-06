@@ -57,11 +57,7 @@ class ObjectState(val objectId: ObjectId,
     var s = Set[TransactionId]()
     lockedToTransaction.foreach { t => s += t }
     kvState.foreach { kvs =>
-      kvs.content.values.foreach { vs =>
-        vs.lockedToTransaction.foreach { txid =>
-          s += txid
-        }
-      }
+      s ++= kvs.keyLocks.values
       s ++= kvs.absentKeyLocks.values
       kvs.contentLocked.foreach { t => s += t }
       s ++= kvs.rangeLocks
@@ -70,12 +66,14 @@ class ObjectState(val objectId: ObjectId,
     s
   }
 
-  /** Keys a write lock covers: present keys locked to a transaction plus absent-key locks */
+  /** Keys a write lock covers: present keys locked to a transaction plus absent-key locks. Costs the locks held, not
+    * the object's size
+    */
   def lockedKeys: Set[Key] =
     kvState match
       case None => Set()
       case Some(kvs) =>
-        kvs.content.iterator.collect { case (k, vs) if vs.lockedToTransaction.nonEmpty => k }.toSet ++
+        kvs.keyLocks.keySet ++
           kvs.absentKeyLocks.keySet ++
           displacedLocks.iterator.collect {
             case (LockSlot.Key(k), _) => k

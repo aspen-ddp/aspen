@@ -2,11 +2,10 @@ package io.github.aspen_ddp.aspen.server.store
 
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 
+/** One content entry of a KeyValue object a store holds. Its lock, if any, is in KVObjectState.keyLocks */
 class ValueState(var value: Value,
                  var revision: ObjectRevision,
-                 var timestamp: HLCTimestamp,
-                 var lockedToTransaction: Option[TransactionId]) {
+                 var timestamp: HLCTimestamp) {
 
 }

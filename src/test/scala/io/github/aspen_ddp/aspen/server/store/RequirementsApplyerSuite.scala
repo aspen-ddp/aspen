@@ -239,7 +239,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
   /** A KeyValue object holding blindKey at rev1, older than every insert the tests apply */
   private def heldKVObject(): ObjectState =
     val o = emptyKVObject()
-    o.kvState.get.content = Map(blindKey -> new ValueState(Value(Array[Byte](0)), rev1, ts1, None))
+    o.kvState.get.content = Map(blindKey -> new ValueState(Value(Array[Byte](0)), rev1, ts1))
     o.data = o.kvState.get.encode()
     o
 

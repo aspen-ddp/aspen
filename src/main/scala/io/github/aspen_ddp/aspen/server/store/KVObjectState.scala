@@ -19,7 +19,14 @@ class KVObjectState(
   /** Exclusive locks on absent keys: DoesNotExist and MayExist requirements, and Inserts or Deletes of the key */
   var absentKeyLocks: Map[Key, TransactionId] = Map(),
   var contentLocked: Option[TransactionId] = None,
-  var rangeLocks: Set[TransactionId] = Set() // Read locks on the object revision
+  var rangeLocks: Set[TransactionId] = Set(), // Read locks on the object revision
+  /** Exclusive locks on present keys (LockSlot.Key), apart from displaced holders (ObjectState.displacedLocks).
+    * Every key here is in `content`: a key's lock goes with its entry. Taking one on an absent key takes nothing
+    * (RequirementsLocker.setHolder), a Delete of the key drops it (RequirementsApplyer), and an Insert over the entry
+    * keeps it. Kept apart from the entries so listing locks (ObjectState.lockedKeys) costs the locks held, not the
+    * node's size
+    */
+  var keyLocks: Map[Key, TransactionId] = Map()
 ) {
 
   def encode(): DataBuffer = {
@@ -58,7 +65,7 @@ class KVObjectState(
       case _: DeleteLeft => nleft = None
       case _: DeleteRight => nright = None
       case o: Insert if KVObjectState.insertWins(touched.getOrElse(o.key, content.get(o.key)), revision, timestamp) =>
-        touched += o.key -> Some(new ValueState(Value(o.value), revision, timestamp, None))
+        touched += o.key -> Some(new ValueState(Value(o.value), revision, timestamp))
       case _: Insert =>
       case o: Delete => touched += o.key -> None
     }
@@ -133,7 +140,7 @@ object KVObjectState {
       case _: DeleteRight => nright = None
       case o: Insert if writer.forall((rev, ts) => insertWins(ncontent.get(o.key), rev, ts)) =>
         val (rev, ts) = writer.getOrElse((ObjectRevision.Null, HLCTimestamp.Zero))
-        ncontent += (o.key -> new ValueState(Value(o.value), rev, ts, None))
+        ncontent += (o.key -> new ValueState(Value(o.value), rev, ts))
       case _: Insert =>
       case o: Delete => ncontent -= o.key
     }
@@ -367,7 +374,7 @@ object KVObjectState {
         val timestamp = HLCTimestamp(bb.getLong)
         val key = getKey
         val value = getValue
-        key -> new ValueState(value, revision, timestamp, None)
+        key -> new ValueState(value, revision, timestamp)
       }
 
       val mask = bb.get()

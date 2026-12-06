@@ -184,9 +184,9 @@ object RequirementsChecker extends Logging {
             // Every written key is locked like a key requirement, so another transaction's lock on it collides
             if !applying then
               writes.get.keys.foreach { key =>
-                val holder = kvs.content.get(key) match
-                  case Some(vs) => vs.lockedToTransaction
-                  case None => kvs.absentKeyLocks.get(key)
+                val holder =
+                  if kvs.content.contains(key) then kvs.keyLocks.get(key)
+                  else kvs.absentKeyLocks.get(key)
                 collide(r.objectPointer.id, holder)
               }
 
@@ -270,7 +270,7 @@ object RequirementsChecker extends Logging {
       val current = s match
         case LockSlot.Object => os.lockedToTransaction
         case LockSlot.Content => os.kvState.flatMap(_.contentLocked)
-        case LockSlot.Key(k) => os.kvState.flatMap(_.content.get(k)).flatMap(_.lockedToTransaction)
+        case LockSlot.Key(k) => os.kvState.flatMap(_.keyLocks.get(k))
         case LockSlot.AbsentKey(k) => os.kvState.flatMap(_.absentKeyLocks.get(k))
       current.toSet ++ os.displacedLocks.iterator.collect { case (`s`, t) => t }
     def writers: Set[TransactionId] = os.lockedWriteTransactions
@@ -455,8 +455,9 @@ object RequirementsChecker extends Logging {
         throw ObjectErr(state.objectId, TransactionCollision(lockedTransactionId))
       }
 
-    def checkLock(vs: ValueState, kvs: KVObjectState): Unit = {
-      otherLock(vs.lockedToTransaction).foreach { lockedTransactionId =>
+    /** Checks the lock of present key `key` and the content lock */
+    def checkLock(key: Key, kvs: KVObjectState): Unit = {
+      otherLock(kvs.keyLocks.get(key)).foreach { lockedTransactionId =>
         throw ObjectErr(state.objectId, TransactionCollision(lockedTransactionId))
       }
       checkContentLock(kvs)
@@ -477,7 +478,7 @@ object RequirementsChecker extends Logging {
 
           // An empty object has no values to check, so the content lock is checked directly too
           checkContentLock(kvs)
-          kvs.content.valuesIterator.foreach(checkLock(_, kvs))
+          kvs.content.keysIterator.foreach(checkLock(_, kvs))
         }
 
         for (req <- keyRequirements) {
@@ -485,7 +486,7 @@ object RequirementsChecker extends Logging {
             case r: KeyValueUpdate.KeyRevision => kvs.content.get(r.key) match {
               case None => throw ObjectErr(state.objectId, KeyExistenceError())
               case Some(vs) =>
-                checkLock(vs, kvs)
+                checkLock(r.key, kvs)
                 if (vs.revision != r.revision)
                   throw ObjectErr(state.objectId, RevisionMismatch())
                 if (vs.timestamp > txTimestamp)
@@ -508,14 +509,14 @@ object RequirementsChecker extends Logging {
 
             case r: KeyValueUpdate.Exists => kvs.content.get(r.key) match {
               case None => throw ObjectErr(state.objectId, KeyExistenceError())
-              case Some(vs) => checkLock(vs, kvs)
+              case Some(_) => checkLock(r.key, kvs)
             }
 
             case r: KeyValueUpdate.MayExist => kvs.content.get(r.key) match {
               case None => otherLock(kvs.absentKeyLocks.get(r.key)).foreach { txid =>
                 throw ObjectErr(state.objectId, TransactionCollision(txid))
               }
-              case Some(vs) => checkLock(vs, kvs)
+              case Some(_) => checkLock(r.key, kvs)
             }
 
             case r: KeyValueUpdate.DoesNotExist => kvs.content.get(r.key) match {
@@ -530,7 +531,7 @@ object RequirementsChecker extends Logging {
               case Some(vs) =>
                 if (vs.timestamp != r.timestamp)
                   throw ObjectErr(state.objectId, KeyTimestampError())
-                checkLock(vs, kvs)
+                checkLock(r.key, kvs)
             }
 
             case r: KeyValueUpdate.TimestampLessThan => kvs.content.get(r.key) match {
@@ -538,7 +539,7 @@ object RequirementsChecker extends Logging {
               case Some(vs) =>
                 if (!(vs.timestamp < r.timestamp))
                   throw ObjectErr(state.objectId, KeyTimestampError())
-                checkLock(vs, kvs)
+                checkLock(r.key, kvs)
             }
 
             case r: KeyValueUpdate.TimestampGreaterThan => kvs.content.get(r.key) match {
@@ -546,7 +547,7 @@ object RequirementsChecker extends Logging {
               case Some(vs) =>
                 if (!(vs.timestamp > r.timestamp))
                   throw ObjectErr(state.objectId, KeyTimestampError())
-                checkLock(vs, kvs)
+                checkLock(r.key, kvs)
             }
           }
         }

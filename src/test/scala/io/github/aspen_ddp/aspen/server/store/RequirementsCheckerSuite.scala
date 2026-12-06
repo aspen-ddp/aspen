@@ -739,13 +739,14 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     var content: HashMap[Key, ValueState] = new HashMap
 
-    content += (k1 -> new ValueState(Value(Array[Byte]()), rev1, ts1, None))
+    content += (k1 -> new ValueState(Value(Array[Byte]()), rev1, ts1))
     // tx2 holds k2's lock. A required object revision locks the whole object, so it collides with that lock for any
     // other transaction: the checks below that are about something else run as tx2
-    content += (k2 -> new ValueState(Value(Array[Byte]()), rev1, ts1, Some(tx2)))
+    content += (k2 -> new ValueState(Value(Array[Byte]()), rev1, ts1))
 
     val kvos = new KVObjectState
     kvos.content = content
+    kvos.keyLocks = Map(k2 -> tx2)
 
     val o = new ObjectState(
       oid1,
@@ -1161,7 +1162,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     // + (1 + 1) key + (1 + 10) value.
     val newSize = 2 + 24 + 2 + 11
     assert(KVObjectState.encodedSize(None, None, None, None,
-      Map(k -> new ValueState(Value(v), rev1, ts1, None))) == newSize)
+      Map(k -> new ValueState(Value(v), rev1, ts1))) == newSize)
 
     val atLimit = checkKVSized(new KVObjectState, List(Insert(k, v)), Some(newSize.toLong))
     assert(atLimit._1.isEmpty)
@@ -1175,8 +1176,8 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   test("KeyValue delete from an object already above the max slice size passes") {
     val kvos = new KVObjectState
     kvos.content = Map(
-      Key(Array[Byte](1)) -> new ValueState(Value(Array.fill[Byte](50)(1)), rev1, ts1, None),
-      Key(Array[Byte](2)) -> new ValueState(Value(Array.fill[Byte](50)(2)), rev1, ts1, None))
+      Key(Array[Byte](1)) -> new ValueState(Value(Array.fill[Byte](50)(1)), rev1, ts1),
+      Key(Array[Byte](2)) -> new ValueState(Value(Array.fill[Byte](50)(2)), rev1, ts1))
     val (oerrs, errs) = checkKVSized(kvos, List(new Delete(Key(Array[Byte](1)))), Some(10))
     assert(oerrs.isEmpty)
     assert(errs.isEmpty)
@@ -1214,7 +1215,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   private def kvWith(n: Int, valueSize: Int = 1): KVObjectState =
     val kvos = new KVObjectState
     kvos.content = (0 until n).map(i => Key(BigInt(i + 1000).toByteArray) ->
-      new ValueState(Value(new Array[Byte](valueSize)), rev1, ts1, None)).toMap
+      new ValueState(Value(new Array[Byte](valueSize)), rev1, ts1)).toMap
     kvos
 
   test("A growing KeyValue update counts the growth other commit votes hold reserved, at vote and at apply") {
@@ -1335,7 +1336,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   /** A KeyValue object at rev1 holding kk1 at rev1 */
   private def kvObjectWithKey(): Map[ObjectId, ObjectState] =
     val objects = emptyKVObject()
-    objects(oid1).kvState.get.content += (kk1 -> new ValueState(Value(Array[Byte]()), rev1, ts1, None))
+    objects(oid1).kvState.get.content += (kk1 -> new ValueState(Value(Array[Byte]()), rev1, ts1))
     objects
 
   private val keyLevel = KeyValueUpdate(kp1, None, None, List(KeyRevision(kk1, rev1)))
@@ -1584,7 +1585,9 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     objects(oid1).lockedWriteTransactions shouldBe Set(tx1)
 
     val kvs = objects(oid1).kvState.get
-    kvs.content = kvs.content - kk1 + (kk9 -> new ValueState(Value(Array[Byte](7)), ObjectRevision(tx1), ts1, None))
+    // As the apply does: the deleted key's entry goes with its lock (KVObjectState.keyLocks)
+    kvs.content = kvs.content - kk1 + (kk9 -> new ValueState(Value(Array[Byte](7)), ObjectRevision(tx1), ts1))
+    kvs.keyLocks -= kk1
     tx.unlock(objects)
     objects(oid1).lockedWriteTransactions shouldBe Set()
   }

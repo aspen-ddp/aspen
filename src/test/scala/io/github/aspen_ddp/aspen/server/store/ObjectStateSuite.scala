@@ -42,8 +42,8 @@ class ObjectStateSuite extends AnyFunSuite with Matchers:
     val k2 = Key(Array[Byte](2))
     val os = kvObject()
     val kvs = os.kvState.get
-    kvs.content += k1 -> new ValueState(Value(Array[Byte](9)), ObjectRevision(tx1), HLCTimestamp(1), None)
-    kvs.content(k1).lockedToTransaction = Some(tx1)
+    kvs.content += k1 -> new ValueState(Value(Array[Byte](9)), ObjectRevision(tx1), HLCTimestamp(1))
+    kvs.keyLocks += k1 -> tx1
     kvs.absentKeyLocks += (k2 -> tx2)
     os.lockedKeys shouldBe Set(k1, k2)
     os.objectLevelLocked shouldBe false

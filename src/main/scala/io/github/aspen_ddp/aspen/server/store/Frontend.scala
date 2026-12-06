@@ -39,10 +39,12 @@ object Frontend {
   final class RepairDeleteDeferred(message: String) extends Exception(message)
 
   /** The fields of a loaded object a repair write changes, as they were before it: metadata, data and, for a KeyValue
-    * object, its bounds and the prior entry of every key the repair installs or deletes (repairWriteComplete)
+    * object, its bounds and the prior entry and key lock of every key the repair installs or deletes
+    * (repairWriteComplete)
     */
   private final case class PreRepairState(metadata: Metadata, data: DataBuffer,
-    kv: Option[(Option[Key], Option[Key], Option[Value], Option[Value], Map[Key, Option[ValueState]])])
+    kv: Option[(Option[Key], Option[Key], Option[Value], Option[Value], Map[Key, Option[ValueState]])],
+    keyLocks: Map[Key, Option[TransactionId]] = Map())
 
   /** How long a store withholds its vote from drivers' prepares while waiting for a client's object data.
     * Several client retransmissions long, since the only cost of a late abort is a client retry.
@@ -2170,14 +2172,19 @@ class Frontend(val storeId: StoreId,
       val prior = loaded.map: os =>
         val touched = plan.installs.keySet ++ plan.deletes
         PreRepairState(os.metadata, os.data, os.kvState.map(kvs =>
-          (kvs.min, kvs.max, kvs.left, kvs.right, touched.map(key => key -> kvs.content.get(key)).toMap)))
+          (kvs.min, kvs.max, kvs.left, kvs.right, touched.map(key => key -> kvs.content.get(key)).toMap)),
+          os.kvState.fold(Map())(kvs => touched.map(key => key -> kvs.keyLocks.get(key)).toMap))
       val os = loaded.getOrElse(
         new ObjectState(read.pointer.id, Metadata.Zeroed, read.pointer.objectType, DataBuffer.Empty))
       os.kvState.foreach { kvs =>
         plan.installs.foreach { (key, vs) =>
-          kvs.content += key -> new ValueState(vs.value, vs.revision, vs.timestamp, None)
+          kvs.content += key -> new ValueState(vs.value, vs.revision, vs.timestamp)
         }
         kvs.content --= plan.deletes
+        // An installed or deleted key's entry is replaced or removed with its lock. A locked key is deferred
+        // (lockedKeys above), so this drops nothing
+        kvs.keyLocks --= plan.installs.keySet
+        kvs.keyLocks --= plan.deletes
         plan.objectLevel.foreach { level =>
           kvs.min = level.min
           kvs.max = level.max
@@ -2230,7 +2237,7 @@ class Frontend(val storeId: StoreId,
     yield
       val level = plan.objectLevel
       val content = kvs.content -- plan.deletes ++ plan.installs.map((key, vs) =>
-        key -> new ValueState(vs.value, vs.revision, vs.timestamp, None))
+        key -> new ValueState(vs.value, vs.revision, vs.timestamp))
       def sansCount(size: Int, count: Int): Long = size.toLong - Varint.getUnsignedIntEncodingLength(count)
       val after = KVObjectState.encodedSize(level.fold(kvs.min)(_.min), level.fold(kvs.max)(_.max),
         level.fold(kvs.left)(_.left), level.fold(kvs.right)(_.right), content)
@@ -2273,6 +2280,9 @@ class Frontend(val storeId: StoreId,
               entry match
                 case (key, Some(vs)) => content + (key -> vs)
                 case (key, None) => content - key
+            pre.keyLocks.foreach:
+              case (key, Some(t)) if kvs.content.contains(key) => kvs.keyLocks += key -> t
+              case (key, _) => kvs.keyLocks -= key
         case None =>
           logger.warn(s"Store $storeId: repair write of object $objectId failed. Its state is reloaded from the backend")
           discard(objectId)

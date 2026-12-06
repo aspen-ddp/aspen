@@ -65,7 +65,7 @@ object KVReadBenchmark:
     var contents = Map[Key, StoreValueState]()
     def size = KVObjectState.encodedSize(None, None, None, None, contents)
     while size < NodeSize do
-      contents += Key(rbytes(16)) -> new StoreValueState(Value(rbytes(valueLen)), revision, timestamp, None)
+      contents += Key(rbytes(16)) -> new StoreValueState(Value(rbytes(valueLen)), revision, timestamp)
 
     val encoded: Array[DataBuffer] = ida match
       case _: Replication => Array.fill(ida.width)(KVObjectState.encode(None, None, None, None, contents))

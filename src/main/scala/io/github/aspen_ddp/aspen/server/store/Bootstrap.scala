@@ -120,7 +120,7 @@ object Bootstrap:
       val oid = objectId.getOrElse(ObjectId(UUID.randomUUID()))
 
       val contents = content.map { t =>
-        t._1 -> new ValueState(Value(t._2), bootstrapMetadata.revision, bootstrapMetadata.timestamp, None)
+        t._1 -> new ValueState(Value(t._2), bootstrapMetadata.revision, bootstrapMetadata.timestamp)
       }.toMap
 
       KVObjectState.encodeIDA(ida, None, None, None, None, contents).zip(stores).foreach { t =>
@@ -140,7 +140,7 @@ object Bootstrap:
                   content: List[(Key, Array[Byte])]): Unit = {
 
       val contents = content.map { t =>
-        t._1 -> new ValueState(Value(t._2), bootstrapMetadata.revision, bootstrapMetadata.timestamp, None)
+        t._1 -> new ValueState(Value(t._2), bootstrapMetadata.revision, bootstrapMetadata.timestamp)
       }.toMap
 
       KVObjectState.encodeIDA(ida, None, None, None, None, contents).zip(stores).foreach { t =>

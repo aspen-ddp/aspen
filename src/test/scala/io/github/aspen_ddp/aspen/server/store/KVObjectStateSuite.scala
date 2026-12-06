@@ -30,11 +30,11 @@ class KVObjectStateSuite extends AnyFunSuite with Matchers {
 
     val k1 = Key(Array[Byte]())
     val v1 = new ValueState(Value(Array[Byte]()), ObjectRevision(TransactionId(new UUID(1,2))),
-      HLCTimestamp(2), None)
+      HLCTimestamp(2))
 
     val k2 = Key(Array[Byte](1))
     val v2 = new ValueState(Value(Array[Byte](2)), ObjectRevision(TransactionId(new UUID(1,2))),
-      HLCTimestamp(2), None)
+      HLCTimestamp(2))
 
     val content = Map(k1->v1, k2->v2)
 
@@ -66,7 +66,7 @@ class KVObjectStateSuite extends AnyFunSuite with Matchers {
 
     val k1 = Key(Array[Byte]())
     val v1 = new ValueState(Value(Array[Byte]()), ObjectRevision(TransactionId(new UUID(1,2))),
-      HLCTimestamp(2), None)
+      HLCTimestamp(2))
 
     val content = Map(k1->v1)
 

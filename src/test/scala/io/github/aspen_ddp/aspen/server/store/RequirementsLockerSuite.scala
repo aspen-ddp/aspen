@@ -27,7 +27,7 @@ class RequirementsLockerSuite extends AnyFunSuite with Matchers:
     val os = new ObjectState(oid, Metadata(rev, ObjectRefcount(1, 1), HLCTimestamp(1)), ObjectType.KeyValue,
       DataBuffer(new Array[Byte](0)))
     val kvs = os.kvState.get
-    kvs.content += present -> new ValueState(Value(Array[Byte](3)), rev, HLCTimestamp(1), None)
+    kvs.content += present -> new ValueState(Value(Array[Byte](3)), rev, HLCTimestamp(1))
     os
 
   private def kv(contentLock: Option[FullContentLock] = None,
@@ -41,7 +41,7 @@ class RequirementsLockerSuite extends AnyFunSuite with Matchers:
     Slot("exclusive (X)", DataUpdate(ptr, rev, DataUpdateOperation.Overwrite), _.lockedToTransaction),
     Slot("content (C)", kv(contentLock = Some(FullContentLock(Nil))), _.kvState.get.contentLocked),
     Slot("present key (K)", kv(reqs = List(KeyRevision(present, rev))),
-      _.kvState.get.content(present).lockedToTransaction),
+      _.kvState.get.keyLocks.get(present)),
     Slot("absent key (N)", kv(reqs = List(DoesNotExist(absent))), _.kvState.get.absentKeyLocks.get(absent)))
 
   private def lock(os: ObjectState, tx: TransactionId, req: TransactionRequirement): Unit =

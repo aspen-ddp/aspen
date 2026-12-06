@@ -285,7 +285,7 @@ object FrontendSuite {
 
   def mkKVObjectState(): ObjectState =
     val contents = (1 to 3).map { n =>
-      k(n) -> new ValueState(Value(Array[Byte](n.toByte)), rev0, HLCTimestamp(n.toLong), None)
+      k(n) -> new ValueState(Value(Array[Byte](n.toByte)), rev0, HLCTimestamp(n.toLong))
     }.toMap
     new ObjectState(oid2,
       Metadata(rev0, ObjectRefcount(1, 1), HLCTimestamp(1)),
@@ -1222,7 +1222,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
 
   test("a forgotten KeyValue transaction without a required revision is proven committed by a key it wrote") {
     val (frontend, backend, _, net) = mkFrontendWithNet()
-    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, HLCTimestamp(100), None))
+    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, HLCTimestamp(100)))
     backend.bootstrapAllocate(oid2, ObjectType.KeyValue, Metadata(rev0, ObjectRefcount(1, 1), HLCTimestamp(100)),
       KVObjectState.encode(None, None, None, None, contents))
     val txd = lockTxd(txid1, List(KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.DoesNotExist(k(1))))))
@@ -1269,7 +1269,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     * TxResolved(committed) only by a store that proves without checking them: a muted one
     */
   private def appliedKVPrepare(frontend: Frontend, backend: MapBackend, age: FiniteDuration): Unit =
-    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, HLCTimestamp(100), None))
+    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, HLCTimestamp(100)))
     backend.bootstrapAllocate(oid2, ObjectType.KeyValue, Metadata(rev0, ObjectRefcount(1, 1), HLCTimestamp(100)),
       KVObjectState.encode(None, None, None, None, contents))
     val insert = KeyValueOperation.encode(List(new Insert(k(1), Array[Byte](1))), ida)(0)
@@ -2578,7 +2578,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       val revA = ObjectRevision(txid1)
       val tsA = HLCTimestamp(100L << 16)
       // txid1, an Exists-checked insert of k(1), applied and persisted: k(1) carries its revision and timestamp
-      val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), revA, tsA, None))
+      val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), revA, tsA))
       val applied = new ObjectState(oid2, Metadata(rev0, ObjectRefcount(1, 1), tsA), ObjectType.KeyValue,
         KVObjectState.encode(None, None, None, None, contents))
       backend.bootstrapAllocate(oid2, applied.objectType, applied.metadata, applied.data)
@@ -4310,7 +4310,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   private def kvAt(timestamp: HLCTimestamp = HLCTimestamp((System.currentTimeMillis() + 3600000L) << 16),
                    keys: Seq[Int] = 1 to 3): ObjectState =
     val contents = keys.map { n =>
-      k(n) -> new ValueState(Value(Array[Byte](n.toByte)), rev0, HLCTimestamp(n.toLong), None)
+      k(n) -> new ValueState(Value(Array[Byte](n.toByte)), rev0, HLCTimestamp(n.toLong))
     }.toMap
     new ObjectState(oid2, Metadata(rev0, ObjectRefcount(1, 1), timestamp), ObjectType.KeyValue,
       KVObjectState.encode(Some(k(0)), None, None, None, contents))

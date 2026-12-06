@@ -132,10 +132,10 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
           if r.nextDouble() < k.pOld then ver = 1
           if ver == 2 && r.nextDouble() < k.pExtra / 2 then ver = 3
           if r.nextDouble() >= k.pDrop then
-            content += key -> new StoreValueState(keyVal(i, ver), keyRev(i, ver), keyTs(i, ver), None)
+            content += key -> new StoreValueState(keyVal(i, ver), keyRev(i, ver), keyTs(i, ver))
         }
         if r.nextDouble() < k.pExtra then
-          content += extraKey -> new StoreValueState(Value(bytesFor(seed, "x", 1, ida)), objRev(3), HLCTimestamp(5), None)
+          content += extraKey -> new StoreValueState(Value(bytesFor(seed, "x", 1, ida)), objRev(3), HLCTimestamp(5))
 
         val objVer = if r.nextDouble() < k.pObjOld then 1 else 2
         val (min, max, left, right) =
@@ -328,7 +328,7 @@ class KeyValueRestoreEquivalenceSuite extends AnyFunSuite {
     // The same explicit scenarios run through the oracle for parity
     val ida = ida3
     val rep = (0 until 3).map { s =>
-      val content = if s == 0 then Map(ka -> new StoreValueState(bar, r1, t1, None)) else Map[Key, StoreValueState]()
+      val content = if s == 0 then Map(ka -> new StoreValueState(bar, r1, t1)) else Map[Key, StoreValueState]()
       val cs = ReadResponse.CurrentState(r1, ObjectRefcount(0, 1), t1, 0,
         Some(KVObjectState.encodeIDA(ida, None, None, None, None, content)(s)), Set(), Set(), false)
       Reply(s, ReadResponse(client, StoreId(pool, s.toByte), readUUID, HLCTimestamp.Zero, Right(cs)), None)

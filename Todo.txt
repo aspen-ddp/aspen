@@ -10,9 +10,11 @@ in KVObjectState.keyLocks (spec, "Store lock listing"), so listing costs the loc
 Unpinned on all 24 CPUs of the hybrid desktop, concurrent gets/s fell (rep 8 callers ~11.8k -> 6.1-9.4k) while on the
 16 P-core CPUs alone it is neutral to +9%: lighter store threads placed on E-cores, apparently; worth a look if hybrid
 CPUs matter. Unpinned single-caller Replication get became bimodal again (median 155 -> 188-227 us; fast
-mode 73-95 us) from the clock/placement effect; not investigated. Seeking without scanning needs an offset-indexed node
-encoding (format change, Part 4 of docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md); the scan is
-now ~32% of a pinned rep get's samples (was ~10% beside the lock listing), so that proposal is worth reconsidering.
+mode 73-95 us) from the clock/placement effect; not investigated. Format changes: see
+docs/superpowers/specs/2026-12-05-kv-format-change-proposal.md, which finds none justified yet and recommends, in
+order, answering readKeys from the store's decoded kvState (prototype: get -7..-10%, throughput +4..+11% pinned), a
+client positional merge for RS/RARS full-node reads (read-full rs ~510 us vs rep ~155 us), and the split-layout
+format on a branch only if RS read-full stays above 1.5x Replication's.
 
 A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
 changed. Fixing it would need a store-level change

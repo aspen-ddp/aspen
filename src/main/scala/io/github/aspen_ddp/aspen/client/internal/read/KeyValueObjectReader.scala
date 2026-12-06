@@ -216,7 +216,11 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
           j += 1
         if count >= threshold then
           val matches = slots.iterator.filter(o => o != null && o.revision == s.revision).toList
-          return Some(Restorable(s.revision, s.timestamp, matches.map(m => m.storeID.poolIndex -> m.data)))
+          // The newest timestamp among them: a TKVL move keeps a key's revision at the mover's timestamp, so a store
+          // that missed the move holds the same revision at an older one (transaction-requirements 2.6). Repair
+          // compares entry timestamps, so the read must report the move's, as the object timestamp is chosen
+          return Some(Restorable(s.revision, matches.iterator.map(_.timestamp).max,
+            matches.map(m => m.storeID.poolIndex -> m.data)))
         if count > largest then largest = count
       i += 1
 

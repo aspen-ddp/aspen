@@ -35,7 +35,7 @@ guards that make the copy safe against concurrent transactions at that store.
 | Q1 | For every IDA the read threshold `r` is a majority and `r <= t <= w` (`t` the write threshold, `w` the width), so `r + t > w`: any read set of `r` stores contains at least one commit voter of any committed transaction. | `common/ida/IDA.scala`; CLAUDE.md |
 | Q2 | A store that voted commit holds the transaction's locks until it applies the outcome or the transaction resolves abort. A read reply reports them: locked keys (present keys locked, plus absent-key locks) and an object-level flag (exclusive object lock, content lock, range locks), each including a slot a recovered commit vote took over from another holder (`displacedLocks`). A write locks every key it writes, and an object-level write takes the exclusive lock. Shared revision locks are not reported (they never change the object). | `server/store/ObjectState.scala` `lockedKeys`, `objectLevelLocked`; `RequirementsLocker.lock`, `plannedLocks`; `Frontend.readForNetwork` |
 | Q3 | The reader picks the revision held by at least `r` replying stores, whatever its timestamp (at most one revision can reach a majority). It returns once one does. Its read locks are the union over every store that replied with a state. Its timestamp is the maximum over the matching stores. | `client/internal/read/BaseObjectReader.scala` `getStoreStates`, `attemptRestore` |
-| Q4 | A KeyValue key is restored from the stores holding a revision of it that `r` segments share. It is declared deleted only when no revision of it can still reach `r` and no store holds the lock of any segment's revision; otherwise the read waits (`NotRestorable`). | `client/internal/read/KeyValueObjectReader.scala` `resolve` |
+| Q4 | A KeyValue key is restored from the stores holding a revision of it that `r` segments share. Its timestamp is the newest among the stores matching that revision. It is declared deleted only when no revision of it can still reach `r` and no store holds the lock of any segment's revision; otherwise the read waits (`NotRestorable`). | `client/internal/read/KeyValueObjectReader.scala` `resolve` |
 | Q5 | A restored object with refcount 0 is `InvalidObject(provesDeletion = true)`. A read fails `InvalidObject` when more than `w - r` stores answered `ObjectNotFound`/`ObjectMismatch`, and `provesDeletion` is set when more than `w - t` did. A store that applied a deletion answers `ObjectNotFound`. | `BaseObjectReader.scala`; `client/ReadError.scala` `InvalidObject` |
 | Q6 | Every apply sets the object's timestamp to the later of its current timestamp and the transaction's start (`later`), so object timestamps never decrease. Only revision-bearing requirements (`checkRevision`, a `KeyValueUpdate` with a required revision) check `state.timestamp > txTimestamp`. A `RefcountUpdate` and a key-level `KeyValueUpdate` do not, so two transactions on one object may commit in the opposite order of their starts. | `server/store/RequirementsApplyer.scala`; `RequirementsChecker.checkRevision`, `checkKVRequirements` |
 | Q7 | A KeyValue update moves the object revision only when it has a required revision. | `RequirementsApplyer.scala` |
@@ -532,8 +532,8 @@ the read's timestamp, not the store's.
 if current.isMissing && locks.objectLevel: defer everything (keys = locks.keys, objectLevel)
 keys = (current.keys ∪ read.keys ∪ snapshot.keys) ∩ snapshot.only (when set)
 for each key not in locks.keys:
-    if current.rev(key) != read.rev(key):
-        if current.rev(key) != snapshot.rev(key): stale              -- the store changed it since the snapshot
+    if current.ver(key) != read.ver(key):                          -- ver = (revision, entry timestamp)
+        if current.ver(key) != snapshot.ver(key): stale              -- the store changed it since the snapshot
         elif read has it: install (slice of the read's value, its revision and timestamp)
         else: delete it
 wholeObject = snapshot.only.isEmpty; objectLevelLeft = locks.objectLevel || !wholeObject
@@ -545,6 +545,13 @@ min/max/left/right + revision: objectLevelLeft: none
 timestamp = wholeObject && read.timestamp > current.timestamp ? read.timestamp : none
 result.deferredKeys = locks.keys (∩ only); objectLevelDeferred = locks.objectLevel && wholeObject
 ```
+
+A key is compared by revision and entry timestamp (`RepairSnapshot.keyVersions`, `KeyVersion`), not revision alone: a
+TKVL move keeps a key's revision at the mover's timestamp, so a store that missed both a move of a key out of a node
+and the move back holds the same revision at an older timestamp, and an Exists-checked Insert started between the two
+would apply there alone (transaction-requirements.md 2.6). A key's read timestamp is the newest among the stores
+matching its revision (Q4, `KeyValueObjectReader.resolve`), so a lagging responder never lowers it. Keys equal in both
+are left alone, so a caught-up store installs nothing extra.
 
 A pass narrowed to `only` (the keys an earlier pass deferred) leaves the refcount, object-level parts, timestamp and
 other keys alone: they were reconciled by that earlier pass. A whole-object pass that defers some keys still takes the
@@ -596,7 +603,7 @@ deleted. A listed occupant is logged as an error and left.
 |---|-----------|------|----------|
 | M1 | Quorum read plus lock reporting (Q1, Q2, Q9) | `BaseObjectReader`; `ObjectState.lockedKeys` | Installing a state older than a committed transaction on a part not reported locked |
 | M2 | Snapshot before read; install compares | `StoreRepairer.repairUpdate` | Overwriting anything the store applied after the snapshot |
-| M3 | Install only what still matches the snapshot: per key revision, object revision, refcount, min/max/left/right; a mismatch is stale | `Reconcile.plan*` | Overwriting a newer committed change, including one the read did not see |
+| M3 | Install only what still matches the snapshot: per key revision and entry timestamp, object revision, refcount, min/max/left/right; a mismatch is stale | `Reconcile.plan*` | Overwriting a newer committed change, including one the read did not see |
 | M4 | Install on the executor in one task; refuse while the object is unsettled | `Frontend.reconcile` | A repair write interleaving with a commit's backend write (backend writes of one object are unordered) |
 | M5 | The repair write is itself an in-flight commit (retained, `committing`, `txCommitsInFlight`) | `Frontend.reconcileSettled` | A transaction or read seeing the pre-repair backend state while the write is outstanding |
 | M6 | The store's own locks defer parts as the read's do | `Frontend.reconcileSettled` | Repairing over a part the store's own voted transaction is about to write |

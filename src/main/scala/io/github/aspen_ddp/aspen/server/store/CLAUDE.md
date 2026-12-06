@@ -91,9 +91,10 @@
   allocation moves no revision (the object keeps `ObjectRevision.Allocating`), so an allocated node whose entries are
   all carried shows `appliedBy` no trace: tolerated, since the move's source update (at a required revision) shows it
   and proofs are best-effort. Carry detection rides on `KVWrites.of` (`KVWrites.carries`), so an update that carries
-  nothing pays no extra pass. Repair (`Reconcile`) compares key revisions only: a store that missed a carrying update
-  is found by the object revision (or by lacking an allocated object); a key it already holds at the carried
-  revision keeps its older entry timestamp. Carrying onto a key the destination already holds is unsupported
+  nothing pays no extra pass. Repair (`Reconcile`) compares each key by revision and entry timestamp
+  (`RepairSnapshot.keyVersions`): a store that missed a carrying update is found by the object revision (or by lacking
+  an allocated object), and a key it already holds at the carried revision is reinstalled at the mover's timestamp
+  (else an Exists-checked Insert started between the two would apply there alone). Carrying onto a key the destination already holds is unsupported
   (transaction-requirements 2.6)
 - Allocations (transaction-requirements 9.4): an object in `txd.allocatingObjects` is loaded like any other (cache,
   `deleting`, backend read). Only a backend miss gives the fresh `Allocating` state (`Tx.allocationLoaded`). An

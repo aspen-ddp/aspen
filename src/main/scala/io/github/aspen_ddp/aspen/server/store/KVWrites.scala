@@ -14,7 +14,7 @@ import scribe.Logging
   * @param carries     Whether any Insert carries a key's revision (CarriedRevisions): noted in this pass so the
   *                    carried-revision rule costs an update that carries nothing no pass of its own
   */
-final case class KVWrites(keys: Set[Key], objectLevel: Boolean, carries: Boolean = false)
+final case class KVWrites(keys: Set[Key], objectLevel: Boolean, carries: Boolean)
 
 object KVWrites extends Logging {
 

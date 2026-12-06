@@ -189,7 +189,7 @@ class KeyLocksSuite extends AnyFunSuite with Matchers:
 
   test("a blind write's lock follows the key: an absent-key lock stays absent-key after its Insert applies"):
     val os = kvObject()
-    val writes = Map(oid -> KVWrites(Set(key(1)), objectLevel = false))
+    val writes = Map(oid -> KVWrites(Set(key(1)), objectLevel = false, carries = false))
     val req = kv(List(MayExist(key(1))))
     lock(os, tx(1), req, writes, recovered = false)
     holders(os, LockSlot.AbsentKey(key(1))) shouldBe Set(tx(1))
@@ -214,7 +214,7 @@ class KeyLocksSuite extends AnyFunSuite with Matchers:
     val k = key(rnd.nextInt(Keys))
     val kvs = os.kvState.get
     val keyRev = kvs.content.get(k).map(_.revision).getOrElse(rev0)
-    def w(keys: Set[Key], objectLevel: Boolean) = Map(oid -> KVWrites(keys, objectLevel))
+    def w(keys: Set[Key], objectLevel: Boolean) = Map(oid -> KVWrites(keys, objectLevel, carries = false))
     rnd.nextInt(10) match
       case 0 => Held(t, kv(List(KeyRevision(k, keyRev))), Map())
       case 1 => Held(t, kv(List(Exists(k))), Map())

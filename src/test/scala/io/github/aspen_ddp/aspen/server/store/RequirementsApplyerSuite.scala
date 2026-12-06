@@ -5,7 +5,9 @@ import java.util.UUID
 import io.github.aspen_ddp.aspen.common.ida.{AppendDelta, RandomAccessReedSolomon, Replication, XorRegion}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, KeyValueOperation, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
+import io.github.aspen_ddp.aspen.client
 import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{CarriedRevisions, DataUpdate, RequirementCheckFailure, DataUpdateOperation, KeyValueUpdate, LocalTimeRequirement,
   RefcountUpdate, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, TransactionId, VersionBump}
@@ -352,6 +354,31 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
   private val oid2 = ObjectId(new UUID(0, 2))
   private val kp2 = KeyValueObjectPointer(oid2, PoolId(new UUID(0, 0)), Array[Byte]())
   private val carriedKey = Key(Array[Byte](9))
+
+  test("after repair, an Exists-checked Insert older than a moved key's entry is a no-op at the repaired store too") {
+    // A join (rev2, at 300) moved blindKey back into this node keeping its revision rev1. The lagging store missed both
+    // the split that moved it out and the join, so it holds blindKey at (rev1, 100); up-to-date stores at (rev1, 300)
+    def entryAt(ts: HLCTimestamp): ObjectState =
+      val o = emptyKVObject()
+      o.kvState.get.content = Map(blindKey -> new ValueState(Value(Array[Byte](0)), rev1, ts))
+      o.data = o.kvState.get.encode()
+      o
+    val upToDate = entryAt(wall(300))
+    val lagging = entryAt(wall(100))
+
+    val read = new client.KeyValueObjectState(kp1, rev2, ref1, wall(300), wall(300), Replication(3, 2),
+      None, None, None, None,
+      Map(blindKey -> client.KeyValueObjectState.ValueState(Value(Array[Byte](0)), rev1, wall(300))))
+    val snap = RepairSnapshot.of(lagging)
+    val plan = Reconcile.plan(snap, snap, read, StoreId(kp1.poolId, 0.toByte), client.ReadLocks.None)
+    plan.result.complete shouldBe true
+    plan.installs.foreach((k, vs) => lagging.kvState.get.putEntry(k, new ValueState(vs.value, vs.revision, vs.timestamp), None))
+
+    // An Insert started at 200, between the two, checked by Exists alone: superseded at every store
+    for o <- List(upToDate, lagging) do
+      applyBlindInsert(o, txA, wall(200), Array[Byte](1)).uncommittable shouldBe empty
+      blindValue(o) shouldBe ((Seq[Byte](0), rev1, wall(300)))
+  }
 
   /** Applies tx1's initial content of oid1, allocated by tx1 and holding carriedKey with rev2 carried, to `o`. The
     * source oid2, hosted elsewhere, proves rev2 with its FullContentLock

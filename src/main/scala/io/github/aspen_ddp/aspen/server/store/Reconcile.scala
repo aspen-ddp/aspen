@@ -8,8 +8,8 @@ import io.github.aspen_ddp.aspen.common.store.StoreId
 
 import java.util.UUID
 
-/** A store's copy of an object as repair recorded it: per key its revision, and the object's revision, refcount,
-  * timestamp and object-level parts. Taken on the store's executor before the repair reads the object, and again
+/** A store's copy of an object as repair recorded it: per key its revision and entry timestamp, and the object's
+  * revision, refcount, timestamp and object-level parts. Taken on the store's executor before the repair reads the object, and again
   * before it installs, so that anything the store applied in between is left alone. See Reconcile.
   *
   * @param objectLevel min, max, left and right, as the store holds them (left and right are the store's IDA slices).
@@ -26,7 +26,7 @@ import java.util.UUID
   *                    Frontend.RepairSettleWait, instead of answering stale at once
   */
 final case class RepairSnapshot(objectId: ObjectId, revision: ObjectRevision, refcount: ObjectRefcount,
-                                timestamp: HLCTimestamp, keyRevisions: Map[Key, ObjectRevision],
+                                timestamp: HLCTimestamp, keyVersions: Map[Key, KeyVersion],
                                 objectLevel: Option[KVObjectLevel],
                                 only: Option[Set[Key]] = None,
                                 proven: ReadLocks = ReadLocks.None,
@@ -55,8 +55,12 @@ object RepairSnapshot:
 
   def of(os: ObjectState): RepairSnapshot =
     RepairSnapshot(os.objectId, os.metadata.revision, os.metadata.refcount, os.metadata.timestamp,
-      os.kvState.map(_.content.map((k, vs) => k -> vs.revision)).getOrElse(Map()),
+      os.kvState.map(_.content.map((k, vs) => k -> KeyVersion(vs.revision, vs.timestamp))).getOrElse(Map()),
       os.kvState.map(kvs => KVObjectLevel(kvs.min, kvs.max, kvs.left, kvs.right)))
+
+/** A key's entry as a repair snapshot records it. A TKVL move keeps a key's revision but gives the entry the moving
+  * transaction's timestamp, so the same revision can sit at different timestamps (transaction-requirements 2.6) */
+final case class KeyVersion(revision: ObjectRevision, timestamp: HLCTimestamp)
 
 /** The object-level parts of a KeyValue object other than its revision. Values compare by content */
 final case class KVObjectLevel(min: Option[Key], max: Option[Key], left: Option[Value], right: Option[Value]):
@@ -198,16 +202,20 @@ object Reconcile:
       var installs = Map[Key, ClientValueState]()
       var deletes = Set[Key]()
 
-      val allKeys = current.keyRevisions.keySet ++ read.contents.keySet ++ snapshot.keyRevisions.keySet
+      val allKeys = current.keyVersions.keySet ++ read.contents.keySet ++ snapshot.keyVersions.keySet
       val keys = snapshot.only.fold(allKeys)(allKeys.intersect)
       keys.iterator.filterNot(locks.keys.contains).foreach { key =>
-        val have = current.keyRevisions.get(key)
-        val want = read.contents.get(key)
-        if have != want.map(_.revision) then
-          if have != snapshot.keyRevisions.get(key) then
+        // Revision and entry timestamp both: a TKVL move keeps a key's revision at the mover's timestamp, and a store
+        // that missed both moves of a key out of and back into this node holds it at the same revision but its older
+        // timestamp. Left so, an Exists-checked Insert started between the two would apply here alone (insertWins;
+        // transaction-requirements 2.6)
+        val have = current.keyVersions.get(key)
+        val want = read.contents.get(key).map(vs => KeyVersion(vs.revision, vs.timestamp))
+        if have != want then
+          if have != snapshot.keyVersions.get(key) then
             stale = true
           else
-            want match
+            read.contents.get(key) match
               case Some(vs) => installs += key -> ClientValueState(slice(vs.value), vs.revision, vs.timestamp)
               case None => deletes += key
       }

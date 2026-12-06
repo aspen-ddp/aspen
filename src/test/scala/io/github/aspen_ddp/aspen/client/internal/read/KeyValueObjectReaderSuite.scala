@@ -271,6 +271,20 @@ class KeyValueObjectReaderSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  test("A key's restored timestamp is the newest among stores holding its revision, in either reply order") {
+    // A TKVL move keeps a key's revision at the mover's timestamp: s0 missed the move, so it holds r1 at t1, s1 at t2.
+    // Repair compares entry timestamps, so the read must report the move's, whichever store answers first
+    for order <- List(List(0, 1), List(1, 0)) do
+      val r = TestReader(ida3)
+      order.foreach { s =>
+        r.ok(s, v1, Set(), Insert(kfoo, bar.bytes, Some(if s == 0 then t1 else t2), Some(r1)))
+      }
+      r.result.get match {
+        case Left(_) => fail()
+        case Right(os) => os.asInstanceOf[KeyValueObjectState].contents(kfoo) should be (ValueState(bar, r1, t2))
+      }
+  }
+
   test("Resolve multiple kv pair, simple") {
     val r = TestReader(ida3)
     r.ok(0, v0, Set(), a0, b0)

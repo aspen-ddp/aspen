@@ -3,7 +3,8 @@
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
 - Repair reconciles exactly (`server.store.Reconcile`): it snapshots the store's copy, reads the object, then
-  installs on the executor only what still matches the snapshot: KV objects key by key, refcounts by the higher
+  installs on the executor only what still matches the snapshot: KV objects key by key (by revision and entry
+  timestamp: a TKVL move keeps a key's revision at a new timestamp, transaction-requirements 2.6), refcounts by the higher
   serial (never lowered), DataObject data by revision when the read's timestamp is at least the store's (an older
   read with a differing revision is stale, so the entry stays: repair-process 6.3). Keys
   and object-level parts a read reports locked (`ReadLocks`) are deferred; nothing is written while the object has a

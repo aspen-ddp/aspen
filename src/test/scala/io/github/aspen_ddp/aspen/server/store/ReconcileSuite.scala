@@ -35,11 +35,19 @@ class ReconcileSuite extends AnyFunSuite with Matchers:
   private val k2 = key(2)
   private val k3 = key(3)
 
-  /** The store's copy of a KeyValue object: keys at their revisions, no object-level parts */
+  /** The store's copy of a KeyValue object: keys at their revisions (entry timestamp ts(5), as kvRead's), no
+    * object-level parts */
   private def kvStore(keys: Map[Key, ObjectRevision], revision: ObjectRevision = rev(0),
                       refcount: ObjectRefcount = ObjectRefcount(1, 1), timestamp: HLCTimestamp = ts(10),
                       level: KVObjectLevel = KVObjectLevel.Empty): RepairSnapshot =
-    RepairSnapshot(oid, revision, refcount, timestamp, keys, Some(level))
+    kvStoreAt(keys.map((k, r) => k -> (r, ts(5))), revision, refcount, timestamp, level)
+
+  /** The store's copy of a KeyValue object: keys at their revisions and entry timestamps */
+  private def kvStoreAt(keys: Map[Key, (ObjectRevision, HLCTimestamp)], revision: ObjectRevision = rev(0),
+                        refcount: ObjectRefcount = ObjectRefcount(1, 1), timestamp: HLCTimestamp = ts(10),
+                        level: KVObjectLevel = KVObjectLevel.Empty): RepairSnapshot =
+    RepairSnapshot(oid, revision, refcount, timestamp,
+      keys.map { case (k, (r, t)) => k -> KeyVersion(r, t) }, Some(level))
 
   /** The read: keys at their revisions, each key `n` holding value(n) */
   private def kvRead(keys: Map[Key, ObjectRevision], revision: ObjectRevision = rev(0),
@@ -271,13 +279,28 @@ class ReconcileSuite extends AnyFunSuite with Matchers:
     p.installs shouldBe Map(k1 -> ClientValueState(slice(value(1)), rev(2), ts(20)))
     p.result.complete shouldBe true
 
-  test("a lagging store already holding the carried (key, revision) is found by the object revision alone"):
-    // It missed the move (and the split that moved k1 out before it), so it holds k1 at rev(2) from before: the same
-    // value. Keys are compared by revision only, so the key is kept and only its entry timestamp stays older
-    val lagging = kvStore(Map(k0 -> rev(1), k1 -> rev(2)))
+  test("a key the store holds at the read's revision but an older entry timestamp is reinstalled"):
+    // The store missed both a split moving k1 out of this node and the join (rev(5), ts(20)) moving it back, so it
+    // holds k1 at rev(2) from before, at its older entry timestamp. The up-to-date stores hold (rev(2), ts(20)): left
+    // as it is, an Exists-checked Insert of k1 started between the two would apply here alone (insertWins)
+    val lagging = kvStoreAt(Map(k0 -> (rev(1), ts(5)), k1 -> (rev(2), ts(5))))
     val p = plan(lagging, lagging, movedRead(Map(k0 -> (rev(1), ts(5)), k1 -> (rev(2), ts(20))), rev(5)))
-    p.changesNothing shouldBe false
     p.revision shouldBe Some(rev(5))
-    p.installs shouldBe empty
+    p.installs shouldBe Map(k1 -> ClientValueState(slice(value(1)), rev(2), ts(20)))
+    p.deletes shouldBe empty
     p.timestamp shouldBe Some(ts(20))
     p.result.complete shouldBe true
+
+  test("a key equal to the read's in revision and entry timestamp is not reinstalled"):
+    val store = kvStoreAt(Map(k0 -> (rev(1), ts(5)), k1 -> (rev(2), ts(20))))
+    val p = plan(store, store, movedRead(Map(k0 -> (rev(1), ts(5)), k1 -> (rev(2), ts(20))), rev(5)))
+    p.installs shouldBe empty
+    p.deletes shouldBe empty
+    p.result.complete shouldBe true
+
+  test("a key whose entry timestamp changed on the store since the snapshot is left alone and reported stale"):
+    val snapshot = kvStoreAt(Map(k1 -> (rev(2), ts(5))))
+    val current = kvStoreAt(Map(k1 -> (rev(2), ts(15))))
+    val p = plan(snapshot, current, movedRead(Map(k1 -> (rev(2), ts(20))), rev(0)))
+    p.installs shouldBe empty
+    p.result.stale shouldBe true

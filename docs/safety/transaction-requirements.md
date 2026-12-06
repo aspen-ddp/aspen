@@ -263,15 +263,23 @@ Carrying onto a key the destination object already holds is unsupported; TKVL ne
 refuse it. At apply such an entry would compete by last-writer-wins (`insertWins`), but repair (below) would not
 reconcile a store that kept an older value under the same revision.
 
-**Repair.** `RepairSnapshot` and `Reconcile` compare per-key revisions only: a key whose revision a store already holds
-is left as it is, entry timestamp included. A store that missed a carrying update is found as follows:
+**Repair.** `RepairSnapshot` and `Reconcile` compare each key by revision *and* entry timestamp
+(`RepairSnapshot.keyVersions`): a key differing in either is installed from the read (value, revision, timestamp); a
+key equal in both is left alone. The timestamp matters: a store that missed both a split moving key K out of node N and
+the join moving it back holds K at (r, older timestamp) while the up-to-date stores hold (r, join's timestamp). Left
+so, a later Insert of K checked only by `Exists(K)`, started between the two timestamps, would be a no-op at the
+up-to-date stores (`insertWins`) and apply at the lagging one, unreported: a silent divergence. A key's read timestamp
+is the newest among the stores matching its revision (`KeyValueObjectReader.resolve`, as for the object timestamp), and
+an unlocked key in the read reflects every committed transaction (repair-process 6.3), so the read holds the move's
+timestamp and repair never lowers a store's. A store that missed a carrying update is found as follows:
 - It missed an update with a required revision: the update moved the object's revision, which that store lacks, so
-  reconcile installs the revision and every key whose revision differs. A key it already holds at the carried revision
-  is kept. In TKVL that happens only when the key was in this node before (a store that missed both a split moving the
-  key out and a later join moving it back): the value is the same, the key having kept its revision, and only the entry
-  timestamp stays the older one.
+  reconcile installs the revision and every key whose revision or entry timestamp differs. A key it already holds at
+  the carried revision (in TKVL, only a key that was in this node before) holds the same value, the key having kept
+  its revision, and is reinstalled at the mover's timestamp.
 - It missed an allocation: it lacks the object, and reconcile creates it from the read.
-(`ReconcileSuite`: a store that missed a carrying update is found by repair.)
+(`ReconcileSuite`: a store that missed a carrying update is found by repair; a key at the read's revision but an older
+entry timestamp is reinstalled. `RequirementsApplyerSuite`: after that repair an Exists-checked older Insert is a
+no-op at the repaired store too.)
 
 ## 3. Lock classes
 

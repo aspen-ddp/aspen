@@ -128,7 +128,10 @@ store and a late apply of the older write loses `insertWins`. Repair compares pe
 found because the carrying update moved the object's revision (the first check above), which that store lacks.
 (Correction after review: a missed allocation is found because the store lacks the object; a key already held at the
 carried revision keeps its older entry timestamp; carrying onto a key the destination holds is unsupported. See
-transaction-requirements 2.6, Repair.)
+transaction-requirements 2.6, Repair.) (Second correction: keeping the older entry timestamp is a silent divergence,
+since an Exists-checked Insert started between the two timestamps applies only at the lagging store. Repair now
+compares each key by revision and entry timestamp and reinstalls it at the read's, the newest among the stores
+matching the revision.)
 
 ### Client: TKVL move sites
 

@@ -299,6 +299,15 @@ class TransactionBuilder(
     requirements  = DataUpdate(objectPointer, requiredRevision, DataUpdateOperation.Overwrite) :: requirements
   }
 
+  /** Whether `ops` delete a key, and whether they carry a key's revision (CarriedRevisions.carried) */
+  private def scanOperations(ops: List[KeyValueOperation]): (Boolean, Boolean) =
+    var deletes = false
+    var carries = false
+    ops.foreach: op =>
+      if op.isInstanceOf[Delete] then deletes = true
+      else if CarriedRevisions.carried(op) then carries = true
+    (deletes, carries)
+
   /** A Delete leaves no tombstone and object-level parts carry no timestamp, so neither can be ordered against other
     * writes by the stores. Unless it is the initial content of an object this transaction allocates
     * (transaction-requirements 2.5), an update must not delete a key without a KeyRevision on it or a content lock,
@@ -310,15 +319,6 @@ class TransactionBuilder(
     * first, and is superseded (a no-op) at one that applied a later write of it, so the two orders diverge unreported
     * (transaction-requirements R15, 9.3). Stores refuse the same writes (RequirementsChecker, BlindWrite).
     */
-  /** Whether `ops` delete a key, and whether they carry a key's revision (CarriedRevisions.carried) */
-  private def scanOperations(ops: List[KeyValueOperation]): (Boolean, Boolean) =
-    var deletes = false
-    var carries = false
-    ops.foreach: op =>
-      if op.isInstanceOf[Delete] then deletes = true
-      else if CarriedRevisions.carried(op) then carries = true
-    (deletes, carries)
-
   private def refuseBlindWrites(kvu: KVUpdate): Unit =
     if !allocatingObjects.exists(_.id == kvu.pointer.id) then
       BlindWrites.violation(kvu.requiredRevision, kvu.contentLock, kvu.requirements, kvu.operations).foreach:

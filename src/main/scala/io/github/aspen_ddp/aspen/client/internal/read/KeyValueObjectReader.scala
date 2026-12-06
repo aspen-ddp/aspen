@@ -108,6 +108,8 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
 
     sharedContents(storeStates) match
       case Some(contents) =>
+        if (debug)
+          println(s"Restored Contents: $contents")
         new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial)
       case None =>
         restoreMerged(revision, refcount, timestamp, readTime, storeStates, min, max, left, right, debug)

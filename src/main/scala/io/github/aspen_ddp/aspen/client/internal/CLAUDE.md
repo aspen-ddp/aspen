@@ -94,3 +94,5 @@
   and the stores that neither applied T nor held its lock number at most `width - writeThreshold`, below the read
   threshold. Cost is on the settled reader only; used by the system event log reader (`common/eventlog/DESIGN.md` 6.1)
   and by a new amoeba-disk owner (`DESIGN.md` section 4 in the amoeba-disk repository), among others
+
+KeyValue reply decoding is a pure function of the reply bytes, so byte-equal replies share one `kvoss`. The Replication fast path in `KeyValueObjectReader` returns that shared decoding when every data-carrying reply shares it and there are at least `threshold` of them, which gives the same result as `resolve`; changes to `kvoss` or the decoder must preserve both properties.

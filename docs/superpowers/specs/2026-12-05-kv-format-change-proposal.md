@@ -66,6 +66,8 @@ What these numbers say:
 
 ## The in-memory lookup (format-free, measured)
 
+Landed on main after this proposal; the code is the prototype described here, with tests.
+
 The prototype is a 66-line diff and is not committed; the two bullets below describe all of it.
 
 - `PartialRead.filter(os: ObjectState, readType)` handles a KeySet read of a KeyValue object with a `kvState`. It

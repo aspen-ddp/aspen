@@ -12,7 +12,7 @@ Unpinned on all 24 CPUs of the hybrid desktop, concurrent gets/s fell (rep 8 cal
 CPUs matter. Unpinned single-caller Replication get became bimodal again (median 155 -> 188-227 us; fast
 mode 73-95 us) from the clock/placement effect; not investigated. Format changes: see
 docs/superpowers/specs/2026-12-05-kv-format-change-proposal.md, which finds none justified yet and recommends, in
-order, answering readKeys from the store's decoded kvState (prototype: get -7..-10%, throughput +4..+11% pinned), a
+order, answering readKeys from the store's decoded kvState (done: get -7..-10%, throughput +4..+11% pinned), a
 client positional merge for RS/RARS full-node reads (read-full rs ~510 us vs rep ~155 us), and the split-layout
 format on a branch only if RS read-full stays above 1.5x Replication's.
 

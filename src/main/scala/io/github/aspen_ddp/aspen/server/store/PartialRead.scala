@@ -16,8 +16,56 @@ import io.github.aspen_ddp.aspen.common.util.Varint
   * (mask, min, max, left, right) is copied verbatim and the matching entries' stored bytes follow in stored order, so
   * stores holding identical bytes return identical bytes. The result decodes to what decoding the node, filtering its
   * content and re-encoding would give, and a malformed node fails with the exception KVObjectState.decode throws.
+  *
+  * A store answers from its ObjectState (`filter(os, readType)`): a KeySet read of a KeyValue object is then answered
+  * from the decoded `kvState` by map lookups, costing the keys requested rather than a walk of the node.
   */
 object PartialRead:
+
+  /** `filter` for a store's object state. A KeySet read of a non-empty KeyValue object is answered from `kvState`:
+    * the header bytes of `os.data` followed by the present requested keys' entries, in the request's order (repeats
+    * dropped). This relies on `os.data` being `kvState.encode()` (every change to kvState re-encodes data), so each
+    * entry has its stored bytes, and the reply decodes to what the byte filter returns. Every store gets the same
+    * request, so stores holding the same entries still return identical bytes. Other reads use the byte filter.
+    */
+  def filter(os: ObjectState, readType: ReadType): Option[DataBuffer] =
+    (os.kvState, readType) match
+      case (Some(kvs), rt: KeySet) if os.objectType == ObjectType.KeyValue && !os.data.isEmpty =>
+        Some(lookup(os.data, kvs, rt))
+      case _ => filter(os.objectType, os.data, readType)
+
+  private def lookup(data: DataBuffer, kvs: KVObjectState, rt: KeySet): DataBuffer =
+    val bb = data.asReadOnlyBuffer()
+    val base = bb.position()
+    val headerLength = skipHeader(bb) - base
+    val found = rt.keys.distinct.flatMap(key => kvs.content.get(key).map(key -> _))
+    var size = headerLength + Varint.getUnsignedIntEncodingLength(found.size)
+    found.foreach((key, vs) => size += KVObjectState.entrySize(key, vs.value))
+    val out = ByteBuffer.allocate(size)
+    out.put(0, bb, base, headerLength)
+    out.position(headerLength)
+    Varint.putUnsignedInt(out, found.size)
+    found.foreach { (key, vs) =>
+      out.putLong(vs.revision.lastUpdateTxUUID.getMostSignificantBits)
+      out.putLong(vs.revision.lastUpdateTxUUID.getLeastSignificantBits)
+      out.putLong(vs.timestamp.asLong)
+      Varint.putUnsignedInt(out, key.bytes.length)
+      out.put(key.bytes)
+      Varint.putUnsignedInt(out, vs.value.bytes.length)
+      out.put(vs.value.bytes)
+    }
+    out.flip()
+    DataBuffer(out)
+
+  /** Moves bb past the header (mask, min, max, left, right) of a non-empty node and returns its position */
+  private def skipHeader(bb: ByteBuffer): Int =
+    val mask = bb.get()
+    var bit = 0
+    while bit < 4 do
+      if (mask & (1 << bit)) != 0 then
+        skip(bb, Varint.getUnsignedInt(bb))
+      bit += 1
+    bb.position()
 
   def filter(objectType: ObjectType.Value, data: DataBuffer, readType: ReadType): Option[DataBuffer] =
     (objectType, readType) match
@@ -109,13 +157,7 @@ object PartialRead:
     else
       val bb = data.asReadOnlyBuffer()
       val base = bb.position()
-      val mask = bb.get()
-      var bit = 0
-      while bit < 4 do
-        if (mask & (1 << bit)) != 0 then
-          skip(bb, Varint.getUnsignedInt(bb))
-        bit += 1
-      val headerLength = bb.position() - base
+      val headerLength = skipHeader(bb) - base
       val count = Varint.getUnsignedInt(bb)
 
       // Matching entries as [start, end) pairs of bb positions, adjacent ones merged

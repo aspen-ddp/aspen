@@ -6,6 +6,10 @@
   client reads), `ObjectCounts` (in-flight commits and deletions per object). Parked repairs, the wait queues
   (`lockReleaseWaiters`, `inFlightCommitWaiters`, `heldCommits`, `lockOrderWaiters`, described together above
   `txCommitsInFlight`) and the expiry rounds stay in `Frontend`
+- Partial reads (`PartialRead`): the store passes its `ObjectState`, and a KeySet read of a KeyValue object is
+  answered from `kvState` by map lookups (header bytes of `os.data`, then the present requested keys in request
+  order), so it costs the keys requested. This relies on `os.data` always being `kvState.encode()`: every change to
+  `kvState` must re-encode `data`. KeyRange reads walk the encoded bytes once (the map is unordered)
 - The transaction protocol the Frontend takes part in (votes, proofs, late resolution, UnackedCommits, applied
   stubs, status cache): `server/transaction/CLAUDE.md`. Read both when changing `Frontend` or `Tx`
 - Every referenced pool's stores receive the prepare and check only the requirements of the objects they host (plus

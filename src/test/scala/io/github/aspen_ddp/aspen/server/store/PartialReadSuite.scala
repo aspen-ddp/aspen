@@ -5,7 +5,7 @@ import java.util.UUID
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.util.Varint
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, ByteRanges, FullObject, IntegerKeyOrdering, Key, KeyRange, KeySet, MetadataOnly, ObjectRevision, ObjectType, ReadType, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, ByteRanges, FullObject, IntegerKeyOrdering, Key, KeyRange, KeySet, Metadata, MetadataOnly, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, ReadType, Value}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -329,5 +329,54 @@ class PartialReadSuite extends AnyFunSuite with Matchers {
     val bytes = Array[Byte](2, 1, 9) ++ Array(0xFF, 0xFF, 0xFF, 0xFF, 0x0F).map(_.toByte)
     for rt <- List(KeySet(List(k(1))), KeyRange(k(0), k(9), IntegerKeyOrdering)) do
       assertSameDecoded(filtered(ObjectType.KeyValue, DataBuffer(bytes), rt), reference(DataBuffer(bytes), rt), s"$rt")
+  }
+
+  /** A store's state for a KeyValue object holding `node` (kvState decoded from it, as a load does) */
+  private def storeState(node: DataBuffer): ObjectState =
+    new ObjectState(ObjectId(new UUID(0, 9)), Metadata(rev, ObjectRefcount(1, 1), HLCTimestamp(1)), ObjectType.KeyValue,
+      node)
+
+  private def storeFiltered(node: DataBuffer, rt: ReadType): DataBuffer = PartialRead.filter(storeState(node), rt).get
+
+  test("a store's KeySet read from kvState matches the reference on random nodes") {
+    val rnd = new Random(4)
+    for i <- 0 until 400 do
+      val (node, keys) = randomNode(rnd)
+      val wanted = List.fill(rnd.nextInt(if rnd.nextInt(8) == 0 then 100 else 6))(pick(rnd, keys))
+      val withDuplicates = if wanted.nonEmpty && rnd.nextBoolean() then wanted.head :: wanted else wanted
+      val rt = KeySet(withDuplicates)
+      assertSameDecoded(storeFiltered(node, rt), reference(node, rt), s"case $i, $rt")
+  }
+
+  test("a store's KeySet read from kvState lists present keys in request order, without repeats") {
+    val r = storeFiltered(data, KeySet(List(k(3), k(50), k(1), k(3))))
+    val header = KVObjectState.encode(Some(min), Some(max), Some(left), Some(right), Map()).getByteArray
+    val expected = header.dropRight(1) ++ Array[Byte](2) ++
+      entryBytes(k(3).bytes, contents(k(3)).value.bytes, rev.lastUpdateTxUUID, 3) ++
+      entryBytes(k(1).bytes, contents(k(1)).value.bytes, rev.lastUpdateTxUUID, 1)
+    r.getByteArray.toList shouldBe expected.toList
+  }
+
+  test("a store's KeySet read follows kvState after an applied change") {
+    val os = storeState(data)
+    val kvs = os.kvState.get
+    kvs.putEntry(k(2), new ValueState(Value(Array[Byte](42)), rev, HLCTimestamp(9)), None)
+    kvs.removeKey(k(4))
+    os.data = kvs.encode()
+    val rt = KeySet(List(k(2), k(4)))
+    assertSameDecoded(PartialRead.filter(os, rt).get, reference(os.data, rt), "after change")
+    keysOf(KVObjectState.decode(PartialRead.filter(os, rt).get)) shouldBe Set(2)
+  }
+
+  test("a store's other reads, and reads of an empty object, use the byte filter") {
+    val rnd = new Random(5)
+    for i <- 0 until 100 do
+      val (node, keys) = randomNode(rnd)
+      val rt = KeyRange(pick(rnd, keys), pick(rnd, keys), ByteArrayKeyOrdering)
+      storeFiltered(node, rt).getByteArray.toList shouldBe filtered(ObjectType.KeyValue, node, rt).getByteArray.toList
+    for rt <- List(KeySet(List(k(1))), KeySet(Nil)) do
+      storeFiltered(DataBuffer(), rt).getByteArray.toList shouldBe reference(DataBuffer(), rt).getByteArray.toList
+    PartialRead.filter(storeState(data), MetadataOnly()) shouldBe None
+    storeFiltered(data, FullObject()).getByteArray.toList shouldBe data.getByteArray.toList
   }
 }

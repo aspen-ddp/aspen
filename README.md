@@ -25,8 +25,13 @@ so in a unique way that emphasizes flexibility in both application design and ru
   runtime operators
 * **Resilient** - Missed updates are repaired automatically and lost data stores are rebuilt while the system is
   running. Hosts may be killed at any time without losing committed data.
-* **Applications** - [AmoebaFS](https://github.com/aspen-ddp/amoebafs), a distributed file system, and
-  [amoeba-disk](https://github.com/aspen-ddp/amoeba-disk), virtual block devices exported over iSCSI, demonstrate what can be built on it.
+* **Applications** 
+  * [AmoebaFS](https://github.com/aspen-ddp/amoebafs): A distributed file system with unique capabilities
+    exported over NFSv4.1
+  * [Amoeba-Disk](https://github.com/aspen-ddp/amoeba-disk): Virtual, replicated or erasure-coded block 
+    devices exported over iSCSI
+  * [Janusgraph-Aspen](https://github.com/aspen-ddp/janusgraph/tree/aspen-experimental/janusgraph-aspen):
+    Aspen backend for the Janusgraph graph database *(proof-of-concept only)*
 
 ## Motivation
 
@@ -226,11 +231,14 @@ The [Operation](docs/Operation.md) document describes how to bootstrap and opera
 system. 
 
 # Applications built on Aspen
-These are separate projects that use Aspen as a library. Both are being co-developed with it.
+These are separate projects that use Aspen as a library. The first two are real, viable applications 
+but the third is currently just a proof-of-concept.
 
 * [AmoebaFS](https://github.com/aspen-ddp/amoebafs) is a distributed file system, exported over NFS. It is a strong use case for Aspen's
-  architecture, and a real-world one that helps uncover and fix weaknesses in Aspen's design and implementation.
+  architecture.
 * [amoeba-disk](https://github.com/aspen-ddp/amoeba-disk) provides virtual block devices that can be exported over iSCSI.
+* [Janusgraph-Aspen](https://github.com/aspen-ddp/janusgraph/tree/aspen-experimental/janusgraph-aspen)
+  provides a proof-of-concept implementation of Aspen serving as the backend for a graph database
 
 To build an application of your own, run `sbt publishLocal` and depend on
 `"io.github.aspen-ddp" %% "aspen" % "0.1-SNAPSHOT"`. Aspen is not published to a public repository yet. Its test fixtures,
@@ -257,7 +265,7 @@ mkdir -p /tmp/aspen-test
     --output-client-config /tmp/aspen-test/aspen-client-config.yaml
 ```
 
-This walkthrough runs everything on one machine, so `127.0.0.1` is the right address here
+This setup runs everything on one machine, so `127.0.0.1` is the right address here
 and the "not reachable from other machines" warning it prints is expected. A system that
 will have hosts added to it later needs an address those hosts can route to — an external
 IP or a DNS name — since the value given here is what they will dial.

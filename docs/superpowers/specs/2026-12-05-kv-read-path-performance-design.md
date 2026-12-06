@@ -529,7 +529,9 @@ benchmark file copied into a git worktree, force-removed afterwards) and at HEAD
 
 All differences exceed the trial spreads. Reading: concurrent Replication throughput fell 19-38% with Task 7 (and
 saturates at 4 callers: 8 callers add under 10%), while ReedSolomon and RandomAccessReedSolomon throughput rose 17-46%
-(for them the full-node client restore was the larger cost, and the stores' decode happens once per reply as before).
+(for them the full-node client restore was the larger cost. Before Task 7 a store did no node decode for a get: it
+returned its stored slice. Task 7 added a whole-node decode per replying store, which for RS/RARS cost less than the
+three-reply client restore it removed).
 So Task 7 trades Replication throughput for Replication single-caller latency (pinned rep single-caller also regressed,
 147.98 -> 207.85 us, consistent with this). Pinned Replication is CPU-bound and so representative of throughput-limited
 deployments; the stores' whole-node decode is the cost to remove (see Todo.txt: a one-pass decode-and-filter). Whether to
@@ -537,3 +539,73 @@ gate Task 7 for Replication is left to the controller; it was not changed here. 
 
 Command: `[taskset -c 0-3] sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark <rep|rs|rars> conc'`.
 
+### Option 1: one-pass store filter
+
+Change (`2ccf1e39`). `server/store/PartialRead` reduces a KeyValue node for KeySet and KeyRange reads in one pass over
+its encoded bytes instead of decoding it into a `KVObjectState`, filtering the `Map` and re-encoding: the header (mask,
+min, max, left, right) is copied verbatim, each entry's key is matched in place (KeySet: by length, then
+`ByteBuffer.mismatch` against up to 8 distinct keys, or a hash set beyond that; KeyRange: the ordering's `compare`, as
+before), and the matching entries' stored bytes follow in stored order, in one allocation. No format change; the reply
+decodes to the old one. Entries keep their stored order rather than the old re-encode's `Map` order, so stores with
+identical stored bytes still return identical bytes and the client's shared decode (Task 5) still applies. Malformed
+nodes fail with `KVObjectState.decode`'s exceptions.
+
+Method. KVGetBenchmark, one session, back-to-back per configuration: before = `51929fd5` (a force-removed git worktree),
+after = the change. Medians of 7 trials, spread (max-min) in parentheses.
+
+Single caller, `get-full` (the TKVL `get`), with the `get-readKeys` control:
+
+| Run | get-full before | get-full after | change | p10 / p50 / p90 / p99 before | after | get-readKeys before -> after |
+|---|---|---|---|---|---|---|
+| rep, pinned | 214.15 us (2.93) | 107.40 us (1.51) | -50% | 195 / 212 / 255 / 340 us | 83 / 95 / 161 / 282 us | 199.85 -> 100.24 us |
+| rs, pinned | 276.42 us (11.10) | 126.36 us (1.10) | -54% | 231 / 263 / 329 / 426 us | 94 / 121 / 177 / 256 us | 246.02 -> 114.49 us |
+| rars, pinned | 282.54 us (9.55) | 129.58 us (5.04) | -54% | 233 / 266 / 333 / 423 us | 95 / 122 / 179 / 276 us | 245.79 -> 115.49 us |
+| rep, unpinned | 154.79 us (11.15) | 227.13 us (53.92) | +47% | 135 / 148 / 187 / 277 us | 84 / 265 / 462 / 684 us | 145.41 -> 254.86 us |
+| rep, unpinned, repeat 1 | 155.98 us (1.88) | 226.77 us (86.48) | +45% | 139 / 156 / 200 / 307 us | 95 / 232 / 458 / 748 us | 146.05 -> 238.84 us |
+| rep, unpinned, repeat 2 | 156.16 us (5.34) | 188.14 us (99.44) | +20% | 134 / 147 / 184 / 272 us | 73 / 124 / 309 / 526 us | 143.43 -> 234.99 us |
+| rs, unpinned | 179.01 us (11.50) | 108.06 us (30.23) | -40% | 153 / 169 / 212 / 277 us | 70 / 87 / 185 / 505 us | 156.35 -> 106.77 us |
+| rars, unpinned | 181.64 us (4.05) | 119.62 us (22.69) | -34% | 156 / 171 / 202 / 257 us | 70 / 84 / 156 / 246 us | 156.63 -> 115.53 us |
+
+Concurrent gets/s (`conc`), 4 and 8 callers:
+
+| IDA | CPUs | callers | pre-Task-7 (other session, above) | before | after | change (before -> after) |
+|---|---|---|---|---|---|---|
+| rep  | pinned   | 4 | 9109  | 5678 (99)   | 11644 (246) | +105% |
+| rep  | pinned   | 8 | 9744  | 6182 (271)  | 12602 (362) | +104% |
+| rep  | unpinned | 4 | 10557 | 10045 (76)  | 12063 (793) | +20% |
+| rep  | unpinned | 8 | 10487 | 9960 (90)   | 11789 (899) | +18% |
+| rs   | pinned   | 4 | 2751  | 3983 (38)   | 9845 (304)  | +147% |
+| rs   | pinned   | 8 | 2821  | 4024 (134)  | 10874 (221) | +170% |
+| rs   | unpinned | 4 | 4237  | 5802 (94)   | 11739 (645) | +102% |
+| rs   | unpinned | 8 | 4315  | 5824 (42)   | 11907 (502) | +104% |
+| rars | pinned   | 4 | 2738  | 3700 (383)  | 9982 (97)   | +170% |
+| rars | pinned   | 8 | 2809  | 4006 (145)  | 10821 (234) | +170% |
+| rars | unpinned | 4 | 4123  | 5656 (112)  | 11880 (832) | +110% |
+| rars | unpinned | 8 | 4216  | 5597 (132)  | 11735 (523) | +110% |
+
+Reading.
+- Every pinned row and every concurrent row improves far beyond its spread (single caller -50 to -54%, throughput
+  +18 to +170%), so the keep rule holds. Pinned single-caller Replication `get` (107 us) is now below its pre-Task-7
+  148 us, and RS/RARS (126-130 us) are close to it.
+- Replication throughput is recovered and exceeded: pinned 11644 / 12602 gets/s against 9109 / 9744 before Task 7
+  (+28% / +29%), unpinned 12063 / 11789 against 10557 / 10487 (+14% / +12%). The pre-Task-7 figures are from another
+  session (this desktop drifts 10-20% between sessions), but the pinned gap is beyond that drift; the unpinned one is
+  at its edge, so "recovered, probably exceeded" is what it shows there.
+- Unpinned single-caller Replication regresses in the median (155 -> 188-227 us over three before/after pairs, spreads
+  54-99 us after against 2-11 before). It is the bimodal clock/placement effect of the baseline Findings, now on the
+  other side: the fast mode is much faster (p10 135 -> 73-95 us, min 114-122 -> 56-59 us), but a large share of gets
+  fall in a slow mode (p90 187-200 -> 309-462 us). The same appears in the `get-readKeys` control (145 -> 235-255 us),
+  whose only changed work is the same, cheaper, store filter: consistent with the clock effect rather than added work. With less
+  work per get the threads idle more between hand-offs on many lightly loaded, clocked-down cores (governor
+  `powersave`). Concurrent load (any caller count) and pinning remove it. Not investigated further; this is the one
+  configuration (janusgraph's single-threaded in-process tests) where the median got worse. RS/RARS unpinned improved
+  in the median, though their slow tail grew too (rs p99 277 -> 505 us).
+
+Profile after the change (rep get-full pinned, JFR `settings=profile`, get-full phase, 357 samples in 10 s against 1,464
+at Task 8; that run's get-full 118.90 us): store threads 70.3%, client threads 28.6%. `PartialRead.filter` is 9.8%
+inclusive (was 73.6%; `PartialRead.skip` 6.2% of it). The store floor is now `ObjectState.lockedKeys` (34.7%) and
+`lockedWriteTransactions` (22.4%), which a read computes over every key of the node (`Frontend.readForNetwork` builds
+`ReadResponse.CurrentState`); computing them only for the keys a partial read returns is the next format-free step. The
+one-pass scan is not dominant, so this does not by itself call for the offset-indexed format proposal.
+
+Commands: `[taskset -c 0-3] sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark <rep|rs|rars> [conc]'`.

@@ -1,16 +1,14 @@
 TODO
 ====
 
-TKVL get is now dominated store-side: a JFR of the partial get (rep) put 74% of samples in PartialRead.reduce, 62% in
-KVObjectState.decode of the whole 64 KiB node to return one key, ~9% in lockedKeys. Store CPU per get rose with the
-readKeys change (about 3 full node decodes per Replication(3,2) get, one per replying store, where the client did one
-shared decode before). The concurrent measurement (spec, "Concurrent throughput (final review)") shows it: Replication
-throughput with 4-8 callers fell 19-38% (pinned to 4 CPUs, which is CPU-bound and representative of throughput-limited
-deployments, -37%/-38%), while ReedSolomon/RandomAccessReedSolomon rose 17-46%. First try a format-free one-pass
-decode-and-filter (no Map, locked keys only for the requested keys), which should recover Replication throughput and
-latency (pinned single-caller rep went 147 -> 208 us). Seeking without scanning needs an offset-indexed node encoding,
-i.e. a format change (see Part 4 of docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md); write that
-proposal if the one-pass scan stays dominant. If Replication throughput matters first, gate Task 7 to non-Replication IDAs.
+TKVL get, store side: the one-pass PartialRead filter (spec, "Option 1: one-pass store filter") removed the whole-node
+decode of partial reads (73.6% -> 9.8% of a rep get's samples) and recovered Replication throughput (pinned 4-8 callers
+5678/6182 -> 11644/12602 gets/s, above the pre-Task-7 9109/9744). The store floor is now ObjectState.lockedKeys and
+lockedWriteTransactions (~57% of samples), computed over every key of the node for each read: compute them only for the
+keys a partial read returns. Unpinned single-caller Replication get became bimodal again (median 155 -> 188-227 us; fast
+mode 73-95 us) from the clock/placement effect; not investigated. Seeking without scanning needs an offset-indexed node
+encoding (format change, Part 4 of docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md); not warranted
+while the scan is ~10% of samples.
 
 A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
 changed. Fixing it would need a store-level change

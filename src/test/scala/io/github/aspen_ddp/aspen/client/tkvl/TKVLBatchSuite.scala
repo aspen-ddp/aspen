@@ -5,7 +5,12 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction, TransactionAborted, UnpinnedTransaction}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyOrdering, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyOrdering, ObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import org.scalatest.Assertion
 
 import scala.collection.immutable.TreeMap
 import scala.concurrent.Future
@@ -649,3 +654,175 @@ class TKVLBatchRequirementSuite extends TKVLBatchSuiteSupport:
       err <- tree.prepareUpdates(inserts(List(Key(5))), Nil)(using tx).failed
     yield
       assert(err.isInstanceOf[NodeAlreadyModified])
+
+  // -----------------------------------------------------------------------------------------------------------------
+  // Key revisions survive moves: splits, multi-splits, joins and splitTree carry each moved key's revision, so a lock
+  // recorded before the move still holds after it. A KeyValue-object node of this suite holds five entries.
+
+  /** The ways to check a key at a recorded revision */
+  private enum RevisionCheck:
+    case RequireRevisions, RequireAtRevision, AtRevisionPut, DeleteAtRevision
+
+  /** Commits `check` of `k` at `rev` in a transaction of its own and confirms its effect */
+  private def commitCheck(t: TieredKeyValueList, k: Key, rev: ObjectRevision, check: RevisionCheck): Future[Unit] =
+    val staged = inTransaction: tx =>
+      given Transaction = tx
+      check match
+        case RevisionCheck.RequireRevisions => t.prepareRequireRevisions(List(k -> rev))
+        case RevisionCheck.RequireAtRevision => t.prepareUpdates(Nil, Nil, requireAtRevision = List(k -> rev))
+        case RevisionCheck.AtRevisionPut =>
+          t.prepareUpdates(List(TKVLInsert(k, value(99), requiredRevision = Some(rev))), Nil)
+        case RevisionCheck.DeleteAtRevision => t.prepareUpdates(Nil, Nil, deletesAtRevision = List(k -> rev))
+    for
+      _ <- staged
+      after <- t.get(k)
+    yield check match
+      case RevisionCheck.AtRevisionPut => assert(after.map(_.value.bytes.toList) == Some(value(99).bytes.toList))
+      case RevisionCheck.DeleteAtRevision => assert(after.isEmpty)
+      case _ => assert(after.map(_.revision) == Some(rev))
+
+  /** Runs every check, each against a fresh `moved()`: the tree to check, a key moved by then and its revision as
+    * recorded before the move
+    */
+  private def everyCheckCommits(moved: () => Future[(TieredKeyValueList, Key, ObjectRevision)]): Future[Assertion] =
+    RevisionCheck.values.toList.foldLeft(Future.unit): (prev, check) =>
+      prev.flatMap(_ => moved().flatMap((t, k, rev) => commitCheck(t, k, rev, check)))
+    .map(_ => succeed)
+
+  private def containingNode(t: TieredKeyValueList, k: Key): Future[java.util.UUID] =
+    t.getContainingNode(k).map(_.get.nodeUUID)
+
+  /** A one-node tree holding keys 1, 2 and 50; key 50's revision recorded; then one batch inserts `added`, all below
+    * 50, so that 50 moves to a new node unchanged. The batch runs through `through(rm)`.
+    */
+  private def movedBySplit(added: List[Key], expectedNodes: Int => Boolean,
+                           through: KVObjectRootManager => RootManager = rm => rm)
+      : Future[(TieredKeyValueList, Key, ObjectRevision)] =
+    val k = Key(50)
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      _ <- inTransaction(tx => t.prepareUpdates(inserts(List(Key(1), Key(2), k)), Nil)(using tx))
+      rev <- t.get(k).map(_.get.revision)
+      before <- containingNode(t, k)
+      _ <- inTransaction(tx => new TieredKeyValueList(client, through(rm)).prepareUpdates(inserts(added), Nil)(using tx))
+      _ <- waitForTransactionsToComplete()
+      nodes <- tier0Nodes(TreeKind.KeyValueObjects, rm)
+      after <- containingNode(t, k)
+    yield
+      assert(expectedNodes(nodes.size), s"tier 0 has ${nodes.size} nodes")
+      assert(after != before)
+      (t, k, rev)
+
+  atest("KeyValueObjects: a revision recorded before a split still holds after it"):
+    everyCheckCommits(() => movedBySplit(keys(3 to 5), _ == 2))
+
+  atest("KeyValueObjects: a revision recorded before a multi-split still holds after it"):
+    everyCheckCommits(() => movedBySplit(keys(3 to 10), _ >= 3))
+
+  atest("KeyValueObjects: a revision recorded before a join still holds after it"):
+    everyCheckCommits: () =>
+      val k = Key(6)
+      for
+        (_, rm) <- newTree(TreeKind.KeyValueObjects)
+        t = new TieredKeyValueList(client, rm)
+        // Two nodes: 1 to 3 and 4 to 6
+        _ <- inTransaction(tx => t.prepareUpdates(inserts(keys(1 to 6)), Nil)(using tx))
+        _ <- waitForTransactionsToComplete()
+        rev <- t.get(k).map(_.get.revision)
+        before <- tier0Nodes(TreeKind.KeyValueObjects, rm)
+        // Emptied, the head node absorbs its right neighbour
+        _ <- inTransaction(tx => t.prepareUpdates(Nil, before.head.entries.map(_._1))(using tx))
+        _ <- waitForTransactionsToComplete()
+        after <- tier0Nodes(TreeKind.KeyValueObjects, rm)
+        holder <- containingNode(t, k)
+      yield
+        assert(before.size == 2)
+        assert(before(1).entries.exists(_._1 == k))
+        assert(after.size == 1)
+        assert(holder == before.head.pointer.id.uuid)
+        (t, k, rev)
+
+  atest("KeyValueObjects: a revision recorded before splitTree still holds after it, in the new tree"):
+    everyCheckCommits: () =>
+      val k = Key(3)
+      for
+        (_, rm) <- newTree(TreeKind.KeyValueObjects)
+        t = new TieredKeyValueList(client, rm)
+        _ <- inTransaction(tx => t.prepareUpdates(inserts(keys(1 to 3)), Nil)(using tx))
+        rev <- t.get(k).map(_.get.revision)
+        before <- containingNode(t, k)
+        tx = client.newTransaction()
+        newRoot <- t.splitTree(Key(2))(using tx)
+        fnewRm = KVObjectRootManager.setNewRoot(client, rm.pointer, Key(Array[Byte](1)), newRoot)(using tx)
+        _ <- tx.commit()
+        _ <- waitForTransactionsToComplete()
+        newRm <- fnewRm
+        right = new TieredKeyValueList(client, newRm)
+        after <- containingNode(right, k)
+        left <- t.get(k)
+      yield
+        assert(after != before)
+        assert(left.isEmpty)
+        (right, k, rev)
+
+  atest("KeyValueObjects: a write before the split still fails the lock"):
+    val k = Key(50)
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      _ <- inTransaction(tx => t.prepareUpdates(inserts(List(Key(1), Key(2), k)), Nil)(using tx))
+      rev <- t.get(k).map(_.get.revision)
+      before <- containingNode(t, k)
+      _ <- inTransaction(tx => t.set(k, value(77))(using tx))
+      _ <- inTransaction(tx => t.prepareUpdates(inserts(keys(3 to 5)), Nil)(using tx))
+      _ <- waitForTransactionsToComplete()
+      after <- containingNode(t, k)
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      err <- t.prepareUpdates(Nil, Nil, requireAtRevision = List(k -> rev))(using tx).failed
+      aborted <- tx.result.failed
+    yield
+      assert(after != before)
+      assert(err == KeyNotAtRevision(k, rev))
+      assert(aborted == KeyNotAtRevision(k, rev))
+
+  /** A second pool with the bootstrap pool's IDA and slice limit, its stores loaded into the harness's host */
+  private def createSecondPool(): Future[PoolId] =
+    for
+      bootstrap <- client.getStoragePool(Radicle.poolId)
+      poolId <- client.createNewStoragePool(s"tkvl-${java.util.UUID.randomUUID()}", bootstrap.ida,
+                  bootstrap.maxSliceSize, RocksDBConfig(), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      loads = (0 until bootstrap.ida.width).toList.map: i =>
+        net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), None)
+      _ = handleEvents()
+      _ <- Future.sequence(loads)
+      _ <- waitForTransactionsToComplete()
+    yield poolId
+
+  /** `real`, except that new tier-0 nodes are allocated in `pool` */
+  private class LeavesIn(real: RootManager, pool: PoolId) extends RootManager:
+    def cache: TierCache = NoCache
+    def getRoot(): Future[Root] = real.getRoot()
+    def getRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = real.getFreshRootNode()
+    def getFreshRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = real.getFreshRootNode()
+    def readStoredRoot(): Future[Root] = real.readStoredRoot()
+    def createInitialNode(contents: Map[Key, Value])(using tx: Transaction): Future[Unit] =
+      real.createInitialNode(contents)
+    def getAllocatorForTier(tier: Int): Future[ObjectAllocator] =
+      if tier == 0 then client.getStoragePool(pool).map(_.allocator) else real.getAllocatorForTier(tier)
+    def getMaxNodeSize(tier: Int): Future[Int] = real.getMaxNodeSize(tier)
+    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+      real.prepareRootUpdate(newTier, onewRoot)
+    def encode(): Array[Byte] = real.encode()
+    def typeId: RootManagerTypeId = real.typeId
+
+  atest("KeyValueObjects: a revision recorded before a cross-pool split still holds after it"):
+    for
+      second <- createSecondPool()
+      _ <- everyCheckCommits: () =>
+        movedBySplit(keys(3 to 5), _ == 2, rm => new LeavesIn(rm, second)).flatMap: (t, k, rev) =>
+          // The split node stays in the bootstrap pool; the node it moved key 50 to is in the second
+          tier0Nodes(TreeKind.KeyValueObjects, t.rootManager).map: nodes =>
+            assert(nodes.map(_.pointer.poolId) == List(Radicle.poolId, second))
+            (t, k, rev)
+    yield succeed

@@ -123,9 +123,10 @@ Invariant: once every store has applied an object's committed updates, a `(key, 
 names one value at every store. TKVL moves never land on a key the destination holds (the destination is new, or a
 join survivor whose range excluded the key, serialized by the locks above), so the pair is fresh there. A non-TKVL
 user moving a key onto one its object holds gets last-writer-wins: the carried entry's later timestamp wins at every
-store and a late apply of the older write loses `insertWins`. Repair compares per-key revisions only
-(`RepairSnapshot`), so a store holding the older value under the same revision would look equal per key; it is still
-found because the carrying update moved the object's revision (the first check above), which that store lacks.
+store and a late apply of the older write loses `insertWins`. Repair compares each key by revision and entry timestamp
+(`RepairSnapshot.keyVersions`), so a store holding the older value under the same revision differs per key (the
+carried entry has the later timestamp) and is reconciled; the carrying update also moved the object's revision (the
+first check above), which that store lacks.
 (Correction after review: a missed allocation is found because the store lacks the object; a key already held at the
 carried revision keeps its older entry timestamp; carrying onto a key the destination holds is unsupported. See
 transaction-requirements 2.6, Repair.) (Second correction: keeping the older entry timestamp is a silent divergence,

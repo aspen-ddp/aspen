@@ -260,8 +260,9 @@ prove it falls back on its UnackedCommits entry).
 that object names one value at every store: a TKVL move never lands on a key the destination holds (the destination is
 new, or a join survivor whose range excluded the key, serialized by the locks above), so the pair is fresh there.
 Carrying onto a key the destination object already holds is unsupported; TKVL never does it, and the stores do not
-refuse it. At apply such an entry would compete by last-writer-wins (`insertWins`), but repair (below) would not
-reconcile a store that kept an older value under the same revision.
+refuse it. At apply such an entry would compete by last-writer-wins (`insertWins`). Repair (below) would reconcile a
+store that kept an older value under the same revision, since the carried entry always has the later timestamp and
+repair compares entry timestamps, but nothing beyond that is designed or tested for the case.
 
 **Repair.** `RepairSnapshot` and `Reconcile` compare each key by revision *and* entry timestamp
 (`RepairSnapshot.keyVersions`): a key differing in either is installed from the read (value, revision, timestamp); a

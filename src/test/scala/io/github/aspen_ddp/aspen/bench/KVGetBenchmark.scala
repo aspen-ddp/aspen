@@ -148,6 +148,39 @@ object KVGetBenchmark:
       t -= 1
     ptr
 
+  /** Concurrent throughput: N caller threads (4 and 8) issue tree.get on random keys for a fixed time. Prints gets/s,
+    * median of 7 trials and their spread (max-min). Run with argument `conc`; pin the JVM with taskset to measure a
+    * CPU-bound deployment.
+    */
+  private def concurrent(idaName: String, tree: TieredKeyValueList, keys: Vector[Key], quick: Boolean,
+                         phase: String => Unit): Unit =
+    val trialNanos = if quick then 300_000_000L else 2_000_000_000L
+    val nTrials = if quick then 3 else 7
+    def burst(callers: Int, nanos: Long): Double =
+      val ops = new java.util.concurrent.atomic.AtomicLong()
+      val end = System.nanoTime() + nanos
+      val threads = (0 until callers).map: i =>
+        val body: Runnable = () =>
+          val r = new Random(100 + i)
+          var n = 0L
+          while System.nanoTime() < end do
+            sink += await(tree.get(keys(r.nextInt(keys.size)))).get.value.bytes.length
+            n += 1
+          ops.addAndGet(n)
+        val t = new Thread(body, s"kvget-caller-$i")
+        t.setDaemon(true)
+        t.start()
+        t
+      threads.foreach(_.join())
+      ops.get * 1e9 / nanos
+    for callers <- List(4, 8) do
+      phase(s"conc-$callers")
+      burst(callers, if quick then 500_000_000L else 3_000_000_000L)
+      val t = Array.fill(nTrials)(burst(callers, trialNanos)).sorted
+      println(f"$idaName%-5s conc-$callers%-3s gets/s median ${t(t.length / 2)}%10.0f   spread ${t.last - t.head}%10.0f   " +
+        s"trials ${t.map(x => f"$x%.0f").mkString(" ")}")
+    println(s"sink $sink")
+
   def main(args: Array[String]): Unit =
     // The host's control thread is not a daemon; Aspen is crash-only, so the benchmark ends the JVM itself
     try run(args)
@@ -191,6 +224,9 @@ object KVGetBenchmark:
 
     // Wall-clock phase boundaries, to cut a JFR recording to one phase
     def phase(name: String): Unit = println(s"phase $name ${java.time.LocalTime.now()}")
+    if args.contains("conc") then
+      concurrent(idaName, tree, keys, quick, phase)
+      return
     def stat(name: String)(op: () => Any): (Double, Double) =
       phase(name)
       val t = KVReadBenchmark.trials(quick, warmupNanos = 3_000_000_000L, trialNanos = 1_000_000_000L)(op)

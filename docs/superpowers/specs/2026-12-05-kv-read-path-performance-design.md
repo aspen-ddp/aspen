@@ -465,7 +465,7 @@ rep unpinned), and `get-full` is only ~20-35 us above it. That floor is store-si
 (`PartialRead.reduce` decodes the whole node and re-encodes one key), messaging and thread hand-offs, with a small
 client decode of one entry; none of it is in the three stages. No measurement shows decode/merge/restore at >= 50% of
 `get`, so the condition is judged not to hold and no format proposal is warranted. It is a judgment from the control
-rows, not a measured stage share: a per-stage profile of the partial `get` was not taken.
+rows, not a measured stage share (the profile of the partial `get` that follows replaces it).
 
 ### Part 4 condition, restated with a profile of the partial get (Task 8 fix)
 
@@ -495,7 +495,45 @@ without building the node's `Map`, and computing locked keys only for the reques
 scanning the node would need an offset-indexed node encoding, which is a format change and overlaps Part 4's candidates
 (sorted offset-indexed encoding). Recommended: try the format-free one-pass filter first; write the format-change
 proposal (Task 9) only if a one-pass scan remains dominant after that. Not measured: how much of get-full the one-pass
-filter would remove.
+filter would remove. (Concurrent throughput, measured later, shows the cost of this store-side work for Replication: see
+"Concurrent throughput (final review)" below.)
 
 Commands: `taskset -c 0-3 sbt 'set Test / run / fork := true' 'set Test / run / javaOptions ++= Seq("-XX:StartFlightRecording=filename=<scratchpad>/final.jfr,settings=profile")' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark rep'`,
 then `jfrtop.py final.jfr <get-full phase start> <read-full phase start>`.
+
+### Concurrent throughput (final review)
+
+Why. Task 7's single-caller latency win hid a cost shift: each store's `PartialRead.reduce` decodes, filters and
+re-encodes the whole 64 KiB node, so a Replication(3,2) `get` now does about 3 full node decodes on the shared stores
+(one per replying store), where before Task 7 the client did one shared decode (Task 5). Store CPU per get rose; the
+Task 8 JFR (91.9% of samples on store threads) shows it. Only single-caller latency had been measured.
+
+Method. `KVGetBenchmark <ida> conc`: N caller threads (4 and 8) issue `tree.get` on random keys; 3 s warmup, then 7 trials of
+2 s each, gets/s, median and spread (max-min). Measured back-to-back in one session at `9b08985a` (pre-Task-7, the new
+benchmark file copied into a git worktree, force-removed afterwards) and at HEAD. Pinned = `taskset -c 0-3`.
+
+| IDA | CPUs | callers | pre-Task-7 gets/s (spread) | HEAD gets/s (spread) | change |
+|---|---|---|---|---|---|
+| rep  | pinned   | 4 | 9109 (1085) | 5649 (85)  | -38% |
+| rep  | pinned   | 8 | 9744 (341)  | 6159 (179) | -37% |
+| rep  | unpinned | 4 | 10557 (748) | 8202 (254) | -22% |
+| rep  | unpinned | 8 | 10487 (1191)| 8477 (429) | -19% |
+| rs   | pinned   | 4 | 2751 (364)  | 3916 (134) | +42% |
+| rs   | pinned   | 8 | 2821 (116)  | 3973 (123) | +41% |
+| rs   | unpinned | 4 | 4237 (227)  | 5093 (111) | +20% |
+| rs   | unpinned | 8 | 4315 (226)  | 5047 (471) | +17% |
+| rars | pinned   | 4 | 2738 (217)  | 3989 (67)  | +46% |
+| rars | pinned   | 8 | 2809 (363)  | 4033 (74)  | +44% |
+| rars | unpinned | 4 | 4123 (541)  | 4991 (167) | +21% |
+| rars | unpinned | 8 | 4216 (132)  | 4939 (141) | +17% |
+
+All differences exceed the trial spreads. Reading: concurrent Replication throughput fell 19-38% with Task 7 (and
+saturates at 4 callers: 8 callers add under 10%), while ReedSolomon and RandomAccessReedSolomon throughput rose 17-46%
+(for them the full-node client restore was the larger cost, and the stores' decode happens once per reply as before).
+So Task 7 trades Replication throughput for Replication single-caller latency (pinned rep single-caller also regressed,
+147.98 -> 207.85 us, consistent with this). Pinned Replication is CPU-bound and so representative of throughput-limited
+deployments; the stores' whole-node decode is the cost to remove (see Todo.txt: a one-pass decode-and-filter). Whether to
+gate Task 7 for Replication is left to the controller; it was not changed here. Raw trials are in the final-fix report.
+
+Command: `[taskset -c 0-3] sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVGetBenchmark <rep|rs|rars> conc'`.
+

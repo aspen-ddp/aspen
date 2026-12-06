@@ -140,6 +140,21 @@ class TransactionFailureSuite extends IntegrationTestSuite:
       err shouldBe a[BlindKeyValueWrite]
       attempts should be(1)
 
+  atest("an unproven carried Insert fails the build with UnprovenCarriedRevision"):
+    given ExecutionContext = executionContext
+    import io.github.aspen_ddp.aspen.common.objects.{Insert, Key}
+    for
+      before <- client.read(radicle)
+      tx = client.newTransaction()
+      // Revision-moving, but no other object states the carried (key, revision)
+      _ = tx.update(radicle, Some(before.revision), None, Nil,
+        List(Insert(Key(Array[Byte](99)), Array[Byte](1), Some(before.revision))))
+      err <- tx.commit().failed
+      after <- client.read(radicle)
+    yield
+      err shouldBe a[UnprovenCarriedRevision]
+      after.revision should be(before.revision)
+
   atest("transactUntilSuccessfulWithRecovery fails at once with UnpinnedTransaction"):
     given ExecutionContext = executionContext
     var attempts = 0

@@ -82,6 +82,13 @@ case class BlindWrite() extends RequirementError
   */
 case class FalsePin() extends RequirementError
 
+/** A KeyValueUpdate holds an Insert carrying a key's revision that the carried-revision rule refuses
+  * (common.transaction.CarriedRevisions): the update neither requires a revision nor allocates the object, or no
+  * requirement on another object of the transaction states the carried (key, revision). Purely local, like
+  * RequirementCheckFailure.
+  */
+case class CarriedRevisionRefused() extends RequirementError
+
 /** The transaction description breaks a rule the store checks before voting (DescriptionValidator): its pool IDAs,
   * primary object, designated leader, one update per object, or the pin rule. The store's whole vote is abort.
   * Purely local, like RequirementCheckFailure.

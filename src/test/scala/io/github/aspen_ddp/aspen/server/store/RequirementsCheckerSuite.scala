@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, SetMax, SetRight, KeyValueOperation, KeyValueObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
-import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, AppendMismatch, VersionBump, WithinRangeError}
+import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, AppendMismatch, VersionBump, WithinRangeError}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -1597,6 +1597,39 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     insertAbsent(tx1).lock(objects)
     insertAbsent(tx2).unlock(objects)
     objects(oid1).lockedWriteTransactions shouldBe Set(tx1)
+  }
+
+  // ---- A carried key revision needs a revision-moving update and a proof on another object ----
+
+  private val kp2 = KeyValueObjectPointer(oid2, PoolId(new UUID(0,0)), Array[Byte]())
+
+  /** oid1 empty at rev1 (the destination) and oid2 at rev2 holding kk1 at rev1 (the source) */
+  private def carryObjects(): Map[ObjectId, ObjectState] =
+    val src = new ObjectState(oid2, Metadata(rev2, ref1, ts1), ObjectType.KeyValue, DataBuffer(new Array[Byte](0)))
+    src.kvState = Some(new KVObjectState)
+    src.kvState.get.content += (kk1 -> new ValueState(Value(Array[Byte]()), rev1, ts1))
+    emptyKVObject() + (oid2 -> src)
+
+  /** The destination moves to a new revision and carries kk1's rev1; `source` is the source's update, if any */
+  private def checkCarry(source: Option[KeyValueUpdate], applying: Boolean) =
+    val dest = KeyValueUpdate(kp1, Some(rev1), None, Nil)
+    val updates = Map(oid1 -> kvData(List(Insert(kk1, Array[Byte](7), Some(rev1))))) ++
+      source.map(_ => oid2 -> DataBuffer.Empty)
+    RequirementsChecker.check(tx1, HLCTimestamp.now, dest :: source.toList, carryObjects(), updates,
+      applying = applying)._1
+
+  test("a carried Insert without a proof votes CarriedRevisionRefused") {
+    for applying <- List(false, true) do
+      checkCarry(None, applying) shouldBe Map(oid1 -> CarriedRevisionRefused())
+      // The source's object revision does not prove the key's revision
+      checkCarry(Some(KeyValueUpdate(kp2, Some(rev2), None, Nil)), applying) shouldBe
+        Map(oid1 -> CarriedRevisionRefused())
+  }
+
+  test("a carried Insert proven on another object passes") {
+    val source = KeyValueUpdate(kp2, None, Some(FullContentLock(List(KeyRevision(kk1, rev1)))), Nil)
+    for applying <- List(false, true) do
+      checkCarry(Some(source), applying) shouldBe Map()
   }
 
   test("every requirement on an allocated object the store already holds fails with ObjectExists (Req F11)") {

@@ -61,6 +61,23 @@ object RequirementsChecker extends Logging {
         BlindWrites.violation(r.requiredRevision, r.contentLock, r.requirements, ops).isDefined then
         throw ObjectErr(oid, BlindWrite())
 
+    /** Every (key, revision) the transaction's KeyValue updates state, with the objects stating it. Built only when an
+      * update carries a revision, at most once per check
+      */
+    lazy val carryProofs = CarriedRevisions.proofs(requirements.collect {
+      case kv: KeyValueUpdate => (kv.objectPointer.id, kv.contentLock, kv.requirements)
+    })
+
+    /** The carried-revision rule (common.transaction.CarriedRevisions), enforced here too so a client that bypasses
+      * TransactionBuilder cannot carry a revision no other object proves
+      */
+    def refuseUnprovenCarries(r: KeyValueUpdate, ops: List[KeyValueOperation]): Unit =
+      val oid = r.objectPointer.id
+      // Guarded here so an update with no carry costs no by-name closure
+      if CarriedRevisions.carries(ops) &&
+        CarriedRevisions.violation(oid, r.requiredRevision, allocating.contains(oid), ops, carryProofs).isDefined then
+        throw ObjectErr(oid, CarriedRevisionRefused())
+
     /** Object-level locks: lockedToTransaction and a KV object's content lock. Every requirement collides with them */
     def checkObjectLocks(oid: ObjectId, os: ObjectState): Unit =
       collide(oid, os.lockedToTransaction)
@@ -165,6 +182,7 @@ object RequirementsChecker extends Logging {
             if r.pinned && !Pins.writesCheckedKey(r, ops.getOrElse(Nil)) then
               throw ObjectErr(r.objectPointer.id, FalsePin())
             refuseBlindWrites(r, ops.getOrElse(Nil))
+            refuseUnprovenCarries(r, ops.getOrElse(Nil))
             val writes = ops.map(KVWrites.of)
 
             // Requirements and operations that lock the whole object, rather than only the keys they name

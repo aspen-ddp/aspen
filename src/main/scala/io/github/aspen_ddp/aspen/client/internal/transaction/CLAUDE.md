@@ -28,6 +28,11 @@
   `MayExist`): an unchecked Insert passes at a store that applied a later Delete of its key first and is superseded at
   one that applied a later write first, diverging unreported (transaction-requirements 2.5, R15). The retry helpers
   (`ExponentialBackoffRetryStrategy`) fail at once on `BlindKeyValueWrite`, as on `UnpinnedTransaction`
+- Carried key revisions (`TransactionBuilder.refuseUnprovenCarries`; the rule lives in
+  `common.transaction.CarriedRevisions`, shared with the stores): an `Insert` carrying a key's revision (a TKVL move)
+  needs an update with a required revision or an allocation of the object, and a `KeyRevision` or `FullContentLock`
+  entry stating the same (key, revision) on a *different* object of the transaction (the move's source). It fails
+  with `UnprovenCarriedRevision`, not retried; stores refuse it with `CarriedRevisionRefused`
 - `TransactionBuilder.addAllocatingObject` adds the object's `AllocationFinalizationAction` itself, once per object, so
   every allocation records its AllocationTree entry, which repair and rebuild find objects by (rebuild-process 7).
   `ObjectAllocator` does not add it

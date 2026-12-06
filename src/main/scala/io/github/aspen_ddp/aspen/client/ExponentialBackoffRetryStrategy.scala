@@ -8,7 +8,8 @@ import scala.util.{Failure, Success}
 
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
 
-/** `UnpinnedTransaction`, `BlindKeyValueWrite` and `RefcountSerialNotAdvanced` are programming errors that fail identically on every attempt, so
+/** `UnpinnedTransaction`, `BlindKeyValueWrite`, `UnprovenCarriedRevision` and `RefcountSerialNotAdvanced` are
+  * programming errors that fail identically on every attempt, so
   * they are never retried
   *
   * @param timers where the retries are scheduled; None is the client's backgroundTaskManager. A test passes its own to
@@ -56,6 +57,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
           case StopRetrying(reason) => p.failure(reason)
           case e: UnpinnedTransaction => p.failure(e)
           case e: BlindKeyValueWrite => p.failure(e)
+          case e: UnprovenCarriedRevision => p.failure(e)
           case e: RefcountSerialNotAdvanced => p.failure(e)
           case _ => scheduleNextAttempt(retryCount)
 
@@ -105,6 +107,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
           case StopRetrying(reason) => p.failure(reason)
           case e: UnpinnedTransaction => p.failure(e)
           case e: BlindKeyValueWrite => p.failure(e)
+          case e: UnprovenCarriedRevision => p.failure(e)
           case e: RefcountSerialNotAdvanced => p.failure(e)
           case _ =>
             try

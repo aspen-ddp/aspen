@@ -63,6 +63,15 @@ final case class BlindKeyValueWrite(objectPointer: ObjectPointer, reason: String
   override def getMessage: String =
     s"Refused KeyValue update of object ${objectPointer.id} (transaction-requirements 2.5): $reason"
 
+/** Thrown by TransactionBuilder for a key-value update holding an Insert that carries a key's revision the
+  * carried-revision rule refuses (common.transaction.CarriedRevisions): the update must require a revision or allocate
+  * the object, and a requirement on another object of the transaction must state the carried (key, revision).
+  * Retrying cannot help, so the retry helpers do not retry it. `reason` names the key and what is missing.
+  */
+final case class UnprovenCarriedRevision(objectPointer: ObjectPointer, reason: String)
+  extends TransactionCreationError:
+  override def getMessage: String = s"Refused carried key revision in update of object ${objectPointer.id}: $reason"
+
 /** Thrown for a refcount update whose new refcount does not advance `ObjectRefcount.updateSerial` past the required
   * one (e.g. (5, 2) -> (5, 1)), outside an allocation of the object and an update that keeps the required refcount.
   * A later change could then return the refcount to a committed transaction's required value, and a recovered commit

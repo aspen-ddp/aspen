@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.client.internal.transaction
 
 import io.github.aspen_ddp.aspen.client.internal.allocation.{AllocationFinalizationAction, DeletionFinalizationAction}
-import io.github.aspen_ddp.aspen.client.{BlindKeyValueWrite, RefcountSerialNotAdvanced, UnpinnedTransaction, AppendNotSupported, AppendPosition, ConflictingRequirements, MultipleDataUpdatesToObject, MultipleRefcountUpdatesToObject, ObjectSizeLimitExceeded, RangeWriteBeyondEnd, RangeWriteNotSupported, RangedWrite, RangedWriteState}
+import io.github.aspen_ddp.aspen.client.{BlindKeyValueWrite, UnprovenCarriedRevision, RefcountSerialNotAdvanced, UnpinnedTransaction, AppendNotSupported, AppendPosition, ConflictingRequirements, MultipleDataUpdatesToObject, MultipleRefcountUpdatesToObject, ObjectSizeLimitExceeded, RangeWriteBeyondEnd, RangeWriteNotSupported, RangedWrite, RangedWriteState}
 import io.github.aspen_ddp.aspen.common.network.ClientId
 import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -121,6 +121,7 @@ class TransactionBuilder(
           keyValueUpdates += (kvptr -> KVUpdate(kvptr, None, None, Nil, Nil))
 
     keyValueUpdates.valuesIterator.foreach(refuseBlindWrites)
+    refuseUnprovenCarries()
 
     // Checked here, not in setRefcount, since the object may be marked allocating after its refcount is set
     requirements.foreach:
@@ -321,6 +322,25 @@ class TransactionBuilder(
           throw BlindKeyValueWrite(kvu.pointer, s"${op.getClass.getSimpleName} changes an object-level field " +
             "(min, max, left or right) without a required revision. Add the object's revision as read (a content " +
             "lock is not enough)")
+
+  /** The carried-revision rule (common.transaction.CarriedRevisions), mirroring the stores (RequirementsChecker,
+    * CarriedRevisionRefused): an Insert carrying a key's revision needs an update that requires a revision or
+    * allocates the object, and a KeyRevision or content-lock entry stating the carried (key, revision) on another
+    * object. The proofs are gathered only if some update carries a revision
+    */
+  private def refuseUnprovenCarries(): Unit =
+    lazy val proofs = CarriedRevisions.proofs(
+      keyValueUpdates.values.map(kvu => (kvu.pointer.id, kvu.contentLock, kvu.requirements)))
+    keyValueUpdates.valuesIterator.foreach: kvu =>
+      val allocated = allocatingObjects.exists(_.id == kvu.pointer.id)
+      CarriedRevisions.violation(kvu.pointer.id, kvu.requiredRevision, allocated, kvu.operations, proofs).foreach:
+        case CarriedRevisions.Violation.NotRevisionMoving(key) =>
+          throw UnprovenCarriedRevision(kvu.pointer, s"Insert of $key carries a revision in an update with neither " +
+            "a required revision nor an allocation of the object. Add the object's revision as read")
+        case CarriedRevisions.Violation.Unproven(key, revision) =>
+          throw UnprovenCarriedRevision(kvu.pointer, s"Insert of $key carries revision $revision, which no " +
+            s"requirement on another object states. Add KeyRevision($key, $revision) or a content lock holding it " +
+            "to the update of the object the key is moved from")
 
   def update(
               pointer: KeyValueObjectPointer,

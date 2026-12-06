@@ -76,6 +76,11 @@
   `MayExist`): unchecked, it could pass after a later Delete at one store and be superseded at another (R15). A
   re-apply (a recovered commit vote, or one applying through its UnackedCommits entry) never writes back a key deleted
   since: see Key deletion after a blind insert
+- A carried key revision (an `Insert` whose `revision` is set: a TKVL move) is refused with `CarriedRevisionRefused`
+  at vote and apply re-check (`RequirementsChecker.refuseUnprovenCarries`, the one rule in
+  `common.transaction.CarriedRevisions`) unless the update has a required revision or the transaction allocates the
+  object, and another object's `KeyRevision` or `FullContentLock` entry in the same description states the carried
+  (key, revision). The proofs map is built only when some update carries a revision, once per check
 - Allocations (transaction-requirements 9.4): an object in `txd.allocatingObjects` is loaded like any other (cache,
   `deleting`, backend read). Only a backend miss gives the fresh `Allocating` state (`Tx.allocationLoaded`). An
   existing state goes into `Tx.allocatedOver`, and every requirement on it fails with `ObjectExists`, at vote and at

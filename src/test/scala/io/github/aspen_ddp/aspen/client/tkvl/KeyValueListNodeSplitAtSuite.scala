@@ -572,4 +572,113 @@ class KeyValueListNodeSplitAtSuite extends IntegrationTestSuite {
       rightAssertions.last
     }
   }
+
+  /** `node` as if its entries were written 250 ms from now, by the wall clock: a move must still commit after them.
+    * Relative to the wall clock, not their timestamps, so that the JVM-wide HLC this ratchets never leads the hosts'
+    * clocks by more than that (stores do not join a transaction that starts more than MaxStartLead ahead)
+    */
+  def aheadOf(node: KeyValueListNode): KeyValueListNode =
+    val ahead = HLCTimestamp((System.currentTimeMillis() + 250) << 16)
+    new KeyValueListNode(node.reader, node.ida, node.pointer, node.ordering, node.minimum, node.revision,
+      node.refcount, node.contents.map((k, vs) => k -> vs.copy(timestamp = ahead)), node.tail, node.storedMaximum)
+
+  /** The `moved` entries of `after` kept their revisions from `before` and took the moving transaction's timestamp,
+    * `committed`, which is later than the one each had before
+    */
+  def checkMoved(before: KeyValueListNode,
+                 after: KeyValueObjectState,
+                 moved: Set[Key],
+                 committed: HLCTimestamp): Unit =
+    moved.foreach { k =>
+      after.contents(k).revision should be (before.contents(k).revision)
+      after.contents(k).timestamp should be (committed)
+      assert(committed > before.contents(k).timestamp)
+    }
+
+  def rightOf(kvos: KeyValueObjectState): KeyValueObjectPointer =
+    KeyValueListPointer(kvos.right.get.bytes).pointer
+
+  def createNodeCommitted(contents: Map[Key, Value]): Future[KeyValueListNode] =
+    val tx = TestTransactions.replaySafe(client.newTransaction())
+    for {
+      node <- createNode(contents)(using tx)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+    } yield node
+
+  atest("a move commits at a timestamp later than every carried entry's") {
+    val contents = (1 to 4).map(i => createKey(i.toByte) -> Value(new Array[Byte](80))).toMap
+    val noPrepare: (Key, KeyValueObjectPointer) => Future[Unit] = (_, _) => Future.unit
+
+    for {
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+
+      // A split: inserting key 5 moves the upper keys to a new node
+      splitNode <- createNodeCommitted(contents)
+      splitNode <- splitNode.refresh().map(aheadOf)
+      tx1 = client.newTransaction()
+      _ <- splitNode.insert(createKey(5), Value(new Array[Byte](80)), 400, alloc)(using tx1)
+      splitTs <- tx1.commit()
+      _ <- waitForTransactionsToComplete()
+      splitLeft <- client.read(splitNode.pointer)
+      splitRight <- client.read(rightOf(splitLeft))
+
+      // A join: emptying left absorbs right
+      tx2 = TestTransactions.replaySafe(client.newTransaction())
+      right <- createNode(Map(createKey(5) -> createValue(5), createKey(6) -> createValue(6)), createKey(5))(using tx2)
+      left <- createNode(Map(createKey(1) -> createValue(1)),
+        tail = Some(KeyValueListPointer(createKey(5), right.pointer)))(using tx2)
+      _ <- tx2.commit()
+      _ <- waitForTransactionsToComplete()
+      left <- left.refresh()
+      right <- right.refresh().map(aheadOf)
+      tx3 = client.newTransaction()
+      _ <- KeyValueListNode.applyBatch(left, List(BatchOp.Remove(createKey(1))), 4096, alloc, Some(right), noPrepare,
+        noPrepare)(using tx3)
+      joinTs <- tx3.commit()
+      _ <- waitForTransactionsToComplete()
+      joined <- client.read(left.pointer)
+
+      // splitAt
+      atNode <- createNodeCommitted(contents)
+      atNode <- atNode.refresh().map(aheadOf)
+      tx4 = client.newTransaction()
+      newLeftPtr <- atNode.splitAt(ByteArrayKeyOrdering, createKey(3), false, None, alloc)(using tx4)
+      atTs <- tx4.commit()
+      _ <- waitForTransactionsToComplete()
+      atLeft <- client.read(newLeftPtr.pointer)
+      atRight <- client.read(rightOf(atLeft))
+    } yield {
+      val splitMoved = splitRight.contents.keySet - createKey(5)
+      assert(splitMoved.nonEmpty)
+      checkMoved(splitNode, splitRight, splitMoved, splitTs)
+      joined.contents.keySet should be (right.contents.keySet)
+      checkMoved(right, joined, right.contents.keySet, joinTs)
+      checkMoved(atNode, atRight, Set(createKey(3), createKey(4)), atTs)
+      succeed
+    }
+  }
+
+  atest("splitAt carries the moved keys' revisions") {
+    val contents = (1 to 6).map(i => createKey(i.toByte) -> createValue(i.toByte)).toMap
+
+    for {
+      pool <- client.getStoragePool(Radicle.poolId)
+      node <- createNodeCommitted(contents)
+      node <- node.refresh()
+      tx = client.newTransaction()
+      newLeftPtr <- node.splitAt(ByteArrayKeyOrdering, createKey(4), true, None, pool.allocator)(using tx)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      leftState <- client.read(newLeftPtr.pointer)
+      rightState <- client.read(rightOf(leftState))
+    } yield {
+      rightState.contents.keySet should be (Set(createKey(5), createKey(6)))
+      rightState.contents.foreach { (k, vs) =>
+        vs.revision should be (node.contents(k).revision)
+      }
+      succeed
+    }
+  }
 }

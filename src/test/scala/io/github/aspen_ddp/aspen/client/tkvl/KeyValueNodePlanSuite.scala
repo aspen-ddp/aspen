@@ -62,6 +62,10 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
       val (_, max, _, right, content) = KVObjectState.applyOps(Some(n.minimum), n.max, None, n.right, n.content, ops)
       n.copy(max = max, right = right, content = content)
 
+    /** A moved entry as the new node stores it: a carried entry keeps its revision */
+    private def storedEntry(e: NewEntry): ValueState =
+      new ValueState(e.value, e.carried.map(_.revision).getOrElse(ObjectRevision.Null), HLCTimestamp.Zero)
+
     private def applyPlan(index: Int, plan: ChangePlan): Unit =
       val n = nodes(index)
       plan match
@@ -70,7 +74,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
         case Split(_, newMinimum, newContent, newTail, leftOps) =>
           val newPtr = newPointer()
           val rightNode = Stored(newPtr, newMinimum, None, newTail,
-            newContent.map((k, v) => k -> new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero)))
+            newContent.map((k, e) => k -> storedEntry(e)))
           val rightPtr = KeyValueListPointer(newMinimum, newPtr)
           val left = apply(n, SetMax(newMinimum) :: SetRight(rightPtr.toArray) :: leftOps)
           nodes = nodes.patch(index, Vector(left, rightNode), 1)
@@ -82,7 +86,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
             val nn = newNodes(j)
             val next = newNodes.lift(j + 1).map(m => KeyValueListPointer(m.minimum, ptrs(j + 1)))
             Stored(ptrs(j), nn.minimum, next.map(_.minimum), next.map(p => Value(p.toArray)).orElse(newTail),
-              nn.content.map((k, v) => k -> new ValueState(v, ObjectRevision.Null, HLCTimestamp.Zero)))
+              nn.content.map((k, e) => k -> storedEntry(e)))
           val first = KeyValueListPointer(newNodes.head.minimum, ptrs.head)
           val left = apply(n, SetMax(first.minimum) :: SetRight(first.toArray) :: leftOps)
           nodes = nodes.patch(index, left +: stored, 1)
@@ -581,6 +585,79 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     assert(planDelete(shape, key(9)) == NothingToDelete)
     assert(planDelete(shape, key(1)) == RemoveKey(key(1)))
 
+  /** Keys 1..n, each at its own revision */
+  private def revisions(n: Int): Map[Key, ObjectRevision] =
+    (1 to n).map(i => key(i) -> new ObjectRevision(UUID.randomUUID())).toMap
+
+  /** A node holding each of `held` with a value of `size` bytes */
+  private def shapeAt(held: Map[Key, ObjectRevision], size: Int): NodeShape =
+    shapeHolding(held.toSeq*).copy(contents =
+      held.map((k, rev) => k -> KeyValueObjectState.ValueState(value(size), rev, HLCTimestamp.now)))
+
+  /** Checks that every key of `content` the node held and the plan does not write carries its revision as read, and
+    * that no other key carries. Returns how many keys carry.
+    */
+  private def checkCarried(content: Map[Key, NewEntry], held: Map[Key, ObjectRevision], written: Set[Key]): Int =
+    content.foreach: (k, e) =>
+      if written.contains(k) || !held.contains(k) then
+        assert(e.carried.isEmpty, s"$k is written and must not carry")
+      else
+        assert(e.carried.map(_.revision) == held.get(k), s"$k must carry its revision as read")
+    content.keySet.count(k => held.contains(k) && !written.contains(k))
+
+  test("a split carries moved keys and not keys the batch writes"):
+    val held = revisions(10)
+    // A rewrite of the last held key and a new key after it: both land on the new side
+    val written = Set(key(10), key(11))
+    val ops = List(put(key(10), value(95)), put(key(11), value(90)))
+    planBatch(shapeAt(held, 90), ops, 1024) match
+      case Change(Split(_, _, newContent, _, _)) =>
+        assert(written.subsetOf(newContent.keySet))
+        assert(checkCarried(newContent, held, written) > 0)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a multi-split carries every moved key"):
+    val held = revisions(30)
+    val written = Set(key(20), key(31), key(32))
+    val ops = List(put(key(20), value(60)), put(key(31), value(60)), put(key(32), value(60)))
+    planBatch(shapeAt(held, 60), ops, 400) match
+      case Change(SplitMany(_, newNodes, _, _)) =>
+        assert(newNodes.size > 1)
+        assert(written.subsetOf(newNodes.flatMap(_.content.keys).toSet))
+        assert(newNodes.map(n => checkCarried(n.content, held, written)).sum > 0)
+      case other => fail(s"Expected a multi-split, got $other")
+
+  test("an insert replacing a held key that splits the node does not carry it"):
+    val held = revisions(10)
+    planInsert(shapeAt(held, 90), key(10), value(200), 1024, PutRequirement.Checked) match
+      case Split(_, _, newContent, _, _) =>
+        assert(newContent.contains(key(10)))
+        assert(checkCarried(newContent, held, Set(key(10))) > 0)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a renamed key never carries"):
+    val held = revisions(10)
+    // A much longer new key, sorting after every held key, that no longer fits beside them
+    val newKey = Key(Array.fill[Byte](100)(11))
+    planRename(shapeAt(held, 90), key(1), newKey, 1024) match
+      case Split(_, _, newContent, _, _) =>
+        assert(newContent.contains(newKey))
+        assert(checkCarried(newContent, held - key(1), Set(newKey)) > 0)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a batch join's inserts carry the absorbed entries' revisions"):
+    val held = revisions(1)
+    val absorbed = (5 to 7).map(i => key(i) -> new ObjectRevision(UUID.randomUUID())).toMap
+    val rightPtr = KeyValueListPointer(key(5), new KeyValueObjectPointer(ObjectId(new UUID(1, 2)),
+      PoolId(new UUID(2, 0)), new Array[Byte](40)))
+    val source = JoinSource(rightPtr, None, None,
+      absorbed.map((k, rev) => k -> KeyValueObjectState.ValueState(value(10), rev, HLCTimestamp.now)))
+    planBatchJoin(shapeAt(held, 10), List(key(1)), source) match
+      case Some(ops) =>
+        val inserts = ops.collect { case i: Insert => i }
+        assert(inserts.map(i => i.key -> i.revision).toMap == absorbed.map((k, rev) => k -> Some(rev)))
+      case None => fail("Expected a join")
+
   private def put(k: Key, v: Value, mustNotExist: Boolean = false): BatchOp =
     BatchOp.Put(k, v, if mustNotExist then PutRequirement.MustNotExist else PutRequirement.Checked)
 
@@ -666,7 +743,7 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     plan match
       case InPlace(reqs, ops) => ("InPlace", reqs, ops.map(op))
       case Split(reqs, min, content, tail, ops) =>
-        ("Split", reqs, min, content.map((k, v) => k -> v.bytes.toList), tail.map(_.bytes.toList), ops.map(op))
+        ("Split", reqs, min, content.map((k, e) => k -> (e.value.bytes.toList, e.carried)), tail.map(_.bytes.toList), ops.map(op))
       case other => other
 
   for seed <- 1 to 5 do

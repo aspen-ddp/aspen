@@ -397,7 +397,7 @@ object KeyValueListNode extends Logging {
     */
   final case class Split(requirements: List[KeyRequirement],
                          newMinimum: Key,
-                         newContent: Map[Key, Value],
+                         newContent: Map[Key, NewEntry],
                          newTail: Option[Value],
                          leftOps: List[KeyValueOperation]) extends ChangePlan
 
@@ -445,6 +445,17 @@ object KeyValueListNode extends Logging {
 
   private def pairsSize(ida: IDA, contents: Map[Key, ValueState]): Int =
     contents.foldLeft(0)((sz, t) => sz + KVObjectState.idaEncodedPairSize(ida, t._1, t._2.value))
+
+  /** An entry of a node a split allocates. `carried` is the entry as the node was read when the split moves it
+    * unchanged: the new node keeps its revision (a carried `Insert`, proven by the split's `FullContentLock` on the
+    * node, built from the same read). None for an entry the change writes (a put, the key inserted or renamed), even
+    * one the node held: its value changes, so its revision must.
+    */
+  final case class NewEntry(value: Value, carried: Option[ValueState])
+
+  /** The entry of `fullContent(k)` in a new node: carried if the node as read held it and the change does not write it */
+  private def newEntry(shape: NodeShape, fullContent: Map[Key, ValueState], written: Set[Key])(k: Key): NewEntry =
+    NewEntry(fullContent(k).value, if written.contains(k) then None else shape.contents.get(k))
 
   /** Placeholder for an entry that is not stored yet. Only its value's size matters to the planning functions */
   private def pendingEntry(value: Value): ValueState = ValueState(value, ObjectRevision.Null, HLCTimestamp.now)
@@ -564,7 +575,7 @@ object KeyValueListNode extends Logging {
       val fullContent = shape.contents + (key -> pendingEntry(value))
       val moveList = planSplit(shape, fullContent, maxNodeSize)
       val oldOps = if (moveList.contains(key)) Nil else List(Insert(key, value.bytes))
-      split(shape, reqs, fullContent, moveList, oldOps)
+      split(shape, reqs, fullContent, Set(key), moveList, oldOps)
     }
   }
 
@@ -599,18 +610,20 @@ object KeyValueListNode extends Logging {
       val moveList = planSplit(shape, fullContent, maxNodeSize)
       val oldOps =
         if (moveList.contains(newKey)) List(Delete(oldKey)) else List(Delete(oldKey), Insert(newKey, value.bytes))
-      split(shape, reqs, fullContent, moveList, oldOps)
+      split(shape, reqs, fullContent, Set(newKey), moveList, oldOps)
     }
   }
 
+  /** `written`: the keys of `fullContent` the change writes */
   private def split(shape: NodeShape,
                     reqs: List[KeyRequirement],
                     fullContent: Map[Key, ValueState],
+                    written: Set[Key],
                     moveList: List[Key],
                     oldOps: List[KeyValueOperation]): Split =
     Split(reqs,
       newMinimum = moveList.head,
-      newContent = moveList.map(k => k -> fullContent(k).value).toMap,
+      newContent = moveList.map(k => k -> newEntry(shape, fullContent, written)(k)).toMap,
       newTail = shape.tail.map(p => Value(p.toArray)),
       leftOps = oldOps ++ moveList.map(Delete(_)))
 
@@ -624,7 +637,7 @@ object KeyValueListNode extends Logging {
                              newTail: Option[Value],
                              leftOps: List[KeyValueOperation]) extends ChangePlan
 
-  final case class NewNode(minimum: Key, content: Map[Key, Value])
+  final case class NewNode(minimum: Key, content: Map[Key, NewEntry])
 
   /** The outcome of planning a batch of changes to one node */
   sealed abstract class BatchPlan
@@ -706,13 +719,16 @@ object KeyValueListNode extends Logging {
           case _ => true
         }
 
+        val written = puts.iterator.map(_.key).toSet
+
         try {
           val moveList = planSplit(shape, newContents, maxNodeSize)
-          Change(split(shape, reqs, newContents, moveList, unmoved(moveList.toSet)))
+          Change(split(shape, reqs, newContents, written, moveList, unmoved(moveList.toSet)))
         } catch {
           case _: NodeSizeExceeded =>
             val runs = planMultiSplit(shape, newContents, maxNodeSize)
-            val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> newContents(k).value).toMap))
+            val entry = newEntry(shape, newContents, written)
+            val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> entry(k)).toMap))
             val moved = runs.tail.flatten
             Change(SplitMany(reqs, newNodes, shape.tail.map(p => Value(p.toArray)),
               unmoved(moved.toSet) ++ moved.map(Delete(_))))
@@ -782,7 +798,7 @@ object KeyValueListNode extends Logging {
       })
     else {
       val moveList = planSplit(relinked, shape.contents, maxNodeSize)
-      split(relinked, Nil, shape.contents, moveList, Nil)
+      split(relinked, Nil, shape.contents, Set(), moveList, Nil)
     }
   }
 
@@ -796,7 +812,9 @@ object KeyValueListNode extends Logging {
   def planJoin(shape: NodeShape, key: Key, source: JoinSource): Option[List[KeyValueOperation]] =
     planBatchJoin(shape, List(key), source)
 
-  /** As `planJoin`, for a batch that deletes every key of the node, `removed` */
+  /** As `planJoin`, for a batch that deletes every key of the node, `removed`. The absorbed entries keep their
+    * revisions (carried `Insert`s, proven by the join's `FullContentLock` on `source`, built from the same read).
+    */
   def planBatchJoin(shape: NodeShape, removed: List[Key], source: JoinSource): Option[List[KeyValueOperation]] = {
     val joinedOverhead = nodeOverhead(shape.ida, shape.minimum, source.maximum, source.right, source.contents.size)
     val sourceOverhead = nodeOverhead(shape.ida, source.pointer.minimum, source.maximum, source.right,
@@ -813,7 +831,7 @@ object KeyValueListNode extends Logging {
         case None => DeleteMax()
         case Some(m) => SetMax(m)
       }
-      val inserts = source.contents.iterator.map(t => Insert(t._1, t._2.value.bytes)).toList
+      val inserts = source.contents.iterator.map(t => Insert(t._1, t._2.value.bytes, Some(t._2.revision))).toList
       Some(maxOp :: rightOp :: removed.map(Delete(_)) ++ inserts)
     }
   }
@@ -864,7 +882,7 @@ object KeyValueListNode extends Logging {
       Future.unit
 
     case Split(reqs, newMinimum, newContent, newTail, leftOps) =>
-      allocator.allocateKeyValueObject(newContent, Some(newMinimum), None, None, newTail).flatMap { newObjectPointer =>
+      allocateNewNode(allocator, newContent, Some(newMinimum), None, newTail).flatMap { newObjectPointer =>
         val rightPtr = KeyValueListPointer(newMinimum, newObjectPointer)
 
         tx.update(node.pointer, Some(node.revision), Some(node.fullContentLock), reqs,
@@ -880,6 +898,25 @@ object KeyValueListNode extends Logging {
       }
   }
 
+  /** Allocates a node holding `content`. Its carried entries keep their revisions, and the transaction is made to
+    * start after each was written, so that their new timestamp, the transaction's, is later than the old one.
+    */
+  private def allocateNewNode(allocator: ObjectAllocator,
+                              content: Map[Key, NewEntry],
+                              minimum: Option[Key],
+                              maximum: Option[Key],
+                              right: Option[Value]
+                             )(using tx: Transaction): Future[KeyValueObjectPointer] = {
+    val carried = content.flatMap((k, e) => e.carried.map(k -> _))
+    happenAfter(carried.values)
+    allocator.allocateKeyValueObject(content.map((k, e) => k -> e.value), minimum, maximum, None, right,
+      carried = carried.map((k, vs) => k -> vs.revision))
+  }
+
+  /** Makes the transaction start after every one of `entries`, which it carries, was written */
+  private def happenAfter(entries: Iterable[ValueState])(using tx: Transaction): Unit =
+    entries.foreach(vs => tx.ensureHappensAfter(vs.timestamp))
+
   /** Allocates `newNodes` as a list ending in `newTail` and calls `prepareForSplit` for each. Allocated right to left,
     * so that each node's right pointer is known. Returns the pointer to the first.
     */
@@ -894,7 +931,7 @@ object KeyValueListNode extends Logging {
                  allocated: List[KeyValueListPointer]): Future[List[KeyValueListPointer]] = remaining match {
       case Nil => Future.successful(allocated)
       case n :: rest =>
-        allocator.allocateKeyValueObject(n.content, Some(n.minimum), maximum, None, tail).flatMap { ptr =>
+        allocateNewNode(allocator, n.content, Some(n.minimum), maximum, tail).flatMap { ptr =>
           val p = KeyValueListPointer(n.minimum, ptr)
           allocate(rest, Some(Value(p.toArray)), Some(n.minimum), p :: allocated)
         }
@@ -964,6 +1001,8 @@ object KeyValueListNode extends Logging {
                         rightContents: Map[Key, ValueState],
                         prepareForJoin: (Key, KeyValueObjectPointer) => Future[Unit]
                        )(using tx: Transaction, ec: ExecutionContext): Future[Boolean] = {
+    // The ops carry the absorbed entries (planBatchJoin)
+    happenAfter(rightContents.values)
     tx.update(node.pointer, Some(node.revision), None, requirements, ops)
 
     val rightContentLock = FullContentLock(rightContents.iterator.map(t => KeyRevision(t._1, t._2.revision)).toList)
@@ -995,7 +1034,7 @@ object KeyValueListNode extends Logging {
           Future.unit
         } else {
           val runs = planMultiSplit(shape, contents, maxNodeSize)
-          val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> entries(k)).toMap))
+          val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> NewEntry(entries(k), None)).toMap))
           allocateNewNodes(newNodes, None, allocator, prepareForSplit).map { first =>
             allocator.stageKeyValueObjectAllocation(ptr, runs.head.map(k => k -> entries(k)).toMap, None,
               Some(first.minimum), None, Some(Value(first.toArray)))
@@ -1236,7 +1275,10 @@ object KeyValueListNode extends Logging {
         ordering.compare(k, splitAtKey) < 0
     
     val (leftContents, rightContents) = node.contents.partition(cmp)
-    
+
+    // The new right node carries the moved entries, proven by the lock on the node
+    happenAfter(rightContents.values)
+
     val newLeftContent = optionalDownPointer match
       case None => Map()
       case Some(dptr) => Map(Key.AbsoluteMinimum -> Value(dptr.toArray))
@@ -1254,7 +1296,8 @@ object KeyValueListNode extends Logging {
         Some(splitAtKey),
         None,
         None,
-        node.tail.map(p => Value(p.toArray)))
+        node.tail.map(p => Value(p.toArray)),
+        carried = rightContents.map((k, vs) => k -> vs.revision))
 
       newLeftPtr <- allocator.allocateKeyValueObject(
         newLeftContent,

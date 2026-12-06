@@ -59,24 +59,29 @@ trait ObjectAllocator:
                              maximum: Option[Key] = None,
                              left: Option[Value] = None,
                              right: Option[Value] = None,
-                             initialRefcount: ObjectRefcount = ObjectRefcount(0,1))(using t: Transaction): Future[KeyValueObjectPointer] =
+                             initialRefcount: ObjectRefcount = ObjectRefcount(0,1),
+                             carried: Map[Key, ObjectRevision] = Map())(using t: Transaction): Future[KeyValueObjectPointer] =
     given ExecutionContext = client.clientContext
     createKeyValueObjectPointer().map: ptr =>
-      stageKeyValueObjectAllocation(ptr, initialContent, minimum, maximum, left, right, initialRefcount)
+      stageKeyValueObjectAllocation(ptr, initialContent, minimum, maximum, left, right, initialRefcount, carried)
       ptr
 
-  /** As `stageDataObjectAllocation`, for a pointer from `createKeyValueObjectPointer` */
+  /** As `stageDataObjectAllocation`, for a pointer from `createKeyValueObjectPointer`. A key of `initialContent` in
+    * `carried` is inserted with that revision (a carried `Insert`): the transaction must prove it with a
+    * `KeyRevision` of the key at that revision on another object, as a TKVL move's lock on its source does.
+    */
   protected[client] def stageKeyValueObjectAllocation(ptr: KeyValueObjectPointer,
                                                       initialContent: Map[Key,Value],
                                                       minimum: Option[Key] = None,
                                                       maximum: Option[Key] = None,
                                                       left: Option[Value] = None,
                                                       right: Option[Value] = None,
-                                                      initialRefcount: ObjectRefcount = ObjectRefcount(0,1))
+                                                      initialRefcount: ObjectRefcount = ObjectRefcount(0,1),
+                                                      carried: Map[Key, ObjectRevision] = Map())
                                                      (using t: Transaction): Unit =
     t.addAllocatingObject(ptr)
 
-    var ops: List[KeyValueOperation] = initialContent.map((k, v) => Insert(k, v.bytes)).toList
+    var ops: List[KeyValueOperation] = initialContent.map((k, v) => Insert(k, v.bytes, carried.get(k))).toList
 
     minimum.foreach: min =>
       ops = SetMin(min) :: ops

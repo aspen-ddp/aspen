@@ -2177,14 +2177,12 @@ class Frontend(val storeId: StoreId,
       val os = loaded.getOrElse(
         new ObjectState(read.pointer.id, Metadata.Zeroed, read.pointer.objectType, DataBuffer.Empty))
       os.kvState.foreach { kvs =>
-        plan.installs.foreach { (key, vs) =>
-          kvs.content += key -> new ValueState(vs.value, vs.revision, vs.timestamp)
-        }
-        kvs.content --= plan.deletes
         // An installed or deleted key's entry is replaced or removed with its lock. A locked key is deferred
-        // (lockedKeys above), so this drops nothing
-        kvs.keyLocks --= plan.installs.keySet
-        kvs.keyLocks --= plan.deletes
+        // (lockedKeys above), so this drops no lock
+        plan.installs.foreach { (key, vs) =>
+          kvs.putEntry(key, new ValueState(vs.value, vs.revision, vs.timestamp), None)
+        }
+        kvs.removeKeys(plan.deletes)
         plan.objectLevel.foreach { level =>
           kvs.min = level.min
           kvs.max = level.max
@@ -2276,13 +2274,9 @@ class Frontend(val storeId: StoreId,
             kvs.max = max
             kvs.left = left
             kvs.right = right
-            kvs.content = entries.foldLeft(kvs.content): (content, entry) =>
-              entry match
-                case (key, Some(vs)) => content + (key -> vs)
-                case (key, None) => content - key
-            pre.keyLocks.foreach:
-              case (key, Some(t)) if kvs.content.contains(key) => kvs.keyLocks += key -> t
-              case (key, _) => kvs.keyLocks -= key
+            entries.foreach:
+              case (key, Some(vs)) => kvs.putEntry(key, vs, pre.keyLocks.getOrElse(key, None))
+              case (key, None) => kvs.removeKey(key)
         case None =>
           logger.warn(s"Store $storeId: repair write of object $objectId failed. Its state is reloaded from the backend")
           discard(objectId)

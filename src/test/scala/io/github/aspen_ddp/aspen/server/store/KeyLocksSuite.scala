@@ -307,7 +307,11 @@ class KeyLocksSuite extends AnyFunSuite with Matchers:
     coverage.keySet shouldBe Set("write of a locked present key", "delete of a locked present key",
       "displaced present-key holder", "displaced holder of an absent key's Key slot", "absent-key lock", "content lock",
       "range lock", "object lock")
-    // The trace of the same sequences while present-key locks lived in their ValueState entries (commit ba6a584b)
+    // Golden digest of the per-step lock trace (`fingerprint`) of these sequences. It was computed, and this suite
+    // passed, on the code before present-key locks moved out of ValueState (ba6a584b, with presentHolder reading
+    // `ValueState.lockedToTransaction`), so it pins that behaviour. Regenerate it only for a deliberate change of lock
+    // semantics, or of the sequence generator or fingerprint: run `sbt 'testOnly *KeyLocksSuite'`, take the digest the
+    // test prints (`info`, "digest ..."), and say in the commit why the trace changed
     d shouldBe "fd9d4602d0da19795a826855d18f5b7d74f518dcb6e1c4e86fb62fb539fb68ea"
 
   test("lock listing equals the entry walk over random lock states of every kind"):

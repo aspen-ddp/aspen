@@ -1586,8 +1586,8 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
 
     val kvs = objects(oid1).kvState.get
     // As the apply does: the deleted key's entry goes with its lock (KVObjectState.keyLocks)
-    kvs.content = kvs.content - kk1 + (kk9 -> new ValueState(Value(Array[Byte](7)), ObjectRevision(tx1), ts1))
-    kvs.keyLocks -= kk1
+    kvs.removeKey(kk1)
+    kvs.content += kk9 -> new ValueState(Value(Array[Byte](7)), ObjectRevision(tx1), ts1)
     tx.unlock(objects)
     objects(oid1).lockedWriteTransactions shouldBe Set()
   }

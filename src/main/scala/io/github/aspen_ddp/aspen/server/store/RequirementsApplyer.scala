@@ -145,9 +145,7 @@ object RequirementsApplyer extends Logging {
                   if KVObjectState.insertWins(existing, ObjectRevision(transactionId), timestamp) then
                     kvs.content += (o.key -> new ValueState(Value(o.value), ObjectRevision(transactionId), timestamp))
                 // The key's lock goes with its entry (KVObjectState.keyLocks)
-                case o: Delete =>
-                  kvs.content -= o.key
-                  kvs.keyLocks -= o.key
+                case o: Delete => kvs.removeKey(o.key)
               }
             }
 

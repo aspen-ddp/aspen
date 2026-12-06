@@ -21,13 +21,30 @@ class KVObjectState(
   var contentLocked: Option[TransactionId] = None,
   var rangeLocks: Set[TransactionId] = Set(), // Read locks on the object revision
   /** Exclusive locks on present keys (LockSlot.Key), apart from displaced holders (ObjectState.displacedLocks).
-    * Every key here is in `content`: a key's lock goes with its entry. Taking one on an absent key takes nothing
-    * (RequirementsLocker.setHolder), a Delete of the key drops it (RequirementsApplyer), and an Insert over the entry
-    * keeps it. Kept apart from the entries so listing locks (ObjectState.lockedKeys) costs the locks held, not the
-    * node's size
+    * Kept apart from the entries so listing locks (ObjectState.lockedKeys) costs the locks held, not the node's size.
+    *
+    * Invariant: every key here is in `content`, as when the lock lived in the key's entry. A lock is added only for a
+    * present key (RequirementsLocker.setHolder: taking the slot of an absent key takes nothing; `putEntry`), and every
+    * removal of a key from `content` goes through `removeKey`/`removeKeys`, which drop its lock with the entry. An
+    * Insert over an entry (RequirementsApplyer) leaves the key's lock as it is
     */
   var keyLocks: Map[Key, TransactionId] = Map()
 ) {
+
+  /** Removes `key`'s entry and its lock (`keyLocks` invariant). Every removal of a key from `content` comes here */
+  def removeKey(key: Key): Unit =
+    content -= key
+    keyLocks -= key
+
+  /** removeKey for each of `keys` */
+  def removeKeys(keys: IterableOnce[Key]): Unit = keys.iterator.foreach(removeKey)
+
+  /** Sets `key`'s entry to `vs` and its lock to `lock` (None: unlocked), whatever the key held before */
+  def putEntry(key: Key, vs: ValueState, lock: Option[TransactionId]): Unit =
+    content += key -> vs
+    lock match
+      case Some(t) => keyLocks += key -> t
+      case None => keyLocks -= key
 
   def encode(): DataBuffer = {
     KVObjectState.encode(min, max, left, right, content)

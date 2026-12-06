@@ -111,15 +111,16 @@ branch of `RequirementsChecker.check`:
 `KVWrites.from` decodes each KV update's writes in `Tx.lock` and keeps them in `Tx.lockedWrites`, so `unlock` releases
 exactly what `lock` took even if the data is later dropped. An undecodable update is skipped there (its check already
 failed). Keys compare by content (`common/objects/Key`). `unlock` releases a lock only if this transaction still holds
-it: an applied Delete removes a key with any lock on it, and another transaction may have locked the key since. An
-applied Insert keeps the lock of the `ValueState` it replaces.
+it: an applied Delete removes a key with any lock on it (`KVObjectState.removeKey` drops its `keyLocks` entry with the
+content entry), and another transaction may have locked the key since. An applied Insert leaves the key's
+`KVObjectState.keyLocks` entry as it is, so the key keeps its lock.
 
 ### 2.3 How a KV update is applied, and what it leaves
 
 `RequirementsApplyer.apply`: object timestamp := max(current, tx timestamp) for every KV update; revision := txid only
 with a `requiredRevision`. Operations apply in order: `Insert` replaces the key's `ValueState` (revision txid, timestamp
-tx, unlocked) only when it wins `KVObjectState.insertWins` (later transaction timestamp, ties broken by revision UUID;
-equal is the same transaction re-applying), otherwise it is a no-op, not a skip; `Delete` removes the key; the eight
+tx; the key's lock in `keyLocks` is untouched) only when it wins `KVObjectState.insertWins` (later transaction timestamp, ties broken by revision UUID;
+equal is the same transaction re-applying), otherwise it is a no-op, not a skip; `Delete` removes the key and its lock; the eight
 object-level operations set or clear `min/max/left/right`. Then `state.data := kvs.encode()`.
 
 Last-writer-wins makes Inserts of one key checked only for presence (`Exists`, the timestamp requirements) converge
@@ -231,7 +232,7 @@ default), or exactly `DoesNotExist` (`MustNotExist`) or `KeyRevision(k, rev)` (`
 | S | `ObjectState.sharedLocks` | many | SharedRevisionLock |
 | C | `KVObjectState.contentLocked` | one | `FullContentLock` |
 | R | `KVObjectState.rangeLocks` | many | `WithinRange` |
-| K | `ValueState.lockedToTransaction` | one per present key | key requirements on a present key; Insert/Delete of a present key |
+| K | `KVObjectState.keyLocks` (keys always present: a lock goes with its entry) | one per present key | key requirements on a present key; Insert/Delete of a present key |
 | N | `KVObjectState.absentKeyLocks` | one per absent key | `DoesNotExist`, `MayExist` on an absent key; Insert/Delete of an absent key |
 
 `ObjectState.lockedWriteTransactions` is the union of X, K, N, C and R (not S); whole-object checks test it
@@ -876,8 +877,8 @@ update was chained (a revision, refcount or checked key requirement), and the re
 (8.5): it held its locks until it applied and relocked them at recovery, so only its update and the writes after it in
 lock order changed the object, whether or not the update leaves a trace for `appliedBy` (2.3). An Insert checked only
 for its key's presence (`Exists`) passes its re-check and applies again: its Insert ties with the
-entry it wrote (`insertWins`), and the `ValueState` it installs keeps the key's lock (`RequirementsApplyer.apply`), so B
-stays locked. A key Delete is never blind, so its re-check fails once applied and it never removes a key under B.
+entry it wrote (`insertWins`), and the key keeps its `KVObjectState.keyLocks` entry (`RequirementsApplyer.apply` leaves
+it untouched), so B stays locked. A key Delete is never blind, so its re-check fails once applied and it never removes a key under B.
 
 (b) A recovered commit vote whose object data the CRL no longer holds (a re-save after `persistWithoutUpdateOf`) has a
 missing update: `MissingObjectUpdate` at the re-check (`FalsePin` for a pinned KeyValue update, checked first). The

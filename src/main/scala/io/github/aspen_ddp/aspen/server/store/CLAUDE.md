@@ -31,8 +31,9 @@
   recovered votes on one lock both hold it until each releases (transaction-requirements.md 10.5a). Present-key
   locks live in `KVObjectState.keyLocks`, beside `absentKeyLocks`, not in the entries, so listing them
   (`ObjectState.lockedKeys`/`lockedWriteTransactions`, on every read) costs the locks held, not the node's size. Its
-  keys are always present keys: taking a Key slot of an absent key takes nothing, and a lock goes with its entry (an
-  applied Delete, a repair install or delete, a failed repair write's restore). An applied Insert keeps the key's
+  keys are always present keys: taking a Key slot of an absent key takes nothing, and every removal of a key from
+  `content` goes through `KVObjectState.removeKey`/`removeKeys`, which drop its lock with the entry (an applied Delete,
+  a repair delete, a failed repair write's restore; a repair install replaces the entry unlocked, `putEntry`). An applied Insert keeps the key's
   lock, so a recovered blind write applying again does not unlock a later vote on the key
 - Exclusive preference window (`SharedRevisionLock.ExclusivePreferenceWindow`, 250 ms, `ObjectState.exclusiveWaitUntil`):
   a writer that collides with held shared locks makes new shared lockers collide meanwhile, so it gets in on its

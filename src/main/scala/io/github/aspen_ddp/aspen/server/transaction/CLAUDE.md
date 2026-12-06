@@ -85,7 +85,8 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
 
 #### Proofs and late resolution
 - A prepare for a transaction a store does not know, whose update an object there already shows (its revision, or
-  a key's for a KeyValueUpdate without a required revision: `RequirementsApplyer.appliedBy`), proves it committed.
+  a key's, at the transaction's start timestamp, for a KeyValueUpdate without a required revision:
+  `RequirementsApplyer.appliedBy`), proves it committed.
   The store answers `TxResolved(committed, proof = true)` (`Tx.proveCommitted`) for its driver only and applies
   nothing, records nothing in the status cache, and casts no commit vote. A driver holding a proof never proposes
   abort (an abort Paxos already accepted still resolves). A resolution reached after the transaction was forgotten

@@ -63,8 +63,8 @@ class KVObjectState(
     KVObjectState.encodedSize(nmin, nmax, nleft, nright, ncontent)
 
   /** What applying ops by the transaction writing `revision` at `timestamp` (as RequirementsApplyer does) changes in
-    * encodedSize, apart from the entry-count varint: see SliceGrowth. Walks only the keys `ops` name. This state is
-    * not modified
+    * encodedSize, apart from the entry-count varint: see SliceGrowth. Walks only the keys `ops` name. A carried Insert
+    * competes in `insertWins` with its carried revision, as it is applied. This state is not modified
     */
   def growth(ops: List[KeyValueOperation], revision: ObjectRevision, timestamp: HLCTimestamp): SliceGrowth =
     var nmin = min.map(_.bytes)
@@ -81,9 +81,10 @@ class KVObjectState(
       case _: DeleteMax => nmax = None
       case _: DeleteLeft => nleft = None
       case _: DeleteRight => nright = None
-      case o: Insert if KVObjectState.insertWins(touched.getOrElse(o.key, content.get(o.key)), revision, timestamp) =>
-        touched += o.key -> Some(new ValueState(Value(o.value), revision, timestamp))
-      case _: Insert =>
+      case o: Insert =>
+        val rev = o.revision.getOrElse(revision)
+        if KVObjectState.insertWins(touched.getOrElse(o.key, content.get(o.key)), rev, timestamp) then
+          touched += o.key -> Some(new ValueState(Value(o.value), rev, timestamp))
       case o: Delete => touched += o.key -> None
     }
     def field(b: Option[Array[Byte]]): Long = b.fold(0L)(a => Varint.getUnsignedIntEncodingLength(a.length) + a.length)
@@ -130,8 +131,9 @@ object KVObjectState {
 
   /** The min, max, left, right and content that applying `ops` in order (as RequirementsApplyer does) to the given
     * ones produces. With `writer` (the transaction's revision and timestamp) an Insert applies only where it wins
-    * (`insertWins`); without it every Insert applies, as for an empty state, and inserted entries get a null revision
-    * and zero timestamp: only their sizes matter then.
+    * (`insertWins`), and its entry gets the Insert's carried revision if it has one, else the writer's; without it
+    * every Insert applies, as for an empty state, and inserted entries get a null (or carried) revision and zero
+    * timestamp: only their sizes matter then.
     */
   def applyOps(min: Option[Key],
                max: Option[Key],
@@ -155,10 +157,11 @@ object KVObjectState {
       case _: DeleteMax => nmax = None
       case _: DeleteLeft => nleft = None
       case _: DeleteRight => nright = None
-      case o: Insert if writer.forall((rev, ts) => insertWins(ncontent.get(o.key), rev, ts)) =>
-        val (rev, ts) = writer.getOrElse((ObjectRevision.Null, HLCTimestamp.Zero))
-        ncontent += (o.key -> new ValueState(Value(o.value), rev, ts))
-      case _: Insert =>
+      case o: Insert =>
+        val (wrev, ts) = writer.getOrElse((ObjectRevision.Null, HLCTimestamp.Zero))
+        val rev = o.revision.getOrElse(wrev)
+        if writer.isEmpty || insertWins(ncontent.get(o.key), rev, ts) then
+          ncontent += (o.key -> new ValueState(Value(o.value), rev, ts))
       case o: Delete => ncontent -= o.key
     }
     (nmin, nmax, nleft, nright, ncontent)

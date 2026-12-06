@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.server.store
 import java.util.UUID
 
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -85,5 +85,26 @@ class KVObjectStateSuite extends AnyFunSuite with Matchers {
     assert(dv1.timestamp == v1.timestamp)
     assert(dv1.revision == v1.revision)
     assert(java.util.Arrays.equals(dv1.value.bytes, v1.value.bytes))
+  }
+
+  test("applyOps and growth use the carried revision") {
+    val key = Key(Array[Byte](1))
+    val ts = HLCTimestamp(100)
+    val txRev = ObjectRevision(TransactionId(new UUID(0, 1)))
+    val existingRev = ObjectRevision(TransactionId(new UUID(0, 2)))
+    val carried = ObjectRevision(TransactionId(new UUID(0, 3)))
+    val ops = List(Insert(key, Array[Byte](7, 7), Some(carried)))
+
+    val (_, _, _, _, applied) = KVObjectState.applyOps(None, None, None, None, Map(), ops, Some((txRev, ts)))
+    applied(key).revision shouldBe carried
+    applied(key).timestamp shouldBe ts
+
+    // An entry at the same timestamp whose revision sorts between the transaction's and the carried one: the carried
+    // revision, which insertWins compares on the tie, wins it, where the transaction's would lose
+    val existing = Map(key -> new ValueState(Value(Array[Byte](0)), existingRev, ts))
+    val (_, _, _, _, tied) = KVObjectState.applyOps(None, None, None, None, existing, ops, Some((txRev, ts)))
+    tied(key).revision shouldBe carried
+    val kv = new KVObjectState(None, None, None, None, existing, Map())
+    kv.growth(ops, txRev, ts) shouldBe SliceGrowth(1, 0)
   }
 }

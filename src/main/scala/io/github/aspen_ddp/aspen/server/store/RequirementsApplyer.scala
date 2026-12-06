@@ -44,12 +44,20 @@ object RequirementsApplyer extends Logging {
   /** The objects in `objects` that already show `transactionId`'s update, which proves that it committed: only applying
     * a committed update, or repair and rebuild copying a committed state, gives an object that revision. An object
     * shows it when its revision is the transaction's, for an update that moves the revision (DataUpdate, VersionBump,
-    * KeyValueUpdate with a required revision), or when a key carries it, for a KeyValueUpdate without one. A
+    * KeyValueUpdate with a required revision), or, for a KeyValueUpdate without one, when an entry holds both the
+    * transaction's revision and its `timestamp` (the start timestamp `apply` stamps on the entries it writes). A
     * RefcountUpdate, a KeyValueUpdate that only deletes, or one whose Inserts later writes superseded
     * (`KVObjectState.insertWins`), leaves no trace. An object the transaction allocates (`allocatedOver`, see
     * RequirementsChecker.check) shows it at the transaction's revision too.
+    *
+    * The timestamp matters because a TKVL move carries a key's revision (`Insert.revision`) into another object: an
+    * entry may hold revision r without r's transaction having written it there, even in an object r wrote blindly
+    * that this store missed. The carried entry's timestamp is its mover's, strictly later than r's: every move site
+    * calls `ensureHappensAfter` on each entry it carries, as read, before the builder takes the start timestamp from
+    * `HLCTimestamp.now`. So only r's own write has r's timestamp.
     */
   def appliedBy(transactionId: TransactionId,
+                timestamp: HLCTimestamp,
                 requirements: List[TransactionRequirement],
                 objects: Map[ObjectId, ObjectState],
                 allocatedOver: Set[ObjectId] = Set()): Set[ObjectId] =
@@ -61,7 +69,8 @@ object RequirementsApplyer extends Logging {
         case r: VersionBump => atRevision(r.objectPointer.id)
         case r: KeyValueUpdate if r.requiredRevision.isDefined => atRevision(r.objectPointer.id)
         case r: KeyValueUpdate =>
-          objects.get(r.objectPointer.id).filter(_.kvState.exists(_.content.valuesIterator.exists(_.revision == rev)))
+          objects.get(r.objectPointer.id).filter(_.kvState.exists(_.content.valuesIterator.exists(vs =>
+            vs.revision == rev && vs.timestamp == timestamp)))
         case _ => None
     }.map(_.objectId).toSet
     byUpdate ++ allocatedOver.filter(oid => atRevision(oid).nonEmpty)
@@ -142,10 +151,12 @@ object RequirementsApplyer extends Logging {
                 case o: Insert =>
                   // Last writer wins: an Insert a later write of the key superseded leaves the key alone. The key
                   // keeps its lock (kvs.keyLocks is untouched): an apply ignores other transactions' locks, and a
-                  // recovered blind write applying again (its re-check passes) must not unlock a later vote on the key
+                  // recovered blind write applying again (its re-check passes) must not unlock a later vote on the key.
+                  // A moved key keeps its carried revision, and the entry the transaction's timestamp
                   val existing = kvs.content.get(o.key)
-                  if KVObjectState.insertWins(existing, ObjectRevision(transactionId), timestamp) then
-                    kvs.content += (o.key -> new ValueState(Value(o.value), ObjectRevision(transactionId), timestamp))
+                  val revision = o.revision.getOrElse(ObjectRevision(transactionId))
+                  if KVObjectState.insertWins(existing, revision, timestamp) then
+                    kvs.content += (o.key -> new ValueState(Value(o.value), revision, timestamp))
                 // The key's lock goes with its entry (KVObjectState.keyLocks)
                 case o: Delete => kvs.removeKey(o.key)
               }

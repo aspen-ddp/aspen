@@ -452,7 +452,7 @@ class Tx( trs: TransactionRecoveryState,
     * RequirementsApplyer.appliedBy
     */
   private def appliedHere: Set[ObjectId] =
-    RequirementsApplyer.appliedBy(transactionId, requirements, objects, allocatedOver)
+    RequirementsApplyer.appliedBy(transactionId, txd.startTimestamp, requirements, objects, allocatedOver)
 
   /** This store found the transaction's update already applied to an object it hosts, without knowing the
     * transaction: the other stores finalized and forgot it, and a recovery driver prepares it again for a store that
@@ -1298,7 +1298,8 @@ class Tx( trs: TransactionRecoveryState,
       if recovered && disposition == TransactionDisposition.VoteCommit then
         skippedObjects.keySet.filter(oid => changed.contains(oid) && !result.failed.contains(oid))
       else Set[ObjectId]()
-    val alreadyApplied = RequirementsApplyer.appliedBy(transactionId, requirements, skippedObjects, allocatedOver) ++
+    val alreadyApplied = RequirementsApplyer.appliedBy(transactionId, txd.startTimestamp, requirements, skippedObjects,
+      allocatedOver) ++
       recoveredApplied
     if alreadyApplied.nonEmpty then
       logger.info(s"Tx $transactionId. Store $storeId already holds the committed update of objects $alreadyApplied")

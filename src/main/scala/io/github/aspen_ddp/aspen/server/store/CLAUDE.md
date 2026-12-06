@@ -83,7 +83,11 @@
   (key, revision). The proofs come from the whole description, not the store's hosted requirements (a move's source
   may be in another pool): `Tx` implements `CarriedRevisions.Proofs` from `txd.requirements` and passes itself to
   `check` and `RequirementsApplyer.apply`; its map is built only when an update hosted here carries a revision, once
-  per Tx
+  per Tx. An applied carried Insert's entry gets the carried revision and the transaction's timestamp, and competes in
+  `insertWins` (and `growth`/`applyOps`) with the carried revision, so a re-apply ties. `RequirementsApplyer.appliedBy`
+  takes a KeyValueUpdate without a required revision as applied only by an entry holding both the transaction's
+  revision and its start timestamp: a carried entry can hold r in an object r wrote blindly, but at its mover's
+  strictly later timestamp (every move site calls `ensureHappensAfter` on the entries it carries)
 - Allocations (transaction-requirements 9.4): an object in `txd.allocatingObjects` is loaded like any other (cache,
   `deleting`, backend read). Only a backend miss gives the fresh `Allocating` state (`Tx.allocationLoaded`). An
   existing state goes into `Tx.allocatedOver`, and every requirement on it fails with `ObjectExists`, at vote and at

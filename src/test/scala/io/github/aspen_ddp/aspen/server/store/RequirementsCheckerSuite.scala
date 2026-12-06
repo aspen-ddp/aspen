@@ -1673,9 +1673,9 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val (o1, _) = mkobjs()
     o1.metadata = Metadata(ObjectRevision(tx1), ObjectRefcount.Default, ts1)
     val reqs = List(RefcountUpdate(kp1, ObjectRefcount.Allocating, ObjectRefcount.Allocating))
-    RequirementsApplyer.appliedBy(tx1, reqs, HashMap(oid1 -> o1)) shouldBe empty
-    RequirementsApplyer.appliedBy(tx1, reqs, HashMap(oid1 -> o1), allocatedOver = Set(oid1)) shouldBe Set(oid1)
+    RequirementsApplyer.appliedBy(tx1, ts1, reqs, HashMap(oid1 -> o1)) shouldBe empty
+    RequirementsApplyer.appliedBy(tx1, ts1, reqs, HashMap(oid1 -> o1), allocatedOver = Set(oid1)) shouldBe Set(oid1)
     o1.metadata = Metadata(rev1, ObjectRefcount.Default, ts1)
-    RequirementsApplyer.appliedBy(tx1, reqs, HashMap(oid1 -> o1), allocatedOver = Set(oid1)) shouldBe empty
+    RequirementsApplyer.appliedBy(tx1, ts1, reqs, HashMap(oid1 -> o1), allocatedOver = Set(oid1)) shouldBe empty
   }
 }

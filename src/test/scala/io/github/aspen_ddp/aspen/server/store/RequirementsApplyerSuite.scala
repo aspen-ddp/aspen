@@ -6,7 +6,8 @@ import io.github.aspen_ddp.aspen.common.ida.{AppendDelta, RandomAccessReedSolomo
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, KeyValueOperation, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, RequirementCheckFailure, DataUpdateOperation, KeyValueUpdate, LocalTimeRequirement,
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
+import io.github.aspen_ddp.aspen.common.transaction.{CarriedRevisions, DataUpdate, RequirementCheckFailure, DataUpdateOperation, KeyValueUpdate, LocalTimeRequirement,
   RefcountUpdate, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, TransactionId, VersionBump}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -344,5 +345,61 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
       SharedRevisionLock(DataObjectPointer(ObjectId(new UUID(0, 7)), pool, Array[Byte]()), rev1),
       LocalTimeRequirement(ts1, LocalTimeRequirement.Requirement.LessThan))
     RequirementsApplyer.changedObjects(reqs) shouldBe empty
+  }
+
+  // Carried key revisions (TKVL moves)
+
+  private val oid2 = ObjectId(new UUID(0, 2))
+  private val kp2 = KeyValueObjectPointer(oid2, PoolId(new UUID(0, 0)), Array[Byte]())
+  private val carriedKey = Key(Array[Byte](9))
+
+  /** Applies tx1's initial content of oid1, allocated by tx1 and holding carriedKey with rev2 carried, to `o`. The
+    * source oid2, hosted elsewhere, proves rev2 with its FullContentLock
+    */
+  private def applyCarriedInsert(o: ObjectState, ts: HLCTimestamp): RequirementsApplyer.Result =
+    val dest = KeyValueUpdate(kp1, None, None, Nil)
+    val source = KeyValueUpdate(kp2, None, Some(FullContentLock(List(KeyRevision(carriedKey, rev2)))), Nil)
+    val payload = KeyValueOperation.encode(List(Insert(carriedKey, Array[Byte](5), Some(rev2))), Replication(3, 2))(0)
+    RequirementsApplyer.apply(tx1, ts, List(dest), HashMap(oid1 -> o), HashMap(oid1 -> payload),
+      allocating = Set(oid1), carryProofs = CarriedRevisions.Proofs.of(List(dest, source)))
+
+  private def carriedEntry(o: ObjectState): (Seq[Byte], ObjectRevision, HLCTimestamp) =
+    val vs = o.kvState.get.content(carriedKey)
+    (vs.value.bytes.toSeq, vs.revision, vs.timestamp)
+
+  test("a carried Insert gives the entry the carried revision and the transaction's timestamp") {
+    val o = emptyKVObject()
+    applyCarriedInsert(o, wall(100)).uncommittable shouldBe empty
+    carriedEntry(o) shouldBe ((Seq[Byte](5), rev2, wall(100)))
+  }
+
+  test("re-applying a carried Insert leaves the entry unchanged") {
+    val o = emptyKVObject()
+    applyCarriedInsert(o, wall(100)).uncommittable shouldBe empty
+    val first = carriedEntry(o)
+    applyCarriedInsert(o, wall(100)).uncommittable shouldBe empty
+    carriedEntry(o) shouldBe first
+    first shouldBe ((Seq[Byte](5), rev2, wall(100)))
+  }
+
+  /** An object whose blindKey entry has revision `rev` at `ts` */
+  private def kvObjectWithEntry(rev: ObjectRevision, ts: HLCTimestamp): ObjectState =
+    val o = emptyKVObject()
+    o.kvState.get.content = Map(blindKey -> new ValueState(Value(Array[Byte](0)), rev, ts))
+    o.data = o.kvState.get.encode()
+    o
+
+  private val blindUpdate = List(KeyValueUpdate(kp1, None, None, List(KeyValueUpdate.Exists(blindKey))))
+
+  test("appliedBy does not count an entry carrying the revision at a later timestamp") {
+    // rev1's transaction wrote the key blindly at 100; a later move carried rev1 into this object at 200
+    val o = kvObjectWithEntry(rev1, HLCTimestamp(200))
+    val rev1Tx = TransactionId(rev1.lastUpdateTxUUID)
+    RequirementsApplyer.appliedBy(rev1Tx, HLCTimestamp(100), blindUpdate, HashMap(oid1 -> o)) shouldBe empty
+  }
+
+  test("appliedBy still counts a blind write's entry") {
+    val o = kvObjectWithEntry(ObjectRevision(tx1), HLCTimestamp(100))
+    RequirementsApplyer.appliedBy(tx1, HLCTimestamp(100), blindUpdate, HashMap(oid1 -> o)) shouldBe Set(oid1)
   }
 }

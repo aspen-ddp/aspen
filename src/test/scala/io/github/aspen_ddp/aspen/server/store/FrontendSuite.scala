@@ -1222,10 +1222,11 @@ class FrontendSuite extends AnyFunSuite with Matchers {
 
   test("a forgotten KeyValue transaction without a required revision is proven committed by a key it wrote") {
     val (frontend, backend, _, net) = mkFrontendWithNet()
-    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, HLCTimestamp(100)))
+    val txd = lockTxd(txid1, List(KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.DoesNotExist(k(1))))))
+    // The key holds the transaction's revision at its start timestamp: the entry its apply wrote
+    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, txd.startTimestamp))
     backend.bootstrapAllocate(oid2, ObjectType.KeyValue, Metadata(rev0, ObjectRefcount(1, 1), HLCTimestamp(100)),
       KVObjectState.encode(None, None, None, None, contents))
-    val txd = lockTxd(txid1, List(KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.DoesNotExist(k(1))))))
 
     frontend.receiveTransactionMessage(driverPrepare(txd))
 
@@ -1269,12 +1270,13 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     * TxResolved(committed) only by a store that proves without checking them: a muted one
     */
   private def appliedKVPrepare(frontend: Frontend, backend: MapBackend, age: FiniteDuration): Unit =
-    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, HLCTimestamp(100)))
-    backend.bootstrapAllocate(oid2, ObjectType.KeyValue, Metadata(rev0, ObjectRefcount(1, 1), HLCTimestamp(100)),
-      KVObjectState.encode(None, None, None, None, contents))
     val insert = KeyValueOperation.encode(List(new Insert(k(1), Array[Byte](1))), ida)(0)
     val update = KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.Exists(k(1))))
     val txd = lockTxd(txid1, List(update)).copy(startTimestamp = ago(age))
+    // The key holds the transaction's revision at its start timestamp: the entry its apply wrote
+    val contents = Map(k(1) -> new ValueState(Value(Array[Byte](1)), provenRev, txd.startTimestamp))
+    backend.bootstrapAllocate(oid2, ObjectType.KeyValue, Metadata(rev0, ObjectRefcount(1, 1), HLCTimestamp(100)),
+      KVObjectState.encode(None, None, None, None, contents))
     frontend.receiveTransactionMessage(mkPrepare(txd, fromClient = true).copy(
       objectUpdates = List(ObjectUpdate(oid2, insert))))
 

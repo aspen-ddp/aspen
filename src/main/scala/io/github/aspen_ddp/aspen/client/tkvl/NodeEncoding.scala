@@ -17,6 +17,15 @@ trait NodeEncoding:
   def read(reader: ObjectReader, pointer: ObjectPointer, minimum: Key, ordering: KeyOrdering,
            comment: String): Future[ListNode]
 
+  /** As `read`, for a lookup of `key` alone. An encoding that can read part of a node returns one holding at most
+    * `key`, with its minimum, maximum and link intact, so `keyInRange` still holds. Such a partial node serves only
+    * that lookup: it must never be cached, handed out as a containing node or written from. The default reads the
+    * whole node.
+    */
+  def readForKey(reader: ObjectReader, pointer: ObjectPointer, minimum: Key, ordering: KeyOrdering, key: Key,
+                 comment: String): Future[ListNode] =
+    read(reader, pointer, minimum, ordering, comment)
+
   /** Inserts or replaces `key` in `node`, which must be the node whose range holds `key`. A node that would grow
     * past `maxNodeSize` is split: the new right node is allocated from `allocator` and `prepareForSplit` is called
     * with its minimum and pointer. `requirement` is a `PutRequirement` (`Checked` by default); encodings that cannot

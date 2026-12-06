@@ -375,7 +375,7 @@ hashing of the same instance now that the merge maps are gone. Reverted, `Key` u
 `contents` type would remove (a public-API-adjacent change, not done here). The sized-builder item has no effect to
 measure: `HashMapBuilder` has no size hint.
 
-### Task 7: partial reads for get — dropped by pre-measurement
+### Task 7: partial reads for get — pre-measurement
 
 Before writing any code, KVGetBenchmark ran at `c2b04d32` (after Tasks 4-6), `taskset -c 0-3`, one session, rep then rs
 then rars (medians of 7 trials, spread in parentheses; percentiles from 4,000 single ops):
@@ -391,15 +391,43 @@ then rars (medians of 7 trials, spread in parentheses; percentiles from 4,000 si
 `get-readKeys` is `client.readKeys` of one key of a fixed tier-0 node: it leaves out the tree descent that a partial
 `get` would still pay (`get-full` - `read-full`: ~15-40 us), so it is an upper bound on what Task 7 could gain.
 
-Dropped: under the end-to-end keep rule, measured pinned for Replication, a partial `get` would be at best ~24% slower
-than today's `get-full` (187 vs 150 us). Tasks 4-6 cut the client's full-node restore so far that the stores' cost of
-a partial read (each decodes the node and re-encodes the matching key in `server/store/PartialRead`, ~1 MB of garbage per
-read in the Task 2 GC log) now exceeds what it saves. Nothing was implemented.
-
-Not covered by the pinned rule, and left on the table:
+Measured pinned for Replication alone, a partial `get` would be at best ~24% slower than today's `get-full` (187 vs
+150 us). Tasks 4-6 cut the client's full-node restore so far that the stores' cost of a partial read (each decodes the
+node and re-encodes the matching key in `server/store/PartialRead`, ~1 MB of garbage per read in the Task 2 GC log) now
+exceeds what it saves there. The first reading dropped the task on that row alone; the controller reversed it, since the
+end-to-end keep rule is met by the other rows:
 - RS and RARS, pinned: the bound is about half of `get-full` (251 vs 494 us, 225 vs 486 us), far beyond the spreads.
   Their full restore still decodes and merges three distinct replies (Task 5's shared decode is Replication-only).
 - Replication, unpinned (janusgraph's configuration): `get-readKeys` stays unimodal (~139 us, spread 3-5 us) while
   `get-full` keeps its bimodal latency (p10 ~130 us, p50 ~610-650 us), giving a bound of ~73% faster in both runs. Its
   fast mode matches the pinned one; the slow mode is the clock/placement effect described above, which the larger
   read appears to trigger and the partial read does not. Not investigated further.
+
+### After Task 7 (TKVL get reads its tier-0 node with readKeys)
+
+`TieredKeyValueList.get` / `TierEngine.get` read the tier-0 node (and any tier-0 right scan) with
+`NodeEncoding.readForKey`, a `readKeys` of the key alone for KeyValue-object trees; root, upper-tier and restart reads
+stay full, and partial nodes are never cached or handed to `getContainingNode*` or a write. Same session, back-to-back,
+base `9b08985a` vs the change, KVGetBenchmark (medians of 7, spread in parentheses). `get-full` is the row that
+changes (it is `tree.get`); `read-full` and `get-readKeys` call the client directly and serve as controls.
+
+| Run | get-full before | get-full after | change | get-full p50 / p90 / p99 before | after |
+|---|---|---|---|---|---|
+| rep, pinned | 147.98 us (30.48) | 207.85 us (3.49) | +40% (regression) | 140 / 174 / 264 us | 202 / 238 / 313 us |
+| rs, pinned | 497.90 us (67.46) | 270.48 us (3.43) | -46% | 425 / 594 / 656 us | 264 / 333 / 422 us |
+| rars, pinned | 483.39 us (77.82) | 272.10 us (18.84) | -44% | 423 / 611 / 671 us | 262 / 323 / 415 us |
+| rep, unpinned, run 1 | 518.76 us (94.32) | 153.02 us (4.17) | -71% | 626 / 771 / 938 us | 145 / 181 / 270 us |
+| rep, unpinned, run 2 | 511.28 us (224.45) | 168.42 us (1.38) | -67% | 486 / 787 / 979 us | 162 / 199 / 303 us |
+
+Controls (before -> after): `get-readKeys` rep pinned 184.87 -> 185.78 us, rs 239.23 -> 238.46 us, rars 241.60 ->
+238.93 us, rep unpinned 157.15 / 156.77 -> 143.63 / 160.04 us; `read-full` within its spread on every row. After the
+change `get-full` sits ~20-35 us above `get-readKeys`, the tree descent through the cached tier 1.
+
+Kept: the end-to-end keep rule (>= 5% beyond spread) holds for rs and rars pinned and for rep unpinned (janusgraph's
+configuration), with gains of 44-71%, far beyond every spread, and the unpinned bimodality of `get` is gone (p50
+486-626 -> 145-162 us). Pinned Replication regresses by 60 us (+40%, beyond both spreads): there the client restores a
+full node cheaply since Task 5 (one shared decode, ~40 us), while a partial read makes each store decode the whole
+node and re-encode the one key (`PartialRead.reduce`), on 4 CPUs that the 3 store threads share with the client. That
+setting is the least representative of the change: client and stores share 2 physical cores, so work moved to the
+stores is not parallel and the 64 KiB replies saved cost little in-process. A cheaper store-side `PartialRead` (seek
+the key without decoding the whole node) would recover it; not attempted here.

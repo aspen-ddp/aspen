@@ -58,15 +58,17 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
 
   /** The tier-0 node containing `key`, or None for an empty tree. The descent goes through the cached upper tiers,
     * within the safety net (see `navigate`). A read descends with the root node's reader, a write with the client.
+    * With `lookupOnly` the tier-0 node is partial (see `NodeEncoding.readForKey`): only a lookup of `key` may use it.
     */
-  private def containingNode(key: Key, write: Boolean = false): Future[Option[ListNode]] =
+  private def containingNode(key: Key, write: Boolean = false, lookupOnly: Boolean = false): Future[Option[ListNode]] =
     navigate(write): (cache, getRoot) =>
       getRoot().flatMap: (tier, ordering, oroot) =>
         oroot match
           case None => Future.successful(None)
           case Some(root) =>
             val reader = if write then client else root.reader
-            fetchContainingNode(reader, tier, 0, ordering, key, root, Set(), cache = cache).map:
+            fetchContainingNode(reader, tier, 0, ordering, key, root, Set(), cache = cache,
+              lookupOnly = lookupOnly).map:
               case Left(_) => throw new BrokenTree()
               case Right(node) => Some(node)
 
@@ -85,8 +87,13 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
   /** getContainingNode for a write, which reads with the client (`writeRoot`) */
   def getContainingNodeForWrite(key: Key): Future[Option[ListNode]] = containingNode(key, write = true)
 
+  /** The tier-0 node containing `key` for a lookup of `key` alone: its tier-0 reads are partial (see
+    * `NodeEncoding.readForKey`), so the node may hold nothing but `key`. Never hand it to anything but that lookup.
+    */
+  private[tkvl] def lookupNode(key: Key): Future[Option[ListNode]] = containingNode(key, lookupOnly = true)
+
   def get(key: Key): Future[Option[Value]] =
-    getContainingNode(key).map(_.flatMap(_.get(key)))
+    lookupNode(key).map(_.flatMap(_.get(key)))
 
   /** Hands every tier-0 node to `fn`, left to right, starting from `z`. An empty tree yields `z`. A failing read
     * or a throwing `fn` fails the result. With `write`, the walk reads with the client from a fresh root (`writeRoot`).
@@ -625,6 +632,9 @@ object TierEngine:
 
    With linksTo, which names a node on targetTier whose minimum is target, this instead finds the node on
    targetTier immediately to its left. See fetchPredecessor.
+
+   With lookupOnly (a lookup of target alone, targetTier 0) tier-0 nodes are read partially, holding at most target
+   (NodeEncoding.readForKey). Root reads, upper-tier reads and restart refreshes stay full reads.
    */
   private[tkvl] def fetchContainingNode(reader: ObjectReader,
                                         currentTier: Int,
@@ -635,11 +645,12 @@ object TierEngine:
                                         initialBlacklist: Set[ObjectId],
                                         reversePath: List[ListNode] = Nil,
                                         linksTo: Option[ObjectId] = None,
-                                        cache: TierCache = NoCache): Future[Either[Set[ObjectId], ListNode]] =
+                                        cache: TierCache = NoCache,
+                                        lookupOnly: Boolean = false): Future[Either[Set[ObjectId], ListNode]] =
     given ExecutionContext = reader.client.clientContext
 
     fetchContainingNodePath(reader, currentTier, targetTier, ordering, target,
-      currentNode, initialBlacklist, reversePath, linksTo, cache).map:
+      currentNode, initialBlacklist, reversePath, linksTo, cache, lookupOnly).map:
       case Left(l) => Left(l)
       case Right(rpath) => Right(rpath.head)
 
@@ -657,7 +668,7 @@ object TierEngine:
 
    Tier reduction does delete the root, though, so the refresh fails if one ran after the caller
    read it. The deleted root held only its AbsoluteMinimum child, which became the new root, so
-   the restart descends from that child one tier down instead.
+   the restart descends from that child one tier down instead. See fetchContainingNode for `lookupOnly`.
    */
   private[tkvl] def fetchContainingNodePath(reader: ObjectReader,
                                             currentTier: Int,
@@ -668,7 +679,8 @@ object TierEngine:
                                             initialBlacklist: Set[ObjectId],
                                             reversePath: List[ListNode] = Nil,
                                             linksTo: Option[ObjectId] = None,
-                                            cache: TierCache = NoCache): Future[Either[Set[ObjectId], List[ListNode]]] =
+                                            cache: TierCache = NoCache,
+                                            lookupOnly: Boolean = false): Future[Either[Set[ObjectId], List[ListNode]]] =
 
     given ExecutionContext = reader.client.clientContext
 
@@ -688,7 +700,7 @@ object TierEngine:
                 start: ListNode,
                 restarts: Int): Future[Either[Set[ObjectId], List[ListNode]]] =
       descend(reader, encoding, tier, targetTier, ordering, target, start, initialBlacklist, reversePath, linksTo,
-        cache).recoverWith:
+        cache, lookupOnly).recoverWith:
         case _: InvalidObject if restarts < MaxJoinRaceRestarts =>
           refresh(encoding, start).map(n => (tier, n)).recoverWith:
             case _: InvalidObject if tier > targetTier => leftmostChild(encoding, start).map(n => (tier - 1, n))
@@ -697,12 +709,14 @@ object TierEngine:
     Future.delegate(attempt(encodingFor(currentNode), currentTier, currentNode, 0))
 
   /** Scans right from `node` to the node of its tier whose range holds `target`, or the last node of the tier.
-    * Fails with `BelowMinimumError` if `target` is below `node`'s range.
+    * Fails with `BelowMinimumError` if `target` is below `node`'s range. With `lookupOnly` the nodes scanned are read
+    * partially, for `target` alone (`NodeEncoding.readForKey`); only a tier-0 scan for a lookup may pass it.
     */
   private[tkvl] def scanToContainingNode(reader: ObjectReader,
                                          encoding: NodeEncoding,
                                          node: ListNode,
-                                         target: Key): Future[ListNode] =
+                                         target: Key,
+                                         lookupOnly: Boolean = false): Future[ListNode] =
     given ExecutionContext = reader.client.clientContext
 
     def scan(n: ListNode): Future[ListNode] = n.link match
@@ -711,8 +725,11 @@ object TierEngine:
         if n.keyInRange(target) then
           Future.successful(n)
         else
-          encoding.read(reader, right.pointer, right.minimum, n.ordering,
-            s"Scanning right TKVL node ${right.pointer.id}. Minimum: ${right.minimum}. target: $target").flatMap(scan)
+          val comment = s"Scanning right TKVL node ${right.pointer.id}. Minimum: ${right.minimum}. target: $target"
+          val next =
+            if lookupOnly then encoding.readForKey(reader, right.pointer, right.minimum, n.ordering, target, comment)
+            else encoding.read(reader, right.pointer, right.minimum, n.ordering, comment)
+          next.flatMap(scan)
 
     // exit immediately if the requested key is below the minimum range
     if node.ordering.compare(target, node.minimum) < 0 then
@@ -782,7 +799,8 @@ object TierEngine:
                       initialBlacklist: Set[ObjectId],
                       reversePath: List[ListNode],
                       linksTo: Option[ObjectId],
-                      cache: TierCache): Future[Either[Set[ObjectId], List[ListNode]]] = {
+                      cache: TierCache,
+                      lookupOnly: Boolean): Future[Either[Set[ObjectId], List[ListNode]]] = {
 
     given ExecutionContext = reader.client.clientContext
 
@@ -790,7 +808,7 @@ object TierEngine:
       // Once we're on the right tier, we can rely on consistent right pointers to scan to the
       // containing node
       val fscan = linksTo match
-        case None => scanToContainingNode(reader, encoding, currentNode, target)
+        case None => scanToContainingNode(reader, encoding, currentNode, target, lookupOnly && targetTier == 0)
         case Some(id) => scanToLinkingNode(reader, encoding, currentNode, target, id)
       fscan.map(n => Right(n :: reversePath))
     } else {
@@ -802,7 +820,8 @@ object TierEngine:
           p.success(Left(blacklist + currentNode.pointer.id))
         } else {
           val (minimum, pointer) = candidates.head
-          fetchNode(reader, encoding, ordering, currentTier - 1, minimum, pointer, blacklist, cache) foreach {
+          val forKey = if lookupOnly && currentTier - 1 == 0 then Some(target) else None
+          fetchNode(reader, encoding, ordering, currentTier - 1, minimum, pointer, blacklist, cache, forKey) foreach {
             case Left(blklst) =>
               if !blacklist.contains(pointer.id) then
                 cache.stale(currentTier, currentNode)
@@ -811,7 +830,7 @@ object TierEngine:
               if first && linksTo.isEmpty && !next.keyInRange(target) then
                 cache.stale(currentTier, currentNode)
               descend(reader, encoding, currentTier-1, targetTier, ordering, target,
-                next, blacklist, currentNode :: reversePath, linksTo, cache).onComplete {
+                next, blacklist, currentNode :: reversePath, linksTo, cache, lookupOnly).onComplete {
                 case Failure(err) => p.failure(err)
                 // `next` holds nothing to descend into, as when joins removed its first entries but left its
                 // minimum. Fall back to the next candidate to the left: the scan right from below it reaches the
@@ -841,7 +860,8 @@ object TierEngine:
 
   /** The node `pointer` names, on `tier`, or Left with it added to `blacklist` if it is blacklisted or cannot be read.
     * On tier >= 1 a node in `cache` is returned without a read, and a node read is put in it unless the cache was
-    * cleared during the read.
+    * cleared during the read. With `forKey` (tier 0 only) the node is read partially, for that key alone
+    * (`NodeEncoding.readForKey`), and is not offered to `cache`.
     */
   private def fetchNode(reader: ObjectReader,
                         encoding: NodeEncoding,
@@ -850,7 +870,8 @@ object TierEngine:
                         minimum: Key,
                         pointer: ObjectPointer,
                         blacklist: Set[ObjectId],
-                        cache: TierCache): Future[Either[Set[ObjectId], ListNode]] = {
+                        cache: TierCache,
+                        forKey: Option[Key] = None): Future[Either[Set[ObjectId], ListNode]] = {
 
     given ExecutionContext = reader.client.clientContext
 
@@ -865,11 +886,15 @@ object TierEngine:
           // Captured before the read, so a node read across a clear() is not put back
           val generation = cache.generation
 
-          Future.delegate(encoding.read(reader, pointer, minimum, ordering,
-            s"TKVL read of tier $tier, key: $minimum")) onComplete {
+          val comment = s"TKVL read of tier $tier, key: $minimum"
+          val read = forKey match
+            case Some(key) => Future.delegate(encoding.readForKey(reader, pointer, minimum, ordering, key, comment))
+            case None => Future.delegate(encoding.read(reader, pointer, minimum, ordering, comment))
+          read onComplete {
             case Failure(_) => p.success(Left(blacklist + pointer.id))
             case Success(node) =>
-              cache.put(tier, node, generation)
+              if forKey.isEmpty then
+                cache.put(tier, node, generation)
               p.success(Right(node))
           }
 

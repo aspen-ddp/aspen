@@ -27,6 +27,14 @@ object KeyValueNodeEncoding extends NodeEncoding:
     reader.read(ptr, comment).map: kvos =>
       KeyValueListNode(reader, KeyValueListPointer(minimum, ptr), ordering, kvos)
 
+  /** A partial node: a `readKeys` of `key` alone. The stores keep the object's minimum, maximum and right pointer */
+  override def readForKey(reader: ObjectReader, pointer: ObjectPointer, minimum: Key, ordering: KeyOrdering, key: Key,
+                          comment: String): Future[ListNode] =
+    given ExecutionContext = reader.client.clientContext
+    val ptr = kvPointer(pointer)
+    reader.readKeys(ptr, List(key), comment).map: kvos =>
+      KeyValueListNode(reader, KeyValueListPointer(minimum, ptr), ordering, kvos)
+
   def insert(node: ListNode,
              key: Key,
              value: Value,

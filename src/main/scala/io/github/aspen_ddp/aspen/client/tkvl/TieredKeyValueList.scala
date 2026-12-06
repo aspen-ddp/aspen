@@ -22,8 +22,9 @@ class TieredKeyValueList(val client: AspenClient,
     given ExecutionContext = client.clientContext
     rootManager.getRoot().map(_.nodeAllocator.maxNodeSize(0))
 
+  /** Reads the tier-0 node for `key` alone (a partial read, see `NodeEncoding.readForKey`) */
   def get(key: Key): Future[Option[ValueState]] =
-    engine.getContainingNode(key).map(_.flatMap(node => kvNode(node).contents.get(key)))
+    engine.lookupNode(key).map(_.flatMap(node => kvNode(node).contents.get(key)))
 
   def getContainingNode(key: Key): Future[Option[TieredKeyValueListNode]] =
     engine.getContainingNode(key).map(_.map(node => new TieredKeyValueListNode(this, kvNode(node))))

@@ -1,21 +1,5 @@
 TODO
 ====
 
-TKVL get, store side: the one-pass PartialRead filter (spec, "Option 1: one-pass store filter") removed the whole-node
-decode of partial reads (73.6% -> 9.8% of a rep get's samples) and recovered Replication throughput (pinned 4-8 callers
-5678/6182 -> 11644/12602 gets/s, above the pre-Task-7 9109/9744). The next store floor was ObjectState.lockedKeys and
-lockedWriteTransactions (~57% of samples), computed over every key of the node for each read. Present-key locks now live
-in KVObjectState.keyLocks (spec, "Store lock listing"), so listing costs the locks held (~3% of samples; pinned rep get
-113 -> 96 us, throughput +11..+22%). The store read is now mostly the PartialRead.filter scan (~80% of store samples).
-Unpinned on all 24 CPUs of the hybrid desktop, concurrent gets/s fell (rep 8 callers ~11.8k -> 6.1-9.4k) while on the
-16 P-core CPUs alone it is neutral to +9%: lighter store threads placed on E-cores, apparently; worth a look if hybrid
-CPUs matter. Unpinned single-caller Replication get became bimodal again (median 155 -> 188-227 us; fast
-mode 73-95 us) from the clock/placement effect; not investigated. Format changes: see
-docs/superpowers/specs/2026-12-05-kv-format-change-proposal.md, which finds none justified yet and recommends, in
-order, answering readKeys from the store's decoded kvState (done: get -7..-10%, throughput +4..+11% pinned), a
-client positional merge for RS/RARS full-node reads (done: read-full rs 496 -> 339 us, rars 499 -> 330 us; rep 121 us),
-and the split-layout format on a branch only if RS read-full stays above 1.5x Replication's. It does (2.8x), but the
-rest of the gap is outside the slice decode (see the proposal's Step 2 result): profile rs read-full before more work.
-
 A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
 changed. Fixing it would need a store-level change

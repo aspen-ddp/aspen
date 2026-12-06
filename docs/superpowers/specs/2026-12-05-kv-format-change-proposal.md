@@ -1,7 +1,8 @@
 # KeyValue slice format change: proposal
 
 Date: 2026-12-05. Follows Part 4 of `2026-12-05-kv-read-path-performance-design.md` (the "read path design" below).
-Status: proposal for review. Nothing here is implemented. A format change, if approved, is built on its own branch.
+Status: closed. The two format-free steps landed on main (`e192df85`, `3db3436a`); the format change (C) was dropped
+after Step 2 (see "Step 2 result").
 
 ## Verdict
 

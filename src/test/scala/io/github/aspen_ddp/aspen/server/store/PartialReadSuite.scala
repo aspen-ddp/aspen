@@ -1,12 +1,15 @@
 package io.github.aspen_ddp.aspen.server.store
 
+import java.nio.ByteBuffer
 import java.util.UUID
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.util.Varint
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, ByteRanges, FullObject, IntegerKeyOrdering, Key, KeyRange, KeySet, MetadataOnly, ObjectRevision, ObjectType, ReadType, Value}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import scala.util.{Random, Try}
 
 object PartialReadSuite {
   def k(n: Int): Key = Key(Array[Byte](n.toByte))
@@ -35,6 +38,64 @@ object PartialReadSuite {
     assert(kvos.max.get.bytes.sameElements(max.bytes))
     assert(kvos.left.get.bytes.sameElements(left.bytes))
     assert(kvos.right.get.bytes.sameElements(right.bytes))
+
+  /** The filter before the one-pass walk: decode the whole node, filter its Map, encode the result. The reference
+    * the one-pass filter must match as a decoded value
+    */
+  def reference(data: DataBuffer, readType: ReadType): DataBuffer =
+    val kvos = KVObjectState.decode(data)
+    val content = readType match
+      case rt: KeySet =>
+        val wanted = rt.keys.toSet
+        kvos.content.filter((key, _) => wanted.contains(key))
+      case rt: KeyRange =>
+        kvos.content.filter { (key, _) =>
+          rt.ordering.compare(key, rt.minimum) >= 0 && rt.ordering.compare(key, rt.maximum) <= 0
+        }
+      case other => throw new IllegalArgumentException(s"no reference for $other")
+    KVObjectState.encode(kvos.min, kvos.max, kvos.left, kvos.right, content)
+
+  private def sameBytes(a: Option[Array[Byte]], b: Option[Array[Byte]]): Boolean = (a, b) match
+    case (Some(x), Some(y)) => java.util.Arrays.equals(x, y)
+    case (None, None) => true
+    case _ => false
+
+  /** Asserts the two encoded nodes decode to the same min, max, left, right and contents (values, revisions and
+    * timestamps)
+    */
+  def assertSameDecoded(actual: DataBuffer, expected: DataBuffer, clue: => String): Unit =
+    val a = KVObjectState.decode(actual)
+    val e = KVObjectState.decode(expected)
+    assert(sameBytes(a.min.map(_.bytes), e.min.map(_.bytes)), s"min differs: $clue")
+    assert(sameBytes(a.max.map(_.bytes), e.max.map(_.bytes)), s"max differs: $clue")
+    assert(sameBytes(a.left.map(_.bytes), e.left.map(_.bytes)), s"left differs: $clue")
+    assert(sameBytes(a.right.map(_.bytes), e.right.map(_.bytes)), s"right differs: $clue")
+    assert(a.content.keySet == e.content.keySet, s"keys differ: $clue")
+    e.content.foreach { (key, ev) =>
+      val av = a.content(key)
+      assert(java.util.Arrays.equals(av.value.bytes, ev.value.bytes), s"value of $key differs: $clue")
+      assert(av.revision == ev.revision, s"revision of $key differs: $clue")
+      assert(av.timestamp == ev.timestamp, s"timestamp of $key differs: $clue")
+    }
+
+  /** One encoded content entry, as KVObjectState.encode writes it */
+  def entryBytes(key: Array[Byte], value: Array[Byte], revision: UUID, timestamp: Long): Array[Byte] =
+    val bb = ByteBuffer.allocate(24 + 10 + key.length + value.length)
+    bb.putLong(revision.getMostSignificantBits)
+    bb.putLong(revision.getLeastSignificantBits)
+    bb.putLong(timestamp)
+    Varint.putUnsignedInt(bb, key.length)
+    bb.put(key)
+    Varint.putUnsignedInt(bb, value.length)
+    bb.put(value)
+    bb.flip()
+    val arr = new Array[Byte](bb.remaining())
+    bb.get(arr)
+    arr
+
+  /** The failure, if any, of running f: its exception class */
+  def outcome(f: => DataBuffer): Either[Class[?], DataBuffer] =
+    Try(f).toEither.left.map(_.getClass)
 }
 
 class PartialReadSuite extends AnyFunSuite with Matchers {
@@ -151,5 +212,122 @@ class PartialReadSuite extends AnyFunSuite with Matchers {
   test("MetadataOnly returns no data for either object type") {
     PartialRead.filter(ObjectType.KeyValue, data, MetadataOnly()) shouldBe None
     PartialRead.filter(ObjectType.Data, data, MetadataOnly()) shouldBe None
+  }
+
+  private def randomBytes(rnd: Random, maxLen: Int): Array[Byte] =
+    val arr = new Array[Byte](rnd.nextInt(maxLen + 1))
+    rnd.nextBytes(arr)
+    arr
+
+  private def randomNode(rnd: Random): (DataBuffer, Vector[Key]) =
+    def opt[A](a: => A): Option[A] = if rnd.nextBoolean() then Some(a) else None
+    val n = rnd.nextInt(201)
+    // Keys of 0-4 bytes collide often enough to exercise length ties; longer ones exercise the compare
+    val keys = Vector.fill(n)(Key(randomBytes(rnd, if rnd.nextInt(4) == 0 then 40 else 4))).distinct
+    val content = keys.map { key =>
+      key -> new ValueState(Value(randomBytes(rnd, if rnd.nextInt(8) == 0 then 300 else 20)),
+        ObjectRevision(TransactionId(new UUID(rnd.nextLong(), rnd.nextLong()))), HLCTimestamp(rnd.nextLong()), None)
+    }.toMap
+    val node = KVObjectState.encode(opt(Key(randomBytes(rnd, 8))), opt(Key(randomBytes(rnd, 8))),
+      opt(Value(randomBytes(rnd, 30))), opt(Value(randomBytes(rnd, 30))), content)
+    (node, keys)
+
+  private def pick(rnd: Random, keys: Vector[Key]): Key =
+    if keys.nonEmpty && rnd.nextInt(3) != 0 then keys(rnd.nextInt(keys.size)) else Key(randomBytes(rnd, 4))
+
+  test("KeySet matches the decode-filter-encode reference on random nodes") {
+    val rnd = new Random(1)
+    for i <- 0 until 400 do
+      val (node, keys) = randomNode(rnd)
+      val wanted = List.fill(rnd.nextInt(6))(pick(rnd, keys))
+      val withDuplicates = if wanted.nonEmpty && rnd.nextBoolean() then wanted.head :: wanted else wanted
+      val rt = KeySet(withDuplicates)
+      assertSameDecoded(filtered(ObjectType.KeyValue, node, rt), reference(node, rt), s"case $i, $rt")
+  }
+
+  test("KeySet with many wanted keys matches the reference") {
+    val rnd = new Random(2)
+    for i <- 0 until 50 do
+      val (node, keys) = randomNode(rnd)
+      val rt = KeySet(List.fill(rnd.nextInt(100))(pick(rnd, keys)))
+      assertSameDecoded(filtered(ObjectType.KeyValue, node, rt), reference(node, rt), s"case $i")
+  }
+
+  test("KeyRange matches the decode-filter-encode reference on random nodes") {
+    val rnd = new Random(3)
+    val orderings = Vector(ByteArrayKeyOrdering, IntegerKeyOrdering)
+    for i <- 0 until 400 do
+      val (node, keys) = randomNode(rnd)
+      val a = pick(rnd, keys)
+      val b = rnd.nextInt(4) match
+        case 0 => a // boundary-equal
+        case _ => pick(rnd, keys)
+      val rt = KeyRange(a, b, orderings(rnd.nextInt(orderings.size))) // either order: inverted ranges included
+      assertSameDecoded(filtered(ObjectType.KeyValue, node, rt), reference(node, rt), s"case $i, $rt")
+  }
+
+  test("empty data filters as the reference does") {
+    for rt <- List(KeySet(List(k(1))), KeySet(Nil), KeyRange(k(1), k(2), IntegerKeyOrdering)) do
+      val r = filtered(ObjectType.KeyValue, DataBuffer(), rt)
+      r.getByteArray.toList shouldBe reference(DataBuffer(), rt).getByteArray.toList
+  }
+
+  test("a KeySet with no matches yields the header and a zero count") {
+    val r = filtered(ObjectType.KeyValue, data, KeySet(List(k(50), k(51))))
+    val header = KVObjectState.encode(Some(min), Some(max), Some(left), Some(right), Map()).getByteArray
+    r.getByteArray.toList shouldBe header.toList
+  }
+
+  // Stored order differs from the order of a decoded Map: the result keeps the stored entries' bytes in stored order,
+  // so stores holding identical bytes return identical filtered bytes
+  test("the result is the stored header and the matching entries' stored bytes, in stored order") {
+    val entries = (1 to 40).map { n =>
+      entryBytes(Array[Byte](n.toByte), Array.fill[Byte](n % 7)(n.toByte), new UUID(n, -n), n * 1000L)
+    }
+    val header = KVObjectState.encode(Some(min), None, Some(left), None, Map()).getByteArray.dropRight(1) // no count
+    def node(es: Seq[Array[Byte]]): Array[Byte] = header ++ Varint.unsignedIntToArray(es.size) ++ es.flatten
+    val stored = DataBuffer(node(entries))
+
+    val wanted = List(31, 3, 17, 4, 40, 1, 22)
+    val expected = node(wanted.sorted.map(n => entries(n - 1)))
+    filtered(ObjectType.KeyValue, stored, KeySet(wanted.map(k))).getByteArray.toList shouldBe expected.toList
+
+    val range = node((5 to 30).map(n => entries(n - 1)))
+    filtered(ObjectType.KeyValue, stored, KeyRange(k(5), k(30), IntegerKeyOrdering)).getByteArray.toList shouldBe
+      range.toList
+  }
+
+  test("a truncated node fails as the reference does, at every cut") {
+    val (node, keys) = randomNode(new Random(4))
+    val bytes = node.getByteArray
+    for rt <- List(KeySet(keys.take(2).toList), KeySet(Nil), KeyRange(k(0), k(9), ByteArrayKeyOrdering)) do
+      for cut <- 1 until bytes.length do
+        val truncated = DataBuffer(bytes.take(cut))
+        val expected = outcome(reference(truncated, rt))
+        assert(expected.isLeft, s"reference accepted a cut at $cut")
+        outcome(PartialRead.filter(ObjectType.KeyValue, truncated, rt).get) shouldBe expected
+  }
+
+  test("a negative length, an overlong length and a malformed varint fail as the reference does") {
+    val minusOne = Array(0xFF, 0xFF, 0xFF, 0xFF, 0x0F).map(_.toByte) // -1 as an unsigned varint
+    val tooLong = Array(0x80, 0x80, 0x80, 0x80, 0x80, 0x01).map(_.toByte) // more than 35 bits
+    val entry = (keyLen: Array[Byte]) =>
+      Array.fill[Byte](24)(1) ++ keyLen ++ Array[Byte](1, 2, 3, 0)
+    val cases = List(
+      Array[Byte](1) ++ minusOne, // min key length
+      Array[Byte](4) ++ Varint.unsignedIntToArray(1000) ++ Array[Byte](1, 2), // left longer than the buffer
+      Array[Byte](0, 1) ++ entry(minusOne),
+      Array[Byte](0, 1) ++ entry(tooLong),
+      Array[Byte](0, 2) ++ entry(Array[Byte](1)) ++ Array.fill[Byte](10)(0)) // second entry cut short
+    for (bytes, i) <- cases.zipWithIndex; rt <- List(KeySet(List(k(1))), KeyRange(k(0), k(9), IntegerKeyOrdering)) do
+      val expected = outcome(reference(DataBuffer(bytes), rt))
+      assert(expected.isLeft, s"reference accepted case $i")
+      outcome(PartialRead.filter(ObjectType.KeyValue, DataBuffer(bytes), rt).get) shouldBe expected
+  }
+
+  test("a negative entry count reads as no entries, as the reference does") {
+    val bytes = Array[Byte](2, 1, 9) ++ Array(0xFF, 0xFF, 0xFF, 0xFF, 0x0F).map(_.toByte)
+    for rt <- List(KeySet(List(k(1))), KeyRange(k(0), k(9), IntegerKeyOrdering)) do
+      assertSameDecoded(filtered(ObjectType.KeyValue, DataBuffer(bytes), rt), reference(DataBuffer(bytes), rt), s"$rt")
   }
 }

@@ -1,10 +1,10 @@
 TODO
 ====
 
-The read path needs optimization: each read costs about 4–5 ms in-process, where BerkeleyJE takes microseconds. Every
-read fetches and decodes a whole 64 KiB tree node, and most of that time is the client decoding the node
-(KeyValueObjectReader.restoreObject). We should profile the Data & KeyValue object restore methods and look for ways
-to improve them. It would also be good to understand how big a factor the erasure decoding process is.
+The store-side PartialRead.reduce decodes the whole 64 KiB KeyValue node to return one key; a lookup that seeks the
+key without a full decode would likely recover the pinned Replication get regression (147 -> 208 us) and cut the
+floor of every partial read (see Findings, After Task 7 and Part 4 condition in
+docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md).
 
 A split or join gives the keys it moves new revisions, so a lock on a moved key can fail even though its value never
 changed. Fixing it would need a store-level change

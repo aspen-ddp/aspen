@@ -431,3 +431,38 @@ node and re-encode the one key (`PartialRead.reduce`), on 4 CPUs that the 3 stor
 setting is the least representative of the change: client and stores share 2 physical cores, so work moved to the
 stores is not parallel and the 64 KiB replies saved cost little in-process. A cheaper store-side `PartialRead` (seek
 the key without decoding the whole node) would recover it; not attempted here.
+
+### Final numbers (Task 8)
+
+Each cell is from the session named; sessions differ (this desktop drifts 10-20% between runs), so read the columns as
+orders of magnitude, not exact ratios. Baseline = Findings above (`0e27ff07`, Task 1 session). Final restore-total = After
+Task 6 session (`4eeeb696`, small shape, full-node restore); final get-full = After Task 7 session (`8ec81900`).
+
+| Row | baseline | final | change |
+|---|---|---|---|
+| rep small restore-total | 499.00 us | 39.45 us | -92% |
+| rs small restore-total | 687.73 us | 347.65 us | -49% |
+| rars small restore-total | 695.05 us | 350.24 us | -50% |
+| rep get-full, pinned (`taskset -c 0-3`) | 609.73 us | 207.85 us (147.04 us at Task 6, before the partial read) | -66% |
+| rs get-full, pinned | 875.87 us | 270.48 us | -69% |
+| rars get-full, pinned | 891.64 us | 272.10 us | -69% |
+| rep get-full, unpinned (janusgraph's configuration) | 2.28 ms | 153.02 / 168.42 us (two runs) | -93% |
+
+Confirmation (Part 5), `8ec81900`: full `sbt test` 4752 tests passed; amoebafs (427 tests) and amoeba-disk (592 tests)
+pass against the freshly published jar. janusgraph `AspenFixedLengthKCVSTest` (30 tests, 2 skipped, 0 failures): 453.8 s
+(7 min 45 s with Maven start-up) against ~22 minutes per store-level class in `janusgraph-aspen/FINDINGS.md`, about 2.9x
+faster. The baseline was not re-run on the pre-change commit (it would take ~22 minutes more); the comparison is against
+the recorded figure, and the machine is the same desktop as the other measurements.
+
+### Part 4 condition (format-change proposal)
+
+Task 9 writes a proposal only if reply-decode + merge-resolve + ida-restore are still >= 50% of get-full in any IDA. By
+the stage table they would be: full-node restore-total is 39 us (rep, 19% of 208 us pinned), 348 us (rs) and 350 us
+(rars) against get-full of 270 and 272 us (129%). But that comparison is invalid: after Task 7 `get` no longer restores
+a full node. It restores a one-key `readKeys` reply, so the stages measured on 600-entry replies are not in its path.
+What `get` costs now is bounded below by the `get-readKeys` control (rep 186 us, rs 239 us, rars 239 us pinned; 144-160 us
+rep unpinned), and `get-full` is only ~20-35 us above it. That floor is store-side partial-read work
+(`PartialRead.reduce` decodes the whole node and re-encodes one key), messaging and thread hand-offs, with a small
+client decode of one entry; none of it is in the three stages. No measurement shows decode/merge/restore at >= 50% of
+`get`, so the condition is judged not to hold and no format proposal is warranted. It is a judgment from the control
+rows, not a measured stage share: a per-stage profile of the partial `get` was not taken.

@@ -136,3 +136,33 @@ class SnapshotReadSuite extends IntegrationTestSuite:
         client.readSnapshot(List(SnapshotRead.Data(dp)), Some(Deadline.now - 1.second)))
     yield failed
   }
+
+  atest("a key inserted into a range read between passes is detected") {
+    val k2 = Key("k2")
+    val range = (Key("a"), Key("z"))
+    for
+      (_, kp) <- allocate()
+      inserted = scala.concurrent.Promise[ObjectRevision]()
+      plain = new InterceptingReader(client, _ => None):
+        private var raced = false
+        override def readKeyRange(pointer: KeyValueObjectPointer, startKey: Key, endKey: Key, ordering: KeyOrdering,
+                                  comment: String): Future[KeyValueObjectState] =
+          val read = client.readKeyRange(pointer, startKey, endKey, ordering, comment)
+          if raced then
+            read
+          else
+            raced = true
+            read.flatMap: s =>
+              val tx = TestTransactions.replaySafe(client.newTransaction())
+              tx.update(kp, None, None, List(KeyValueUpdate.DoesNotExist(k2)), List(Insert(k2, Array[Byte](5))))
+              tx.commit().map: _ =>
+                inserted.success(tx.revision)
+                s
+      request = SnapshotRead.KeyRange(kp, range._1, range._2, ByteArrayKeyOrdering)
+      r <- SnapshotReader.run(List(request), plain, client.settledReader, None)
+      t <- inserted.future
+    yield
+      r(request).contents.keySet shouldBe Set(k1, k2)
+      r(request).contents(k2).revision shouldBe t
+      r.passes shouldBe 3
+  }

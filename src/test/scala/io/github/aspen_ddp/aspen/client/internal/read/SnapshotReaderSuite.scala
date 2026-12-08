@@ -24,6 +24,11 @@ object SnapshotReaderSuite:
     val calls: mutable.ArrayBuffer[(String, String, ObjectId)] = mutable.ArrayBuffer()
     var onCall: (String, String, ObjectId) => Unit = (_, _, _) => ()
     val failures: mutable.Map[(String, String, ObjectId), Throwable] = mutable.Map()
+    /** (reader, method, id, the read's arguments) for reads that take any */
+    val details: mutable.ArrayBuffer[(String, String, ObjectId, String)] = mutable.ArrayBuffer()
+
+    def detail(reader: String, method: String, id: ObjectId, args: String): Unit =
+      synchronized { details += ((reader, method, id, args)) }
 
     def count(reader: String, method: String, id: ObjectId): Int =
       synchronized { calls.count(_ == (reader, method, id)) }
@@ -48,10 +53,12 @@ object SnapshotReaderSuite:
       world.answer(name, "read", pointer.id)(_.asInstanceOf[KeyValueObjectState])
 
     def readKeys(pointer: KeyValueObjectPointer, keys: List[Key], comment: String): Future[KeyValueObjectState] =
+      world.detail(name, "readKeys", pointer.id, keys.toString)
       world.answer(name, "readKeys", pointer.id)(_.asInstanceOf[KeyValueObjectState])
 
     def readKeyRange(pointer: KeyValueObjectPointer, startKey: Key, endKey: Key, ordering: KeyOrdering,
                      comment: String): Future[KeyValueObjectState] =
+      world.detail(name, "readKeyRange", pointer.id, s"$startKey..$endKey/$ordering")
       world.answer(name, "readKeyRange", pointer.id)(_.asInstanceOf[KeyValueObjectState])
 
     def readMetadata(pointer: ObjectPointer, comment: String): Future[MetadataObjectState] =
@@ -186,4 +193,26 @@ class SnapshotReaderSuite extends AsyncFunSuite with Matchers:
       e shouldBe a [SnapshotNotStable]
       e.asInstanceOf[SnapshotNotStable].pointer shouldBe pa
       (Deadline.now - started) should be < 5.seconds
+  }
+
+  test("keys, key range and metadata requests are read and validated with their own reads") {
+    val (w, plain, settled) = setup()
+    val rangePtr = KeyValueObjectPointer(ObjectId(new UUID(2, 2)), kvPtr.poolId)
+    val rangeState = new KeyValueObjectState(rangePtr, rev(4), ObjectRefcount(0, 1), t1, t1,
+      bState.ida, None, None, None, None, Map(kk -> vs(rev(4), t1)), partial = true)
+    w.states ++= List(pa.id -> aState, kvPtr.id -> bState, rangePtr.id -> rangeState)
+    val keys = SnapshotRead.Keys(kvPtr, List(kk))
+    val range = SnapshotRead.KeyRange(rangePtr, Key("a"), Key("z"), ByteArrayKeyOrdering)
+    val meta = SnapshotRead.Metadata(pa)
+    run(List(keys, range, meta), plain, settled).map: r =>
+      r.passes shouldBe 2
+      for reader <- List("plain", "settled") do
+        w.count(reader, "readKeys", kvPtr.id) shouldBe 1
+        w.count(reader, "readKeyRange", rangePtr.id) shouldBe 1
+        w.count(reader, "readMetadata", pa.id) shouldBe 1
+      w.details.filter(_._2 == "readKeys").map(_._4).toSet shouldBe Set(List(kk).toString)
+      w.details.filter(_._2 == "readKeyRange").map(_._4).toSet shouldBe Set(s"${Key("a")}..${Key("z")}/$ByteArrayKeyOrdering")
+      w.calls.count(_._2 == "read") shouldBe 0
+      r(meta).revision shouldBe rev(1)
+      r(range).contents.keySet shouldBe Set(kk)
   }

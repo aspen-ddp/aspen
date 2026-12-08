@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.client.internal
 import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, PoolObjectAllocator}
 import io.github.aspen_ddp.aspen.server.store.backend.FsifConfig
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
-import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager}
+import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager, SnapshotReader}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{ClientTransactionDriver, DesignatedLeader, TransactionImpl, TransactionManager}
 import io.github.aspen_ddp.aspen.client.registries.{NamespacedUUIDRegistry, UUIDObjectRegistry}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator, TieredKeyValueList, TreeKind}
@@ -113,6 +113,13 @@ abstract class BaseAspenClient(
 
   override def settledReaderBy(deadline: Deadline): ObjectReader =
     new ClientObjectReader(this, ClientObjectReader.Limit.By(deadline), settled = true)
+
+  override def readSnapshot(reads: Seq[SnapshotRead[?]], deadline: Option[Deadline]): Future[SnapshotResult] =
+    given ExecutionContext = clientContext
+    val plain = deadline.fold[ObjectReader](this)(d =>
+      new ClientObjectReader(this, ClientObjectReader.Limit.By(d), settled = false))
+    val settled = deadline.fold(settledReader)(settledReaderBy)
+    SnapshotReader.run(reads, plain, settled, deadline)
 
   override def withReadTimeout(timeout: Duration): ObjectReader = timeout match
     case Duration.Inf => this

@@ -14,6 +14,13 @@
   load is bounded, since `getStoragePool` shares that load with untimed callers and must never fail it with a
   timeout (`BaseAspenClient.resolveIdaWithin`). For callers that must not wait forever (repair scans, rebuild walks); the
   usage example is `docs/UsageGuide.md` "Timed reads", kept compiling by `examples/TimedReadsSuite`
+- `readSnapshot(reads, deadline)` reads several objects (`SnapshotRead`: `Data`, `KeyValue`, `Keys`, `KeyRange`,
+  `Metadata`, each object named once) and returns their committed states at one moment (`SnapshotResult`, typed per
+  request, with the pass count): if a returned object reflects a transaction, so does every returned object it wrote,
+  even one a later transaction overwrote. Read-only and client-side: writers pay nothing. Two passes when nothing
+  changes; like `settledReader` it waits out lock holders, and objects that never stop changing never settle. Untimed
+  unless given a deadline: then `ReadTimeout` or `SnapshotNotStable`. Any read error (an `InvalidObject` for an object
+  deleted while it runs) fails the whole read. Mechanism: `internal/CLAUDE.md` "Snapshot reads"
 
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to

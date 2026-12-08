@@ -95,5 +95,20 @@
   and the stores that neither applied T nor held its lock number at most `width - writeThreshold`, below the read
   threshold. Cost is on the settled reader only; used by the system event log reader (`common/eventlog/DESIGN.md` 6.1)
   and by a new amoeba-disk owner (`DESIGN.md` section 4 in the amoeba-disk repository), among others
+- Snapshot reads (`AspenClient.readSnapshot`, `read/SnapshotReader`; design
+  `docs/superpowers/specs/2026-12-08-snapshot-read-design.md`): pass 1 reads every object with an ordinary reader.
+  Each later pass starts only once every read of the one before completed, and covers every object: a DataObject
+  flagged for a data re-read is read again (a fresh candidate); every other object is validated with a settled read
+  (`MetadataOnly` for Data and Metadata requests, the request's own read type for KeyValue ones). A validation that
+  does not match (`SnapshotMatch`) marks the object changed: a KeyValue or Metadata validation becomes the candidate,
+  a DataObject is flagged for a data re-read. The read ends at the first pass with no re-read and no change; with a
+  deadline, a pass about to start past it fails `SnapshotNotStable`. Match: revision and refcount (every `DataUpdate`
+  moves the revision, every refcount change advances `updateSerial`, revisions never repeat), and for a KeyValue
+  object each read key's presence, revision and timestamp (a blind Insert moves no object revision; a TKVL move keeps
+  the key revision at a new timestamp). A timestamp may differ only because the ordinary read restored from voters
+  not yet applied: a false mismatch costs a pass, never a wrong result. Sound because every candidate reflects only
+  transactions committed before the final pass began (stores serve applied state only, and its reply came first),
+  and a settled read reflects every transaction committed before it began (Settled reads above), so a matched
+  candidate is its object's committed state at the final pass's start
 
 KeyValue reply decoding is a pure function of the reply bytes, so byte-equal replies share one `kvoss`. The Replication fast path in `KeyValueObjectReader` returns that shared decoding when every data-carrying reply shares it and there are at least `threshold` of them, which gives the same result as `resolve`; changes to `kvoss` or the decoder must preserve both properties. Under other IDAs replies differ only in their value segments: a reply whose bytes equal the first decoded reply's everywhere outside the values (`KeyValueObjectStoreState.alignedTo`, checked against that reply's `Layout`) is not decoded on arrival, and when every data-carrying reply is that base or aligned with it and there are at least `threshold` of them, `alignedContents` restores each entry by position from their segments. Any other mix falls back to the general merge, which decodes aligned replies on demand. This relies on stores holding the same entries encoding them in the same order (immutable `HashMap` iteration order is a function of the key set, but for keys of equal hash).

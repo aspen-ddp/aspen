@@ -112,6 +112,21 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     */
   def settledReaderBy(deadline: scala.concurrent.duration.Deadline): ObjectReader
 
+  /** Reads every requested object's committed state at one moment: if any returned object reflects a transaction,
+    * every returned object that transaction wrote reflects it too, even where a later transaction has overwritten it.
+    *
+    * Reads every object, then validates them all with settled reads (metadata only for DataObjects), and repeats
+    * until a pass finds nothing changed. That costs two passes when no object changes while it runs, and like
+    * `settledReader` it waits for transactions holding locks on the objects to resolve, which lasts while a store of
+    * such a transaction is silent. Objects that never stop changing never settle.
+    *
+    * Untimed unless `deadline` is given. Fails with `ReadTimeout` if a read is still running at the deadline,
+    * `SnapshotNotStable` if objects are still changing then, `IllegalArgumentException` if an object is named twice,
+    * and with any read's own error (an `InvalidObject` for an object deleted while it runs, say)
+    */
+  def readSnapshot(reads: Seq[SnapshotRead[?]],
+                   deadline: Option[scala.concurrent.duration.Deadline] = None): Future[SnapshotResult]
+
   def read(pointer: DataObjectPointer, comment: String): Future[DataObjectState]
 
   def read(pointer: KeyValueObjectPointer, comment: String): Future[KeyValueObjectState]

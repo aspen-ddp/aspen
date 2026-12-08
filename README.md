@@ -116,8 +116,9 @@ toolbox. So, the question is how is it different and what is it good for? To ans
 must first describe the basics of how it works.
 
 At it's core, Aspen is an object storage system that runs on top of the JVM. All operations
-are carried out through transactions that can update multiple objects simultaneously with 
-ACD semantics from the standard ACID model (Isolation support will be added in the future).
+are carried out through transactions that can update multiple objects simultaneously. They are
+atomic, consistent and durable, and serializable with respect to the object states they declare as
+requirements; see [docs/ACID.md](docs/ACID.md) for where that falls short of full ACID isolation.
 
 Object data is stored in logical DataStores that support pluggable backend implementations,
 such as RocksDB and a flat file of fixed-size segments. DataStores are not fixed in place and may be migrated 

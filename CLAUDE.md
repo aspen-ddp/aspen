@@ -30,6 +30,7 @@ or spans modules, Read the relevant guides below explicitly.**
 | `server/rebuild/CLAUDE.md` | Store rebuilds, acceptor-since |
 
 Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/safety`, `docs/Architecture.md`,
+`docs/ACID.md` (isolation today, and a possible fully ACID mode),
 `server/store/backend/fsif/DESIGN.md`, `docs/host-threading-measurement.md`.
 
 ## Key Architectural Components
@@ -59,7 +60,8 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
   `RangeReadNotSupported` / `AppendNotSupported` / `RangeWriteNotSupported` (details: `client/CLAUDE.md`)
 - **ObjectPointer**: binary-encoded result of an allocation (UUID, pool, optional store-locating content). Must be
   supplied to read the object; intended to be embedded in other objects to form distributed data structures
-- **Transactions**: the only way to modify objects. ACD guarantees, may update many objects, but **each object at
+- **Transactions**: the only way to modify objects. ACD guarantees plus serializability over the requirements a
+  transaction declares (reads are not tracked; `docs/ACID.md`), may update many objects, but **each object at
   most once per transaction**. At least one TransactionRequirement is required and all must hold to commit.
   Requirements are a sealed hierarchy so new kinds are handled everywhere
 - **Finalization Actions**: run after commit; all must complete before servers may forget the transaction. Fast

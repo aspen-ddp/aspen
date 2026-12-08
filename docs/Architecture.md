@@ -11,8 +11,10 @@ cases, so too may their distributed variants and generally for the exact same re
 structures then serve as the foundation upon which the desired application is built.
 
 All updates to Aspen objects are made by way of transactions. Transactions may simultaneously update
-multiple objects and provide ACD guarantees from the traditional ACID model (Isolation support will be
-added in the future). Multi-object transactions are often employed to ensure the consistency of 
+multiple objects and are atomic, consistent and durable. They are also serializable with respect to every
+object state they declare as a requirement, but reads are not tracked automatically, so a read the
+transaction does not declare is not isolated. [ACID.md](ACID.md) describes exactly where this falls short
+of full ACID isolation and what an optional fully ACID mode would take. Multi-object transactions are often employed to ensure the consistency of 
 distributed data structures. For example, splitting a node in a distributed B-Tree would use a 
 transaction that allocates a new node with the migrated content, deletes the migrated content from the
 old node, and includes a revision guard requirement that ensures no new data has been added to the 
@@ -251,8 +253,11 @@ lists the rules.
 ### Reads
 To read an object, a client asks all of the DataStores in the object's pool and waits until a read-threshold of them
 agree on the object's current revision. DataStores that are slow or offline do not matter as long as the rest are
-sufficient. Reads take no locks and, as there is no Isolation support, reading several objects does not produce a
-snapshot of them. A client always sees the transactions it recently learned have committed. If a store has not applied
+sufficient. Reads take no locks, and they see only committed data: a store serves only the state it has applied, and
+it applies only committed transactions. Reading several objects one after another does not produce a snapshot of
+them, though. `client.readSnapshot` does: it returns the committed state of every requested object at one moment, at
+the cost of at least one extra round of settled reads (see [Settled Reads](#settled-reads)). A read inside a
+transaction is isolated only if the transaction states it as a requirement ([ACID.md](ACID.md)). A client always sees the transactions it recently learned have committed. If a store has not applied
 one of those yet, the read waits for it.
 
 **By default, reads never time out.** The client keeps re-sending its request until it can restore the object or learns

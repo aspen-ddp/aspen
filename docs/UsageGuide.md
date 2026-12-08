@@ -14,9 +14,11 @@ should be able to understand the key points.
 Aspen is all about building and using distributed data structures. Objects allocated in Aspen
 result in a small, binary pointer that must be used to read the object's contents and metadata.
 All objects are allocated and modified using transactions that can update multiple objects
-simultaneously. Either all the objects are updated or none of them are. However, Aspen doesn't
-yet provide Isolation support so reading back objects after a transaction commits can show some
-as updated and others as not.
+simultaneously. Either all the objects are updated or none of them are. A transaction is isolated
+from others only for the object states it names as requirements: Aspen does not track what a
+transaction read. Reading back several objects with ordinary reads can show some updated by a
+transaction and others not yet, while `client.readSnapshot` returns them all as of one moment. See
+[ACID.md](ACID.md) for the details.
 
 Objects are allocated from StoragePools that define the replication/erasure-coding strategy for
 objects within the pool. These can vary between StoragePools and is a tunable design parameter.
@@ -205,6 +207,16 @@ Updates to a KeyValueObject must say something about the state they're based on.
 * Changing the object's minimum, maximum, left, or right value needs a required object revision
 
 New reference counts must be derived from the current one with `increment`, `decrement`, `setCount`, or `update`.
+
+#### Isolation comes from requirements
+Requirements are also how a transaction is isolated from others. Aspen validates them at commit time, under locks,
+so a transaction is serializable with respect to everything its requirements name. Reads are not recorded, though:
+if a transaction's decision depends on an object it reads but does not write, add a requirement for that object, or
+another transaction can change it unseen (write skew). For a DataObject, `tx.sharedLockRevision(ptr, revision)` does
+this. For a KeyValueObject a revision lock is **not** enough, since key inserts and deletes do not change the object
+revision: name each key read with `KeyRevision` (or `DoesNotExist` for an absent key), or the whole content with a
+`FullContentLock`. Neither revision lock detects a refcount change. [ACID.md](ACID.md) lists these gaps and a
+possible fully ACID mode that would close them.
 
 #### Transaction outcomes
 `commit()` completes successfully once the transaction has committed. Otherwise it fails with one of the following:

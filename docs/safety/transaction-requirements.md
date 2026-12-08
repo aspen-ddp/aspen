@@ -41,6 +41,10 @@ The driver (and, for commits, the client) tallies votes per object against that 
   one is resolved and applied (or aborted). Locks live in memory and are re-taken from the CRL after a crash
   (section 10.4).
 
+Together these make a committed transaction serializable with respect to the states its requirements name. What a
+transaction read but did not name is not validated; [ACID.md](../ACID.md) covers that and the guards an optional
+fully ACID mode would need.
+
 Vocabulary: a "vote" is a store's `TransactionDisposition` (`VoteCommit` / `VoteAbort`; `Undetermined` is no vote),
 fixed once decided. "Voter" is a store, "holder" a transaction holding a lock. `t`, `w` and `r` are a pool's write
 threshold, width and read threshold (`IDA.consistentRestoreThreshold`).

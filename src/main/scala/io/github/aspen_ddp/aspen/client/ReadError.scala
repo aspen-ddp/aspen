@@ -40,3 +40,8 @@ class CorruptedContent(pointer: ObjectPointer) extends CorruptedObject(pointer)
 sealed abstract class TransientReadError(msg: String) extends ReadError(msg)
 
 class ReadTimeout(val pointer: ObjectPointer) extends TransientReadError("ReadTimeout")
+
+/** A snapshot read (AspenClient.readSnapshot) reached its deadline while its objects kept changing between passes.
+  * `pointer` is one of the objects that changed in the last pass
+  */
+class SnapshotNotStable(val pointer: ObjectPointer) extends TransientReadError("SnapshotNotStable")

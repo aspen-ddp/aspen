@@ -67,6 +67,12 @@ final case class RequireEmptyUnsupported(typeId: RootManagerTypeId) extends KeyV
 final case class NodeAlreadyModified(pointer: ObjectPointer) extends KeyValueError:
   override def getMessage: String = s"TKVL node ${pointer.id} is already modified in this transaction"
 
+/** `createInitialNode` read the tree fresh and found that it has a root node: another transaction created it since
+  * the tree was read empty. The transaction is aborted, staging nothing; a retry reads afresh and finds the node.
+  */
+final class InitialNodeAlreadyExists extends KeyValueError:
+  override def getMessage: String = "Initial TKVL node already exists."
+
 /** A tree was opened through the facade for `expected` trees, but its root is of kind `actual` */
 final case class WrongTreeKind(expected: TreeKind, actual: TreeKind) extends KeyValueError:
   override def getMessage: String = s"Expected a $expected tree but the root is a $actual tree"

@@ -308,7 +308,7 @@ class TKVLSuite extends IntegrationTestSuite {
       v3 <- tree.get(key3)
     } yield {
       emptyRoot.isEmpty should be (true)
-      err.getMessage should be ("Initial TKVL node already exists.")
+      err shouldBe an[InitialNodeAlreadyExists]
       txErr should be theSameInstanceAs err
       v2.isEmpty should be (false)
       v3.isEmpty should be (true)

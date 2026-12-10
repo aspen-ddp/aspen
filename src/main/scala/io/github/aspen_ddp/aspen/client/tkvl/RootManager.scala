@@ -47,7 +47,9 @@ trait RootManager {
    *  node are divided among a list of nodes (see `NodeEncoding.allocateChain`), each after the first added to tier 1
    *  by a `SplitFinalizationAction`.
    *  TieredKeyValueList.set relies on this in place of key requirements. Fails with RootAlreadyModified, aborting
-   *  the transaction, if the transaction already updates the root.
+   *  the transaction, if the transaction already updates the root. Fails with InitialNodeAlreadyExists, aborting the
+   *  transaction and staging nothing, if a fresh read of the root finds a root node: a concurrent creator won, and a
+   *  retry in a new transaction finds the node.
    */
   def createInitialNode(contents: Map[Key,Value])(using tx: Transaction): Future[Unit]
 

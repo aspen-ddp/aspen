@@ -128,7 +128,7 @@ class KVObjectRootManager(val client: AspenClient,
       // create the initial node might clash with each other. Done before the
       // allocation below so a loser stages nothing.
       _ = if onode.isDefined then
-            tx.abortAndThrow(new Exception("Initial TKVL node already exists."))
+            tx.abortAndThrow(InitialNodeAlreadyExists())
 
       alloc <- root.nodeAllocator.getAllocatorForTier(0, root.kind)
       rptr <- NodeEncoding(root.kind).allocateChain(alloc, root.ordering, contents,

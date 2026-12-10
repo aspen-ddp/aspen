@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.cmdline
 
 import io.github.aspen_ddp.aspen.AspenError
-import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import scribe.format.{FormatterInterpolator, classNameSimple, dateFull, line, mdc, messages, methodName}
 
 import java.util.UUID
@@ -74,6 +74,30 @@ object CommandSupport:
           sorted.foreach { (name, id) => println(s"  ${name.padTo(width, ' ')}  ${idToUuid(id)}") }
       case Failure(err) =>
         println(s"Error listing ${title.toLowerCase}: ${err.getMessage}")
+
+  /** The names and ids of all storage pools and allocation groups */
+  def allocators(client: AspenClient): Future[List[(String, ObjectAllocatorId)]] =
+    given ExecutionContext = client.clientContext
+    for
+      pools <- client.listStoragePools()
+      groups <- client.listAllocationGroups()
+    yield
+      pools.map((name, id) => (name, PoolObjectAllocatorId(id): ObjectAllocatorId)) ++
+        groups.map((name, id) => (name, GroupObjectAllocatorId(id): ObjectAllocatorId))
+
+  /** The storage pool or allocation group with this name or UUID. A UUID, in any case, is matched before a name. Fails
+    * with a ConfigError when none matches, or when a pool and a group share the name
+    */
+  def allocatorId(client: AspenClient, nameOrUUID: String): Future[ObjectAllocatorId] =
+    given ExecutionContext = client.clientContext
+    allocators(client).map: all =>
+      val byUUID = all.filter((_, id) => id.uuid.toString.equalsIgnoreCase(nameOrUUID))
+      val found = if byUUID.nonEmpty then byUUID else all.filter((name, _) => name == nameOrUUID)
+      found match
+        case List((_, id)) => id
+        case Nil => throw ConfigError(s"No storage pool or allocation group has the name or UUID '$nameOrUUID'")
+        case _ => throw ConfigError(
+          s"Both a storage pool and an allocation group are named '$nameOrUUID'. Give the UUID of one")
 
   /** Parse a byte count with an optional K, M, G or T binary suffix */
   def parseByteSize(s: String): Either[String, Long] =

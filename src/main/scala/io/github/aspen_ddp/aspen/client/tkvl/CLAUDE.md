@@ -137,13 +137,13 @@
   (`KVObjectRootManager`: `KeyRevision` of the tree key; AmoebaFS: the inode's revision), so of two concurrent
   creators one aborts and the creation holds every absence requirement. A creator whose fresh read of the root
   already finds a node (another won since the batch read the tree empty) fails `InitialNodeAlreadyExists`, aborting
-  and staging nothing: a collision, which a retry in a new transaction inserts past. Without puts, an absence requirement stages
-  `RootManager.prepareRequireEmpty`: a requirement-only update of the host at the root as read fresh, aborted by any
-  commit that creates the first node; no pin. If that read finds a root node, the batch starts over (at most
-  `MaxRootRereads` times). Plain deletes alone stage nothing. The trait's default `prepareRequireEmpty` fails such a
-  batch with `RequireEmptyUnsupported`: only `KVObjectRootManager` overrides it (AmoebaFS's managers keep the
-  default; nothing there requires keys absent). It shares `updateInitialRoot`'s `RootAlreadyModified` when the
-  transaction already updates the host.
+  and staging nothing: a collision, which a retry in a new transaction inserts past. Without puts, an absence
+  requirement stages `RootManager.prepareRequireEmpty`: a requirement-only update of the host at the root as read fresh,
+  aborted by any commit that creates the first node; no pin. If that read finds a root node, the batch starts over (at
+  most `MaxRootRereads` times). Plain deletes alone stage nothing. The trait's default `prepareRequireEmpty` fails such
+  a batch with `RequireEmptyUnsupported`: only `KVObjectRootManager` overrides it (AmoebaFS's managers keep the default;
+  nothing there requires keys absent). It shares `updateInitialRoot`'s `RootAlreadyModified` when the transaction
+  already updates the host.
 - Moves keep key revisions: a key's revision changes only when its value is written. A split, multi-split, batch
   join, `splitTree` (`splitAt`) and the splits `planRelink` (tail-removal relink) makes carry each moved entry's
   revision as read (`Insert.revision`, the `HasRevisionMask` encoding), so `requireAtRevision`, `AtRevision`,

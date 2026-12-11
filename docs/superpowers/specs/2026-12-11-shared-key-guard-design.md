@@ -257,8 +257,10 @@ and repeated items (key plus optional revision; absent when no revision). It bec
   - **Guards on an object the transaction updates with a `KeyValueUpdate` fold into that update.** Each item becomes
     `SharedKeyRevision`/`SharedDoesNotExist`, plus `WithinRange(key, ordering)` when `within` is set. Exceptions:
     - A guarded key that the update also checks with a requirement must agree with it. A present item at revision r
-      agrees with `KeyRevision(k, r)` or `Exists(k)`. An absent item agrees with `DoesNotExist(k)`. An agreeing item
-      is dropped as covered. Any other pairing fails with `ConflictingRequirements`.
+      is covered by `KeyRevision(k, r)`, and an absent item by `DoesNotExist(k)`: the item is dropped. Where the
+      requirement checks less than the item (`Exists(k)` or `MayExist(k)`), it is upgraded to `KeyRevision(k, r)` or
+      `DoesNotExist(k)`. Both already take the key's exclusive lock, so nothing new is excluded. Any other pairing
+      fails with `ConflictingRequirements`.
     - When the update carries a `FullContentLock`, every item is checked against the lock's list (present at its
       revision in the list, or absent from it) and then dropped, since the content lock checks exact content. This
       covers a split or join that moves a guarded key: its update has a content lock and deletes the moved keys. An

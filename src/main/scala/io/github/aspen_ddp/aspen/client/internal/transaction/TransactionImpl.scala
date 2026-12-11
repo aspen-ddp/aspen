@@ -6,7 +6,7 @@ import io.github.aspen_ddp.aspen.client.{AbortAfterCommit, AppendPosition, Aspen
 import io.github.aspen_ddp.aspen.common.objects._
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.FullContentLock
-import io.github.aspen_ddp.aspen.common.transaction.{FinalizationActionId, KeyValueUpdate, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.{FinalizationActionId, KeyValueUpdate, SharedKeyGuard, TransactionId}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -146,6 +146,9 @@ class TransactionImpl(val client: AspenClient,
   def sharedLockRevision(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit =
     modify(_.sharedLockRevision(objectPointer, requiredRevision))
 
+  def guardKeys(pointer: KeyValueObjectPointer, within: Option[KeyOrdering], items: List[SharedKeyGuard.Item]): Unit =
+    modify(_.guardKeys(pointer, within, items))
+
   def ensureHappensAfter(timestamp: HLCTimestamp): Unit = modify(_.ensureHappensAfter(timestamp))
 
   def addFinalizationAction(finalizationActionId: FinalizationActionId, serializedContent: Option[Array[Byte]]): Unit =
@@ -215,6 +218,10 @@ class TransactionImpl(val client: AspenClient,
 
     def sharedLockRevision(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit =
       hookModify(_.sharedLockRevision(objectPointer, requiredRevision))
+
+    def guardKeys(pointer: KeyValueObjectPointer, within: Option[KeyOrdering],
+                  items: List[SharedKeyGuard.Item]): Unit =
+      hookModify(_.guardKeys(pointer, within, items))
 
     def bumpVersion(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit =
       doBumpVersion(true, objectPointer, requiredRevision)

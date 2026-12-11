@@ -4,11 +4,12 @@ import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.{MissedUnackedCommit, MissedUpdate}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.store.{StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RefcountUpdate, DataUpdate, DataUpdateOperation, ExclusiveRevisionLock, SharedKeyGuard, SharedRevisionLock, TransactionDescription, TransactionId}
 
 import io.github.aspen_ddp.aspen.common.ida.Replication
+import io.github.aspen_ddp.aspen.common.network.ClientId
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
@@ -375,6 +376,39 @@ class MissedUpdateFinalizationActionSuite extends IntegrationTestSuite:
       List(SharedKeyGuard.Item.Absent(Key(Array[Byte](1)))))
     txdFor(updated).copy(requirements = List(DataUpdate(updated, revision, DataUpdateOperation.Overwrite), guard))
       .lockOnlyObjects shouldBe Set(guarded.id)
+
+  /** A description built by a TransactionBuilder: `updated` is written (with a guard on it folded into its update)
+    * and `guarded` is only guarded
+    */
+  private def builtWithGuards(updated: KeyValueObjectPointer, guarded: KeyValueObjectPointer): TransactionDescription =
+    val b = new TransactionBuilder(TransactionId(UUID.randomUUID()), (_, _) => 0.toByte, ClientId(UUID.randomUUID()))
+    val k1 = Key(Array[Byte](1))
+    val k2 = Key(Array[Byte](2))
+    b.update(updated, None, None, List(KeyValueUpdate.KeyRevision(k1, revision)), List(Insert(k1, Array[Byte](1))))
+    b.guardKeys(updated, None, List(SharedKeyGuard.Item.Absent(k2)))
+    b.guardKeys(guarded, None, List(SharedKeyGuard.Item.Present(k1, revision)))
+    b.disableMissedUpdateTracking()
+    b.buildTransaction(Map(Radicle.poolId -> net.ida), Map(), Map())._1.copy(startTimestamp = missedTimestamp)
+
+  private def kvPointer(): KeyValueObjectPointer =
+    KeyValueObjectPointer(ObjectId(UUID.randomUUID()), Radicle.poolId, Array[Byte]())
+
+  test("a builder's guard-only object is lock-only, and an object whose guard folded into its update is not"):
+    val List(updated, guarded) = List.fill(2)(kvPointer())
+    builtWithGuards(updated, guarded).lockOnlyObjects shouldBe Set(guarded.id)
+
+  atest("a store that never replied is marked for an object whose guard folded into its update, not for a guarded one"):
+    val List(updated, guarded) = List.fill(2)(kvPointer())
+    val fa = new MissedUpdateFinalizationAction(client, builtWithGuards(updated, guarded))
+    fa.markMissedUpdates()
+    val stores = List(net.storeId0, net.storeId1, net.storeId2)
+    for
+      _ <- fa.complete
+      marked <- markedStores(updated, stores)
+      markedGuarded <- markedStores(guarded, stores)
+    yield
+      marked shouldBe stores
+      markedGuarded shouldBe Nil
 
   atest("a store that never replied is not marked for objects the transaction only locks"):
     val List(updated, shared, exclusive) = List.fill(3)(pointerWith(Array[Byte]()))

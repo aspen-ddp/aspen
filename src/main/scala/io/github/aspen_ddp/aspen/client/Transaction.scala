@@ -2,10 +2,10 @@ package io.github.aspen_ddp.aspen.client
 
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, KeyValueOperation, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyOrdering, KeyValueObjectPointer, KeyValueOperation, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.FullContentLock
-import io.github.aspen_ddp.aspen.common.transaction.{FinalizationActionId, KeyValueUpdate, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.{FinalizationActionId, KeyValueUpdate, SharedKeyGuard, TransactionId}
 
 import scala.concurrent.Future
 
@@ -68,6 +68,28 @@ trait Transaction {
     * transaction that shared-locks the old revision and has not yet committed.
     */
   def sharedLockRevision(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit
+
+  /** Holds each item (a key present at a revision, or absent) on a KeyValue object until the transaction resolves,
+    * without locking the object or the keys' slots: any number of transactions may guard the same keys, and only a
+    * write of a guarded key (or of the whole object) collides. With `within`, each key must also lie in the object's
+    * `[min, max]` under that ordering (a TKVL node). A guard is a lock, not a pin.
+    *
+    * It may be called any number of times per object, before or after an update of the object; the guards are
+    * merged when the transaction is built, so independent callers need not coordinate:
+    *  - guards on one object become one SharedKeyGuard. An item repeated identically is kept once; two items on one
+    *    key that differ (another revision, present against absent), or two different `within`, throw
+    *    ConflictingRequirements at once;
+    *  - on an object the transaction also updates with `update`, the guard folds into that update: each item becomes
+    *    a shared key requirement (plus `WithinRange` when `within` is set). An item on a key the update already
+    *    checks must agree with it (`KeyRevision(k, r)` covers a present item at r, `DoesNotExist(k)` an absent one;
+    *    `Exists`/`MayExist` are upgraded). Under a `FullContentLock` every item must agree with the lock's list and
+    *    is dropped. Otherwise an item on a key the update Inserts or Deletes is refused: a key read and written takes
+    *    `KeyRevision`/`DoesNotExist`. These refusals throw ConflictingRequirements from commit;
+    *  - a guard beside `exclusiveLockRevision`, `sharedLockRevision`, `setRefcount`, `bumpVersion` or an allocation of
+    *    the object throws ConflictingRequirements.
+    * An empty `items` stages nothing.
+    */
+  def guardKeys(pointer: KeyValueObjectPointer, within: Option[KeyOrdering], items: List[SharedKeyGuard.Item]): Unit
 
   /** Increments the overwrite count on the object revision by 1 but leaves the object data untouched */
   def bumpVersion(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit

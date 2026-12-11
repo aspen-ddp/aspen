@@ -50,6 +50,8 @@ class TransactionBuilder(
   private  var appendUpdates = Map[ObjectPointer, (AppendPosition, DataBuffer)]()
   private  var rangedUpdates = Map[ObjectPointer, RangedUpdate]()
   private  var keyValueUpdates = Map[KeyValueObjectPointer, KVUpdate]()
+  /** Staged SharedKeyGuards, merged per object: the ordering and the items by key. Folded at build (foldKeyGuards) */
+  private  var keyGuards = Map[KeyValueObjectPointer, (Option[KeyOrdering], Map[Key, SharedKeyGuard.Item])]()
 
   private  var finalizationActions = List[SerializedFinalizationAction]()
   private  var notifyOnResolution = Set[StoreId]()
@@ -82,6 +84,7 @@ class TransactionBuilder(
       appendUpdates.isEmpty &&
       rangedUpdates.isEmpty &&
       keyValueUpdates.isEmpty &&
+      keyGuards.isEmpty &&
       finalizationActions.isEmpty &&
       allocatingObjects.isEmpty
 
@@ -119,6 +122,9 @@ class TransactionBuilder(
           requirements = DataUpdate(dptr, ObjectRevision.Allocating, DataUpdateOperation.Overwrite) :: requirements
         case kvptr: KeyValueObjectPointer =>
           keyValueUpdates += (kvptr -> KVUpdate(kvptr, None, None, Nil, Nil))
+
+    if keyGuards.nonEmpty then
+      foldKeyGuards()
 
     keyValueUpdates.valuesIterator.foreach(refuseBlindWrites)
     // One pass over each update's operations: whether it deletes a key (its deletesKeys flag) and whether it carries a
@@ -246,7 +252,7 @@ class TransactionBuilder(
     val objectPointers = requirements.flatMap {
       case tor: TransactionObjectRequirement => Some(tor.objectPointer)
       case _ => None
-    } ++ keyValueUpdates.values.map(_.pointer) ++ allocatingObjects
+    } ++ keyValueUpdates.values.map(_.pointer) ++ keyGuards.keys ++ allocatingObjects
     objectPointers.map(_.poolId).toSet
   }
 
@@ -361,11 +367,143 @@ class TransactionBuilder(
               contentLock: Option[FullContentLock],
               requirements: List[KeyValueUpdate.KeyRequirement],
               operations: List[KeyValueOperation]): Unit = synchronized {
+    if requirements.exists(isShared) then
+      refuseMisplacedSharedItems(pointer, requirements, operations)
     claimForUpdate(pointer)
     keyValueUpdates += (pointer -> KVUpdate(pointer, requiredRevision, contentLock, requirements, operations))
   }
 
+  private def isShared(r: KeyValueUpdate.KeyRequirement): Boolean = r match
+    case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => true
+    case _ => false
+
+  /** The keys an Insert or Delete of `operations` writes */
+  private def writtenKeys(operations: List[KeyValueOperation]): Set[Key] =
+    operations.iterator.collect {
+      case i: Insert => i.key
+      case d: Delete => d.key
+    }.toSet
+
+  /** A shared item passed directly in `update` must name a key the operations do not write and that no other
+    * requirement of the update names (WithinRange excepted), once (DescriptionValidator, GuardedKeyWritten)
+    */
+  private def refuseMisplacedSharedItems(pointer: KeyValueObjectPointer,
+                                         requirements: List[KeyValueUpdate.KeyRequirement],
+                                         operations: List[KeyValueOperation]): Unit =
+    val (shared, others) = requirements.partition(isShared)
+    val sharedKeys = shared.map(_.key)
+    val otherKeys = others.iterator.filterNot(_.isInstanceOf[KeyValueUpdate.WithinRange]).map(_.key).toSet
+    val written = writtenKeys(operations)
+    if sharedKeys.distinct.size != sharedKeys.size ||
+      sharedKeys.exists(k => otherKeys.contains(k) || written.contains(k)) then
+      throw ConflictingRequirements(pointer)
+
+  /** Holds `items` on keys of `pointer` without locking the object or the keys' slots (SharedKeyGuard). Merged with
+    * the object's other guards, and folded into its KeyValue update if it has one, when the transaction is built.
+    * Throws ConflictingRequirements at once if the object is locked, has its refcount or version changed, or is
+    * allocated by this transaction, or if `within` or an item contradicts what is already staged for the object.
+    * An empty `items` stages nothing.
+    */
+  def guardKeys(pointer: KeyValueObjectPointer, within: Option[KeyOrdering],
+                items: List[SharedKeyGuard.Item]): Unit = synchronized {
+    if items.nonEmpty then
+      if exclusiveRevisionLocks.contains(pointer) || refcountUpdates.contains(pointer) ||
+        allocatingObjects.contains(pointer) ||
+        (updatingObjects.contains(pointer) && !keyValueUpdates.contains(pointer)) then
+        throw ConflictingRequirements(pointer)
+      val (staged, merged) = keyGuards.get(pointer) match
+        case Some((w, m)) =>
+          if w != within then throw ConflictingRequirements(pointer)
+          (w, m)
+        case None => (within, Map[Key, SharedKeyGuard.Item]())
+      val all = items.foldLeft(merged): (m, item) =>
+        m.get(item.key) match
+          case Some(existing) if existing != item => throw ConflictingRequirements(pointer)
+          case _ => m + (item.key -> item)
+      keyGuards += (pointer -> (staged, all))
+  }
+
+  /** Throws ConflictingRequirements if `pointer` is guarded: a guard sits beside no other lock or change of its
+    * object but a KeyValue update, into which it folds
+    */
+  private def refuseGuarded(pointer: ObjectPointer): Unit =
+    if keyGuards.nonEmpty then
+      pointer match
+        case kv: KeyValueObjectPointer if keyGuards.contains(kv) => throw ConflictingRequirements(pointer)
+        case _ =>
+
+  /** Folds the staged guards (design 2026-12-11-shared-key-guard, Client API). A guard on an object the transaction
+    * updates becomes part of that update, so refuseBlindWrites and the pin flag see the result:
+    *  - under a content lock, each item must agree with the lock's list (present at its revision, or absent from
+    *    it), and is then dropped: the lock checks the exact content;
+    *  - otherwise an item on a key the update checks must agree with that requirement: `KeyRevision(k, r)` covers
+    *    `Present(k, r)` and `DoesNotExist(k)` covers `Absent(k)` (identical shared items too); `Exists`/`MayExist`
+    *    are upgraded to `KeyRevision(k, r)` (present) or `DoesNotExist(k)` (absent); any other pairing conflicts;
+    *  - an item on a key the update does not check becomes `SharedKeyRevision`/`SharedDoesNotExist`, refused if the
+    *    operations write the key;
+    *  - with `within`, every item not under a content lock adds `WithinRange(k, ordering)` unless the update has it.
+    * Every other guarded object gets one SharedKeyGuard.
+    */
+  private def foldKeyGuards(): Unit =
+    keyGuards.foreach: (pointer, guard) =>
+      val (within, items) = guard
+      if allocatingObjects.contains(pointer) then
+        throw ConflictingRequirements(pointer)
+      keyValueUpdates.get(pointer) match
+        case None =>
+          requirements = SharedKeyGuard(pointer, within, items.valuesIterator.toList) :: requirements
+        case Some(kvu) =>
+          kvu.contentLock match
+            case Some(lock) =>
+              val locked = lock.fullContents.iterator.map(kr => kr.key -> kr.revision).toMap
+              items.valuesIterator.foreach:
+                case SharedKeyGuard.Item.Present(k, r) if locked.get(k).contains(r) =>
+                case SharedKeyGuard.Item.Absent(k) if !locked.contains(k) =>
+                case _ => throw ConflictingRequirements(pointer)
+            case None =>
+              keyValueUpdates += (pointer -> kvu.copy(requirements = foldInto(kvu, within, items.values)))
+
+  private def foldInto(kvu: KVUpdate, within: Option[KeyOrdering],
+                       items: Iterable[SharedKeyGuard.Item]): List[KeyValueUpdate.KeyRequirement] =
+    import KeyValueUpdate.*
+    val written = writtenKeys(kvu.operations)
+    var reqs = kvu.requirements
+    items.foreach: item =>
+      val k = item.key
+      val (onKey, rest) = reqs.partition(r => r.key == k && !r.isInstanceOf[WithinRange])
+      val stated: KeyRequirement = item match
+        case SharedKeyGuard.Item.Present(_, r) => KeyRevision(k, r)
+        case SharedKeyGuard.Item.Absent(_) => DoesNotExist(k)
+      if onKey.isEmpty then
+        if written.contains(k) then
+          throw ConflictingRequirements(kvu.pointer)
+        val shared = item match
+          case SharedKeyGuard.Item.Present(_, r) => SharedKeyRevision(k, r)
+          case SharedKeyGuard.Item.Absent(_) => SharedDoesNotExist(k)
+        reqs = reqs :+ shared
+      else
+        val agrees = onKey.forall: r =>
+          (r, item) match
+            case (_, _) if r == stated => true
+            case (SharedKeyRevision(_, rr), SharedKeyGuard.Item.Present(_, ir)) => rr == ir
+            case (SharedDoesNotExist(_), SharedKeyGuard.Item.Absent(_)) => true
+            case (Exists(_), SharedKeyGuard.Item.Present(_, _)) => true
+            case (MayExist(_), _) => true
+            case _ => false
+        if !agrees then
+          throw ConflictingRequirements(kvu.pointer)
+        // Upgrade Exists/MayExist in place; a covering requirement stays as it is
+        if onKey.exists(r => r.isInstanceOf[Exists] || r.isInstanceOf[MayExist]) then
+          val kept = onKey.filter(r => !r.isInstanceOf[Exists] && !r.isInstanceOf[MayExist])
+          reqs = if kept.isEmpty then rest :+ stated else rest ++ kept
+      within.foreach: ordering =>
+        val wr = WithinRange(k, ordering)
+        if !reqs.contains(wr) then
+          reqs = reqs :+ wr
+    reqs
+
   def setRefcount(objectPointer: ObjectPointer, requiredRefcount: ObjectRefcount, refcount: ObjectRefcount): Unit = synchronized {
+    refuseGuarded(objectPointer)
     if (refcountUpdates.contains(objectPointer))
       throw MultipleRefcountUpdatesToObject(objectPointer)
 
@@ -384,11 +522,13 @@ class TransactionBuilder(
   def updates(pointer: ObjectPointer): Boolean = synchronized { updatingObjects.contains(pointer) }
 
   def bumpVersion(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit = synchronized {
+    refuseGuarded(objectPointer)
     claimForUpdate(objectPointer)
     requirements = VersionBump(objectPointer, requiredRevision) :: requirements
   }
 
   def exclusiveLockRevision(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit = synchronized {
+    refuseGuarded(objectPointer)
     if (updatingObjects.contains(objectPointer) || sharedRevisionLocks.contains(objectPointer))
       throw ConflictingRequirements(objectPointer)
 
@@ -397,6 +537,7 @@ class TransactionBuilder(
   }
 
   def sharedLockRevision(objectPointer: ObjectPointer, requiredRevision: ObjectRevision): Unit = synchronized {
+    refuseGuarded(objectPointer)
     if updatingObjects.contains(objectPointer) || exclusiveRevisionLocks.contains(objectPointer) then
       throw ConflictingRequirements(objectPointer)
 

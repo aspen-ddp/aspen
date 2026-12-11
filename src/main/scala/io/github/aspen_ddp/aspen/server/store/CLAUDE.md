@@ -30,13 +30,13 @@
   non-exclusive requirement on an object's revision: many transactions may hold it, but it collides with any write
   to that object
 - `SharedKeyGuard` takes lock class G per item key (`KVObjectState.keyGuards`, many holders, kept apart from `content`
-  and `keyLocks`, so an applied Insert or Delete of the key leaves its holders; empty entries dropped). Matrix
-  (design `2026-12-11-shared-key-guard-design.md`): a guard collides with X, C, the object window, its keys' windows and
-  both the K and the N lock of its keys whatever their presence (ruling R8: N(k) may be held on a key an Insert has
-  since made present; `lockHolders` likewise), not with S, R or other guards; key-level requests collide with G on
-  their keys and whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks, and
-  opening a preference window, below). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G
-  check is behind a `keyGuards.nonEmpty` test. Safety argument: transaction-requirements 2.1, 3, 4, R17, 10.5(e)
+  and `keyLocks`, so an applied Insert or Delete of the key leaves its holders; empty entries dropped). Matrix (design
+  `2026-12-11-shared-key-guard-design.md`): a guard collides with X, C, the object window, its keys' windows and both
+  the K and the N lock of its keys whatever their presence (ruling R8: N(k) may be held on a key an Insert has since
+  made present; `lockHolders` likewise), not with S, R or other guards; key-level requests collide with G on their keys
+  and whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks, and
+  opening a preference window, below). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G check
+  is behind a `keyGuards.nonEmpty` test. Safety argument: transaction-requirements 2.1, 3, 4, R17, 10.5(e)
 - Step-2 shared items (`KeyValueUpdate.SharedKeyRevision`/`SharedDoesNotExist`, inside an update that also writes
   the object) take G on their key too (`PlannedLock.Guard`, released by `unlockKV`). Checked in `checkKVRequirements`
   like a standalone item with no `within` (the update carries its own `WithinRange`), then both K/N locks of the key;

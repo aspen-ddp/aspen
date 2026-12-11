@@ -292,8 +292,9 @@ object RequirementsChecker extends Logging {
             val kvs = state.kvState.get
 
             // A shared item obeys its key's preference window, not the object's: the update holding it is a key-level
-            // writer. An open window names this transaction, as for a standalone guard
-            if hasShared && !applying && kvs.keyGuardWaitUntil.nonEmpty then
+            // writer. An open window names this transaction, as for a standalone guard. keyWindowOpen costs an
+            // emptiness test while no window is open
+            if hasShared && !applying then
               r.requirements.foreach { kr =>
                 if sharedItem(kr) && kvs.keyWindowOpen(kr.key, nanoTime()) then
                   throw ObjectErr(r.objectPointer.id, TransactionCollision(transactionId))
@@ -701,7 +702,10 @@ object RequirementsChecker extends Logging {
 
             // Step-2 shared items: the key's check as a standalone guard's item (no within: the update carries its
             // own WithinRange), then the key's K and N locks. The update's object-level locks were checked with its
-            // state
+            // state. The order is the standalone item's, not KeyRevision's (lock first): a guard on a stale key
+            // reports the stale read (RevisionMismatch, KeyExistenceError), the definitive error, rather than a
+            // collision with the key's writer, and both forms of a guard item report the same error. Changing the order
+            // changes only which error a request failing both ways reports
             case r: KeyValueUpdate.SharedKeyRevision => kvs.content.get(r.key) match {
               case None => throw ObjectErr(state.objectId, KeyExistenceError())
               case Some(vs) =>

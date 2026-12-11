@@ -1786,8 +1786,11 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     heldThenRequest(guarding(presentA, absentB), guarding(presentA, absentB)) shouldBe Map()
   }
 
-  test("a guard passes beside a held SharedRevisionLock") {
+  // Both directions: a guard checked against a held S (getGuardState, which tests no shared lock), and a
+  // SharedRevisionLock checked against held G (getSharedState's checkPartLocks, which G holders are kept out of)
+  test("a guard and a SharedRevisionLock pass beside each other, whichever is held") {
     heldThenRequest(Reqs(List(SharedRevisionLock(kp1, rev1))), guarding(presentA, absentB)) shouldBe Map()
+    heldThenRequest(guarding(presentA, absentB), Reqs(List(SharedRevisionLock(kp1, rev1)))) shouldBe Map()
   }
 
   test("a guard passes beside a held WithinRange-only update") {
@@ -2096,6 +2099,46 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     val other = guardObject()
     other(oid1).exclusiveWaitUntil = now + window
     sharedAWriteC.check(tx2, other, time = now) shouldBe (Map(), Nil)
+  }
+
+  // A shared item in an update that also takes the whole object (a required revision or a content lock; the builder
+  // drops a guard's items under a content lock, but a direct one is valid): the item is checked as in a key-level
+  // update, and the update, being a whole-object request, collides with every other guard holder on the object, with
+  // object scope (the design's matrix, "whole-object request" row)
+  private val sharedAObjectWrite = kvUpdate(List(sharedA), List(insert(gc)), requiredRevision = Some(rev1))
+  private val sharedAContentLock = Reqs(List(KeyValueUpdate(kp1, None,
+    Some(FullContentLock(List(KeyRevision(ga, rev1), KeyRevision(gc, rev1)))), List(sharedA))), Some(List(insert(gc))))
+
+  test("a shared item in a whole-object update is checked and locks G on its key") {
+    for update <- List(sharedAObjectWrite, sharedAContentLock) do
+      withClue(update.toString) {
+        val objects = guardObject()
+        update.lock(tx1, objects)
+        objects(oid1).kvState.get.keyGuards shouldBe Map(ga -> Set(tx1))
+      }
+    kvUpdate(List(KeyValueUpdate.SharedKeyRevision(ga, rev2)), List(insert(gc)), requiredRevision = Some(rev1))
+      .check(tx2, guardObject())._1 shouldBe Map(oid1 -> RevisionMismatch())
+    Reqs(List(KeyValueUpdate(kp1, None, Some(FullContentLock(List(KeyRevision(ga, rev1), KeyRevision(gc, rev1)))),
+      List(KeyValueUpdate.SharedDoesNotExist(ga)))), Some(List(insert(gc))))
+      .check(tx2, guardObject())._1 shouldBe Map(oid1 -> KeyExistenceError())
+  }
+
+  test("a whole-object update with a shared item collides with any held guard and opens the object window") {
+    for (update, held) <- List(sharedAObjectWrite, sharedAContentLock).flatMap(u =>
+        List(u -> guarding(presentA), u -> guarding(absentB))) do
+      withClue(s"$update beside $held: ") {
+        val objects = guardObject()
+        heldThenRequestAtNow(held, update, objects) shouldBe Map(oid1 -> TransactionCollision(tx1))
+        objects(oid1).exclusiveWaitUntil shouldBe now + window
+        keyWindows(objects) shouldBe empty
+      }
+  }
+
+  test("a guard collides with a held whole-object update holding a shared item on its key, through X or C") {
+    // The update's shared item alone would not collide with the guard; its whole-object lock does: X for the
+    // required revision, C for the content lock
+    heldThenRequest(sharedAObjectWrite, guarding(presentA)) shouldBe Map(oid1 -> TransactionCollision(tx1))
+    heldThenRequest(sharedAContentLock, guarding(presentA)) shouldBe Map(oid1 -> TransactionCollision(tx1))
   }
 
   test("a shared item on a key the update writes fails with GuardedKeyWritten") {

@@ -1964,11 +1964,21 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
   }
 
   test("a whole-object request blocked by a held S and a held G opens the object window") {
+    // S is found first (getState), so this exercises the Shared collision's path to the object window
     val objects = guardObject()
     Reqs(List(SharedRevisionLock(kp1, rev1))).lock(tx3, objects)
     heldThenRequestAtNow(guarding(absentB), wholeObject, objects)(oid1) shouldBe a[TransactionCollision]
     objects(oid1).exclusiveWaitUntil shouldBe now + window
     guarding(presentA).check(tx4, objects, time = now + 1)._1 shouldBe Map(oid1 -> TransactionCollision(tx4))
+  }
+
+  test("a writer of several guarded keys opens every one of their windows in a single attempt") {
+    val objects = guardObject()
+    guarding(presentA, absentB).lock(tx1, objects)
+    val request = kvUpdate(List(KeyRevision(ga, rev1), KeyValueUpdate.DoesNotExist(gb)), List(insert(ga), insert(gb)))
+    request.check(tx2, objects, time = now)._1 shouldBe Map(oid1 -> TransactionCollision(tx1))
+    keyWindows(objects) shouldBe Map(ga -> (now + window), gb -> (now + window))
+    objects(oid1).exclusiveWaitUntil shouldBe 0L
   }
 
   test("a key-level writer blocked by guards does not open the object window") {

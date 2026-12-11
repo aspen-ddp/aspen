@@ -52,7 +52,8 @@
   store; the shared collision is raised after the requirement's own checks, so another failure (a stale revision)
   is what gets reported, and such a writer opens no window (transaction-requirements 4). Two scopes, the same 250 ms
   (`SharedCollision.scope`): a collision with S, or a whole-object request's collision with G, opens the object window,
-  which refuses new S lockers and guards; a key-level request's collision with G(k) opens k's window
+  which refuses new S lockers and guards; a key-level request's collision with G opens the window of every guarded key it names, at once (so a writer of
+  several guarded keys is not starved)
   (`KVObjectState.keyGuardWaitUntil`, `nanoTime` deadlines), which refuses new guards on k only (no object window for
   key guards: one hot key must not bounce every writer of the object). A window's collision names the requester
   itself. Test a key's window with `KVObjectState.keyWindowOpen` (removes the key's expired entry); every check of the

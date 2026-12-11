@@ -66,6 +66,15 @@ trait RootManager {
   def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] =
     Future.failed(RequireEmptyUnsupported(typeId))
 
+  /** As `prepareRequireEmpty`, but shared: a guard (`Transaction.guardKeys`) rather than a requirement-only update,
+   *  so any number of transactions may guard one empty tree at once, and only a change of the root (the first node's
+   *  creation) collides with them. Yields false, staging nothing, if the fresh read finds a root node. Not a pin.
+   *
+   *  `TieredKeyValueList.prepareGuardKeys` relies on it for keys guarded absent on an empty tree. This default falls
+   *  back to `prepareRequireEmpty`, which is exclusive but just as safe.
+   */
+  def prepareGuardEmpty()(using tx: Transaction): Future[Boolean] = prepareRequireEmpty()
+
   def getAllocatorForTier(tier: Int): Future[ObjectAllocator]
 
   def getMaxNodeSize(tier: Int): Future[Int]

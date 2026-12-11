@@ -161,6 +161,25 @@
   moves no object revision, so a revision requirement or lock would not), and new tier-0 nodes come only from splits
   of locked ones. It does not guard the root's host object, which the caller must require (amoebafs rmdir bumps the
   inode, which the first node's creation rewrites). No pin.
+- Shared key guards (KV only; design 2026-12-11-shared-key-guard). `TieredKeyValueList.prepareGuardKeys(atRevision,
+  absent)` holds keys present at a revision or absent, writing nothing, shared: concurrent guards of the same keys
+  do not collide, only writers of a guarded key (or whole-node writes such as splits and joins) do. Like
+  `prepareRequireRevisions` it locates each key's tier-0 node with `getContainingNodeForWrite`, fails at once with
+  `KeyNotAtRevision` / `KeyNotAbsent` (aborting) if the node read contradicts it, then makes one `Transaction.guardKeys`
+  call per node with `within = Some(tree ordering)`, so a split or join that moves the key's range off the node fails
+  the guard at commit. On an empty tree a key at a revision fails `KeyNotAtRevision`; absent keys stage
+  `RootManager.prepareGuardEmpty` (`KVObjectRootManager`: a guard on the host's tree key at its fresh revision, or
+  `Absent` if the host lacks the key, `within = None`; the first node's creation rewrites that key). If that read
+  finds a root node, or the descents disagree on emptiness, the guard starts over (at most `MaxRootRereads`). The
+  trait default is `prepareRequireEmpty` (exclusive, so AmoebaFS's managers fail with `RequireEmptyUnsupported`).
+  `prepareUpdates`' `guardAtRevision` / `guardAbsent` run the batch, then `prepareGuardKeys`: the builder folds a
+  guard on a node the batch writes into that node's update (`SharedKeyRevision` / `SharedDoesNotExist` plus
+  `WithinRange`; under a split's `FullContentLock`, checked against the lock and dropped), so guards may share nodes
+  with the batch. `BatchOp.from` refuses a guarded key the batch inserts or deletes (`IllegalArgumentException`).
+  DataObject trees fail with `UnsupportedRequirement` before anything is staged. Not a pin. A guard on a node the
+  batch deletes (a join's absorbed neighbour, whose refcount it sets) is refused by `guardKeys`: the batch fails with
+  `ConflictingRequirements`, aborting the transaction. A retry with the same ops meets the same tree, so callers that
+  guard keys near a node they empty should guard (or require) them some other way.
 - Conditional insert, both kinds: `TKVLInsert(replaces = Some(held => ...))` is a `Checked` put. Given the value the
   node holding the key holds, the function returns the value to write (`BatchOp.Put.resolve`; the held one written
   again moves the key's revision) or `None`, and `ListBatch.assign` drops the put (no write, no requirement); an

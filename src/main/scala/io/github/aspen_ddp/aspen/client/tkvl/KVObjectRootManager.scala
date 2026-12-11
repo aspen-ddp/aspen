@@ -5,9 +5,10 @@ import java.util.UUID
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
 
 /** `readWith` reads the root's host object and the root node (and so, through the nodes, every read of a walk from
   * the root); the client when None. A reader with settled reads (AspenClient.settledReader) makes the tree's reads
@@ -114,6 +115,24 @@ class KVObjectRootManager(val client: AspenClient,
         RootManager.updateInitialRoot(pointer, tx):
           tx.update(pointer, None, None, KeyValueUpdate.KeyRevision(treeKey, rd.revision) :: Nil, Nil)
         true
+
+  /** A guard on the host's tree key at its revision as read fresh (`Absent` if the host does not hold the key, so the
+    * tree does not exist): the first node's creation, like every root change, rewrites the key. `within` is None: the
+    * host is no tree node
+    */
+  override def prepareGuardEmpty()(using tx: Transaction): Future[Boolean] =
+    def guard(item: SharedKeyGuard.Item): Boolean =
+      tx.guardKeys(pointer, None, List(item))
+      true
+    getRData(fresh = true).transformWith:
+      case Success(rd) =>
+        Future.successful(rd.node.isEmpty && guard(SharedKeyGuard.Item.Present(treeKey, rd.revision)))
+      case Failure(err: InvalidRoot) =>
+        reader.read(pointer, s"Object hosting TKVL Root for tree $treeKey").map: host =>
+          if host.contents.contains(treeKey) then
+            throw err
+          guard(SharedKeyGuard.Item.Absent(treeKey))
+      case Failure(err) => Future.failed(err)
 
   def createInitialNode(contents: Map[Key,Value])(using tx: Transaction): Future[Unit] = {
     def onSplit(newMinimum: Key, newNode: ObjectPointer): Future[Unit] = {

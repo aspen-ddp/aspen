@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, KeyValueObjectPointer, ObjectId, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -95,14 +95,96 @@ class TieredKeyValueList(val client: AspenClient,
     * `KeyNotAtRevision`, aborting the transaction; a key required absent is held by the creation of the initial node
     * from the batch's inserts, which commits only while the tree is still empty, or, with no inserts, by a
     * requirement-only check that the tree stays empty (`RootManager.prepareRequireEmpty`).
+    *
+    * `guardAtRevision` and `guardAbsent` are `prepareGuardKeys`, staged after the batch: shared, so concurrent
+    * transactions guarding the same keys do not collide. A guard on a node the batch writes folds into that node's
+    * update (`SharedKeyRevision` / `SharedDoesNotExist` with `WithinRange`, or checked against the `FullContentLock`
+    * of a split and dropped); on a node it does not write, it is a `SharedKeyGuard`. A guarded key may not be
+    * inserted or deleted by the batch (`IllegalArgumentException`, staging nothing). DataObject trees fail guards with
+    * `UnsupportedRequirement` before staging anything.
     */
   def prepareUpdates(inserts: List[TKVLInsert],
                      deletes: List[Key],
                      deletesAtRevision: List[(Key, ObjectRevision)] = Nil,
                      requireAtRevision: List[(Key, ObjectRevision)] = Nil,
-                     requireAbsent: List[Key] = Nil)(using t: Transaction): Future[Unit] =
-    Future.delegate(engine.prepareUpdates(
-      BatchOp.from(inserts, deletes, deletesAtRevision, requireAtRevision, requireAbsent)))
+                     requireAbsent: List[Key] = Nil,
+                     guardAtRevision: List[(Key, ObjectRevision)] = Nil,
+                     guardAbsent: List[Key] = Nil)(using t: Transaction): Future[Unit] =
+    Future.delegate:
+      val guards = guardItems(guardAtRevision, guardAbsent)
+      val ops = BatchOp.from(inserts, deletes, deletesAtRevision, requireAtRevision, requireAbsent,
+        guards.map(_.key))
+      if guards.isEmpty then
+        engine.prepareUpdates(ops)
+      else
+        for
+          _ <- requireKeyValueTree()
+          _ <- engine.prepareUpdates(ops)
+          _ <- guard(guards, 0)
+        yield ()
+
+  /** Guards keys of the tree until the transaction resolves, writing nothing: each key held at its revision as given
+    * (`atRevision`), or absent. Shared (`Transaction.guardKeys`): any number of transactions may guard the same keys
+    * at once, and only a write of a guarded key, or of a node holding one, collides with them. Each containing node,
+    * read fresh, gets one guard with `within` the tree's ordering, so a split or join that moves a key's range off
+    * the node fails it. Fails with `KeyNotAtRevision` / `KeyNotAbsent`, aborting the transaction, if a node read
+    * already contradicts a key. On an empty tree a key at a revision fails `KeyNotAtRevision`, and absent keys stage
+    * `RootManager.prepareGuardEmpty`, which the first node's creation fails. The transaction may also update the
+    * nodes (the guards fold into those updates when it is built), but must not insert or delete a guarded key. Not
+    * a pin: a transaction made only of guards needs `replaySafe`. KV trees only: DataObject trees fail with
+    * `UnsupportedRequirement`, staging nothing. A key named twice with different expectations throws
+    * `IllegalArgumentException`.
+    */
+  def prepareGuardKeys(atRevision: List[(Key, ObjectRevision)], absent: List[Key])
+                      (using t: Transaction): Future[Unit] =
+    Future.delegate:
+      val items = guardItems(atRevision, absent)
+      if items.isEmpty then
+        Future.unit
+      else
+        requireKeyValueTree().flatMap(_ => guard(items, 0))
+
+  private def requireKeyValueTree(): Future[Unit] =
+    rootManager.getRoot().map: root =>
+      if root.kind != TreeKind.KeyValueObjects then
+        throw new UnsupportedRequirement(root.kind)
+
+  /** Locates every item's tier-0 node and guards it there, or guards the empty tree. A tree read both empty and not
+    * (a first node created between the descents) is read again, at most `MaxRootRereads` times
+    */
+  private def guard(items: List[SharedKeyGuard.Item], rereads: Int)(using t: Transaction): Future[Unit] =
+    def again(): Future[Unit] =
+      if rereads < RootManager.MaxRootRereads then
+        guard(items, rereads + 1)
+      else
+        t.abortAndThrow(new Exception("TKVL tree kept gaining a root node while read as empty"))
+
+    Future.sequence(items.map(i => engine.getContainingNodeForWrite(i.key))).flatMap: nodes =>
+      if nodes.forall(_.isEmpty) then
+        items.collectFirst { case SharedKeyGuard.Item.Present(k, rev) => (k, rev) } match
+          case Some((k, rev)) => t.abortAndThrow(KeyNotAtRevision(k, rev))
+          case None =>
+            rootManager.forWrites.prepareGuardEmpty().flatMap: staged =>
+              if staged then Future.unit else again()
+      else if nodes.exists(_.isEmpty) then
+        again()
+      else
+        val located = items.zip(nodes.map(on => kvNode(on.get)))
+        located.foreach: (item, node) =>
+          item match
+            case SharedKeyGuard.Item.Present(k, rev) =>
+              if !node.contents.get(k).exists(_.revision == rev) then
+                t.abortAndThrow(KeyNotAtRevision(k, rev))
+            case SharedKeyGuard.Item.Absent(k) =>
+              if node.contents.contains(k) then
+                t.abortAndThrow(KeyNotAbsent(k))
+        located.groupBy(_._2.pointer.id).values.foreach: group =>
+          val node = group.head._2
+          // Refused beside a change of the node's refcount: a join of this batch deletes it. Guards on other nodes
+          // (and the batch) may be staged by now, so the transaction is aborted
+          try t.guardKeys(node.pointer, Some(node.ordering), group.map(_._1))
+          catch case err: ConflictingRequirements => t.abortAndThrow(err)
+        Future.unit
 
   /** Requires, at commit, that each key is still held at its revision as given, writing nothing: one
     * requirement-only update of each containing node. Fails with `KeyNotAtRevision`, aborting the transaction, if a
@@ -226,6 +308,16 @@ class TieredKeyValueList(val client: AspenClient,
 }
 
 object TieredKeyValueList {
+
+  /** The guard items of `atRevision` and `absent`, each once. Throws `IllegalArgumentException` if a key is named
+    * twice with different expectations (two revisions, or at a revision and absent)
+    */
+  private[tkvl] def guardItems(atRevision: List[(Key, ObjectRevision)], absent: List[Key]): List[SharedKeyGuard.Item] =
+    val items = (atRevision.map((k, rev) => SharedKeyGuard.Item.Present(k, rev)) ++
+      absent.map(SharedKeyGuard.Item.Absent(_))).distinct
+    if items.map(_.key).distinct.size != items.size then
+      throw new IllegalArgumentException("A key may be guarded only one way")
+    items
 
   /** The KeyValueListNode view of a node of a KeyValue-object tree */
   private[tkvl] def kvNode(node: ListNode): KeyValueListNode = node match

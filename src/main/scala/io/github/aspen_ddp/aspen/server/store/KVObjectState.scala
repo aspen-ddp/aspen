@@ -54,6 +54,29 @@ class KVObjectState(
   def guardHolders: Set[TransactionId] =
     if keyGuards.isEmpty then Set() else keyGuards.valuesIterator.flatten.toSet
 
+  /** The per-key exclusive preference windows: a `nanoTime` deadline per key, opened by a key-level writer blocked by
+    * nothing but guards on the key (RequirementsChecker.check). New guards on the key collide until it passes. Like
+    * ObjectState.exclusiveWaitUntil it is no lock and is not persisted. Kept bounded by pruning: `keyWindowOpen`
+    * removes the key's entry once expired, and `pruneKeyWindows`, on every check of the object, every expired entry
+    */
+  var keyGuardWaitUntil: Map[Key, Long] = Map()
+
+  /** Whether `key`'s preference window is open at `now` (a `nanoTime` reading). An expired entry is removed */
+  def keyWindowOpen(key: Key, now: Long): Boolean =
+    if keyGuardWaitUntil.isEmpty then false
+    else keyGuardWaitUntil.get(key) match
+      case None => false
+      case Some(until) =>
+        if now - until < 0 then true
+        else
+          keyGuardWaitUntil -= key
+          false
+
+  /** Removes every window expired at `now`. Costs an emptiness test while no window is open */
+  def pruneKeyWindows(now: Long): Unit =
+    if keyGuardWaitUntil.nonEmpty then
+      keyGuardWaitUntil = keyGuardWaitUntil.filter((_, until) => now - until < 0)
+
   /** Removes `key`'s entry and its lock (`keyLocks` invariant). Every removal of a key from `content` comes here */
   def removeKey(key: Key): Unit =
     content -= key

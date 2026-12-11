@@ -31,11 +31,11 @@
   to that object
 - `SharedKeyGuard` takes lock class G per item key (`KVObjectState.keyGuards`, many holders, kept apart from `content`
   and `keyLocks`, so an applied Insert or Delete of the key leaves its holders; empty entries dropped). Matrix
-  (design `2026-12-11-shared-key-guard-design.md`): a guard collides with X, C, the exclusive preference window and
+  (design `2026-12-11-shared-key-guard-design.md`): a guard collides with X, C, the object window, its keys' windows and
   the K/N lock of its keys, not with S, R or other guards; key-level requests collide with G on their keys and
-  whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks; a G
-  collision opens no window yet). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G check
-  is behind a `keyGuards.nonEmpty` test
+  whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks, and
+  opening a preference window, below). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G
+  check is behind a `keyGuards.nonEmpty` test
 - Single-holder lock slots (X, content, present key, absent key) are taken by `RequirementsLocker.take`. A holder
   found there (only a recovered commit vote, which locks without a check, can meet one) is kept in
   `ObjectState.displacedLocks`, and `give` hands the slot back to it when the current holder releases, so two
@@ -50,7 +50,14 @@
   a writer that collides with held shared locks makes new shared lockers collide meanwhile, so it gets in on its
   retry. `RequirementsChecker.check` opens it only for a transaction blocked by nothing but shared holders at this
   store; the shared collision is raised after the requirement's own checks, so another failure (a stale revision)
-  is what gets reported, and such a writer opens no window (transaction-requirements 4)
+  is what gets reported, and such a writer opens no window (transaction-requirements 4). Two scopes, the same 250 ms
+  (`SharedCollision.scope`): a collision with S, or a whole-object request's collision with G, opens the object window,
+  which refuses new S lockers and guards; a key-level request's collision with G(k) opens k's window
+  (`KVObjectState.keyGuardWaitUntil`, `nanoTime` deadlines), which refuses new guards on k only (no object window for
+  key guards: one hot key must not bounce every writer of the object). A window's collision names the requester
+  itself. Test a key's window with `KVObjectState.keyWindowOpen` (removes the key's expired entry); every check of the
+  object prunes all expired ones first (`pruneKeyWindows` in `loaded`), so the map stays bounded. Both cost an
+  emptiness test while no key window is open. `applying` enforces neither
 - A KeyValue update's operations lock what they write, as requirements do (`KVWrites`): each key an
   Insert or Delete names (an absent key through `absentKeyLocks`, shared with `DoesNotExist`/`MayExist`), and the
   whole object for a min/max/left/right change. Concurrent blind writes of one key collide

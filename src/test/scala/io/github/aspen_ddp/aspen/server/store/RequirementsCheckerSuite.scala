@@ -254,6 +254,7 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     Map(o.objectId -> o)
 
   private val tx3 = TransactionId(new UUID(0, 7))
+  private val tx4 = TransactionId(new UUID(0, 8))
 
   test("SharedRevisionLock okay") {
     val objects = sharedLockFixture()
@@ -1908,5 +1909,102 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       }
       fromPlan.nonEmpty
     collided.toSet shouldBe Set(true, false)
+  }
+  // ---- Preference windows: by key for key-level writers, by object for whole-object requests ----
+
+  /** tx1 locks `held`, then tx2 is checked with `request` at `now`. Returns tx2's object errors */
+  private def heldThenRequestAtNow(held: Reqs, request: Reqs,
+                                   objects: Map[ObjectId, ObjectState]): Map[ObjectId, RequirementError] =
+    held.lock(tx1, objects)
+    val (oerrs, errs) = request.check(tx2, objects, time = now)
+    errs shouldBe Nil
+    oerrs
+
+  private def keyWindows(objects: Map[ObjectId, ObjectState]) = objects(oid1).kvState.get.keyGuardWaitUntil
+
+  test("a writer of a key blocked only by guards opens that key's window") {
+    val objects = guardObject()
+    heldThenRequestAtNow(guarding(presentA), writeA, objects) shouldBe Map(oid1 -> TransactionCollision(tx1))
+    keyWindows(objects).get(ga) shouldBe Some(now + window)
+    objects(oid1).exclusiveWaitUntil shouldBe 0L
+  }
+
+  test("a guard on a key collides with that key's open window, naming its own transaction, until it closes") {
+    val objects = guardObject()
+    heldThenRequestAtNow(guarding(presentA), writeA, objects)
+    guarding(presentA).check(tx3, objects, time = now + window - 1)._1 shouldBe
+      Map(oid1 -> TransactionCollision(tx3))
+    guarding(presentA).check(tx3, objects, time = now + window) shouldBe (Map(), Nil)
+    keyWindows(objects) shouldBe empty
+  }
+
+  test("a guard on another key passes during a key's window") {
+    val objects = guardObject()
+    heldThenRequestAtNow(guarding(presentA), writeA, objects)
+    guarding(absentB).check(tx3, objects, time = now + 1) shouldBe (Map(), Nil)
+    keyWindows(objects).keySet shouldBe Set(ga)
+  }
+
+  test("a writer of a key blocked by guards that also fails a revision check opens no window") {
+    val objects = guardObject() ++ Map(oid2 -> mkobjs()._2)
+    val request = Reqs(writeA.reqs :+ VersionBump(p2, rev1), writeA.ops)
+    heldThenRequestAtNow(guarding(presentA), request, objects) shouldBe
+      Map(oid1 -> TransactionCollision(tx1), oid2 -> RevisionMismatch())
+    keyWindows(objects) shouldBe empty
+    objects(oid1).exclusiveWaitUntil shouldBe 0L
+  }
+
+  test("a whole-object request blocked only by guards opens the object window") {
+    val objects = guardObject()
+    heldThenRequestAtNow(guarding(absentB), wholeObject, objects) shouldBe Map(oid1 -> TransactionCollision(tx1))
+    objects(oid1).exclusiveWaitUntil shouldBe now + window
+    keyWindows(objects) shouldBe empty
+    for item <- List(presentA, absentB, SharedKeyGuard.Item.Present(gc, rev1)) do
+      guarding(item).check(tx3, objects, time = now + 1)._1 shouldBe Map(oid1 -> TransactionCollision(tx3))
+  }
+
+  test("a whole-object request blocked by a held S and a held G opens the object window") {
+    val objects = guardObject()
+    Reqs(List(SharedRevisionLock(kp1, rev1))).lock(tx3, objects)
+    heldThenRequestAtNow(guarding(absentB), wholeObject, objects)(oid1) shouldBe a[TransactionCollision]
+    objects(oid1).exclusiveWaitUntil shouldBe now + window
+    guarding(presentA).check(tx4, objects, time = now + 1)._1 shouldBe Map(oid1 -> TransactionCollision(tx4))
+  }
+
+  test("a key-level writer blocked by guards does not open the object window") {
+    val objects = guardObject()
+    heldThenRequestAtNow(guarding(absentB), insertB, objects) shouldBe Map(oid1 -> TransactionCollision(tx1))
+    objects(oid1).exclusiveWaitUntil shouldBe 0L
+    keyWindows(objects).keySet shouldBe Set(gb)
+    guarding(presentA).check(tx3, objects, time = now + 1) shouldBe (Map(), Nil)
+  }
+
+  test("applying a committed transaction ignores an open key window") {
+    val objects = guardObject()
+    heldThenRequestAtNow(guarding(presentA), writeA, objects)
+    guarding(presentA).check(tx3, objects, applying = true, time = now + 1) shouldBe (Map(), Nil)
+  }
+
+  test("any check on the object prunes every expired key window") {
+    val objects = guardObject()
+    val keys = (0 until 100).map(i => Key(Array[Byte](0x21, i.toByte)))
+    guarding(keys.map(SharedKeyGuard.Item.Absent(_))*).lock(tx1, objects)
+    for k <- keys do
+      kvUpdate(List(KeyValueUpdate.DoesNotExist(k)), List(insert(k))).check(tx2, objects, time = now)._1 shouldBe
+        Map(oid1 -> TransactionCollision(tx1))
+    keyWindows(objects).size shouldBe 100
+    Reqs(List(SharedRevisionLock(kp1, rev1))).check(tx3, objects, time = now + window - 1)
+    keyWindows(objects).size shouldBe 100
+    Reqs(List(SharedRevisionLock(kp1, rev1))).check(tx3, objects, time = now + window + 1)
+    keyWindows(objects) shouldBe empty
+  }
+
+  test("KVObjectState.keyWindowOpen removes the key's expired entry when it tests it") {
+    val kvs = new KVObjectState
+    kvs.keyGuardWaitUntil = Map(ga -> (now + window), gb -> now)
+    kvs.keyWindowOpen(ga, now) shouldBe true
+    kvs.keyWindowOpen(gb, now) shouldBe false
+    kvs.keyGuardWaitUntil.keySet shouldBe Set(ga)
+    kvs.keyWindowOpen(gc, now) shouldBe false
   }
 }

@@ -13,7 +13,7 @@ import io.github.aspen_ddp.aspen.common.paxos.ProposalId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.{ReadState, StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.paxos.PersistentState
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, KeyValueUpdate, ObjectUpdate, RefcountUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, KeyValueUpdate, ObjectUpdate, RefcountUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus, SharedKeyGuard}
 import io.github.aspen_ddp.aspen.TempDirManager
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrlAdmission, StoreRecoveryState,
   TransactionRecoveryState}
@@ -2610,6 +2610,35 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       r.disposition shouldBe TransactionDisposition.VoteAbort
       r.collisions shouldBe List(txid2)
     }
+
+  test("a SharedKeyGuard holder recovered from the CRL still excludes a writer of its key") {
+    val backend = new MapBackend(storeId)
+    val cache = new HostObjectCache(1024 * 1024).forStore(storeId)
+    val os = mkKVObjectState()
+    backend.bootstrapAllocate(oid2, os.objectType, os.metadata, os.data)
+    // Cached so the recovered transaction's object loads during Frontend construction
+    cache.insert(os)
+
+    val guard = SharedKeyGuard(kvPtr, None, List(SharedKeyGuard.Item.Present(k(1), rev0)))
+    val trs = TransactionRecoveryState(storeId, lockTxd(txid1, List(guard)).serialize(), Nil,
+      TransactionDisposition.VoteCommit, TransactionStatus.Unresolved, PersistentState.initial)
+    val crl = new TestCrl:
+      override def getFullRecoveryState(storeId: StoreId): List[TransactionRecoveryState] = List(trs)
+    val net = new TestNet
+    val frontend = new Frontend(storeId, backend, cache, net, crl, new TransactionStatusCache(),
+      unackedLookup = new ManualLookup, loadedAt = FrontendSuite.longLoaded)
+    backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
+
+    def write(key: Int) = KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.KeyRevision(k(key), rev0)),
+      pinned = true)
+    def op(key: Int) = KeyValueOperation.encode(List(new Insert(k(key), Array[Byte](9))), ida)(0)
+
+    val r = prepare(frontend, net, lockTxd(txid2, List(write(1))), op(1))
+    r.disposition shouldBe TransactionDisposition.VoteAbort
+    r.collisions shouldBe List(txid1)
+    // Another key is unaffected
+    prepare(frontend, net, lockTxd(txid3, List(write(2))), op(2)).disposition shouldBe TransactionDisposition.VoteCommit
+  }
 
   test("a recovered commit vote answers a driver prepare with its vote") {
     val (frontend, net) = recoveredFrontend(TransactionStatus.Unresolved)

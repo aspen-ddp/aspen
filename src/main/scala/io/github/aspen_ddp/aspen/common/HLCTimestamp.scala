@@ -46,7 +46,7 @@ object HLCTimestamp {
     val next = if (n > ts) n else HLCTimestamp(ts.asLong + 1)
 
     if (!(next > ts)) {
-      println(s"INVALID HLC!!!! Old $ts New $next")
+      scribe.warn(s"Invalid HLC timestamp: $next does not follow $ts")
     }
 
     next

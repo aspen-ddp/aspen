@@ -82,10 +82,8 @@ object TransactionDriver {
       var hung = false
 
       val hangCheckTask: BackgroundTaskManager.ScheduledTask = backgroundTasks.schedule(Duration(10, SECONDS)) {
-        //val test = messenger.system.map(_.getSystemAttribute("unittest.name").getOrElse("UNKNOWN TEST"))
-        //println(s"**** HUNG TRANSACTION: $test")
-        println(s"**** HUNG TRANSACTION")
-        printState()
+        logger.warn(s"Hung transaction ${txd.transactionId} on store $storeId: not finalized after 10 seconds")
+        printState(s => logger.warn(s))
         synchronized {
           hung = true
         }
@@ -99,9 +97,7 @@ object TransactionDriver {
         super.onFinalized(committed)
         synchronized {
           if (hung) {
-            //val test = messenger.system.map(_.getSystemAttribute("unittest.name").getOrElse("UNKNOWN TEST"))
-            //println(s"**** HUNG TRANSACTION EVENTUALLY COMPLETED! : $test ")
-            println(s"**** HUNG TRANSACTION EVENTUALLY COMPLETED!")
+            logger.warn(s"Hung transaction ${txd.transactionId} on store $storeId eventually finalized")
           }
         }
         hangCheckTask.cancel()

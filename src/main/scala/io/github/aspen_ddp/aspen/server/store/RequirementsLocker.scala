@@ -102,8 +102,9 @@ object RequirementsLocker extends Logging {
                   r.contentLock.foreach(_ => slot(oid, LockSlot.Content))
                   r.requirements.foreach {
                     case _: KeyValueUpdate.WithinRange => planned += oid -> PlannedLock.Range
-                    // Interim: the shared kinds' check fails closed (RequirementsChecker), so nothing is planned
-                    case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist =>
+                    // A step-2 shared item guards its key (class G), present or absent
+                    case kr: KeyValueUpdate.SharedKeyRevision => planned += oid -> PlannedLock.Guard(kr.key)
+                    case kr: KeyValueUpdate.SharedDoesNotExist => planned += oid -> PlannedLock.Guard(kr.key)
                     // A Key slot of an absent key has no holder to take: nothing is locked, as for any present-key
                     // requirement
                     case kr: KeyValueUpdate.KeyRevision => slot(oid, LockSlot.Key(kr.key))
@@ -253,7 +254,9 @@ object RequirementsLocker extends Logging {
 
             case r: KeyValueUpdate.MayExist => releaseKey(state, r.key, transactionId)
 
-            case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist =>
+            case r: KeyValueUpdate.SharedKeyRevision => kvs.removeGuard(r.key, transactionId)
+
+            case r: KeyValueUpdate.SharedDoesNotExist => kvs.removeGuard(r.key, transactionId)
 
             case r: KeyValueUpdate.DoesNotExist => give(state, LockSlot.AbsentKey(r.key), transactionId)
 

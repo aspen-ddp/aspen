@@ -36,6 +36,12 @@
   whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks, and
   opening a preference window, below). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G
   check is behind a `keyGuards.nonEmpty` test
+- Step-2 shared items (`KeyValueUpdate.SharedKeyRevision`/`SharedDoesNotExist`, inside an update that also writes
+  the object) take G on their key too (`PlannedLock.Guard`, released by `unlockKV`). Checked in `checkKVRequirements`
+  like a standalone item with no `within` (the update carries its own `WithinRange`), then the K/N lock of the key;
+  they obey their key's window only, not the object window (the update is a key-level writer). They are not
+  `keyLockingRequirement`s, so they never collide with other guards. A shared item on a key the update's own
+  operations write fails with `GuardedKeyWritten` (before `refuseBlindWrites`)
 - Single-holder lock slots (X, content, present key, absent key) are taken by `RequirementsLocker.take`. A holder
   found there (only a recovered commit vote, which locks without a check, can meet one) is kept in
   `ObjectState.displacedLocks`, and `give` hands the slot back to it when the current holder releases, so two

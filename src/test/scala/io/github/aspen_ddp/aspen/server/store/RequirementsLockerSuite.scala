@@ -139,3 +139,28 @@ class RequirementsLockerSuite extends AnyFunSuite with Matchers:
     os.kvState.get.keyLocks.contains(present) shouldBe false
     unlock(os, tx1, guard)
     os.kvState.get.keyGuards shouldBe Map()
+
+  // ---- Step 2: shared key items inside a writing KeyValueUpdate ----
+
+  private val step2 = kv(reqs = List(KeyValueUpdate.SharedKeyRevision(present, rev),
+    KeyValueUpdate.SharedDoesNotExist(absent)), requiredRevision = Some(rev))
+
+  test("a step-2 update's shared items add its holder to keyGuards, and unlock removes it"):
+    val os = kvObject()
+    lock(os, tx1, step2)
+    os.kvState.get.keyGuards shouldBe Map(present -> Set(tx1), absent -> Set(tx1))
+    os.kvState.get.keyLocks shouldBe Map()
+    os.kvState.get.absentKeyLocks shouldBe Map()
+    unlock(os, tx1, step2)
+    os.kvState.get.keyGuards shouldBe Map()
+    os.lockHolders shouldBe Set()
+
+  test("two recovered step-2 holders of one key share its guard with no displaced lock"):
+    val os = kvObject()
+    val shared = kv(reqs = List(KeyValueUpdate.SharedKeyRevision(present, rev)))
+    lock(os, tx1, shared)
+    lock(os, tx2, shared)
+    os.kvState.get.keyGuards shouldBe Map(present -> Set(tx1, tx2))
+    os.displacedLocks shouldBe Nil
+    unlock(os, tx1, shared)
+    os.kvState.get.keyGuards shouldBe Map(present -> Set(tx2))

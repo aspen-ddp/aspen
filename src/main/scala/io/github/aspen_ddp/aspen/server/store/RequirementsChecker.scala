@@ -45,6 +45,11 @@ object RequirementsChecker extends Logging {
     case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => false
     case _ => true
 
+  /** A step-2 shared item: a guard (class G) on its key held by a KeyValueUpdate that also writes the object */
+  private def sharedItem(kr: KeyValueUpdate.KeyRequirement): Boolean = kr match
+    case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => true
+    case _ => false
+
   /** WithinRange's check: `key` lies within the object's [min, max] under `ordering` */
   private def checkWithinRange(objectId: ObjectId, kvs: KVObjectState, key: Key, ordering: KeyOrdering): Unit =
     kvs.min.foreach { min =>
@@ -262,8 +267,13 @@ object RequirementsChecker extends Logging {
             // Stores that do not hold the object rely on the flag as the transaction's pin (DescriptionValidator)
             if r.pinned && !Pins.writesCheckedKey(r, ops.getOrElse(Nil)) then
               throw ObjectErr(r.objectPointer.id, FalsePin())
-            refuseBlindWrites(r, ops.getOrElse(Nil))
             val writes = ops.map(KVWrites.of)
+            // A shared item guards a key the update only reads: one it writes is refused, as the builder refuses it
+            val hasShared = r.requirements.exists(sharedItem)
+            if hasShared && writes.exists(w =>
+                r.requirements.exists(kr => sharedItem(kr) && w.keys.contains(kr.key))) then
+              throw ObjectErr(r.objectPointer.id, GuardedKeyWritten())
+            refuseBlindWrites(r, ops.getOrElse(Nil))
             if writes.exists(_.carries) then
               refuseUnprovenCarries(r, ops.get)
 
@@ -280,6 +290,14 @@ object RequirementsChecker extends Logging {
 
             // checkKVRequirements guarantees kvState is defined
             val kvs = state.kvState.get
+
+            // A shared item obeys its key's preference window, not the object's: the update holding it is a key-level
+            // writer. An open window names this transaction, as for a standalone guard
+            if hasShared && !applying && kvs.keyGuardWaitUntil.nonEmpty then
+              r.requirements.foreach { kr =>
+                if sharedItem(kr) && kvs.keyWindowOpen(kr.key, nanoTime()) then
+                  throw ObjectErr(r.objectPointer.id, TransactionCollision(transactionId))
+              }
 
             // Every written key is locked like a key requirement, so another transaction's lock on it collides
             if !applying then
@@ -494,7 +512,8 @@ object RequirementsChecker extends Logging {
                   kv.requirements.foreach:
                     case _: KeyValueUpdate.WithinRange =>
                     case _: KeyValueUpdate.KeyObjectRevision =>
-                    case kr if !keyLockingRequirement(kr) => holders ++= keyHolders(v, kr.key)
+                    // A shared item collides with K/N on its key, never with other guards (G is compatible with G)
+                    case kr if sharedItem(kr) => holders ++= keyHolders(v, kr.key)
                     case kr => holders ++= keyHolders(v, kr.key) ++ v.guards(kr.key)
                   writes.foreach(_.keys.foreach(k => holders ++= keyHolders(v, k) ++ v.guards(k)))
               case _ =>
@@ -665,9 +684,26 @@ object RequirementsChecker extends Logging {
               case Some(_) => checkLock(r.key, kvs)
             }
 
-            // Interim: fail closed until the shared checks exist
-            case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist =>
-              throw ObjectErr(state.objectId, RequirementCheckFailure())
+            // Step-2 shared items: the key's check as a standalone guard's item (no within: the update carries its
+            // own WithinRange), then the key's K or N lock. The update's object-level locks were checked with its state
+            case r: KeyValueUpdate.SharedKeyRevision => kvs.content.get(r.key) match {
+              case None => throw ObjectErr(state.objectId, KeyExistenceError())
+              case Some(vs) =>
+                if (vs.revision != r.revision)
+                  throw ObjectErr(state.objectId, RevisionMismatch())
+                if (vs.timestamp > txTimestamp)
+                  throw ObjectErr(state.objectId, KeyTimestampError())
+                otherLock(kvs.keyLocks.get(r.key)).foreach { txid =>
+                  throw ObjectErr(state.objectId, TransactionCollision(txid))
+                }
+            }
+
+            case r: KeyValueUpdate.SharedDoesNotExist => kvs.content.get(r.key) match {
+              case None => otherLock(kvs.absentKeyLocks.get(r.key)).foreach { txid =>
+                throw ObjectErr(state.objectId, TransactionCollision(txid))
+              }
+              case Some(_) => throw ObjectErr(state.objectId, KeyExistenceError())
+            }
 
             case r: KeyValueUpdate.DoesNotExist => kvs.content.get(r.key) match {
               case None => otherLock(kvs.absentKeyLocks.get(r.key)).foreach { txid =>

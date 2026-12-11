@@ -544,4 +544,91 @@ class TransactionBuilderSuite extends AnyFunSuite with Matchers {
     val c = mkBuilder(); c.guardKeys(kvp, None, List(present(k1))); c.replaySafe("test")
     guardsOf(buildPin(c)._1) shouldBe List(SharedKeyGuard(kvp, None, List(present(k1))))
   }
+
+  test("a direct shared item identical to a guard's item is kept once") {
+    folded(None, List(present(k1)), reqs = List(SharedKeyRevision(k1, rev1))).requirements.toSet shouldBe
+      Set(KeyRevision(k3, rev1), SharedKeyRevision(k1, rev1))
+    folded(None, List(present(k1)), reqs = List(SharedKeyRevision(k1, rev1)))
+      .requirements.count(_ == SharedKeyRevision(k1, rev1)) shouldBe 1
+    folded(None, List(absent(k1)), reqs = List(SharedDoesNotExist(k1))).requirements.toSet shouldBe
+      Set(KeyRevision(k3, rev1), SharedDoesNotExist(k1))
+    folded(None, List(absent(k1)), reqs = List(SharedDoesNotExist(k1)))
+      .requirements.count(_ == SharedDoesNotExist(k1)) shouldBe 1
+  }
+
+  test("a guard item contradicting a direct shared item throws ConflictingRequirements") {
+    foldConflicts(List(present(k1, rev1)), reqs = List(SharedKeyRevision(k1, rev2)))
+    foldConflicts(List(absent(k1)), reqs = List(SharedKeyRevision(k1, rev1)))
+    foldConflicts(List(present(k1)), reqs = List(SharedDoesNotExist(k1)))
+  }
+
+  // The builder matches a guard's object by id, not by pointer: a pointer to the same object may be a
+  // DataObjectPointer or carry another store pointer, and is still the same object
+  private val kvpAlt = KeyValueObjectPointer(kvp.id, kvp.poolId, Array[Byte](7))
+  private val kvpAsData = DataObjectPointer(kvp.id, kvp.poolId, Array[Byte](7))
+
+  test("a guard beside a lock or a version bump through another pointer to its object throws ConflictingRequirements") {
+    val stage: List[TransactionBuilder => Unit] = List(
+      _.exclusiveLockRevision(kvpAlt, rev1),
+      _.sharedLockRevision(kvpAlt, rev1),
+      _.bumpVersion(kvpAlt, rev1),
+      _.exclusiveLockRevision(kvpAsData, rev1),
+      _.sharedLockRevision(kvpAsData, rev1),
+      _.bumpVersion(kvpAsData, rev1))
+    for s <- stage do
+      val before = mkBuilder(); s(before)
+      intercept[ConflictingRequirements](before.guardKeys(kvp, None, List(present(k1))))
+      val after = mkBuilder(); after.guardKeys(kvp, None, List(present(k1)))
+      intercept[ConflictingRequirements](s(after))
+  }
+
+  test("a guard beside a DataObject write through another pointer to its object throws ConflictingRequirements") {
+    val before = mkBuilder(); before.overwrite(kvpAsData, rev1, DataBuffer(Array[Byte](1)))
+    intercept[ConflictingRequirements](before.guardKeys(kvp, None, List(present(k1))))
+    val after = mkBuilder(); after.guardKeys(kvp, None, List(present(k1)))
+    after.overwrite(kvpAsData, rev1, DataBuffer(Array[Byte](1)))
+    intercept[ConflictingRequirements](buildPin(after))
+  }
+
+  test("guards and an update through different pointers to one object merge and fold by object id") {
+    val b = mkBuilder(); b.replaySafe("test")
+    b.guardKeys(kvp, None, List(present(k1)))
+    b.guardKeys(kvpAlt, None, List(absent(k2)))
+    val gs = guardsOf(buildPin(b)._1)
+    gs.size shouldBe 1
+    gs.head.items.toSet shouldBe Set(present(k1), absent(k2))
+    val c = mkBuilder(); c.guardKeys(kvp, None, List(present(k1)))
+    intercept[ConflictingRequirements](c.guardKeys(kvpAlt, None, List(present(k1, rev2))))
+    for guardFirst <- List(true, false) do
+      val d = mkBuilder()
+      if guardFirst then d.guardKeys(kvpAlt, None, List(present(k1)))
+      pinnedUpdate(d)
+      if !guardFirst then d.guardKeys(kvpAlt, None, List(present(k1)))
+      val txd = buildPin(d)._1
+      guardsOf(txd) shouldBe Nil
+      kvUpdateOf(txd).requirements.toSet shouldBe Set(KeyRevision(k3, rev1), SharedKeyRevision(k1, rev1))
+  }
+
+  test("a guard beside a refcount change or an allocation through another pointer to its object is refused") {
+    for guardFirst <- List(true, false) do
+      val b = mkBuilder(); b.replaySafe("test")
+      if guardFirst then b.guardKeys(kvp, None, List(present(k1)))
+      b.setRefcount(kvpAlt, rc1, rc2)
+      if !guardFirst then b.guardKeys(kvp, None, List(present(k1)))
+      intercept[ConflictingRequirements](buildPin(b))
+    val before = mkBuilder(); before.addAllocatingObject(kvpAlt)
+    intercept[ConflictingRequirements](before.guardKeys(kvp, None, List(absent(k1))))
+    val after = mkBuilder(); after.replaySafe("test"); after.guardKeys(kvp, None, List(absent(k1)))
+    after.addAllocatingObject(kvpAlt)
+    intercept[ConflictingRequirements](buildPin(after))
+  }
+
+  test("a guard beside a refcount change through another pointer folds away into the content-locked update") {
+    val b = mkBuilder()
+    b.guardKeys(kvpAlt, None, List(present(k1)))
+    stageJoinedAway(b)
+    val txd = buildPin(b)._1
+    guardsOf(txd) shouldBe Nil
+    kvUpdateOf(txd).requirements shouldBe Nil
+  }
 }

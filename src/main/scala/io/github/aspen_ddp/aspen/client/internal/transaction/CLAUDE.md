@@ -34,21 +34,23 @@
   entry stating the same (key, revision) on a *different* object of the transaction (the move's source). It fails
   with `UnprovenCarriedRevision`, not retried; stores refuse it with `CarriedRevisionRefused`
 - Key guards (`Transaction.guardKeys`, design `docs/superpowers/specs/2026-12-11-shared-key-guard-design.md`, Client
-  API): staged per object in `keyGuards` (ordering plus items by key) and merged, so independent callers need not
-  coordinate. A differing item on one key or a differing `within` throws `ConflictingRequirements` at once, as does a
-  guard beside `exclusiveLockRevision`, `sharedLockRevision`, `bumpVersion` or an allocation of the
-  object (either order; an allocation staged after the guard is refused at build). A guard beside `setRefcount` is
-  checked at build, in either order: allowed only when the object also has a `FullContentLock` update (a TKVL join's
-  absorbed node), into which the guard folds away entirely; otherwise `ConflictingRequirements`. `foldKeyGuards` runs at the top of
-  `buildTransaction`, behind `keyGuards.nonEmpty`, before `refuseBlindWrites` and the pin flag, so its upgrades count
-  for both. An object with a KeyValue update takes its guard into the update: under a `FullContentLock` each item must
-  agree with the lock's list and is dropped; otherwise an item on a key the update checks must agree
-  (`KeyRevision(k, r)`/`DoesNotExist(k)` cover it, `Exists`/`MayExist` are upgraded, anything else conflicts), and an
+  API): staged per object in `keyGuards` (first pointer, ordering plus items by key) and merged, so independent
+  callers need not coordinate. Every guard check matches objects by id, not pointer: another pointer to the object (a
+  `DataObjectPointer`, another store pointer) is the same object. A differing item on one key or a differing `within`
+  throws `ConflictingRequirements` at once, as does a guard beside `exclusiveLockRevision`, `sharedLockRevision`,
+  `bumpVersion` or an allocation of the object (either order; an allocation, or a DataObject write, staged after the
+  guard is refused at build). A guard beside `setRefcount` is checked at build, in either order: allowed only when
+  the object also has a `FullContentLock` update (a TKVL join's absorbed node), into which the guard folds away
+  entirely; otherwise `ConflictingRequirements`. `foldKeyGuards` runs at the top of `buildTransaction`, behind
+  `keyGuards.nonEmpty`, before `refuseBlindWrites` and the pin flag, so its upgrades count for both. An object with a
+  KeyValue update takes its guard into the update: under a `FullContentLock` each item must agree with the lock's
+  list and is dropped; otherwise an item on a key the update checks must agree (`KeyRevision(k, r)`/`DoesNotExist(k)`
+  or an identical shared item cover it, `Exists`/`MayExist` are upgraded in place, anything else conflicts), and an
   item on an unchecked key becomes `SharedKeyRevision`/`SharedDoesNotExist` (refused if the operations Insert or
-  Delete the key), plus `WithinRange(k, o)` when `within` is set and the update lacks that exact one. Every other
-  guarded object gets one `SharedKeyGuard`. A guard is not a pin: a guard-only transaction needs `replaySafe`.
-  Shared kinds passed directly to `update` are refused there on a key the operations write or another requirement
-  (not `WithinRange`) names
+  Delete the key), plus `WithinRange(k, o)` when `within` is set and the update lacks that exact one (`foldInto`
+  indexes the update's requirements by key: linear). Every other guarded object gets one `SharedKeyGuard`. A guard is
+  not a pin: a guard-only transaction needs `replaySafe`. Shared kinds passed directly to `update` are refused there
+  on a key the operations write or another requirement (not `WithinRange`) names
 - `TransactionBuilder.addAllocatingObject` adds the object's `AllocationFinalizationAction` itself, once per object, so
   every allocation records its AllocationTree entry, which repair and rebuild find objects by (rebuild-process 7).
   `ObjectAllocator` does not add it
@@ -70,10 +72,10 @@
 - A store that misses `errorTimeout` (2 s) is marked in its pool's ErrorTree for every object it hosts except the
   lock-only ones (`TransactionDescription.lockOnlyObjects`: objects the transaction only locks and never changes;
   there is nothing to repair, and the object's timestamp would not catch up; a standalone `SharedKeyGuard`'s object
-  is one, while an object whose guard folded into its update is marked as updated). A store that reported commit errors is
-  marked only for the objects it reported, again minus the lock-only ones. A client's `MissedUpdateMarker` writes one
-  batch per pool at a time and merges waiting entries by key, so a slow spell makes batches larger rather than adding
-  colliding writes. Repair: `server/repair/CLAUDE.md`
+  is one, while an object whose guard folded into its update is marked as updated). A store that reported commit
+  errors is marked only for the objects it reported, again minus the lock-only ones. A client's `MissedUpdateMarker`
+  writes one batch per pool at a time and merges waiting entries by key, so a slow spell makes batches larger rather
+  than adding colliding writes. Repair: `server/repair/CLAUDE.md`
 - ErrorTree entry: key `[poolIndex:1][objectId:16]`, value `[missedTimestamp:8][objectType:1][storePointer]`
   (`encodeErrorEntry`; type 0 Data, 1 KeyValue, 2 unknown). With the tree's pool these rebuild the object's pointer
   (`ErrorEntry.pointer`), which repair needs to read an object the AllocationTree no longer lists (repair-process 2.2).

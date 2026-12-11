@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server.store
 
 import io.github.aspen_ddp.aspen.common.ida.EncodedAppendDelta
-import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueOperation, ObjectId, ObjectRefcount, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyOrdering, KeyValueOperation, ObjectId, ObjectRefcount, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.FullContentLock
 import io.github.aspen_ddp.aspen.common.transaction._
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
@@ -14,6 +14,38 @@ object RequirementsChecker extends Logging {
 
   case class ObjectErr(objectId: ObjectId, err: RequirementError) extends Exception
   case class NonObjectErr(err: RequirementError) extends Exception
+
+  /** A requirement's collision with a holder of a lock many may hold: S (SharedRevisionLock), or G (SharedKeyGuard),
+    * where `key` is the guarded key a key-level request names, or None for a whole-object request, which collides with
+    * a guard on any key. Raised only after the requirement's own checks pass (see check). Only an S collision opens
+    * the exclusive preference window so far; a G collision is recorded with its scope
+    */
+  private enum SharedCollision:
+    case Shared(oid: ObjectId, holder: TransactionId)
+    case Guard(oid: ObjectId, holder: TransactionId, key: Option[Key])
+
+    def oid: ObjectId
+    def holder: TransactionId
+
+  /** The keys whose K or N lock a KeyValue update's key requirements take, which collide with guards on them (the
+    * lock-compatibility matrix). WithinRange takes the range lock, KeyObjectRevision the whole object, and the shared
+    * kinds take no lock of their own
+    */
+  private def keyLockingRequirement(kr: KeyValueUpdate.KeyRequirement): Boolean = kr match
+    case _: KeyValueUpdate.WithinRange | _: KeyValueUpdate.KeyObjectRevision => false
+    case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => false
+    case _ => true
+
+  /** WithinRange's check: `key` lies within the object's [min, max] under `ordering` */
+  private def checkWithinRange(objectId: ObjectId, kvs: KVObjectState, key: Key, ordering: KeyOrdering): Unit =
+    kvs.min.foreach { min =>
+      if ordering.compare(key, min) < 0 then
+        throw ObjectErr(objectId, WithinRangeError())
+    }
+    kvs.max.foreach { max =>
+      if ordering.compare(key, max) > 0 then
+        throw ObjectErr(objectId, WithinRangeError())
+    }
 
   /**
     * @param maxSliceSize The store's effective slice size limit. None disables the size check. See checkSliceSize.
@@ -97,19 +129,31 @@ object RequirementsChecker extends Logging {
             throw ObjectErr(oid, StaleObjectState())
           os
 
-    /** The held shared lock the current requirement collides with, if any. Reported only once the requirement's own
-      * checks pass (see getState), so a requirement that also fails for another reason reports that reason
+    /** The held shared lock or key guard the current requirement collides with, if any. Reported only once the
+      * requirement's own checks pass (see getState), so a requirement that also fails for another reason reports that
+      * reason
       */
-    var sharedCollision: Option[(ObjectId, TransactionId)] = None
+    var sharedCollision: Option[SharedCollision] = None
 
-    /** Objects whose only error is a collision with a held shared lock, with the holder reported */
-    var sharedBlocked: Map[ObjectId, TransactionId] = Map()
+    /** Objects whose only error is a collision with a held shared lock or key guard, with the collision reported */
+    var sharedBlocked: Map[ObjectId, SharedCollision] = Map()
 
-    /** State for every object requirement except SharedRevisionLock. `wholeObject` requirements also collide with locks
-      * on parts of a KV object, and vice versa, since part-level requirements collide with object-level locks. Held
-      * shared locks block it too, but that collision is raised only after the requirement's other checks (see the
-      * requirement loop), and it opens the exclusive preference window only for a transaction that fails on nothing
-      * else at this store: one that would get in once the shared holders release, on its retry.
+    /** Records a collision with another holder of G(k) for the first of `keys` that has one, unless a shared
+      * collision is recorded already. Only called while the object holds guards
+      */
+    def guardCollision(oid: ObjectId, kvs: KVObjectState, keys: Iterator[Key]): Unit =
+      if sharedCollision.isEmpty then
+        sharedCollision = keys.flatMap { k =>
+          kvs.keyGuards.get(k).flatMap(_.find(_ != transactionId)).map(h => SharedCollision.Guard(oid, h, Some(k)))
+        }.nextOption()
+
+    /** State for every object requirement except SharedRevisionLock and SharedKeyGuard. `wholeObject` requirements
+      * also collide with locks on parts of a KV object, and vice versa, since part-level requirements collide with
+      * object-level locks. Held shared locks block it too, and held key guards block a `wholeObject` requirement
+      * (a key-level one collides with the guards on its keys, in the KeyValueUpdate case), but that collision is
+      * raised only after the requirement's other checks (see the requirement loop), and it opens the exclusive
+      * preference window only for a transaction that fails on nothing else at this store: one that would get in once
+      * the shared holders release, on its retry.
       */
     def getState(oid: ObjectId, wholeObject: Boolean = true): ObjectState =
       val os = loaded(oid)
@@ -118,9 +162,21 @@ object RequirementsChecker extends Logging {
         if wholeObject then
           checkPartLocks(oid, os)
         os.sharedLocks.find(_ != transactionId).foreach { sharedTxId =>
-          sharedCollision = Some(oid -> sharedTxId)
+          sharedCollision = Some(SharedCollision.Shared(oid, sharedTxId))
         }
+        if wholeObject && sharedCollision.isEmpty then
+          os.kvState.foreach { kvs =>
+            if kvs.keyGuards.nonEmpty then
+              sharedCollision = kvs.guardHolders.find(_ != transactionId).map(SharedCollision.Guard(oid, _, None))
+          }
       os
+
+    /** An open exclusive preference window refuses new shared lockers and guards */
+    def checkExclusiveWindow(oid: ObjectId, os: ObjectState): Unit =
+      if os.exclusiveWaitUntil != 0 && nanoTime() - os.exclusiveWaitUntil < 0 then
+        // The waiting exclusive transaction is not tracked, so the collision names this one. It is never a
+        // completed transaction, which keeps the driver from treating the collision as a stale race.
+        throw ObjectErr(oid, TransactionCollision(transactionId))
 
     /** A shared lock excludes every transaction that modifies or exclusively locks the object */
     def getSharedState(oid: ObjectId): ObjectState =
@@ -128,10 +184,18 @@ object RequirementsChecker extends Logging {
       if !applying then
         checkObjectLocks(oid, os)
         checkPartLocks(oid, os)
-        if os.exclusiveWaitUntil != 0 && nanoTime() - os.exclusiveWaitUntil < 0 then
-          // The waiting exclusive transaction is not tracked, so the collision names this one. It is never a
-          // completed transaction, which keeps the driver from treating the collision as a stale race.
-          throw ObjectErr(oid, TransactionCollision(transactionId))
+        checkExclusiveWindow(oid, os)
+      os
+
+    /** A SharedKeyGuard collides with object-level locks (X, C) and the exclusive preference window, as a shared lock
+      * does, but not with locks on other parts of the object: of those, only the K/N lock of each key it names, which
+      * the guard's case checks. Shared locks, range locks and other guards are compatible with it
+      */
+    def getGuardState(oid: ObjectId): ObjectState =
+      val os = loaded(oid)
+      if !applying then
+        checkObjectLocks(oid, os)
+        checkExclusiveWindow(oid, os)
       os
 
     var objectErrors: Map[ObjectId, RequirementError] = Map()
@@ -205,6 +269,11 @@ object RequirementsChecker extends Logging {
                   else kvs.absentKeyLocks.get(key)
                 collide(r.objectPointer.id, holder)
               }
+              // A key-level request collides with other guards on the keys it locks; a whole-object one did in
+              // getState
+              if !wholeObject && kvs.keyGuards.nonEmpty then
+                guardCollision(r.objectPointer.id, kvs,
+                  r.requirements.iterator.filter(keyLockingRequirement).map(_.key) ++ writes.get.keys.iterator)
 
             // The measure is the serialized KVObjectState, which is what the store persists for the object
             // (RequirementsApplyer sets data = kvs.encode()), with the growth that the commit votes held beside this
@@ -224,12 +293,33 @@ object RequirementsChecker extends Logging {
           case r: SharedRevisionLock =>
             checkRevision(getSharedState(r.objectPointer.id), r.requiredRevision, txTimestamp)
 
-          // Interim: fails closed until the guard's check exists
-          case r: SharedKeyGuard => throw ObjectErr(r.objectPointer.id, RequirementCheckFailure())
+          // Per item: the within check (as WithinRange), the key's check (as KeyRevision or DoesNotExist), then the
+          // key's K or N lock
+          case r: SharedKeyGuard =>
+            val oid = r.objectPointer.id
+            val state = getGuardState(oid)
+            val kvs = state.kvState.getOrElse(throw ObjectErr(oid, ObjectTypeError()))
+            r.items.foreach { item =>
+              r.within.foreach(ordering => checkWithinRange(oid, kvs, item.key, ordering))
+              val present = kvs.content.get(item.key)
+              item match
+                case SharedKeyGuard.Item.Present(_, revision) => present match
+                  case None => throw ObjectErr(oid, KeyExistenceError())
+                  case Some(vs) =>
+                    if vs.revision != revision then
+                      throw ObjectErr(oid, RevisionMismatch())
+                    if vs.timestamp > txTimestamp then
+                      throw ObjectErr(oid, KeyTimestampError())
+                case SharedKeyGuard.Item.Absent(_) =>
+                  if present.nonEmpty then
+                    throw ObjectErr(oid, KeyExistenceError())
+              if !applying then
+                collide(oid, if present.nonEmpty then kvs.keyLocks.get(item.key) else kvs.absentKeyLocks.get(item.key))
+            }
         }
-        sharedCollision.foreach { (oid, holder) =>
-          sharedBlocked += oid -> holder
-          throw ObjectErr(oid, TransactionCollision(holder))
+        sharedCollision.foreach { c =>
+          sharedBlocked += c.oid -> c
+          throw ObjectErr(c.oid, TransactionCollision(c.holder))
         }
       } catch {
         case err: ObjectErr => objectErrors += (err.objectId -> err.err)
@@ -265,11 +355,15 @@ object RequirementsChecker extends Logging {
     // revision, another lock, a non-object error) could not commit after the holders release, so it would only starve
     // shared lockers (transaction-requirements 4, exclusive preference window)
     val onlySharedBlocked = sharedBlocked.nonEmpty && nonObjectErrors.isEmpty && objectErrors.forall { (oid, err) =>
-      sharedBlocked.get(oid).exists(holder => err == TransactionCollision(holder))
+      sharedBlocked.get(oid).exists(c => err == TransactionCollision(c.holder))
     }
     if onlySharedBlocked then
       val until = nanoTime() + SharedRevisionLock.ExclusivePreferenceWindow.toNanos
-      sharedBlocked.keysIterator.foreach(oid => objects(oid).exclusiveWaitUntil = until)
+      // Only a collision with S holders opens a window so far: a collision with guards opens none
+      sharedBlocked.valuesIterator.foreach {
+        case SharedCollision.Shared(oid, _) => objects(oid).exclusiveWaitUntil = until
+        case _: SharedCollision.Guard =>
+      }
 
     (objectErrors, nonObjectErrors)
   }
@@ -281,6 +375,10 @@ object RequirementsChecker extends Logging {
     /** Every holder of a lock that lets it change the object (ObjectState.lockedWriteTransactions) */
     def writers: Set[TransactionId]
     def shared: Set[TransactionId]
+    /** The holders of a SharedKeyGuard on `k` (G) */
+    def guards(k: Key): Set[TransactionId]
+    /** The holders of a SharedKeyGuard on any key */
+    def anyGuards: Set[TransactionId]
     def keyPresent(k: Key): Boolean
 
   /** The locks an object state holds. Displaced holders count (ObjectState.displacedLocks) */
@@ -294,6 +392,8 @@ object RequirementsChecker extends Logging {
       current.toSet ++ os.displacedLocks.iterator.collect { case (`s`, t) => t }
     def writers: Set[TransactionId] = os.lockedWriteTransactions
     def shared: Set[TransactionId] = os.sharedLocks
+    def guards(k: Key): Set[TransactionId] = os.kvState.flatMap(_.keyGuards.get(k)).getOrElse(Set())
+    def anyGuards: Set[TransactionId] = os.kvState.map(_.guardHolders).getOrElse(Set())
     def keyPresent(k: Key): Boolean = os.kvState.exists(_.content.contains(k))
 
   /** The locks `holder`'s commit vote would take on `os` (RequirementsLocker.plannedLocks), as if it alone held any */
@@ -302,6 +402,7 @@ object RequirementsChecker extends Logging {
     import RequirementsLocker.PlannedLock
     private val me = Set(holder)
     private val slots = planned.iterator.collect { case PlannedLock.Slot(s) => s }.toSet
+    private val guarded = planned.iterator.collect { case PlannedLock.Guard(k) => k }.toSet
     // A Key slot of an absent key takes nothing (RequirementsLocker.take)
     def slot(s: LockSlot): Set[TransactionId] = s match
       case LockSlot.Key(k) if !keyPresent(k) => Set()
@@ -309,6 +410,8 @@ object RequirementsChecker extends Logging {
     def writers: Set[TransactionId] =
       if planned.exists(_ == PlannedLock.Range) || slots.exists(s => slot(s).nonEmpty) then me else Set()
     def shared: Set[TransactionId] = if planned.exists(_ == PlannedLock.Shared) then me else Set()
+    def guards(k: Key): Set[TransactionId] = if guarded.contains(k) then me else Set()
+    def anyGuards: Set[TransactionId] = if guarded.nonEmpty then me else Set()
     def keyPresent(k: Key): Boolean = os.kvState.exists(_.content.contains(k))
 
   /** The other transactions holding locks on `only` that this transaction's requirements and KeyValue writes would
@@ -342,11 +445,14 @@ object RequirementsChecker extends Logging {
       req match
         case r: TransactionObjectRequirement =>
           locks(r.objectPointer.id).foreach: v =>
-            // Object-level locks collide with every request; held shared locks with every non-shared one
+            // Object-level locks collide with every request; held shared locks with every non-shared one, guards with
+            // whole-object requests and key-level ones on their keys (the lock-compatibility matrix)
             holders ++= v.slot(LockSlot.Object) ++ v.slot(LockSlot.Content)
             r match
               case _: SharedRevisionLock =>
                 holders ++= v.writers
+              case g: SharedKeyGuard =>
+                g.items.foreach(item => holders ++= keyHolders(v, item.key))
               case kv: KeyValueUpdate =>
                 holders ++= v.shared
                 val writes = kvWrites.get(kv.objectPointer.id)
@@ -354,16 +460,17 @@ object RequirementsChecker extends Logging {
                   kv.requirements.exists(_.isInstanceOf[KeyValueUpdate.KeyObjectRevision]) ||
                   writes.exists(_.objectLevel)
                 if wholeObject then
-                  holders ++= v.writers
+                  holders ++= v.writers ++ v.anyGuards
                 else
                   // WithinRange collides only with whole-object requests, through the range locks
                   kv.requirements.foreach:
                     case _: KeyValueUpdate.WithinRange =>
                     case _: KeyValueUpdate.KeyObjectRevision =>
-                    case kr => holders ++= keyHolders(v, kr.key)
-                  writes.foreach(_.keys.foreach(k => holders ++= keyHolders(v, k)))
+                    case kr if !keyLockingRequirement(kr) => holders ++= keyHolders(v, kr.key)
+                    case kr => holders ++= keyHolders(v, kr.key) ++ v.guards(kr.key)
+                  writes.foreach(_.keys.foreach(k => holders ++= keyHolders(v, k) ++ v.guards(k)))
               case _ =>
-                holders ++= v.writers ++ v.shared
+                holders ++= v.writers ++ v.shared ++ v.anyGuards
         case _ =>
     holders - transactionId
 
@@ -516,15 +623,7 @@ object RequirementsChecker extends Logging {
               if (state.metadata.revision != r.revision)
                 throw ObjectErr(state.objectId, RevisionMismatch())
 
-            case r: KeyValueUpdate.WithinRange =>
-              kvs.min.foreach { min =>
-                if (r.ordering.compare(r.key, min) < 0)
-                  throw ObjectErr(state.objectId, WithinRangeError())
-              }
-              kvs.max.foreach { max =>
-                if (r.ordering.compare(r.key, max) > 0)
-                  throw ObjectErr(state.objectId, WithinRangeError())
-              }
+            case r: KeyValueUpdate.WithinRange => checkWithinRange(state.objectId, kvs, r.key, r.ordering)
 
             case r: KeyValueUpdate.Exists => kvs.content.get(r.key) match {
               case None => throw ObjectErr(state.objectId, KeyExistenceError())

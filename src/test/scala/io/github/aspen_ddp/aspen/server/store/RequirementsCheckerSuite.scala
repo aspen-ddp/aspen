@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, SetMax, SetRight, KeyValueOperation, KeyValueObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
-import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, CarriedRevisions, AppendMismatch, VersionBump, WithinRangeError}
+import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, ObjectTypeError, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedKeyGuard, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, CarriedRevisions, AppendMismatch, VersionBump, WithinRangeError}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -239,7 +239,8 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
            SharedRevisionLock(p1, rev1),
            VersionBump(p1, rev1),
            DataUpdate(p1, rev1, DataUpdateOperation.Overwrite),
-           RefcountUpdate(p1, deleted, ObjectRefcount(3, 1)))
+           RefcountUpdate(p1, deleted, ObjectRefcount(3, 1)),
+           SharedKeyGuard(kp1, None, List(SharedKeyGuard.Item.Present(Key(Array[Byte](1)), rev1))))
     do
       val (oerrs, errs) = RequirementsTesting.check(tx1, HLCTimestamp.now, List(req), objects(), updates)
       withClue(req.toString) {
@@ -1692,5 +1693,220 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
     RequirementsApplyer.appliedBy(tx1, ts1, reqs, HashMap(oid1 -> o1), allocatedOver = Set(oid1)) shouldBe Set(oid1)
     o1.metadata = Metadata(rev1, ObjectRefcount.Default, ts1)
     RequirementsApplyer.appliedBy(tx1, ts1, reqs, HashMap(oid1 -> o1), allocatedOver = Set(oid1)) shouldBe empty
+  }
+
+  // ---- SharedKeyGuard: the guard's checks and lock class G ----
+
+  private val ga = Key(Array[Byte](0x20))
+  private val gb = Key(Array[Byte](0x30))
+  private val gc = Key(Array[Byte](0x40))
+  private val gOut = Key(Array[Byte](0x60))
+  private val presentA = SharedKeyGuard.Item.Present(ga, rev1)
+  private val absentB = SharedKeyGuard.Item.Absent(gb)
+
+  /** A KeyValue object at rev1 bounded by [0x10, 0x50], holding `ga` and `gc` at rev1, `gb` absent */
+  private def guardObject(): Map[ObjectId, ObjectState] =
+    val objects = emptyKVObject()
+    val kvs = objects(oid1).kvState.get
+    kvs.content += ga -> new ValueState(Value(Array[Byte]()), rev1, ts1)
+    kvs.content += gc -> new ValueState(Value(Array[Byte]()), rev1, ts1)
+    kvs.min = Some(Key(Array[Byte](0x10)))
+    kvs.max = Some(Key(Array[Byte](0x50)))
+    objects
+
+  private def guard(items: SharedKeyGuard.Item*): SharedKeyGuard =
+    SharedKeyGuard(kp1, Some(ByteArrayKeyOrdering), items.toList)
+
+  /** One transaction's requirements and object data on oid1 */
+  private case class Reqs(reqs: List[TransactionRequirement], ops: Option[List[KeyValueOperation]] = None):
+    val updates: Map[ObjectId, DataBuffer] = ops.map(o => Map(oid1 -> kvData(o))).getOrElse(Map())
+    def writes: Map[ObjectId, KVWrites] = KVWrites.from(reqs, updates)
+    def check(txid: TransactionId, objects: Map[ObjectId, ObjectState], applying: Boolean = false,
+              txTimestamp: HLCTimestamp = HLCTimestamp.now, time: Long = 0L) =
+      RequirementsTesting.check(txid, txTimestamp, reqs, objects, updates, applying = applying,
+        nanoTime = () => time)
+    def lock(txid: TransactionId, objects: Map[ObjectId, ObjectState]): Unit =
+      check(txid, objects) shouldBe (Map(), Nil)
+      RequirementsLocker.lock(txid, reqs, objects, writes)
+
+  private def guarding(items: SharedKeyGuard.Item*) = Reqs(List(guard(items*)))
+  /** A key-level KeyValue update: `reqs`, and `ops` as its operations */
+  private def kvUpdate(reqs: List[KeyValueUpdate.KeyRequirement], ops: List[KeyValueOperation] = Nil,
+                       requiredRevision: Option[ObjectRevision] = None) =
+    Reqs(List(KeyValueUpdate(kp1, requiredRevision, None, reqs, deletesKeys = ops.exists(_.isInstanceOf[Delete]))),
+      Some(ops))
+  private val writeA = kvUpdate(List(KeyRevision(ga, rev1)), List(insert(ga)))
+  private val insertB = kvUpdate(List(KeyValueUpdate.DoesNotExist(gb)), List(insert(gb)))
+  private val writeC = kvUpdate(List(KeyRevision(gc, rev1)), List(insert(gc)))
+  private val wholeObject = kvUpdate(Nil, requiredRevision = Some(rev1))
+
+  /** tx1 locks `held`, then tx2 is checked with `request`. Returns tx2's object errors */
+  private def heldThenRequest(held: Reqs, request: Reqs,
+                              objects: Map[ObjectId, ObjectState] = guardObject()): Map[ObjectId, RequirementError] =
+    held.lock(tx1, objects)
+    val (oerrs, errs) = request.check(tx2, objects)
+    errs shouldBe Nil
+    oerrs
+
+  test("SharedKeyGuard passes on a present key at its revision and an absent key") {
+    guarding(presentA, absentB).check(tx2, guardObject()) shouldBe (Map(), Nil)
+  }
+
+  test("SharedKeyGuard fails on a present item at the wrong revision with RevisionMismatch") {
+    guarding(SharedKeyGuard.Item.Present(ga, rev2)).check(tx2, guardObject())._1 shouldBe
+      Map(oid1 -> RevisionMismatch())
+  }
+
+  test("SharedKeyGuard fails on an absent item whose key is present, or a present item whose key is absent") {
+    guarding(SharedKeyGuard.Item.Absent(ga)).check(tx2, guardObject())._1 shouldBe Map(oid1 -> KeyExistenceError())
+    guarding(SharedKeyGuard.Item.Present(gb, rev1)).check(tx2, guardObject())._1 shouldBe
+      Map(oid1 -> KeyExistenceError())
+  }
+
+  test("SharedKeyGuard fails on a key timestamp later than the transaction's with KeyTimestampError") {
+    val objects = guardObject()
+    objects(oid1).kvState.get.content += ga -> new ValueState(Value(Array[Byte]()), rev1, HLCTimestamp(100))
+    guarding(presentA).check(tx2, objects, txTimestamp = HLCTimestamp(50))._1 shouldBe
+      Map(oid1 -> KeyTimestampError())
+  }
+
+  test("SharedKeyGuard fails on a key outside [min, max] under within, and passes it with within = None") {
+    guarding(SharedKeyGuard.Item.Absent(gOut)).check(tx2, guardObject())._1 shouldBe Map(oid1 -> WithinRangeError())
+    Reqs(List(SharedKeyGuard(kp1, None, List(SharedKeyGuard.Item.Absent(gOut))))).check(tx2, guardObject()) shouldBe
+      (Map(), Nil)
+  }
+
+  test("SharedKeyGuard on an object that is not a KeyValue object fails with ObjectTypeError") {
+    val objects = sharedLockFixture()
+    guarding(presentA).check(tx2, objects)._1 shouldBe Map(oid1 -> ObjectTypeError())
+  }
+
+  test("two guards on the same key both pass, present and absent") {
+    heldThenRequest(guarding(presentA, absentB), guarding(presentA, absentB)) shouldBe Map()
+  }
+
+  test("a guard passes beside a held SharedRevisionLock") {
+    heldThenRequest(Reqs(List(SharedRevisionLock(kp1, rev1))), guarding(presentA, absentB)) shouldBe Map()
+  }
+
+  test("a guard passes beside a held WithinRange-only update") {
+    val within = kvUpdate(List(KeyValueUpdate.WithinRange(gb, ByteArrayKeyOrdering)))
+    heldThenRequest(within, guarding(presentA, absentB)) shouldBe Map()
+  }
+
+  test("a guard on a passes while other keys are K- or N-locked") {
+    heldThenRequest(kvUpdate(List(KeyRevision(gc, rev1))), guarding(presentA)) shouldBe Map()
+    heldThenRequest(kvUpdate(List(KeyValueUpdate.DoesNotExist(gb))), guarding(presentA)) shouldBe Map()
+  }
+
+  test("a guard collides with a held K or N lock on its key") {
+    heldThenRequest(kvUpdate(List(KeyRevision(ga, rev1))), guarding(presentA)) shouldBe
+      Map(oid1 -> TransactionCollision(tx1))
+    heldThenRequest(kvUpdate(List(KeyValueUpdate.DoesNotExist(gb))), guarding(absentB)) shouldBe
+      Map(oid1 -> TransactionCollision(tx1))
+  }
+
+  test("a guard collides with a held exclusive (X) or content (C) lock") {
+    heldThenRequest(Reqs(List(ExclusiveRevisionLock(kp1, rev1))), guarding(absentB)) shouldBe
+      Map(oid1 -> TransactionCollision(tx1))
+    val content = Reqs(List(KeyValueUpdate(kp1, None,
+      Some(FullContentLock(List(KeyRevision(ga, rev1), KeyRevision(gc, rev1)))), Nil)), Some(Nil))
+    heldThenRequest(content, guarding(absentB)) shouldBe Map(oid1 -> TransactionCollision(tx1))
+  }
+
+  test("a guard collides with an open exclusive preference window, naming its own transaction") {
+    val objects = guardObject()
+    objects(oid1).exclusiveWaitUntil = now + window
+    guarding(absentB).check(tx2, objects, time = now)._1 shouldBe Map(oid1 -> TransactionCollision(tx2))
+    guarding(absentB).check(tx2, objects, time = now + window) shouldBe (Map(), Nil)
+  }
+
+  test("a key-level write of a key collides with a held guard on it, and opens no object window") {
+    val objects = guardObject()
+    heldThenRequest(guarding(presentA), writeA, objects) shouldBe Map(oid1 -> TransactionCollision(tx1))
+    objects(oid1).exclusiveWaitUntil shouldBe 0L
+    heldThenRequest(guarding(absentB), insertB) shouldBe Map(oid1 -> TransactionCollision(tx1))
+  }
+
+  test("a key-level requirement on a guarded key collides with the guard") {
+    heldThenRequest(guarding(presentA), kvUpdate(List(KeyValueUpdate.Exists(ga)))) shouldBe
+      Map(oid1 -> TransactionCollision(tx1))
+    heldThenRequest(guarding(absentB), kvUpdate(List(KeyValueUpdate.MayExist(gb)))) shouldBe
+      Map(oid1 -> TransactionCollision(tx1))
+  }
+
+  test("a key-level write of another key passes beside a guard") {
+    heldThenRequest(guarding(presentA, absentB), writeC) shouldBe Map()
+  }
+
+  test("a whole-object request collides with a held guard on any key") {
+    heldThenRequest(guarding(absentB), wholeObject) shouldBe Map(oid1 -> TransactionCollision(tx1))
+    heldThenRequest(guarding(presentA), Reqs(List(VersionBump(kp1, rev1)))) shouldBe
+      Map(oid1 -> TransactionCollision(tx1))
+  }
+
+  test("a requirement's own failure is reported before its collision with a guard") {
+    heldThenRequest(guarding(presentA), kvUpdate(List(KeyRevision(ga, rev2)), List(insert(ga)))) shouldBe
+      Map(oid1 -> RevisionMismatch())
+  }
+
+  test("applying a committed transaction ignores held guards") {
+    val objects = guardObject()
+    guarding(presentA, absentB).lock(tx1, objects)
+    for request <- List(writeA, insertB, wholeObject) do
+      withClue(request.toString) {
+        request.check(tx2, objects, applying = true) shouldBe (Map(), Nil)
+      }
+  }
+
+  test("lockHolders reports a guard holder to a writer of its key and to a whole-object request only") {
+    val objects = guardObject()
+    guarding(presentA, absentB).lock(tx1, objects)
+    def holders(r: Reqs) = RequirementsChecker.lockHolders(tx2, r.reqs, objects, r.writes, Set(oid1))
+    holders(writeA) shouldBe Set(tx1)
+    holders(insertB) shouldBe Set(tx1)
+    holders(wholeObject) shouldBe Set(tx1)
+    holders(Reqs(List(VersionBump(kp1, rev1)))) shouldBe Set(tx1)
+    holders(writeC) shouldBe Set()
+    holders(guarding(presentA)) shouldBe Set()
+    holders(Reqs(List(SharedRevisionLock(kp1, rev1)))) shouldBe Set()
+  }
+
+  test("lockHolders reports K, N, X and C holders to a guard, and no S or R holder") {
+    def holders(held: Reqs, waiter: Reqs) =
+      val objects = guardObject()
+      held.lock(tx1, objects)
+      RequirementsChecker.lockHolders(tx2, waiter.reqs, objects, waiter.writes, Set(oid1))
+    holders(kvUpdate(List(KeyRevision(ga, rev1))), guarding(presentA)) shouldBe Set(tx1)
+    holders(kvUpdate(List(KeyValueUpdate.DoesNotExist(gb))), guarding(absentB)) shouldBe Set(tx1)
+    holders(kvUpdate(List(KeyRevision(gc, rev1))), guarding(presentA, absentB)) shouldBe Set()
+    holders(Reqs(List(ExclusiveRevisionLock(kp1, rev1))), guarding(absentB)) shouldBe Set(tx1)
+    holders(Reqs(List(SharedRevisionLock(kp1, rev1))), guarding(absentB)) shouldBe Set()
+    holders(kvUpdate(List(KeyValueUpdate.WithinRange(gb, ByteArrayKeyOrdering))), guarding(absentB)) shouldBe Set()
+  }
+
+  test("a guard's planned locks collide exactly as the locks it takes") {
+    val kinds: List[Reqs] = List(
+      guarding(presentA), guarding(absentB), guarding(presentA, absentB),
+      writeA, insertB, writeC, wholeObject,
+      kvUpdate(List(KeyRevision(ga, rev1))),
+      kvUpdate(List(KeyValueUpdate.DoesNotExist(gb))),
+      kvUpdate(List(KeyValueUpdate.WithinRange(gb, ByteArrayKeyOrdering))),
+      Reqs(List(SharedRevisionLock(kp1, rev1))),
+      Reqs(List(ExclusiveRevisionLock(kp1, rev1))))
+    val guards = kinds.take(3)
+    val pairs = (for g <- guards; k <- kinds yield List(g -> k, k -> g)).flatten.distinct
+    val collided = for (holder, waiter) <- pairs yield
+      val objects = guardObject()
+      val planned = RequirementsLocker.plannedLocks(holder.reqs, objects, holder.writes).map(_._2)
+      val view = RequirementsChecker.PlannedLocks(tx1, objects(oid1), planned)
+      val fromPlan = RequirementsChecker.lockHoldersIn(tx2, waiter.reqs, waiter.writes,
+        o => if o == oid1 then Some(view) else None)
+      holder.lock(tx1, objects)
+      withClue(s"holder $holder, waiter $waiter: ") {
+        fromPlan shouldBe RequirementsChecker.lockHolders(tx2, waiter.reqs, objects, waiter.writes, Set(oid1))
+      }
+      fromPlan.nonEmpty
+    collided.toSet shouldBe Set(true, false)
   }
 }

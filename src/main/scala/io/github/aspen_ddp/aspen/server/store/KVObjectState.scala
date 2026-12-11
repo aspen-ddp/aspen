@@ -31,6 +31,29 @@ class KVObjectState(
   var keyLocks: Map[Key, TransactionId] = Map()
 ) {
 
+  /** SharedKeyGuard holders (lock class G) by key, the key present or absent. Kept apart from `content` and
+    * `keyLocks`, so an applied Delete or Insert of a guarded key leaves its holders in place; they go only when each
+    * releases (RequirementsLocker.unlock). An entry never holds an empty set. G holders never change the object, so
+    * they are in ObjectState.lockHolders but not lockedWriteTransactions
+    */
+  var keyGuards: Map[Key, Set[TransactionId]] = Map()
+
+  /** Adds `transactionId` to the holders of G(key) */
+  def addGuard(key: Key, transactionId: TransactionId): Unit =
+    keyGuards += key -> (keyGuards.getOrElse(key, Set()) + transactionId)
+
+  /** Removes `transactionId` from the holders of G(key), dropping the entry once it has none */
+  def removeGuard(key: Key, transactionId: TransactionId): Unit =
+    keyGuards.get(key).foreach { holders =>
+      val rest = holders - transactionId
+      if rest.isEmpty then keyGuards -= key
+      else keyGuards += key -> rest
+    }
+
+  /** Every holder of a guard on any key */
+  def guardHolders: Set[TransactionId] =
+    if keyGuards.isEmpty then Set() else keyGuards.valuesIterator.flatten.toSet
+
   /** Removes `key`'s entry and its lock (`keyLocks` invariant). Every removal of a key from `content` comes here */
   def removeKey(key: Key): Unit =
     content -= key

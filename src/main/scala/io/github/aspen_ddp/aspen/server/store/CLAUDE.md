@@ -29,6 +29,13 @@
 - Stores hold requirement locks from a commit vote until the transaction resolves. `SharedRevisionLock` is a
   non-exclusive requirement on an object's revision: many transactions may hold it, but it collides with any write
   to that object
+- `SharedKeyGuard` takes lock class G per item key (`KVObjectState.keyGuards`, many holders, kept apart from `content`
+  and `keyLocks`, so an applied Insert or Delete of the key leaves its holders; empty entries dropped). Matrix
+  (design `2026-12-11-shared-key-guard-design.md`): a guard collides with X, C, the exclusive preference window and
+  the K/N lock of its keys, not with S, R or other guards; key-level requests collide with G on their keys and
+  whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks; a G
+  collision opens no window yet). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G check
+  is behind a `keyGuards.nonEmpty` test
 - Single-holder lock slots (X, content, present key, absent key) are taken by `RequirementsLocker.take`. A holder
   found there (only a recovered commit vote, which locks without a check, can meet one) is kept in
   `ObjectState.displacedLocks`, and `give` hands the slot back to it when the current holder releases, so two

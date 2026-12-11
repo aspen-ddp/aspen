@@ -50,8 +50,8 @@ class ObjectState(val objectId: ObjectId,
   }
 
   /** Transactions holding a lock that lets them change this object. Reported to readers, which wait for a store
-    * to apply such a transaction once they know it committed. SharedRevisionLock holders are excluded: they never
-    * change the object
+    * to apply such a transaction once they know it committed. SharedRevisionLock and SharedKeyGuard holders
+    * (KVObjectState.keyGuards) are excluded: they never change the object
     */
   def lockedWriteTransactions: Set[TransactionId] = {
     var s = Set[TransactionId]()
@@ -85,8 +85,12 @@ class ObjectState(val objectId: ObjectId,
     lockedToTransaction.nonEmpty || kvState.exists(kvs => kvs.contentLocked.nonEmpty || kvs.rangeLocks.nonEmpty) ||
       displacedLocks.exists((slot, _) => slot == LockSlot.Object || slot == LockSlot.Content)
 
-  /** Every transaction holding any lock on this object, shared locks included */
-  def lockHolders: Set[TransactionId] = lockedWriteTransactions ++ sharedLocks
+  /** Every transaction holding any lock on this object, shared locks and key guards included */
+  def lockHolders: Set[TransactionId] =
+    val held = lockedWriteTransactions ++ sharedLocks
+    kvState match
+      case Some(kvs) if kvs.keyGuards.nonEmpty => held ++ kvs.guardHolders
+      case _ => held
 }
 
 /** A single-holder lock slot of an object: its exclusive lock (X), a KeyValue object's content lock (C), a present

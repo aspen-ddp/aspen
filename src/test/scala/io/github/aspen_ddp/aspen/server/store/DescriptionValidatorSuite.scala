@@ -169,7 +169,7 @@ class DescriptionValidatorSuite extends AnyFunSuite with Matchers:
     validate(txd(List(upd(List(KeyValueUpdate.SharedKeyRevision(k1, rev0), KeyValueUpdate.KeyRevision(k1, rev0)))))).isDefined shouldBe true
     validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.Exists(k1)))))).isDefined shouldBe true
     validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.SharedKeyRevision(k1, rev0)))))).isDefined shouldBe true
-    validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.SharedDoesNotExist(k2))))))shouldBe None
+    validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.SharedDoesNotExist(k2)))))) shouldBe None
   }
 
   test("a WithinRange on a shared item's key is valid") {

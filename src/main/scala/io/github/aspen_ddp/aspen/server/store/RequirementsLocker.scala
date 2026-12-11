@@ -62,11 +62,14 @@ object RequirementsLocker extends Logging {
     else if state.displacedLocks.nonEmpty then
       state.displacedLocks = state.displacedLocks.filterNot(_ == (slot, transactionId))
 
-  /** The locks a commit vote takes (lock): a single-holder slot, a SharedRevisionLock or a KeyValue range lock */
+  /** The locks a commit vote takes (lock): a single-holder slot, a SharedRevisionLock, a KeyValue range lock or a
+    * SharedKeyGuard item's guard on its key (class G, KVObjectState.keyGuards)
+    */
   enum PlannedLock:
     case Slot(slot: LockSlot)
     case Shared
     case Range
+    case Guard(key: Key)
 
   /** The locks lock takes, by object, in the order it takes them. A key requirement or write whose lock depends on
     * whether the key is present takes the slot the state's current content selects. A KeyValue requirement on an
@@ -117,8 +120,11 @@ object RequirementsLocker extends Logging {
                     w.keys.foreach(keySlot(os, _))
                   }
               case _: SharedRevisionLock => planned += oid -> PlannedLock.Shared
-              // Interim: the guard's check fails closed (RequirementsChecker), so nothing is planned
-              case _: SharedKeyGuard =>
+              case g: SharedKeyGuard =>
+                if os.kvState.isEmpty then
+                  notKV(oid)
+                else
+                  g.items.foreach(item => planned += oid -> PlannedLock.Guard(item.key))
               case _ => slot(oid, LockSlot.Object)
           }
     planned.result()
@@ -146,6 +152,8 @@ object RequirementsLocker extends Logging {
         case PlannedLock.Slot(s) => take(state, s, transactionId, recovered)
         case PlannedLock.Shared => state.sharedLocks += transactionId
         case PlannedLock.Range => state.kvState.foreach(_.rangeLocks += transactionId)
+        // Many holders, so nothing is displaced, recovered or not
+        case PlannedLock.Guard(k) => state.kvState.foreach(_.addGuard(k, transactionId))
     }
     growth.foreach((oid, g) => objects.get(oid).foreach(os => os.sliceReservations += transactionId -> g))
 
@@ -206,7 +214,10 @@ object RequirementsLocker extends Logging {
 
           case r: SharedRevisionLock => getState(r.objectPointer.id).sharedLocks -= transactionId
 
-          case _: SharedKeyGuard =>
+          case r: SharedKeyGuard =>
+            getState(r.objectPointer.id).kvState.foreach { kvs =>
+              r.items.foreach(i => kvs.removeGuard(i.key, transactionId))
+            }
         }
       } catch {
         case e: Throwable => logger.error(s"Unexpected error in transaction lock of $transactionId: $e")

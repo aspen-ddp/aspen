@@ -1,10 +1,11 @@
 package io.github.aspen_ddp.aspen.server.store
 
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
+import io.github.aspen_ddp.aspen.common.ida.Replication
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Key, KeyValueOperation, KeyValueObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, FullContentLock, KeyRevision}
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, KeyValueUpdate, TransactionId, TransactionRequirement}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, KeyValueUpdate, SharedKeyGuard, TransactionId, TransactionRequirement}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -94,3 +95,47 @@ class RequirementsLockerSuite extends AnyFunSuite with Matchers:
     os.objectLevelLocked shouldBe false
     os.displacedLocks = List(LockSlot.Content -> tx1)
     os.objectLevelLocked shouldBe true
+
+  // ---- SharedKeyGuard: lock class G, by key, apart from keyLocks ----
+
+  private val guard = SharedKeyGuard(ptr, None,
+    List(SharedKeyGuard.Item.Present(present, rev), SharedKeyGuard.Item.Absent(absent)))
+
+  private def lockGuard(os: ObjectState, tx: TransactionId, recovered: Boolean = false): Unit =
+    RequirementsLocker.lock(tx, List(guard), Map(oid -> os), Map(), recovered = recovered)
+
+  test("a guard's lock adds its holder to keyGuards by key, and unlock leaves keyGuards empty"):
+    val os = kvObject()
+    lockGuard(os, tx1)
+    os.kvState.get.keyGuards shouldBe Map(present -> Set(tx1), absent -> Set(tx1))
+    unlock(os, tx1, guard)
+    os.kvState.get.keyGuards shouldBe Map()
+
+  test("two guard holders of one key: unlocking one leaves the other"):
+    val os = kvObject()
+    lockGuard(os, tx1)
+    lockGuard(os, tx2)
+    unlock(os, tx1, guard)
+    os.kvState.get.keyGuards shouldBe Map(present -> Set(tx2), absent -> Set(tx2))
+    unlock(os, tx2, guard)
+    os.kvState.get.keyGuards shouldBe Map()
+
+  test("a recovered guard adds its holder with no displaced lock"):
+    val os = kvObject()
+    lockGuard(os, tx1)
+    lockGuard(os, tx2, recovered = true)
+    os.kvState.get.keyGuards shouldBe Map(present -> Set(tx1, tx2), absent -> Set(tx1, tx2))
+    os.displacedLocks shouldBe Nil
+
+  test("an applied Delete of a guarded key leaves the guard holder in keyGuards and no lock in keyLocks"):
+    val os = kvObject()
+    lockGuard(os, tx1)
+    val delete = KeyValueUpdate(ptr, None, None, List(KeyRevision(present, rev)), deletesKeys = true)
+    val data = KeyValueOperation.encode(List(Delete(present)), Replication(3, 2))(0)
+    val result = RequirementsTesting.apply(tx2, HLCTimestamp(10), List(delete), Map(oid -> os), Map(oid -> data))
+    result.uncommittable shouldBe Set()
+    os.kvState.get.content.contains(present) shouldBe false
+    os.kvState.get.keyGuards(present) shouldBe Set(tx1)
+    os.kvState.get.keyLocks.contains(present) shouldBe false
+    unlock(os, tx1, guard)
+    os.kvState.get.keyGuards shouldBe Map()

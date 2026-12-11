@@ -356,7 +356,7 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
     val before = o.data.getByteArray.clone()
     val guard = SharedKeyGuard(kp1, None, List(SharedKeyGuard.Item.Absent(Key(Array[Byte](1)))))
     val result = RequirementsTesting.apply(tx1, HLCTimestamp(100), List(guard), HashMap(oid1 -> o), HashMap())
-    // The guard's check fails closed for now (the object is skipped); Task 2 gives it a real check
+    assert(result.skipped.isEmpty)
     assert(result.failed.isEmpty)
     assert(o.metadata == Metadata(rev1, ref1, ts1))
     assert(o.data.getByteArray sameElements before)

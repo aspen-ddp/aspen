@@ -16,8 +16,8 @@ import io.github.aspen_ddp.aspen.common.transaction.*
   *    referenced and its pool tolerates no fewer failures than any other (the builder's choice), and the designated
   *    leader is one of its stores. The primary object names the Paxos acceptors.
   *  - At most one content update (DataUpdate, KeyValueUpdate, VersionBump) and one RefcountUpdate per object, no
-  *    lock or SharedKeyGuard on an object the transaction updates, and no shared lock or guard beside another lock. A second KeyValueUpdate's
-  *    keys would otherwise go unlocked (KVWrites keeps the last).
+  *    lock or SharedKeyGuard on an object the transaction updates, and no shared lock or guard beside another lock.
+  *    A second KeyValueUpdate's keys would otherwise go unlocked (KVWrites keeps the last).
   *  - Every RefcountUpdate advances ObjectRefcount.updateSerial, unless it allocates the object or sets the refcount
   *    it requires (RefcountUpdate.advancesSerial). A recovered vote takes a passing refcount check as not yet
   *    applied, which a later change returning the refcount to the required value would falsify.

@@ -145,8 +145,9 @@ object KeyValueUpdate {
   case class TimestampGreaterThan(key: Key, timestamp: HLCTimestamp) extends KeyRequirement
 
   /** The keys whose state `requirements` check: present at a revision, present, absent, or present with a timestamp.
-    * `MayExist`, `WithinRange`, `KeyObjectRevision` and the shared kinds check nothing of the key's own state. An Insert outside an
-    * allocation's initial content needs its key here, a required revision or a content lock (refuseBlindWrites)
+    * `MayExist`, `WithinRange`, `KeyObjectRevision` and the shared kinds check nothing of the key's own state. An
+    * Insert outside an allocation's initial content needs its key here, a required revision or a content lock
+    * (refuseBlindWrites)
     */
   def checkedKeys(requirements: List[KeyRequirement]): Set[Key] =
     requirements.iterator.collect {

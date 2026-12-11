@@ -26,8 +26,8 @@ object RequirementsApplyer extends Logging {
   }
 
   /** Objects the requirements modify: those named by a DataUpdate, KeyValueUpdate, RefcountUpdate or VersionBump.
-    * Objects named only by ExclusiveRevisionLock SharedRevisionLock or SharedKeyGuard are unchanged. Exhaustive, with no wildcard, so a new
-    * requirement must be classified here (an unchanged object gets no backend commit).
+    * Objects named only by ExclusiveRevisionLock, SharedRevisionLock or SharedKeyGuard are unchanged. Exhaustive,
+    * with no wildcard, so a new requirement must be classified here (an unchanged object gets no backend commit).
     */
   def changedObjects(requirements: List[TransactionRequirement]): Set[ObjectId] =
     requirements.iterator.flatMap { (r: TransactionRequirement) =>

@@ -49,3 +49,16 @@ class ObjectStateSuite extends AnyFunSuite with Matchers:
     os.objectLevelLocked shouldBe false
     os.lockedToTransaction = Some(tx3)
     os.objectLevelLocked shouldBe true
+
+  // A guard holder never changes the object: readers must not wait for it, but it holds a lock
+  test("a SharedKeyGuard holder is in lockHolders, not in lockedWriteTransactions, lockedKeys or objectLevelLocked"):
+    val k1 = Key(Array[Byte](1))
+    val os = kvObject()
+    val kvs = os.kvState.get
+    kvs.content += k1 -> new ValueState(Value(Array[Byte](9)), ObjectRevision(tx1), HLCTimestamp(1))
+    kvs.keyGuards += k1 -> Set(tx1)
+    kvs.keyGuards += Key(Array[Byte](2)) -> Set(tx2)
+    os.lockHolders shouldBe Set(tx1, tx2)
+    os.lockedWriteTransactions shouldBe Set()
+    os.lockedKeys shouldBe Set()
+    os.objectLevelLocked shouldBe false

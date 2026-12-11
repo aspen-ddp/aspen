@@ -175,8 +175,11 @@
   `prepareUpdates`' `guardAtRevision` / `guardAbsent` run the batch, then `prepareGuardKeys`: the builder folds a
   guard on a node the batch writes into that node's update (`SharedKeyRevision` / `SharedDoesNotExist` plus
   `WithinRange`; under a split's `FullContentLock`, checked against the lock and dropped), so guards may share nodes
-  with the batch. A guard on a node a join of the batch deletes (the absorbed neighbour: content-locked update plus
-  refcount change) folds into that lock too, which the builder allows beside the refcount change. `BatchOp.from`
+  with the batch. On an empty tree a batch whose plan creates the initial node or stages `prepareRequireEmpty`
+  (`TierEngine.prepareUpdatesHoldingEmpty` reports it) holds its absent guards through that write and stages no
+  `prepareGuardEmpty` (with the trait default it would update the host twice: `RootAlreadyModified` on every retry);
+  a present guard there fails `KeyNotAtRevision`. A guard on a node a join of the batch deletes (the absorbed
+  neighbour: content-locked update plus refcount change) folds into that lock too, which the builder allows beside the refcount change. `BatchOp.from`
   refuses a guarded key the batch inserts, deletes or requires (`IllegalArgumentException`). DataObject trees fail
   with `UnsupportedRequirement` before anything is staged. Not a pin. A `guardKeys` refusal (`ConflictingRequirements`,
   e.g. an item contradicting the transaction's own earlier guard) aborts the transaction, leaf or host.

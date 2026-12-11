@@ -102,7 +102,9 @@ class TieredKeyValueList(val client: AspenClient,
     * of a split and dropped); on a node it does not write, it is a `SharedKeyGuard`. A guarded key may not be
     * inserted, deleted or required by the batch (`IllegalArgumentException`, staging nothing). A guard on a node a
     * join of the batch deletes folds into that node's content lock. DataObject trees fail guards with
-    * `UnsupportedRequirement` before staging anything.
+    * `UnsupportedRequirement` before staging anything. On an empty tree, a batch that creates the initial node (or,
+    * without inserts, requires keys absent) holds the absent guards through that write, and stages no
+    * `prepareGuardEmpty`; a batch that stages nothing there guards through `prepareGuardEmpty`.
     */
   def prepareUpdates(inserts: List[TKVLInsert],
                      deletes: List[Key],
@@ -120,8 +122,8 @@ class TieredKeyValueList(val client: AspenClient,
       else
         for
           _ <- requireKeyValueTree()
-          _ <- engine.prepareUpdates(ops)
-          _ <- guard(guards, 0)
+          heldEmpty <- engine.prepareUpdatesHoldingEmpty(ops)
+          _ <- if heldEmpty then guardHeldEmpty(guards) else guard(guards, 0)
         yield ()
 
   /** Guards keys of the tree until the transaction resolves, writing nothing: each key held at its revision as given
@@ -157,6 +159,15 @@ class TieredKeyValueList(val client: AspenClient,
     rootManager.getRoot().map: root =>
       if root.kind != TreeKind.KeyValueObjects then
         throw new UnsupportedRequirement(root.kind)
+
+  /** Guards on a tree the batch found empty and holds empty until commit (its initial node's creation, or its
+    * `prepareRequireEmpty`): every absent item is held already, and staging `prepareGuardEmpty` beside it would, for a
+    * root manager keeping the default, update the host twice. A present item cannot hold on an empty tree.
+    */
+  private def guardHeldEmpty(items: List[SharedKeyGuard.Item])(using t: Transaction): Future[Unit] =
+    items.collectFirst { case SharedKeyGuard.Item.Present(k, rev) => (k, rev) } match
+      case Some((k, rev)) => t.abortAndThrow(KeyNotAtRevision(k, rev))
+      case None => Future.unit
 
   /** Locates every item's tier-0 node and guards it there, or guards the empty tree. A tree read both empty and not
     * (a first node created between the descents) is read again, at most `MaxRootRereads` times

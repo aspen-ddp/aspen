@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
 import io.github.aspen_ddp.aspen.PinAudit
-import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, TestTransactions, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.Built
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 
 import scala.concurrent.Future
@@ -120,10 +120,14 @@ class TKVLGuardSuite extends TKVLBatchSuiteSupport:
     yield
       assert(err.isInstanceOf[TransactionAborted])
 
-  atest("KeyValueObjects: a guard whose key a split moved fails"):
+  // TransactionAborted carries no store's reason, so the absent key's case proves WithinRangeError another way: after
+  // the split the old node still exists, still lacks key 60 and holds no lock (every transaction completed), so the
+  // guard's absent check and lock checks pass there and only its `within` check can fail. A control guard on the same
+  // node and key with `within = None` commits.
+  atest("KeyValueObjects: a guard whose key a split moved fails, on its within check"):
     val k = Key(50)
     for
-      (t, _) <- kvTreeOf(List(Key(1), Key(2), k))
+      (t, rm) <- kvTreeOf(List(Key(1), Key(2), k))
       rev <- revisionOf(t, k)
       before <- leafOf(t, k)
       present = TestTransactions.replaySafe(client.newTransaction())
@@ -135,11 +139,18 @@ class TKVLGuardSuite extends TKVLBatchSuiteSupport:
       _ <- waitForTransactionsToComplete()
       after <- leafOf(t, k)
       afterAbsent <- leafOf(t, Key(60))
+      nodes <- tier0Nodes(TreeKind.KeyValueObjects, rm)
+      old = nodes.find(_.pointer.id.uuid == before).get
       presentErr <- present.commit().failed
       absentErr <- absent.commit().failed
+      control = TestTransactions.replaySafe(client.newTransaction())
+      _ = control.guardKeys(old.pointer.asInstanceOf[KeyValueObjectPointer], None, List(Item.Absent(Key(60))))
+      _ <- control.commit()
     yield
       assert(after != before)
       assert(afterAbsent != before)
+      assert(old.get(Key(60)).isEmpty)
+      assert(!old.keyInRange(Key(60)))
       assert(presentErr.isInstanceOf[TransactionAborted])
       assert(absentErr.isInstanceOf[TransactionAborted])
 
@@ -339,3 +350,79 @@ class TKVLGuardSuite extends TKVLBatchSuiteSupport:
     yield
       assert(staged)
       assert(built.flatMap(guardsOf) == List(SharedKeyGuard(host, None, List(Item.Absent(Key(Array[Byte](42)))))))
+
+  // -----------------------------------------------------------------------------------------------------------------
+  // Batch guards on an empty tree, through a root manager that keeps the trait's default `prepareGuardEmpty`
+
+  /** `real`, keeping `RootManager`'s default `prepareGuardEmpty` (which delegates to `prepareRequireEmpty`), as root
+    * managers other than `KVObjectRootManager` do
+    */
+  private class DefaultGuardEmpty(real: RootManager) extends RootManager:
+    def cache: TierCache = NoCache
+    def getRoot(): Future[Root] = real.getRoot()
+    def getRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = real.getFreshRootNode()
+    def getFreshRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = real.getFreshRootNode()
+    def readStoredRoot(): Future[Root] = real.readStoredRoot()
+    def createInitialNode(contents: Map[Key, Value])(using tx: Transaction): Future[Unit] =
+      real.createInitialNode(contents)
+    override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] = real.prepareRequireEmpty()
+    def getAllocatorForTier(tier: Int): Future[ObjectAllocator] = real.getAllocatorForTier(tier)
+    def getMaxNodeSize(tier: Int): Future[Int] = real.getMaxNodeSize(tier)
+    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+      real.prepareRootUpdate(newTier, onewRoot)
+    def encode(): Array[Byte] = real.encode()
+    def typeId: RootManagerTypeId = real.typeId
+
+  /** An empty KeyValue-object tree through `DefaultGuardEmpty`, and the same tree through its real root manager */
+  private def defaultGuardTree(): Future[(TieredKeyValueList, TieredKeyValueList)] =
+    kvTreeOf(Nil).map((t, rm) => (new TieredKeyValueList(client, new DefaultGuardEmpty(rm)), t))
+
+  atest("Default prepareGuardEmpty: on an empty tree a batch with inserts and guarded-absent keys commits"):
+    for
+      (t, _) <- defaultGuardTree()
+      tx = client.newTransaction()
+      _ <- t.prepareUpdates(inserts(List(Key(1))), Nil, guardAbsent = List(Key(4)))(using tx)
+      _ <- tx.commit()
+      held <- t.get(Key(1))
+      absent <- t.get(Key(4))
+    yield
+      assert(held.isDefined)
+      assert(absent.isEmpty)
+
+  atest("Default prepareGuardEmpty: on an empty tree requireAbsent with guarded-absent keys commits"):
+    for
+      (t, _) <- defaultGuardTree()
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(Nil, Nil, requireAbsent = List(Key(3)), guardAbsent = List(Key(4)))(using tx)
+      _ <- tx.commit()
+      absent <- t.get(Key(4))
+    yield
+      assert(absent.isEmpty)
+
+  atest("Default prepareGuardEmpty: on an empty tree a batch's present guard fails KeyNotAtRevision"):
+    val rev = ObjectRevision.Null
+    for
+      (t, _) <- defaultGuardTree()
+      tx = client.newTransaction()
+      err <- t.prepareUpdates(inserts(List(Key(1))), Nil, guardAtRevision = List(Key(2) -> rev),
+               guardAbsent = List(Key(4)))(using tx).failed
+      aborted <- tx.result.failed
+    yield
+      assert(err == KeyNotAtRevision(Key(2), rev))
+      assert(aborted == err)
+
+  atest("Default prepareGuardEmpty: on an empty tree a concurrent first node aborts a guarded batch"):
+    for
+      (t, real) <- defaultGuardTree()
+      inserting = client.newTransaction()
+      _ <- t.prepareUpdates(inserts(List(Key(1))), Nil, guardAbsent = List(Key(4)))(using inserting)
+      requiring = TestTransactions.replaySafe(client.newTransaction())
+      _ <- t.prepareUpdates(Nil, Nil, requireAbsent = List(Key(3)), guardAbsent = List(Key(4)))(using requiring)
+      _ <- inTransaction(w => real.set(Key(7), value(7))(using w))
+      insertErr <- inserting.commit().failed
+      requireErr <- requiring.commit().failed
+      absent <- t.get(Key(4))
+    yield
+      assert(insertErr.isInstanceOf[TransactionAborted])
+      assert(requireErr.isInstanceOf[TransactionAborted])
+      assert(absent.isEmpty)

@@ -313,6 +313,14 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * at most `RootManager.MaxRootRereads` times.
     */
   private[tkvl] def prepareUpdates(ops: List[BatchOp])(using t: Transaction): Future[Unit] =
+    prepareUpdatesHoldingEmpty(ops).map(_ => ())
+
+  /** `prepareUpdates`, yielding true when the batch found the tree empty and staged a write that holds it empty at
+    * commit: `createInitialNode` (puts) or `prepareRequireEmpty` (absence requirements without puts). Every key is
+    * then held absent until the transaction resolves, so a caller need not stage another emptiness check (which, for
+    * a root manager whose shared check falls back to `prepareRequireEmpty`, would update the host a second time)
+    */
+  private[tkvl] def prepareUpdatesHoldingEmpty(ops: List[BatchOp])(using t: Transaction): Future[Boolean] =
 
     def onSplit(newMinimum: Key, newNode: ObjectPointer): Future[Unit] =
       SplitFinalizationAction.addToTransaction(rootManager, 1, newMinimum, newNode, t)
@@ -322,17 +330,17 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
       JoinFinalizationAction.addToTransaction(rootManager, 1, delMinimum, delNode, t)
       Future.unit
 
-    def empty(rereads: Int): Future[Unit] =
+    def empty(rereads: Int): Future[Boolean] =
       import ListBatch.EmptyTreePlan
       writeRoot.getRoot().flatMap: root =>
         ListBatch.planEmptyTree(root.kind, ops) match
           case EmptyTreePlan.Fail(err: KeyNotAtRevision) => t.abortAndThrow(err)
           case EmptyTreePlan.Fail(err) => Future.failed(err)
-          case EmptyTreePlan.CreateInitialNode(contents) => writeRoot.createInitialNode(contents)
-          case EmptyTreePlan.Unchanged => Future.unit
+          case EmptyTreePlan.CreateInitialNode(contents) => writeRoot.createInitialNode(contents).map(_ => true)
+          case EmptyTreePlan.Unchanged => Future.successful(false)
           case EmptyTreePlan.RequireEmpty =>
             writeRoot.prepareRequireEmpty().flatMap:
-              case true => Future.unit
+              case true => Future.successful(true)
               case false =>
                 if rereads < RootManager.MaxRootRereads then
                   run(rereads + 1)
@@ -359,7 +367,7 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
               case _: InvalidObject if restarts < MaxJoinRaceRestarts => locateTargets(cache, getRoot, restarts + 1)
 
     // `rereads`: how many times the tree was read as empty and then found to have a root node
-    def run(rereads: Int): Future[Unit] =
+    def run(rereads: Int): Future[Boolean] =
       navigate(write = true)((cache, getRoot) => locateTargets(cache, getRoot, 0)).flatMap:
         case None => empty(rereads)
         case Some(targets) =>
@@ -369,9 +377,10 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
             emptied <- ListBatch.stage(targets, maxNodeSize, alloc, onSplit, onJoin)
           yield
             emptied.foreach(node => prepareEmptyNodeRemoval(rootManager, 0, node))
+            false
 
     if ops.isEmpty then
-      Future.unit
+      Future.successful(false)
     else
       run(0)
 

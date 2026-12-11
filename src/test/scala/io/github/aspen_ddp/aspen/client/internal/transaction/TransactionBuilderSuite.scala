@@ -419,6 +419,11 @@ class TransactionBuilderSuite extends AnyFunSuite with Matchers {
       Set(KeyRevision(k3, rev1), DoesNotExist(k1))
   }
 
+  test("MayExist is upgraded to KeyRevision by a present item") {
+    folded(None, List(present(k1)), reqs = List(MayExist(k1))).requirements.toSet shouldBe
+      Set(KeyRevision(k3, rev1), KeyRevision(k1, rev1))
+  }
+
   test("an upgraded requirement on a written key makes the update a pin") {
     val b = mkBuilder()
     b.update(kvp, None, None, List(Exists(k1)), List(ins1))

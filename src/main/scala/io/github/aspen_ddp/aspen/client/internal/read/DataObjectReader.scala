@@ -18,7 +18,7 @@ class DataObjectReader(metadataOnly: Boolean, pointer: DataObjectPointer, ida: I
 
   override protected def restoreObject(revision:ObjectRevision, refcount: ObjectRefcount, timestamp:HLCTimestamp,
                                        readTime: HLCTimestamp, matchingStoreStates: List[DataObjectStoreState],
-                                       allStoreStates: List[DataObjectStoreState], debug: Boolean): ObjectState = {
+                                       allStoreStates: List[DataObjectStoreState]): ObjectState = {
 
     val sizeOnStore = matchingStoreStates.head.sizeOnStore
 

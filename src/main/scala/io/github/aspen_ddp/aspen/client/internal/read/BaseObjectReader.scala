@@ -49,7 +49,7 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
     sb.append("\n")
     sb.append(s"Read Transaction: $readUUID\n")
     sb.append(s"Num Responses: $numResponses. Num Errors: $numErrors. Matching Store States: ${matchingStoreStates.size}\n")
-    sb.append(s"Last Restore Error: $lastRestoreError. restore() result: ${restore(true)} \n")
+    sb.append(s"Last Restore Error: $lastRestoreError. restore() result: ${restore()} \n")
     responses.keys.toList.sortWith((a,b) => a.poolIndex < b.poolIndex).foreach { storeId =>
       responses(storeId) match {
         case Left(err) =>
@@ -64,7 +64,6 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
       }
     }
     log(sb.toString)
-    restore(true)
   }
 
   protected def createObjectState(storeId:StoreId, readTime: HLCTimestamp, cs: ReadResponse.CurrentState): StoreStateType
@@ -76,7 +75,7 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
     */
   protected def restoreObject(revision:ObjectRevision, refcount: ObjectRefcount, timestamp:HLCTimestamp,
                               readTime: HLCTimestamp, matchingStoreStates: List[StoreStateType],
-                              allStoreStates: List[StoreStateType], debug: Boolean=false): ObjectState
+                              allStoreStates: List[StoreStateType]): ObjectState
 
   def numErrors: Int =
     responses.valuesIterator.foldLeft(0) { (count, e) => e match {
@@ -105,7 +104,7 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
     endResult
   }
 
-  protected def restore(debug: Boolean = false): Option[Either[ClientReadError, ObjectState]] = {
+  protected def restore(): Option[Either[ClientReadError, ObjectState]] = {
 
     if responses.size >= threshold then
       if numErrors > width - threshold then
@@ -125,7 +124,7 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
         else
           Some(Left(new CorruptedObject(pointer)))
       else
-        attemptRestore(debug)
+        attemptRestore()
     else
       None
   }
@@ -144,12 +143,9 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
 
     (allStoreStates, matchingStoreStates)
 
-  protected def attemptRestore(debug: Boolean): Option[Either[ClientReadError, ObjectState]] =
+  protected def attemptRestore(): Option[Either[ClientReadError, ObjectState]] =
 
     val (allStoreStates, matchingStoreStates) = getStoreStates()
-
-    if (debug)
-      println(s"** Matching size ${matchingStoreStates.size} >= $threshold")
 
     if matchingStoreStates.size < threshold then
       None
@@ -169,7 +165,7 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
           Some(Left(InvalidObject(pointer, provesDeletion = true)))
       else
         try
-          val restoredObject = restoreObject(revision, refcount, timestamp, readTime, matchingStoreStates, allStoreStates, debug)
+          val restoredObject = restoreObject(revision, refcount, timestamp, readTime, matchingStoreStates, allStoreStates)
           
           // Check if the object was recently deleted but the state hasn't yet been
           // flushed out of the backends
@@ -182,8 +178,6 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
             Some(Left(InvalidObject(pointer, provesDeletion = true)))
         catch
           case NotRestorable(reason) =>
-            if (debug)
-              println(s"****** READ ERROR: $reason")
             lastRestoreError = Some(reason)
             logger.info(s"Read $readUUID object ${pointer.id} cannot be restored due to: $reason")
             None

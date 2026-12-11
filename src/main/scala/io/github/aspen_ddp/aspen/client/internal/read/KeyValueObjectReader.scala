@@ -94,11 +94,7 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
 
   override protected def restoreObject(revision:ObjectRevision, refcount: ObjectRefcount, timestamp:HLCTimestamp,
                                        readTime: HLCTimestamp, matchingStoreStates: List[KeyValueObjectStoreState],
-                                       allStoreStates: List[KeyValueObjectStoreState], debug: Boolean): ObjectState = {
-    //println(s"ATTEMPTING TO Restore object with refcount ${refcount}")
-    if (debug)
-      println(s"DEBUG KV Restore Object")
-
+                                       allStoreStates: List[KeyValueObjectStoreState]): ObjectState = {
     val storeStates = allStoreStates
 
     val min = if (matchingStoreStates.count(_.minimum.nonEmpty) >= threshold)
@@ -122,9 +118,6 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
       None
     }
 
-    if (debug)
-      println(s"DEBUG KV Restore Object pre max")
-
     val right = if (matchingStoreStates.head.right.nonEmpty) {
       val lright = matchingStoreStates.flatMap { ss => ss.right.map(v => ss.storeId.poolIndex -> v.bytes) }
 
@@ -137,22 +130,17 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
       None
     }
 
-    if (debug)
-      println(s"DEBUG KV Restore Object pre kv")
-
     sharedContents(storeStates).orElse(alignedContents(storeStates)) match
       case Some(contents) =>
-        if (debug)
-          println(s"Restored Contents: $contents")
         new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial)
       case None =>
-        restoreMerged(revision, refcount, timestamp, readTime, storeStates, min, max, left, right, debug)
+        restoreMerged(revision, refcount, timestamp, readTime, storeStates, min, max, left, right)
   }
 
   private def restoreMerged(revision: ObjectRevision, refcount: ObjectRefcount, timestamp: HLCTimestamp,
                             readTime: HLCTimestamp, storeStates: List[KeyValueObjectStoreState],
-                            min: Option[Key], max: Option[Key], left: Option[Value], right: Option[Value],
-                            debug: Boolean): ObjectState = {
+                            min: Option[Key], max: Option[Key], left: Option[Value],
+                            right: Option[Value]): ObjectState = {
     // One pass: each key collects one slot per store reply (null where that store lacks the key)
     val nStores = storeStates.size
     val perKey = new java.util.HashMap[Key, Array[Segment]](
@@ -175,18 +163,13 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     val it = perKey.entrySet().iterator()
     while it.hasNext do
       val e = it.next()
-      resolve(e.getKey, storeStates, e.getValue, debug) match
+      resolve(e.getKey, storeStates, e.getValue) match
         case None =>
         case Some(r) =>
-          if (debug)
-            println(s"Creating value state for key ${e.getKey}.")
           val v = Value(ida.restoreArray(r.slices.map(t => t._1 -> t._2.bytes)))
           builder += (e.getKey -> KeyValueObjectState.ValueState(v, r.revision, r.timestamp))
 
     val contents = builder.result()
-
-    if (debug)
-      println(s"Restored Contents: $contents")
 
     new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial)
   }
@@ -198,8 +181,7 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
 
   private def resolve(key: Key,
                       storeStates: List[KeyValueObjectStoreState],
-                      slots: Array[Segment],
-                      debug: Boolean): Option[Restorable] = {
+                      slots: Array[Segment]): Option[Restorable] = {
 
     // Blind writes of a key need not commit in timestamp order, so the revision is chosen by count alone: at most one
     // reaches the threshold, which is a majority (see BaseObjectReader.getStoreStates)
@@ -229,9 +211,6 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
     // still reach the threshold from the stores yet to answer, and no store holds the lock of a transaction that
     // wrote one of its revisions (an allocation or write in progress)
     val potential = width - storeStates.size
-
-    if debug then
-      println(s"Restoring key $key. largest match: $largest thresh: $threshold")
 
     if largest + potential >= threshold || slots.exists(s => s != null && anyStoreHasLocked(s.revision, storeStates)) then
       throw BaseObjectReader.NotRestorable(s"KVObject $key is below threshold")

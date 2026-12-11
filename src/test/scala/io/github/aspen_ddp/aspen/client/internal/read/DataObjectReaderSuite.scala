@@ -25,7 +25,7 @@ object DataObjectReaderSuite {
 
     override protected def restoreObject(revision:ObjectRevision, refcount: ObjectRefcount, timestamp:HLCTimestamp,
                                          readTime: HLCTimestamp, matchingStoreStates: List[DataObjectStoreState],
-                                         allStoreStates: List[DataObjectStoreState], debug: Boolean): ObjectState = {
+                                         allStoreStates: List[DataObjectStoreState]): ObjectState = {
       rstates = Some(matchingStoreStates)
       val s = matchingStoreStates.head
       DataObjectState(pointer, revision, refcount, timestamp, readTime, ida, 0, DataBuffer.Empty)

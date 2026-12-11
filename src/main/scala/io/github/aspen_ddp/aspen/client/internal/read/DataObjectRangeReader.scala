@@ -24,7 +24,7 @@ class DataObjectRangeReader(pointer: DataObjectPointer, ida: IDA, readUUID: UUID
 
   override protected def restoreObject(revision: ObjectRevision, refcount: ObjectRefcount, timestamp: HLCTimestamp,
                                        readTime: HLCTimestamp, matchingStoreStates: List[DataObjectStoreState],
-                                       allStoreStates: List[DataObjectStoreState], debug: Boolean): ObjectState =
+                                       allStoreStates: List[DataObjectStoreState]): ObjectState =
 
     val sliceSize = matchingStoreStates.head.sizeOnStore
 

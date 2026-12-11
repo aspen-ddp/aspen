@@ -74,7 +74,7 @@ class KVObjectState(
 
   /** Removes every window expired at `now`. Costs an emptiness test while no window is open */
   def pruneKeyWindows(now: Long): Unit =
-    if keyGuardWaitUntil.nonEmpty then
+    if keyGuardWaitUntil.nonEmpty && keyGuardWaitUntil.exists((_, until) => now - until >= 0) then
       keyGuardWaitUntil = keyGuardWaitUntil.filter((_, until) => now - until < 0)
 
   /** Removes `key`'s entry and its lock (`keyLocks` invariant). Every removal of a key from `content` comes here */

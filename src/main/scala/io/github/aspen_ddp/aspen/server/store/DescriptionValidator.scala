@@ -86,21 +86,28 @@ object DescriptionValidator:
     else None
 
   /** A shared item's key must be distinct from the update's other key requirements, WithinRange excepted (it checks
-    * no state of the key, and the builder adds one on the key beside a shared item).
+    * no state of the key, and the builder adds one on the key beside a shared item). An update with no shared item
+    * costs one allocation-free scan of its requirements.
     */
   private def sharedItems(txd: TransactionDescription): Option[String] =
-    txd.requirements.iterator.collect { case kvu: KeyValueUpdate => kvu }.flatMap { kvu =>
-      val (shared, others) = kvu.requirements.partition:
-        case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => true
-        case _ => false
-      val sharedKeys = shared.map(_.key)
-      val otherKeys = others.filterNot(_.isInstanceOf[KeyValueUpdate.WithinRange]).map(_.key).toSet
-      if sharedKeys.distinct.size != sharedKeys.size then
-        Some(s"has a shared requirement on a key of object ${kvu.objectPointer.id} more than once")
-      else if sharedKeys.exists(otherKeys.contains) then
-        Some(s"has a shared requirement on a key of object ${kvu.objectPointer.id} that another requirement names")
-      else None
-    }.nextOption()
+    txd.requirements.iterator
+      .collect { case kvu: KeyValueUpdate if kvu.requirements.exists(isShared) => kvu }
+      .flatMap(sharedItemsOf)
+      .nextOption()
+
+  private def isShared(r: KeyValueUpdate.KeyRequirement): Boolean = r match
+    case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => true
+    case _ => false
+
+  private def sharedItemsOf(kvu: KeyValueUpdate): Option[String] =
+    val (shared, others) = kvu.requirements.partition(isShared)
+    val sharedKeys = shared.map(_.key)
+    val otherKeys = others.filterNot(_.isInstanceOf[KeyValueUpdate.WithinRange]).map(_.key).toSet
+    if sharedKeys.distinct.size != sharedKeys.size then
+      Some(s"has a shared requirement on a key of object ${kvu.objectPointer.id} more than once")
+    else if sharedKeys.exists(otherKeys.contains) then
+      Some(s"has a shared requirement on a key of object ${kvu.objectPointer.id} that another requirement names")
+    else None
 
   private def refcounts(txd: TransactionDescription): Option[String] =
     txd.requirements.collectFirst:

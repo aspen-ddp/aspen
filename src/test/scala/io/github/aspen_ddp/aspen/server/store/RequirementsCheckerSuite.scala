@@ -2154,4 +2154,42 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       fromPlan.nonEmpty
     collided.toSet shouldBe Set(true, false)
   }
+
+  // ---- Ruling R8: a guard item collides with holders of both K(k) and N(k), whatever the key's presence ----
+
+  /** tx1 holds N(gb) (a DoesNotExist), then an Insert of gb applies under it: a committed transaction tx1's lock did
+    * not stop, such as a non-voter's. gb is present, at rev1, with N(gb) still held by tx1
+    */
+  private def presentUnderAbsentLock(): Map[ObjectId, ObjectState] =
+    val objects = guardObject()
+    kvUpdate(List(KeyValueUpdate.DoesNotExist(gb))).lock(tx1, objects)
+    objects(oid1).kvState.get.content += gb -> new ValueState(Value(Array[Byte]()), rev1, ts1)
+    objects
+
+  test("R8: a guard on a present key collides with a held N lock on it") {
+    val objects = presentUnderAbsentLock()
+    val presentB = guarding(SharedKeyGuard.Item.Present(gb, rev1))
+    presentB.check(tx2, objects)._1 shouldBe Map(oid1 -> TransactionCollision(tx1))
+    RequirementsChecker.lockHolders(tx2, presentB.reqs, objects, presentB.writes, Set(oid1)) shouldBe Set(tx1)
+  }
+
+  test("R8: a step-2 SharedKeyRevision on a present key collides with a held N lock on it") {
+    val objects = presentUnderAbsentLock()
+    val sharedPresentB = kvUpdate(List(KeyValueUpdate.SharedKeyRevision(gb, rev1), KeyRevision(gc, rev1)),
+      List(insert(gc)))
+    sharedPresentB.check(tx2, objects)._1 shouldBe Map(oid1 -> TransactionCollision(tx1))
+    RequirementsChecker.lockHolders(tx2, sharedPresentB.reqs, objects, sharedPresentB.writes, Set(oid1)) shouldBe
+      Set(tx1)
+  }
+
+  // A K(k) lock on an absent key is not constructible in the checker's view: KVObjectState.keyLocks holds present keys
+  // only (removeKey drops the lock with the entry). Only a displaced K holder, which lockHolders counts and the vote
+  // check never sees (only a recovered vote can meet one), can outlive its key's deletion
+  test("R8: lockHolders reports a displaced K holder of an absent key to a guard on it") {
+    val objects = guardObject()
+    objects(oid1).displacedLocks = List(LockSlot.Key(gb) -> tx1)
+    RequirementsChecker.lockHolders(tx2, guarding(absentB).reqs, objects, Map(), Set(oid1)) shouldBe Set(tx1)
+    RequirementsChecker.lockHolders(tx2, sharedBWriteC.reqs, objects, sharedBWriteC.writes, Set(oid1)) shouldBe
+      Set(tx1)
+  }
 }

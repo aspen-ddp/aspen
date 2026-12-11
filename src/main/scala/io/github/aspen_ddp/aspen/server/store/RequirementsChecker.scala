@@ -332,7 +332,7 @@ object RequirementsChecker extends Logging {
             checkRevision(getSharedState(r.objectPointer.id), r.requiredRevision, txTimestamp)
 
           // Per item: the within check (as WithinRange), the key's check (as KeyRevision or DoesNotExist), then the
-          // key's K or N lock and its preference window
+          // key's K and N locks and its preference window
           case r: SharedKeyGuard =>
             val oid = r.objectPointer.id
             val state = getGuardState(oid)
@@ -352,7 +352,10 @@ object RequirementsChecker extends Logging {
                   if present.nonEmpty then
                     throw ObjectErr(oid, KeyExistenceError())
               if !applying then
-                collide(oid, if present.nonEmpty then kvs.keyLocks.get(item.key) else kvs.absentKeyLocks.get(item.key))
+                // Both K(k) and N(k), whatever the key's presence (ruling R8): a writer may hold N(k) on a key that has
+                // since become present (a committed non-voter's Insert applied under it)
+                collide(oid, kvs.keyLocks.get(item.key))
+                collide(oid, kvs.absentKeyLocks.get(item.key))
                 // An open window on the key names this transaction, as the object window does (checkExclusiveWindow)
                 if kvs.keyWindowOpen(item.key, nanoTime()) then
                   throw ObjectErr(oid, TransactionCollision(transactionId))
@@ -487,6 +490,10 @@ object RequirementsChecker extends Logging {
     def keyHolders(v: LockView, k: Key): Set[TransactionId] =
       if v.keyPresent(k) then v.slot(LockSlot.Key(k)) else v.slot(LockSlot.AbsentKey(k))
 
+    /** A guard item on `k`, standalone or step 2: both the present key's lock and the absent key's (ruling R8) */
+    def guardedKeyHolders(v: LockView, k: Key): Set[TransactionId] =
+      v.slot(LockSlot.Key(k)) ++ v.slot(LockSlot.AbsentKey(k))
+
     for req <- requirements do
       req match
         case r: TransactionObjectRequirement =>
@@ -498,7 +505,7 @@ object RequirementsChecker extends Logging {
               case _: SharedRevisionLock =>
                 holders ++= v.writers
               case g: SharedKeyGuard =>
-                g.items.foreach(item => holders ++= keyHolders(v, item.key))
+                g.items.foreach(item => holders ++= guardedKeyHolders(v, item.key))
               case kv: KeyValueUpdate =>
                 holders ++= v.shared
                 val writes = kvWrites.get(kv.objectPointer.id)
@@ -513,7 +520,7 @@ object RequirementsChecker extends Logging {
                     case _: KeyValueUpdate.WithinRange =>
                     case _: KeyValueUpdate.KeyObjectRevision =>
                     // A shared item collides with K/N on its key, never with other guards (G is compatible with G)
-                    case kr if sharedItem(kr) => holders ++= keyHolders(v, kr.key)
+                    case kr if sharedItem(kr) => holders ++= guardedKeyHolders(v, kr.key)
                     case kr => holders ++= keyHolders(v, kr.key) ++ v.guards(kr.key)
                   writes.foreach(_.keys.foreach(k => holders ++= keyHolders(v, k) ++ v.guards(k)))
               case _ =>
@@ -628,6 +635,14 @@ object RequirementsChecker extends Logging {
         throw ObjectErr(state.objectId, TransactionCollision(lockedTransactionId))
       }
 
+    /** A step-2 shared item collides with other holders of both K(key) and N(key), whatever the key's presence, as a
+      * standalone guard item does (ruling R8)
+      */
+    def checkGuardedKeyLocks(key: Key, kvs: KVObjectState): Unit =
+      otherLock(kvs.keyLocks.get(key)).orElse(otherLock(kvs.absentKeyLocks.get(key))).foreach { txid =>
+        throw ObjectErr(state.objectId, TransactionCollision(txid))
+      }
+
     /** Checks the lock of present key `key` and the content lock */
     def checkLock(key: Key, kvs: KVObjectState): Unit = {
       otherLock(kvs.keyLocks.get(key)).foreach { lockedTransactionId =>
@@ -685,7 +700,8 @@ object RequirementsChecker extends Logging {
             }
 
             // Step-2 shared items: the key's check as a standalone guard's item (no within: the update carries its
-            // own WithinRange), then the key's K or N lock. The update's object-level locks were checked with its state
+            // own WithinRange), then the key's K and N locks. The update's object-level locks were checked with its
+            // state
             case r: KeyValueUpdate.SharedKeyRevision => kvs.content.get(r.key) match {
               case None => throw ObjectErr(state.objectId, KeyExistenceError())
               case Some(vs) =>
@@ -693,15 +709,11 @@ object RequirementsChecker extends Logging {
                   throw ObjectErr(state.objectId, RevisionMismatch())
                 if (vs.timestamp > txTimestamp)
                   throw ObjectErr(state.objectId, KeyTimestampError())
-                otherLock(kvs.keyLocks.get(r.key)).foreach { txid =>
-                  throw ObjectErr(state.objectId, TransactionCollision(txid))
-                }
+                checkGuardedKeyLocks(r.key, kvs)
             }
 
             case r: KeyValueUpdate.SharedDoesNotExist => kvs.content.get(r.key) match {
-              case None => otherLock(kvs.absentKeyLocks.get(r.key)).foreach { txid =>
-                throw ObjectErr(state.objectId, TransactionCollision(txid))
-              }
+              case None => checkGuardedKeyLocks(r.key, kvs)
               case Some(_) => throw ObjectErr(state.objectId, KeyExistenceError())
             }
 

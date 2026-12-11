@@ -165,6 +165,12 @@ Notes:
 * `SharedRevisionLock` and guards are compatible: neither changes the object.
 * The present-or-absent distinction lives in the check, not the lock. A guard on k collides with any writer of k:
   K if k is present, N if absent.
+  *Ruling R8, made during implementation:* a guard item, standalone or step 2, collides with other holders of
+  **both** K(k) and N(k), whatever k's current presence, in the checker and in `lockHolders`/`HeldLocks`/
+  `PlannedLocks` alike. A writer can hold N(k) on a key that has since become present (a committed non-voter's Insert
+  applied under its lock), and testing only the slot the presence selects would miss it. K(k) on an absent key is
+  not constructible for a live vote (`keyLocks` keeps present keys only); a displaced K holder can outlive its key,
+  and `lockHolders` counts it.
 
 ### Preference windows
 
@@ -322,6 +328,12 @@ and repeated items (key plus optional revision; absent when no revision). It bec
     node it read before staging, so a stale guard fails early.
   - On an empty tree, a batch that inserts holds absent guards through `createInitialNode`, as it holds
     `requireAbsent` today. A batch that inserts nothing uses `prepareGuardEmpty`.
+    *Ruling made during implementation (final review):* likewise a batch with no inserts that requires keys absent
+    holds its absent guards through its `prepareRequireEmpty`. `TierEngine.prepareUpdatesHoldingEmpty` reports
+    whether the batch's empty-tree plan staged `CreateInitialNode` or `RequireEmpty`; if so no `prepareGuardEmpty` is
+    staged (for a root manager keeping the default it would update the host a second time and abort with
+    `RootAlreadyModified` on every retry), and a present guard fails `KeyNotAtRevision`. Only a batch that stages
+    nothing on the empty tree (plain deletes) uses `prepareGuardEmpty`.
 * Update `client/tkvl/CLAUDE.md`.
 
 ### Safety documents

@@ -66,7 +66,7 @@ must be classified): such objects get a backend commit and take part in the in-f
 | `VersionBump(ptr, rev)` | `getState`, `checkRevision` | X | revision := txid, timestamp := max | yes | revision == txid |
 | `ExclusiveRevisionLock(ptr, rev)` | `getState`, `checkRevision` | X | nothing | no | none |
 | `SharedRevisionLock(ptr, rev)` | `getSharedState`: collides with X, C, any part lock (K, N, R) and refuses while the exclusive-preference window is open; then `checkRevision` | S | nothing | no | none |
-| `SharedKeyGuard(ptr, within, items)` | `getGuardState`: collides with X, C and an open object preference window, not with S, R, other guards or the K/N locks of other keys; a non-KeyValue object fails `ObjectTypeError`. Then per item: with `within = Some(o)`, `WithinRange`'s check of the item's key (`WithinRangeError`); `Present(k, r)`: `KeyRevision`'s check (`KeyExistenceError`, `RevisionMismatch`, `KeyTimestampError`); `Absent(k)`: `DoesNotExist`'s (`KeyExistenceError`); then another transaction's K (present) or N (absent) lock on k collides, and so does an open window on k (naming the requester, section 4) | G on each item's key (`KVObjectState.keyGuards`) | nothing | no | none |
+| `SharedKeyGuard(ptr, within, items)` | `getGuardState`: collides with X, C and an open object preference window, not with S, R, other guards or the K/N locks of other keys; a non-KeyValue object fails `ObjectTypeError`. Then per item: with `within = Some(o)`, `WithinRange`'s check of the item's key (`WithinRangeError`); `Present(k, r)`: `KeyRevision`'s check (`KeyExistenceError`, `RevisionMismatch`, `KeyTimestampError`); `Absent(k)`: `DoesNotExist`'s (`KeyExistenceError`); then another transaction's K or N lock on k collides, both whatever k's presence (ruling R8: N(k) can be held on a key that has since become present), and so does an open window on k (naming the requester, section 4) | G on each item's key (`KVObjectState.keyGuards`) | nothing | no | none |
 | `KeyValueUpdate(ptr, requiredRevision, contentLock, requirements, deletesKeys, pinned)` | section 2.2 | section 2.2 | section 2.3 | yes | section 2.3 |
 
 `SharedKeyGuard` (design `docs/superpowers/specs/2026-12-11-shared-key-guard-design.md`) holds keys of a KeyValue
@@ -125,8 +125,8 @@ branch of `RequirementsChecker.check`:
 | `Exists(k)` | key present, no other K, no other C | K | no production caller |
 | `MayExist(k)` | present: no other K or C; absent: no other N (C through `getState`) | K if present, else N | no production caller |
 | `DoesNotExist(k)` | absent (`KeyExistenceError` if present), no other N | N (`absentKeyLocks(k)`) | |
-| `SharedKeyRevision(k, rev)` | as `KeyRevision`: present, revision == rev, key timestamp <= tx timestamp; no other K (C through `getState`); the key's window (step 6a) | G on k (`PlannedLock.Guard`) | a step-2 shared item: a key the update reads and does not write. Never on a written key (step 2a) or one another requirement names, `WithinRange` excepted (2.5). Not in `KeyValueUpdate.checkedKeys`, so it covers no write for the blind-write rule and is no pin; not a key-locking requirement, so it never collides with other guards |
-| `SharedDoesNotExist(k)` | absent (`KeyExistenceError` if present), no other N; the key's window (step 6a) | G on k | as `SharedKeyRevision` |
+| `SharedKeyRevision(k, rev)` | as `KeyRevision`: present, revision == rev, key timestamp <= tx timestamp; no other K or N on k (both, ruling R8; C through `getState`); the key's window (step 6a) | G on k (`PlannedLock.Guard`) | a step-2 shared item: a key the update reads and does not write. Never on a written key (step 2a) or one another requirement names, `WithinRange` excepted (2.5). Not in `KeyValueUpdate.checkedKeys`, so it covers no write for the blind-write rule and is no pin; not a key-locking requirement, so it never collides with other guards |
+| `SharedDoesNotExist(k)` | absent (`KeyExistenceError` if present), no other N or K on k (both, ruling R8); the key's window (step 6a) | G on k | as `SharedKeyRevision` |
 | `TimestampEquals/LessThan/GreaterThan(k, ts)` | present, key timestamp ==, <, > ts, no other K or C | K | no production caller |
 | `Insert(k, v)` | written-key lock check (step 7); needs a check on k, a required revision or a content lock (step 3) | `RequirementsLocker.plannedLocks` from `KVWrites.keys`: K if present, else N | |
 | `Delete(k)` | as Insert; needs `deletesKeys` and a `KeyRevision(k, _)` or a content lock (step 3) | as Insert | leaves no trace |
@@ -354,7 +354,7 @@ no-op at the repaired store too.)
 `ObjectState.lockedWriteTransactions` is the union of X, K, N, C and R (not S, not G); whole-object checks test it
 (`checkPartLocks`), and parked reads wait on it. `lockHolders` adds S and G (`KVObjectState.guardHolders`), for
 lock-residency decisions and the lock order of committed transactions (8.3). A step-2 holder still appears in
-`lockedWriteTransactions` through its own K/N locks and its written keys. G is kept apart from `content` and
+`lockedWriteTransactions` when it locks or writes a key (its own K/N locks and its written keys). G is kept apart from `content` and
 `keyLocks`: an applied Insert or Delete of a guarded key (a committed apply ignores locks) leaves its holders in place,
 and `keyLocks` keeps only present keys. An entry with no holders left is removed. G is multi-holder, so it needs no
 `displacedLocks` slot: a recovered vote adds itself (10.5).
@@ -394,8 +394,12 @@ are shown: `applying = true` enforces no lock and no window.
 | Step-2 shared item on k (inside a writing update) | x | x* | x | - | x | - | x | - | - | - |
 
 \* The update holding it collides with S as any non-shared KeyValue request does (conservative). A guard item on k
-collides with K(k) when k is present and N(k) when absent: the present-or-absent distinction lives in the check, not
-the lock, so a guard on k collides with any writer of k. A standalone guard does not collide with R: R holders are
+(standalone or step 2) collides with other holders of both K(k) and N(k), whatever k's presence (ruling R8, made
+during implementation): the present-or-absent distinction lives in the item's own check, not in which lock it tests.
+Testing only the slot k's current presence selects would miss a writer holding N(k) on a key that has since become
+present (a committed non-voter's Insert applied under the lock). K(k) on an absent key cannot be held by a live vote
+(`keyLocks` keeps present keys only); a displaced K holder can outlive the key, and `lockHolders` counts it. So a guard
+on k collides with any writer of k. A standalone guard does not collide with R: R holders are
 key-level writers, which collide with the guard only through their K/N locks on the same key. Guards and
 `SharedRevisionLock` are compatible: neither changes the object. The guard's `within` check holds through G itself:
 `min`/`max` change only through whole-object requests (a required revision), and those collide with every G holder on
@@ -440,7 +444,7 @@ Additional rules:
 | RefcountUpdate | X | anything on the object | refcount (count, serial) chain |
 | ExclusiveRevisionLock | X | anything on the object | applies nothing |
 | SharedRevisionLock | S | X, C, R, K, N, an open object window | applies nothing |
-| SharedKeyGuard | G on each item's key | X, C, an open object window; per key K or N of the key and an open window on it | applies nothing |
+| SharedKeyGuard | G on each item's key | X, C, an open object window; per key both K and N of the key and an open window on it | applies nothing |
 | KV with `requiredRevision` | X, plus C/K/N/R for its items | anything on the object | revision chain |
 | KV with key items only | K/N on named and written keys, R, G for its shared items | X, S, C, same-key K/N, G on its key-locked and written keys; for its shared items, the key windows | key requirement chain |
 | Key-level `Insert` checked only for presence | K on the key | X, S, C, same-key K/N | last writer wins on (timestamp, revision) |
@@ -582,7 +586,9 @@ treat them as pending writers; they are in `lockHolders`), and G never lives in 
 must stay present (an applied Delete of a guarded key leaves its G holders in `keyGuards`). Soundness, by quorum
 intersection plus the lock, as for `SharedRevisionLock`: suppose a writer W of key k and a guard holder T on k both
 commit. By R2 some store counted commit votes for both. There the second to vote either met the first's lock, a
-collision (section 4: W's K/N lock on k against T's item, or T's G(k) against W's key-level or whole-object request),
+collision (section 4: W's K or N lock on k against T's item, which tests both slots whatever k's presence, so W's lock
+is met even when a commit applied under it changed k's presence; or T's G(k) against W's key-level or whole-object
+request),
 or found the first applied. W applied first means T's key check fails (the key's revision or presence moved; revisions
 never repeat), so T's vote there was not commit; T applied first changes nothing for W to check. So T's decision
 precedes W's, and T's guard held at its decision. The `within` part holds the same way against whole-object writers
@@ -1094,8 +1100,8 @@ and step-2 shared items alike) without a check, as for its other locks. G is a s
 on one key both hold it with no `displacedLocks` slot, and each release (`removeGuard`, `unlockKV` for step-2 items)
 removes only its own holder. The re-taken G keeps excluding writers of the key until the vote resolves, and a key
 deleted under recovered holders leaves them in `keyGuards`. A recovered guard holder applies nothing, so its re-check
-needs no 8.5 reasoning for a lock-only object; nor is it waited for in lock order by a committed transaction that
-changes the object, as it has no update to lose.
+needs no 8.5 reasoning for a lock-only object; nor is a guard-only holder waited for in lock order by a committed
+transaction that changes the object, as it has no update to lose.
 
 ### 10.6 Failed backend commit
 

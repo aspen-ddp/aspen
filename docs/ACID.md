@@ -51,8 +51,10 @@ where other readers must also be excluded, and for a KeyValue object `tx.guardKe
 (`SharedKeyGuard.Item.Present(key, revision)` or `Item.Absent(key)`; `within` the tree ordering for a TKVL node), or a
 `FullContentLock` for the whole content inside `tx.update`. `guardKeys` is a shared guard: readers of one key do not
 collide, and the guard is lock-only. The builder merges guards per object and folds those on an object the
-transaction updates into that `KeyValueUpdate` (shared items, or the update's own `KeyRevision`/`DoesNotExist` where
-it checks the key already); a key read and also written takes `KeyRevision`/`DoesNotExist` in the writer. For TKVL
+transaction updates into that `KeyValueUpdate` (shared items; where the update already requires the key, a covering
+`KeyRevision`/`DoesNotExist` absorbs the guard and an `Exists`/`MayExist` is upgraded to one). A key read and also
+written must be required with `KeyRevision`/`DoesNotExist` by the writer: the builder refuses a guard on a key the
+update writes without such a requirement (`ConflictingRequirements`), it does not upgrade the write. For TKVL
 trees: `TieredKeyValueList.prepareGuardKeys`, `RootManager.prepareGuardEmpty`, and `prepareUpdates`'s
 `guardAtRevision`/`guardAbsent`. `KeyRevision`/`DoesNotExist` inside `tx.update` remain available, exclusive.
 
@@ -145,7 +147,7 @@ today's semantics and cost: the mode must add nothing to the path of a transacti
 | KeyValue key read, absent | Shared absence guard on the key | Yes: `SharedKeyGuard.Item.Absent` (`tx.guardKeys`) |
 | KeyValue key range | Shared range guard: the set of (key, revision) within `[start, end]` is unchanged | No: needs a predicate lock (below) |
 | KeyValue full read | Shared content guard on (key, revision) for all keys, plus the object revision (it covers min/max/left/right) | `FullContentLock` + revision, exclusive and a change |
-| KeyValue object also written | The guards above become requirements of the same `KeyValueUpdate`; a read key the update writes upgrades to `KeyRevision` | Yes: the builder folds the object's guards into its `KeyValueUpdate` as `SharedKeyRevision`/`SharedDoesNotExist` (plus `WithinRange`), or into the update's own requirement on the key |
+| KeyValue object also written | The guards above become requirements of the same `KeyValueUpdate`; a read key the update also writes must be required by the writer itself, with `KeyRevision`/`DoesNotExist` | Yes: the builder folds the object's guards into its `KeyValueUpdate` as `SharedKeyRevision`/`SharedDoesNotExist` (plus `WithinRange`). A guarded key the update already requires is folded into that requirement: dropped under a `KeyRevision`/`DoesNotExist` that covers it, an `Exists`/`MayExist` upgraded to `KeyRevision`/`DoesNotExist`. A guarded key the update writes without requiring it is refused (`ConflictingRequirements`), not upgraded |
 | Object found deleted (`InvalidObject`) | None: ids are never reused and a deleted object never returns | n/a |
 
 Revisions are transaction ids and never repeat, and every refcount change advances `ObjectRefcount.updateSerial`, so

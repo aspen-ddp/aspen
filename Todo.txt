@@ -1,2 +1,54 @@
 TODO
 ====
+
+1. Investigate: a commit held past the transaction horizon never settles (seen from amoebagraph's tests)
+
+   Symptom
+   - amoebagraph's test "two concurrent commits claiming one unique value: one commits, the other fails
+     UniqueValueInUse" (amoebagraph src/test/.../IndexMaintenanceSuite.scala, ~line 557) hung for more than 400 s
+     when its AcceptHold released the held Accepts after 60 s. It passes with 5, 10 or 30 s. The test now uses 5 s
+     as a workaround (the `releaseAfter` argument to commitTogetherSettled).
+   - Expected by Aspen's documented contract: past TransactionHorizon.clientGiveUp (Horizon 20 s + MaxStartLead
+     2 s = 22 s) the client completes with ClientOutcome.Unknown (TransactionOutcomeUnknown), so a stall longer
+     than the horizon ends in Unknown, never in a hang.
+
+   How the test stalls Aspen (amoebagraph src/test/.../GraphTestSuite.scala: AcceptHold, commitTogetherSettled)
+   - Two commits each insert the same key into one TKVL node under DoesNotExist (requireDoesNotExist), so their
+     locks collide on that node.
+   - Both are staged and validated, then committed at once. From that moment AcceptHold sets
+     TestNetwork.dropTxMessage to swallow every TxAccept: stores never learn an outcome, so each vote keeps its
+     locks; the winner's client still completes Committed from the votes alone.
+   - The loser's prepare waits at the stores behind the winner's held locks. After `releaseAfter`, AcceptHold
+     restores the previous drop rule and delivers the held TxAccepts via TestNetwork.deliverTransactionMessage.
+   - With 60 s the loser's commit future never completes (no Unknown at ~22 s, nothing after the release either).
+
+   Leading hypothesis: a TestNetwork artefact, not a production bug — verify first
+   - The TestNetwork client's driver is TestNetwork.HorizonClientDriver: it sends prepares once, never retransmits,
+     and only gives up in checkGiveUp(), which only TestNetwork.heartbeat() calls. Nothing calls heartbeat on its
+     own (HostOptions doc), and amoebagraph's GraphTestSuite / Aspen's IntegrationTestSuite do not drive it. So
+     the client never gives up in these tests.
+   - Recovery drivers are off by default (HostOptions.recoveryDrivers = false; driverTimers also run only from
+     heartbeat), and the designated leader's driver does not retransmit (leaderRetransmits = false). So once the
+     loser's single prepare is refused or parked past the horizon, nothing in the harness can resolve it.
+   - Why 30 s still worked but 60 s did not is unexplained. Candidates: the stores' status cache duration
+     (TransactionHorizon.statusCacheDuration: 20 + 2 + 8 × heartbeat 5 s = 62 s), the store's missing-data wait
+     (Frontend.MissingDataWait) or parked-read wait, or the stores' pastHorizon check (server Tx.pastHorizon, wired
+     in Store.scala ~line 236) refusing the loser's prepare once it is reconsidered after the release.
+
+   What to establish
+   1. Reproduce inside Aspen without amoebagraph: two client transactions whose KeyValue requirements collide on
+      one object (e.g. two DoesNotExist inserts of one key), TxAccepts held via dropTxMessage for N seconds, then
+      delivered. Sweep N (10, 25, 30, 45, 60, 90) and record when the loser stops settling.
+   2. Repeat with heartbeat() driven periodically (e.g. every 1 s from the test) and with HostOptions
+      recoveryDrivers/leaderRetransmits on. If the loser then completes Unknown at ~22 s (or resolves after the
+      release), the hang is the harness: document it in TestNetwork/AcceptHold-style helpers (and consider a test
+      option that drives heartbeat), and close this item.
+   3. If it still hangs with heartbeat and recovery on, it is real. Then check, on the production path:
+      - SimpleClientTransactionDriver.tick/pastGiveUp/giveUp: whether the periodic task keeps running while the
+        transaction waits on a lock, and whether giveUp's complete(Unknown) reaches the caller;
+      - what a store does with a prepare that waited on a lock past the horizon (server Tx, Frontend, Store
+        pastHorizon): does it vote, abort, or drop it silently, and does the leader ever resolve it;
+      - ClientTransactionDriverSuite and TransactionHorizonSuite already cover give-up; add a test for the
+        lock-wait case.
+   4. Once settled, amoebagraph can drop the 5 s special case and its AcceptHold doc's warning ("past Aspen's
+      transaction horizon (20 s) the waiting commit may never settle"), or keep them with a pointer here.

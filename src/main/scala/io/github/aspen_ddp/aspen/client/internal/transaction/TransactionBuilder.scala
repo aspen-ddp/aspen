@@ -400,15 +400,15 @@ class TransactionBuilder(
 
   /** Holds `items` on keys of `pointer` without locking the object or the keys' slots (SharedKeyGuard). Merged with
     * the object's other guards, and folded into its KeyValue update if it has one, when the transaction is built.
-    * Throws ConflictingRequirements at once if the object is locked, has its refcount or version changed, or is
-    * allocated by this transaction, or if `within` or an item contradicts what is already staged for the object.
+    * Throws ConflictingRequirements at once if the object is locked, has its version changed, or is allocated by this
+    * transaction, or if `within` or an item contradicts what is already staged for the object. A refcount change of
+    * the object is checked at build (foldKeyGuards).
     * An empty `items` stages nothing.
     */
   def guardKeys(pointer: KeyValueObjectPointer, within: Option[KeyOrdering],
                 items: List[SharedKeyGuard.Item]): Unit = synchronized {
     if items.nonEmpty then
-      if exclusiveRevisionLocks.contains(pointer) || refcountUpdates.contains(pointer) ||
-        allocatingObjects.contains(pointer) ||
+      if exclusiveRevisionLocks.contains(pointer) || allocatingObjects.contains(pointer) ||
         (updatingObjects.contains(pointer) && !keyValueUpdates.contains(pointer)) then
         throw ConflictingRequirements(pointer)
       val (staged, merged) = keyGuards.get(pointer) match
@@ -424,7 +424,7 @@ class TransactionBuilder(
   }
 
   /** Throws ConflictingRequirements if `pointer` is guarded: a guard sits beside no other lock or change of its
-    * object but a KeyValue update, into which it folds
+    * object but a KeyValue update, into which it folds (a refcount change is checked at build, foldKeyGuards)
     */
   private def refuseGuarded(pointer: ObjectPointer): Unit =
     if keyGuards.nonEmpty then
@@ -443,11 +443,18 @@ class TransactionBuilder(
     *    operations write the key;
     *  - with `within`, every item not under a content lock adds `WithinRange(k, ordering)` unless the update has it.
     * Every other guarded object gets one SharedKeyGuard.
+    *
+    * A guard beside a refcount change of its object (a TKVL join deleting a node) is allowed only when it folds away
+    * entirely into a content-locked update of the object, as the join's update of the absorbed node is: the lock then
+    * checks every item, and nothing of the guard remains beside the refcount change. Checked here, not in
+    * `setRefcount`/`guardKeys`, since the update may be staged after either.
     */
   private def foldKeyGuards(): Unit =
     keyGuards.foreach: (pointer, guard) =>
       val (within, items) = guard
       if allocatingObjects.contains(pointer) then
+        throw ConflictingRequirements(pointer)
+      if refcountUpdates.contains(pointer) && !keyValueUpdates.get(pointer).exists(_.contentLock.isDefined) then
         throw ConflictingRequirements(pointer)
       keyValueUpdates.get(pointer) match
         case None =>
@@ -503,7 +510,7 @@ class TransactionBuilder(
     reqs
 
   def setRefcount(objectPointer: ObjectPointer, requiredRefcount: ObjectRefcount, refcount: ObjectRefcount): Unit = synchronized {
-    refuseGuarded(objectPointer)
+    // A guard of the object is checked at build (foldKeyGuards): it may fold away into a content-locked update
     if (refcountUpdates.contains(objectPointer))
       throw MultipleRefcountUpdatesToObject(objectPointer)
 

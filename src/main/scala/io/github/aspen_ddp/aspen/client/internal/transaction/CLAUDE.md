@@ -36,8 +36,10 @@
 - Key guards (`Transaction.guardKeys`, design `docs/superpowers/specs/2026-12-11-shared-key-guard-design.md`, Client
   API): staged per object in `keyGuards` (ordering plus items by key) and merged, so independent callers need not
   coordinate. A differing item on one key or a differing `within` throws `ConflictingRequirements` at once, as does a
-  guard beside `exclusiveLockRevision`, `sharedLockRevision`, `setRefcount`, `bumpVersion` or an allocation of the
-  object (either order; an allocation staged after the guard is refused at build). `foldKeyGuards` runs at the top of
+  guard beside `exclusiveLockRevision`, `sharedLockRevision`, `bumpVersion` or an allocation of the
+  object (either order; an allocation staged after the guard is refused at build). A guard beside `setRefcount` is
+  checked at build, in either order: allowed only when the object also has a `FullContentLock` update (a TKVL join's
+  absorbed node), into which the guard folds away entirely; otherwise `ConflictingRequirements`. `foldKeyGuards` runs at the top of
   `buildTransaction`, behind `keyGuards.nonEmpty`, before `refuseBlindWrites` and the pin flag, so its upgrades count
   for both. An object with a KeyValue update takes its guard into the update: under a `FullContentLock` each item must
   agree with the lock's list and is dropped; otherwise an item on a key the update checks must agree

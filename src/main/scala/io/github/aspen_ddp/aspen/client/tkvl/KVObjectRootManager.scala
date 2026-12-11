@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.client.tkvl
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, KeyValueObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 
@@ -121,8 +121,10 @@ class KVObjectRootManager(val client: AspenClient,
     * host is no tree node
     */
   override def prepareGuardEmpty()(using tx: Transaction): Future[Boolean] =
+    // Aborts if refused (another guard of the host by this transaction contradicts it), as the leaf guards do
     def guard(item: SharedKeyGuard.Item): Boolean =
-      tx.guardKeys(pointer, None, List(item))
+      try tx.guardKeys(pointer, None, List(item))
+      catch case err: ConflictingRequirements => tx.abortAndThrow(err)
       true
     getRData(fresh = true).transformWith:
       case Success(rd) =>

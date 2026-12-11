@@ -100,7 +100,8 @@ class TieredKeyValueList(val client: AspenClient,
     * transactions guarding the same keys do not collide. A guard on a node the batch writes folds into that node's
     * update (`SharedKeyRevision` / `SharedDoesNotExist` with `WithinRange`, or checked against the `FullContentLock`
     * of a split and dropped); on a node it does not write, it is a `SharedKeyGuard`. A guarded key may not be
-    * inserted or deleted by the batch (`IllegalArgumentException`, staging nothing). DataObject trees fail guards with
+    * inserted, deleted or required by the batch (`IllegalArgumentException`, staging nothing). A guard on a node a
+    * join of the batch deletes folds into that node's content lock. DataObject trees fail guards with
     * `UnsupportedRequirement` before staging anything.
     */
   def prepareUpdates(inserts: List[TKVLInsert],
@@ -144,6 +145,14 @@ class TieredKeyValueList(val client: AspenClient,
       else
         requireKeyValueTree().flatMap(_ => guard(items, 0))
 
+  /** `t.guardKeys`, aborting the transaction if it refuses the guard (an item contradicting a guard the transaction
+    * already staged on the object, or a lock of it): guards on other objects, or a batch, may be staged by then
+    */
+  private def stageGuard(pointer: KeyValueObjectPointer, within: Option[KeyOrdering], items: List[SharedKeyGuard.Item])
+                        (using t: Transaction): Unit =
+    try t.guardKeys(pointer, within, items)
+    catch case err: ConflictingRequirements => t.abortAndThrow(err)
+
   private def requireKeyValueTree(): Future[Unit] =
     rootManager.getRoot().map: root =>
       if root.kind != TreeKind.KeyValueObjects then
@@ -180,10 +189,7 @@ class TieredKeyValueList(val client: AspenClient,
                 t.abortAndThrow(KeyNotAbsent(k))
         located.groupBy(_._2.pointer.id).values.foreach: group =>
           val node = group.head._2
-          // Refused beside a change of the node's refcount: a join of this batch deletes it. Guards on other nodes
-          // (and the batch) may be staged by now, so the transaction is aborted
-          try t.guardKeys(node.pointer, Some(node.ordering), group.map(_._1))
-          catch case err: ConflictingRequirements => t.abortAndThrow(err)
+          stageGuard(node.pointer, Some(node.ordering), group.map(_._1))
         Future.unit
 
   /** Requires, at commit, that each key is still held at its revision as given, writing nothing: one

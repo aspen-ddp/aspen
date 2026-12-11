@@ -276,17 +276,66 @@ class TKVLGuardSuite extends TKVLBatchSuiteSupport:
       assert(held.isDefined)
       assert(absent.isEmpty)
 
-  atest("KeyValueObjects: a guard on a node the batch joins away fails with ConflictingRequirements, aborting"):
+  atest("KeyValueObjects: a guard on a node the batch joins away folds into its content lock and commits"):
+    for
+      (t, rm) <- kvTreeOf(List(10, 20, 30, 40, 50, 60).map(i => Key(i)))
+      nodes <- tier0Nodes(TreeKind.KeyValueObjects, rm)
+      _ = assert(nodes.size == 2)
+      right = nodes(1).pointer
+      rev50 <- revisionOf(t, Key(50))
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      // Emptied, the left node absorbs its right neighbour, which holds the guarded keys
+      _ <- t.prepareUpdates(Nil, nodes.head.entries.map(_._1), guardAtRevision = List(Key(50) -> rev50),
+             guardAbsent = List(Key(55)))(using tx)
+      (_, built) <- audited(tx.commit())
+      _ <- waitForTransactionsToComplete()
+      after <- tier0Nodes(TreeKind.KeyValueObjects, rm)
+      held <- revisionOf(t, Key(50))
+    yield
+      val b = built.filter(b => PinAudit.touches(b, right)) match
+        case List(one) => one
+        case other => fail(s"expected one transaction, got $other")
+      assert(guardsOf(b).isEmpty)
+      assert(kvUpdatesOf(b).filter(_.objectPointer.id == right.id).forall(_.contentLock.isDefined))
+      assert(after.size == 1)
+      assert(held == rev50)
+
+  atest("KeyValueObjects: a stale guard on a node the batch joins away aborts"):
+    val stale = ObjectRevision.Null
     for
       (t, rm) <- kvTreeOf(List(10, 20, 30, 40, 50, 60).map(i => Key(i)))
       nodes <- tier0Nodes(TreeKind.KeyValueObjects, rm)
       _ = assert(nodes.size == 2)
       tx = client.newTransaction()
-      // Emptied, the left node absorbs its right neighbour, which holds the guarded key's range
-      err <- t.prepareUpdates(Nil, nodes.head.entries.map(_._1), guardAbsent = List(Key(55)))(using tx).failed
+      err <- t.prepareUpdates(Nil, nodes.head.entries.map(_._1), guardAtRevision = List(Key(50) -> stale))(using tx)
+               .failed
       aborted <- tx.result.failed
       left <- t.get(Key(10))
     yield
-      assert(err.isInstanceOf[io.github.aspen_ddp.aspen.client.ConflictingRequirements])
+      assert(err == KeyNotAtRevision(Key(50), stale))
       assert(aborted == err)
       assert(left.isDefined)
+
+  atest("KeyValueObjects: a guarded key the batch requires is refused with IllegalArgumentException"):
+    for
+      (t, _) <- kvTreeOf(keys(1 to 3))
+      rev2 <- revisionOf(t, Key(2))
+      tx = client.newTransaction()
+      atRev <- t.prepareUpdates(Nil, Nil, requireAtRevision = List(Key(2) -> rev2),
+                 guardAtRevision = List(Key(2) -> rev2))(using tx).failed
+      absent <- t.prepareUpdates(Nil, Nil, requireAbsent = List(Key(5)), guardAbsent = List(Key(5)))(using tx).failed
+    yield
+      assert(atRev.isInstanceOf[IllegalArgumentException])
+      assert(absent.isInstanceOf[IllegalArgumentException])
+      assert(tx.isEmpty)
+
+  atest("KeyValueObjects: prepareGuardEmpty guards the tree key absent when the host does not hold it"):
+    for
+      host <- rootHost()
+      missing = new KVObjectRootManager(client, Key(Array[Byte](42)), host, NoCache)
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      staged <- missing.prepareGuardEmpty()(using tx)
+      (_, built) <- audited(tx.commit())
+    yield
+      assert(staged)
+      assert(built.flatMap(guardsOf) == List(SharedKeyGuard(host, None, List(Item.Absent(Key(Array[Byte](42)))))))

@@ -472,17 +472,55 @@ class TransactionBuilderSuite extends AnyFunSuite with Matchers {
     kvUpdateOf(buildPin(d)._1).requirements should contain (SharedKeyRevision(k1, rev1))
   }
 
-  test("a guard beside a lock, a refcount update or a version bump of its object throws ConflictingRequirements") {
+  test("a guard beside a lock or a version bump of its object throws ConflictingRequirements") {
     val stage: List[TransactionBuilder => Unit] = List(
       _.exclusiveLockRevision(kvp, rev1),
       _.sharedLockRevision(kvp, rev1),
-      _.setRefcount(kvp, rc1, rc2),
       _.bumpVersion(kvp, rev1))
     for s <- stage do
       val before = mkBuilder(); s(before)
       intercept[ConflictingRequirements](before.guardKeys(kvp, None, List(present(k1))))
       val after = mkBuilder(); after.guardKeys(kvp, None, List(present(k1)))
       intercept[ConflictingRequirements](s(after))
+  }
+
+  // A TKVL join's absorbed node: a content-locked update at a required revision plus a refcount change
+  private def stageJoinedAway(b: TransactionBuilder): Unit =
+    b.update(kvp, Some(rev1), Some(FullContentLock(List(KeyRevision(k1, rev1)))), Nil, Nil)
+    b.setRefcount(kvp, rc1, rc2)
+
+  test("a guard beside a refcount change folds away into the object's content-locked update, in either order") {
+    for guardFirst <- List(true, false) do
+      val b = mkBuilder()
+      if guardFirst then b.guardKeys(kvp, Some(ord), List(present(k1), absent(k2)))
+      stageJoinedAway(b)
+      if !guardFirst then b.guardKeys(kvp, Some(ord), List(present(k1), absent(k2)))
+      val (txd, _, _) = buildPin(b)
+      guardsOf(txd) shouldBe Nil
+      val kvu = kvUpdateOf(txd)
+      kvu.requirements shouldBe Nil
+      kvu.contentLock shouldBe Some(FullContentLock(List(KeyRevision(k1, rev1))))
+  }
+
+  test("a guard contradicting the content lock beside a refcount change throws ConflictingRequirements") {
+    for (item, guardFirst) <- List(present(k1, rev2), absent(k1)).flatMap(i => List((i, true), (i, false))) do
+      val b = mkBuilder()
+      if guardFirst then b.guardKeys(kvp, None, List(item))
+      stageJoinedAway(b)
+      if !guardFirst then b.guardKeys(kvp, None, List(item))
+      intercept[ConflictingRequirements](buildPin(b))
+  }
+
+  test("a guard beside a refcount change without a content-locked update throws ConflictingRequirements at build") {
+    val stage: List[TransactionBuilder => Unit] = List(
+      b => b.setRefcount(kvp, rc1, rc2),
+      b => { pinnedUpdate(b); b.setRefcount(kvp, rc1, rc2) })
+    for s <- stage; guardFirst <- List(true, false) do
+      val b = mkBuilder(); b.replaySafe("test")
+      if guardFirst then b.guardKeys(kvp, None, List(present(k1)))
+      s(b)
+      if !guardFirst then b.guardKeys(kvp, None, List(present(k1)))
+      intercept[ConflictingRequirements](buildPin(b))
   }
 
   test("a guard on an object the transaction allocates throws ConflictingRequirements") {

@@ -39,7 +39,7 @@ private[tkvl] object BatchOp:
 
   /** The ops of a batch. Throws `IllegalArgumentException` if a key is inserted twice, both inserted and deleted,
     * deleted at a revision and deleted otherwise or at another revision, required and also inserted, deleted or
-    * required otherwise, or guarded (`guarded`, staged apart from the ops) and also inserted or deleted. A key
+    * required otherwise, or guarded (`guarded`, staged apart from the ops) and also inserted, deleted or required. A key
     * deleted twice is deleted once, and a requirement given twice is checked once.
     */
   def from(inserts: List[TKVLInsert],
@@ -64,8 +64,8 @@ private[tkvl] object BatchOp:
     val written = distinctInserts ++ deletes ++ atRevisionKeys
     if requireKeys.distinct.size != requireKeys.size || requireKeys.exists(written.contains) then
       throw new IllegalArgumentException("A batch update may name a key it requires in no other op")
-    if guarded.exists(written.contains) then
-      throw new IllegalArgumentException("A batch update may not insert or delete a key it guards")
+    if guarded.exists(k => written.contains(k) || requireKeys.contains(k)) then
+      throw new IllegalArgumentException("A batch update may not insert, delete or require a key it guards")
 
     val puts = inserts.map(i => Put(i.key, i.value, i.requirement, i.replaces))
     puts ++ deletes.distinct.map(Remove(_)) ++ atRevision.map((k, rev) => Remove(k, Some(rev))) ++ requires

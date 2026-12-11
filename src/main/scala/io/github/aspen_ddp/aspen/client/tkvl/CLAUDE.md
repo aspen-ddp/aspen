@@ -175,11 +175,11 @@
   `prepareUpdates`' `guardAtRevision` / `guardAbsent` run the batch, then `prepareGuardKeys`: the builder folds a
   guard on a node the batch writes into that node's update (`SharedKeyRevision` / `SharedDoesNotExist` plus
   `WithinRange`; under a split's `FullContentLock`, checked against the lock and dropped), so guards may share nodes
-  with the batch. `BatchOp.from` refuses a guarded key the batch inserts or deletes (`IllegalArgumentException`).
-  DataObject trees fail with `UnsupportedRequirement` before anything is staged. Not a pin. A guard on a node the
-  batch deletes (a join's absorbed neighbour, whose refcount it sets) is refused by `guardKeys`: the batch fails with
-  `ConflictingRequirements`, aborting the transaction. A retry with the same ops meets the same tree, so callers that
-  guard keys near a node they empty should guard (or require) them some other way.
+  with the batch. A guard on a node a join of the batch deletes (the absorbed neighbour: content-locked update plus
+  refcount change) folds into that lock too, which the builder allows beside the refcount change. `BatchOp.from`
+  refuses a guarded key the batch inserts, deletes or requires (`IllegalArgumentException`). DataObject trees fail
+  with `UnsupportedRequirement` before anything is staged. Not a pin. A `guardKeys` refusal (`ConflictingRequirements`,
+  e.g. an item contradicting the transaction's own earlier guard) aborts the transaction, leaf or host.
 - Conditional insert, both kinds: `TKVLInsert(replaces = Some(held => ...))` is a `Checked` put. Given the value the
   node holding the key holds, the function returns the value to write (`BatchOp.Put.resolve`; the held one written
   again moves the key's revision) or `None`, and `ListBatch.assign` drops the put (no write, no requirement); an

@@ -97,6 +97,8 @@ enum KeyRequirement {
   KEY_REQUIREMENT_TIMESTAMP_EQUALS = 6;
   KEY_REQUIREMENT_TIMESTAMP_LESS_THAN = 7;
   KEY_REQUIREMENT_TIMESTAMP_GREATER_THAN = 8;
+  KEY_REQUIREMENT_SHARED_KEY_REVISION = 9;
+  KEY_REQUIREMENT_SHARED_DOES_NOT_EXIST = 10;
 }
 
 message DataUpdate {
@@ -139,6 +141,16 @@ message KeyRevision {
   ObjectRevision revision = 2;
 }
 
+/** Guards keys of a KeyValue object without locking it or the keys' slots (SharedKeyGuard). An item with no revision
+ *  requires the key to be absent.
+ */
+message SharedKeyGuard {
+  ObjectPointer object_pointer = 1;
+  bool has_within = 2;
+  KeyComparison within = 3;
+  repeated KeyRevision items = 4;
+}
+
 message KeyValueUpdate {
   ObjectPointer object_pointer = 1;
   ObjectRevision required_revision = 2;
@@ -167,6 +179,7 @@ message TransactionRequirement {
   KeyValueUpdate kv_update = 5;
   LocalTimeRequirement localtime = 6;
   SharedRevisionLock shared_revision_lock = 7;
+  SharedKeyGuard shared_key_guard = 8;
 }
 
 message SerializedFinalizationAction {

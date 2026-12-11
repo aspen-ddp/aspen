@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{CarriedRevisions, DataUpdate, RequirementCheckFailure, DataUpdateOperation, KeyValueUpdate, LocalTimeRequirement,
-  RefcountUpdate, ExclusiveRevisionLock, RevisionMismatch, SharedRevisionLock, TransactionId, VersionBump}
+  RefcountUpdate, ExclusiveRevisionLock, RevisionMismatch, SharedKeyGuard, SharedRevisionLock, TransactionId, VersionBump}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -347,6 +347,21 @@ class RequirementsApplyerSuite extends AnyFunSuite with Matchers {
       SharedRevisionLock(DataObjectPointer(ObjectId(new UUID(0, 7)), pool, Array[Byte]()), rev1),
       LocalTimeRequirement(ts1, LocalTimeRequirement.Requirement.LessThan))
     RequirementsApplyer.changedObjects(reqs) shouldBe empty
+  }
+
+  test("applying a SharedKeyGuard changes neither metadata nor content, and the object is not a changed object") {
+    val kvos = new KVObjectState
+    val o = new ObjectState(oid1, Metadata(rev1, ref1, ts1), ObjectType.KeyValue, kvos.encode())
+    o.kvState = Some(kvos)
+    val before = o.data.getByteArray.clone()
+    val guard = SharedKeyGuard(kp1, None, List(SharedKeyGuard.Item.Absent(Key(Array[Byte](1)))))
+    val result = RequirementsTesting.apply(tx1, HLCTimestamp(100), List(guard), HashMap(oid1 -> o), HashMap())
+    // The guard's check fails closed for now (the object is skipped); Task 2 gives it a real check
+    assert(result.failed.isEmpty)
+    assert(o.metadata == Metadata(rev1, ref1, ts1))
+    assert(o.data.getByteArray sameElements before)
+    assert(o.kvState.get.content.isEmpty)
+    RequirementsApplyer.changedObjects(List(guard)) shouldBe empty
   }
 
   // Carried key revisions (TKVL moves)

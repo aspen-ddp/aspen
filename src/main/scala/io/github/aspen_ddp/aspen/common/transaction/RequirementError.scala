@@ -16,6 +16,11 @@ case class KeyExistenceError() extends RequirementError
 case class ContentMismatch() extends RequirementError
 case class WithinRangeError() extends  RequirementError
 
+/** A transaction writes a key that a shared requirement of the same object guards (SharedKeyGuard,
+  * KeyValueUpdate.SharedKeyRevision, SharedDoesNotExist). Purely local, like RequirementCheckFailure.
+  */
+case class GuardedKeyWritten() extends RequirementError
+
 /** An unexpected error prevented the store from evaluating a requirement.
   *
   * The store cannot know whether the requirement is satisfied, so it must vote to abort

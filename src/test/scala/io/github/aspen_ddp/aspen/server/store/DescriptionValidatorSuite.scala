@@ -136,3 +136,45 @@ class DescriptionValidatorSuite extends AnyFunSuite with Matchers:
     Pins.writesCheckedKey(u, List(new Insert(Key(Array[Byte](2)), Array[Byte](1)))) shouldBe false
     Pins.writesCheckedKey(KeyValueUpdate(kv, None, None, Nil), List(new Insert(k1, Array[Byte](1)))) shouldBe false
   }
+
+  // SharedKeyGuard
+
+  private val k2 = Key(Array[Byte](2))
+  private val guardItems = List(SharedKeyGuard.Item.Present(k1, rev0), SharedKeyGuard.Item.Absent(k2))
+  private def guard(items: List[SharedKeyGuard.Item] = guardItems, p: KeyValueObjectPointer = kv) =
+    SharedKeyGuard(p, Some(ByteArrayKeyOrdering), items)
+
+  test("a lone guard beside an unrelated pin is valid") {
+    validate(txd(List(overwrite(), guard()))) shouldBe None
+  }
+
+  test("a guard beside an update, refcount update or lock of the same object is refused") {
+    validate(txd(List(guard(), KeyValueUpdate(kv, Some(rev0), None, Nil)))).isDefined shouldBe true
+    validate(txd(List(overwrite(), guard(), RefcountUpdate(kv, ObjectRefcount(1, 1), ObjectRefcount(2, 1))))).isDefined shouldBe true
+    validate(txd(List(overwrite(), guard(), SharedRevisionLock(kv, rev0)))).isDefined shouldBe true
+    validate(txd(List(overwrite(), guard(), ExclusiveRevisionLock(kv, rev0)))).isDefined shouldBe true
+  }
+
+  test("two guards on one object are refused") {
+    validate(txd(List(overwrite(), guard(), guard()))).isDefined shouldBe true
+  }
+
+  test("a guard with no items or a repeated key is refused") {
+    validate(txd(List(overwrite(), guard(Nil)))).isDefined shouldBe true
+    validate(txd(List(overwrite(), guard(List(SharedKeyGuard.Item.Absent(k1), SharedKeyGuard.Item.Present(k1, rev0)))))).isDefined shouldBe true
+  }
+
+  test("an update whose shared item names a key another of its requirements names is refused") {
+    def upd(reqs: List[KeyValueUpdate.KeyRequirement]) = KeyValueUpdate(kv, Some(rev0), None, reqs)
+    validate(txd(List(upd(List(KeyValueUpdate.SharedKeyRevision(k1, rev0), KeyValueUpdate.KeyRevision(k1, rev0)))))).isDefined shouldBe true
+    validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.Exists(k1)))))).isDefined shouldBe true
+    validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.SharedKeyRevision(k1, rev0)))))).isDefined shouldBe true
+    validate(txd(List(upd(List(KeyValueUpdate.SharedDoesNotExist(k1), KeyValueUpdate.SharedDoesNotExist(k2))))))shouldBe None
+  }
+
+  test("a WithinRange on a shared item's key is valid") {
+    val upd = KeyValueUpdate(kv, Some(rev0), None,
+      List(KeyValueUpdate.SharedKeyRevision(k1, rev0), KeyValueUpdate.WithinRange(k1, ByteArrayKeyOrdering)))
+    validate(txd(List(upd))) shouldBe None
+  }
+

@@ -6,7 +6,7 @@ import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.store.{StoreId, StoreIncarnation}
-import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RefcountUpdate, DataUpdate, DataUpdateOperation, ExclusiveRevisionLock, SharedRevisionLock, TransactionDescription, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RefcountUpdate, DataUpdate, DataUpdateOperation, ExclusiveRevisionLock, SharedKeyGuard, SharedRevisionLock, TransactionDescription, TransactionId}
 
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
@@ -368,6 +368,13 @@ class MissedUpdateFinalizationActionSuite extends IntegrationTestSuite:
   test("only objects locked and never changed by a transaction are lock-only"):
     val List(updated, shared, exclusive) = List.fill(3)(pointerWith(Array[Byte]()))
     txdWithLocks(updated, shared, exclusive).lockOnlyObjects shouldBe Set(shared.id, exclusive.id)
+
+  test("an object only a SharedKeyGuard names is lock-only"):
+    val List(updated, guarded) = List.fill(2)(pointerWith(Array[Byte]()))
+    val guard = SharedKeyGuard(KeyValueObjectPointer(guarded.id, guarded.poolId, Array[Byte]()), None,
+      List(SharedKeyGuard.Item.Absent(Key(Array[Byte](1)))))
+    txdFor(updated).copy(requirements = List(DataUpdate(updated, revision, DataUpdateOperation.Overwrite), guard))
+      .lockOnlyObjects shouldBe Set(guarded.id)
 
   atest("a store that never replied is not marked for objects the transaction only locks"):
     val List(updated, shared, exclusive) = List.fill(3)(pointerWith(Array[Byte]()))

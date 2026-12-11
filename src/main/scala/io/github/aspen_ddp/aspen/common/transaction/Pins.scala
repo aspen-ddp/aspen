@@ -65,6 +65,7 @@ object Pins:
         s"${ru.objectPointer.id}: the RefcountUpdate leaves the refcount at ${ru.newRefcount}"
       case l: ExclusiveRevisionLock => s"${l.objectPointer.id}: an ExclusiveRevisionLock (a lock is not a pin)"
       case l: SharedRevisionLock => s"${l.objectPointer.id}: a SharedRevisionLock (a lock is not a pin)"
+      case l: SharedKeyGuard => s"${l.objectPointer.id}: a SharedKeyGuard (a lock is not a pin)"
 
   def hasPin(requirements: List[TransactionRequirement], kvOps: Map[ObjectId, List[KeyValueOperation]]): Boolean =
     declared(requirements) || requirements.exists:

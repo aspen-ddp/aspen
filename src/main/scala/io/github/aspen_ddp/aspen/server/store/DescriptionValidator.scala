@@ -16,7 +16,7 @@ import io.github.aspen_ddp.aspen.common.transaction.*
   *    referenced and its pool tolerates no fewer failures than any other (the builder's choice), and the designated
   *    leader is one of its stores. The primary object names the Paxos acceptors.
   *  - At most one content update (DataUpdate, KeyValueUpdate, VersionBump) and one RefcountUpdate per object, no
-  *    lock on an object the transaction updates, and no shared lock beside another lock. A second KeyValueUpdate's
+  *    lock or SharedKeyGuard on an object the transaction updates, and no shared lock or guard beside another lock. A second KeyValueUpdate's
   *    keys would otherwise go unlocked (KVWrites keeps the last).
   *  - Every RefcountUpdate advances ObjectRefcount.updateSerial, unless it allocates the object or sets the refcount
   *    it requires (RefcountUpdate.advancesSerial). A recovered vote takes a passing refcount check as not yet
@@ -34,7 +34,7 @@ object DescriptionValidator:
     * @param poolIDA The IDA of the store's pool (StoreConfig.ida). None skips that check (tests only)
     */
   def validate(txd: TransactionDescription, storeId: StoreId, poolIDA: Option[IDA]): Option[String] =
-    pools(txd, storeId, poolIDA).orElse(structure(txd)).orElse(refcounts(txd)).orElse(pin(txd))
+    pools(txd, storeId, poolIDA).orElse(structure(txd)).orElse(sharedItems(txd)).orElse(refcounts(txd)).orElse(pin(txd))
 
   private def pools(txd: TransactionDescription, storeId: StoreId, poolIDA: Option[IDA]): Option[String] =
     val referenced = txd.allReferencedObjectsSet
@@ -67,10 +67,38 @@ object DescriptionValidator:
       val refcounts = reqs.count(_.isInstanceOf[RefcountUpdate])
       val exclusive = reqs.count(_.isInstanceOf[ExclusiveRevisionLock])
       val shared = reqs.count(_.isInstanceOf[SharedRevisionLock])
+      val guards = reqs.count(_.isInstanceOf[SharedKeyGuard])
       if updates > 1 then Some(s"updates object $oid more than once")
       else if refcounts > 1 then Some(s"updates the refcount of object $oid more than once")
-      else if updates > 0 && exclusive + shared > 0 then Some(s"locks object $oid, which it also updates")
+      else if updates > 0 && exclusive + shared + guards > 0 then Some(s"locks object $oid, which it also updates")
       else if shared > 0 && exclusive + shared > 1 then Some(s"holds a shared lock on object $oid beside another lock")
+      else if guards > 0 && exclusive + shared + guards > 1 then
+        Some(s"holds a SharedKeyGuard on object $oid beside another lock")
+      else if guards > 0 && refcounts > 0 then Some(s"holds a SharedKeyGuard on object $oid, which it also updates")
+      else reqs.collectFirst { case g: SharedKeyGuard => guardItems(g) }.flatten
+    }.nextOption()
+
+  private def guardItems(g: SharedKeyGuard): Option[String] =
+    val keys = g.items.map(_.key)
+    if keys.isEmpty then Some(s"holds a SharedKeyGuard on object ${g.objectPointer.id} with no items")
+    else if keys.distinct.size != keys.size then
+      Some(s"holds a SharedKeyGuard on object ${g.objectPointer.id} naming a key more than once")
+    else None
+
+  /** A shared item's key must be distinct from the update's other key requirements, WithinRange excepted (it checks
+    * no state of the key, and the builder adds one on the key beside a shared item).
+    */
+  private def sharedItems(txd: TransactionDescription): Option[String] =
+    txd.requirements.iterator.collect { case kvu: KeyValueUpdate => kvu }.flatMap { kvu =>
+      val (shared, others) = kvu.requirements.partition:
+        case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist => true
+        case _ => false
+      val sharedKeys = shared.map(_.key)
+      val otherKeys = others.filterNot(_.isInstanceOf[KeyValueUpdate.WithinRange]).map(_.key).toSet
+      if sharedKeys.distinct.size != sharedKeys.size then
+        Some(s"has a shared requirement on a key of object ${kvu.objectPointer.id} more than once")
+      else if sharedKeys.exists(otherKeys.contains) then
+        Some(s"has a shared requirement on a key of object ${kvu.objectPointer.id} that another requirement names")
       else None
     }.nextOption()
 

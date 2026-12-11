@@ -82,6 +82,26 @@ sealed abstract class KeyValueTransactionRequirement extends TransactionObjectRe
   override val objectPointer: KeyValueObjectPointer
 }
 
+/** A lock-only requirement on keys of a KeyValue object: each item holds (a key present at a revision, or absent)
+  * without locking the object or the keys' slots, so any number of transactions may guard the same keys, and one may
+  * write them only when it is not itself guarded on them. Like the locks, it changes nothing and is not a pin.
+  *
+  * @param within When set, every item's key must lie within the object's `[min, max]` under this ordering, as for
+  *               `KeyValueUpdate.WithinRange`. For a TKVL node; `None` for an object that is not a tree node.
+  */
+case class SharedKeyGuard(objectPointer: KeyValueObjectPointer,
+                          within: Option[KeyOrdering],
+                          items: List[SharedKeyGuard.Item]) extends KeyValueTransactionRequirement
+
+object SharedKeyGuard:
+  enum Item:
+    def key: Key
+
+    /** The key is present at this revision */
+    case Present(key: Key, revision: ObjectRevision)
+    /** The key is absent */
+    case Absent(key: Key)
+
 /** @param deletesKeys Set when the operations contain a key `Delete`. `DeleteMin`/`DeleteMax`/`DeleteLeft`/
   *                    `DeleteRight` do not set it, and a use of them without a required revision is a traceless
   *                    change this flag does not cover.
@@ -113,6 +133,10 @@ object KeyValueUpdate {
   case class Exists(key: Key) extends KeyRequirement
   case class MayExist(key: Key) extends KeyRequirement
   case class DoesNotExist(key: Key) extends KeyRequirement
+  /** `KeyRevision`'s check without the key's slot lock, for a key the update does not write (SharedKeyGuard) */
+  case class SharedKeyRevision(key: Key, revision: ObjectRevision) extends KeyRequirement
+  /** `DoesNotExist`'s check without the key's slot lock, for a key the update does not write (SharedKeyGuard) */
+  case class SharedDoesNotExist(key: Key) extends KeyRequirement
   /** The key exists and its timestamp equals `timestamp` */
   case class TimestampEquals(key: Key, timestamp: HLCTimestamp) extends KeyRequirement
   /** The key exists and its timestamp is less than `timestamp` */
@@ -121,7 +145,7 @@ object KeyValueUpdate {
   case class TimestampGreaterThan(key: Key, timestamp: HLCTimestamp) extends KeyRequirement
 
   /** The keys whose state `requirements` check: present at a revision, present, absent, or present with a timestamp.
-    * `MayExist`, `WithinRange` and `KeyObjectRevision` check nothing of the key's own state. An Insert outside an
+    * `MayExist`, `WithinRange`, `KeyObjectRevision` and the shared kinds check nothing of the key's own state. An Insert outside an
     * allocation's initial content needs its key here, a required revision or a content lock (refuseBlindWrites)
     */
   def checkedKeys(requirements: List[KeyRequirement]): Set[Key] =

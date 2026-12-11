@@ -13,7 +13,7 @@ import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.{StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, FinalizationActionId, KeyValueUpdate, LocalTimeRequirement, ObjectUpdate, RefcountUpdate, ExclusiveRevisionLock, SerializedFinalizationAction, SharedRevisionLock, TransactionDescription, TransactionDisposition, TransactionId, TransactionRequirement, TransactionStatus, VersionBump}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, FinalizationActionId, KeyValueUpdate, LocalTimeRequirement, ObjectUpdate, RefcountUpdate, ExclusiveRevisionLock, SerializedFinalizationAction, SharedKeyGuard, SharedRevisionLock, TransactionDescription, TransactionDisposition, TransactionId, TransactionRequirement, TransactionStatus, VersionBump}
 import io.github.aspen_ddp.aspen.server.crl.TransactionRecoveryState
 import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig, RocksDBConfig}
 
@@ -250,6 +250,19 @@ object Codec extends Logging:
           revision = Some(encode(r.revision))
         )
 
+      case r: KeyValueUpdate.SharedKeyRevision =>
+        codec.KVReq(
+          requirement = codec.KeyRequirement.KEY_REQUIREMENT_SHARED_KEY_REVISION,
+          key = key,
+          revision = Some(encode(r.revision))
+        )
+
+      case r: KeyValueUpdate.SharedDoesNotExist =>
+        codec.KVReq(
+          requirement = codec.KeyRequirement.KEY_REQUIREMENT_SHARED_DOES_NOT_EXIST,
+          key = key
+        )
+
       case r: KeyValueUpdate.WithinRange =>
         codec.KVReq(
           requirement = codec.KeyRequirement.KEY_REQUIREMENT_WITHIN_RANGE,
@@ -313,6 +326,9 @@ object Codec extends Logging:
       case codec.KeyRequirement.KEY_REQUIREMENT_KEY_OBJECT_REVISION =>
         val rev = decode(m.revision.get)
         KeyValueUpdate.KeyObjectRevision(key, rev)
+      case codec.KeyRequirement.KEY_REQUIREMENT_SHARED_KEY_REVISION =>
+        KeyValueUpdate.SharedKeyRevision(key, decode(m.revision.get))
+      case codec.KeyRequirement.KEY_REQUIREMENT_SHARED_DOES_NOT_EXIST => KeyValueUpdate.SharedDoesNotExist(key)
       case codec.KeyRequirement.KEY_REQUIREMENT_WITHIN_RANGE =>
         val ord = decodeKeyComparison(m.comparison)
         KeyValueUpdate.WithinRange(key, ord)
@@ -327,6 +343,31 @@ object Codec extends Logging:
 
   def decode(m: codec.KeyRevision): KeyRevision =
     KeyRevision(Key(m.key.toByteArray), decode(m.revision.get))
+
+
+  def encode(o: SharedKeyGuard): codec.SharedKeyGuard =
+    codec.SharedKeyGuard(
+      objectPointer = Some(encode(o.objectPointer)),
+      hasWithin = o.within.isDefined,
+      within = o.within.map(encodeKeyComparison).getOrElse(codec.KeyComparison.KEY_COMPARISON_BYTE_ARRAY),
+      items = o.items.map:
+        case SharedKeyGuard.Item.Present(key, revision) =>
+          codec.KeyRevision(key = ByteString.copyFrom(key.bytes), revision = Some(encode(revision)))
+        case SharedKeyGuard.Item.Absent(key) =>
+          codec.KeyRevision(key = ByteString.copyFrom(key.bytes), revision = None)
+    )
+
+  def decode(m: codec.SharedKeyGuard): SharedKeyGuard =
+    SharedKeyGuard(
+      decode(m.objectPointer.get).asInstanceOf[KeyValueObjectPointer],
+      if m.hasWithin then Some(decodeKeyComparison(m.within)) else None,
+      m.items.map: i =>
+        val key = Key(i.key.toByteArray)
+        i.revision match
+          case Some(r) => SharedKeyGuard.Item.Present(key, decode(r))
+          case None => SharedKeyGuard.Item.Absent(key)
+      .toList
+    )
 
 
   def encode(o: KeyValueUpdate): codec.KeyValueUpdate =
@@ -383,6 +424,7 @@ object Codec extends Logging:
       case tr: VersionBump => codec.TransactionRequirement(versionBump = Some(encode(tr)))
       case tr: ExclusiveRevisionLock => codec.TransactionRequirement(exclusiveRevisionLock = Some(encode(tr)))
       case tr: SharedRevisionLock => codec.TransactionRequirement(sharedRevisionLock = Some(encode(tr)))
+      case tr: SharedKeyGuard => codec.TransactionRequirement(sharedKeyGuard = Some(encode(tr)))
       case tr: KeyValueUpdate => codec.TransactionRequirement(kvUpdate = Some(encode(tr)))
       case tr: LocalTimeRequirement => codec.TransactionRequirement(localtime = Some(encode(tr)))
 
@@ -392,6 +434,7 @@ object Codec extends Logging:
       .orElse(m.versionBump.map(decode))
       .orElse(m.exclusiveRevisionLock.map(decode))
       .orElse(m.sharedRevisionLock.map(decode))
+      .orElse(m.sharedKeyGuard.map(decode))
       .orElse(m.kvUpdate.map(decode))
       .orElse(m.localtime.map(decode))
       .getOrElse(throw new EncodingError("Unknown Transaction Requirement"))

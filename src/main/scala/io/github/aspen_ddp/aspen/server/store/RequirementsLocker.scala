@@ -99,6 +99,8 @@ object RequirementsLocker extends Logging {
                   r.contentLock.foreach(_ => slot(oid, LockSlot.Content))
                   r.requirements.foreach {
                     case _: KeyValueUpdate.WithinRange => planned += oid -> PlannedLock.Range
+                    // Interim: the shared kinds' check fails closed (RequirementsChecker), so nothing is planned
+                    case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist =>
                     // A Key slot of an absent key has no holder to take: nothing is locked, as for any present-key
                     // requirement
                     case kr: KeyValueUpdate.KeyRevision => slot(oid, LockSlot.Key(kr.key))
@@ -115,6 +117,8 @@ object RequirementsLocker extends Logging {
                     w.keys.foreach(keySlot(os, _))
                   }
               case _: SharedRevisionLock => planned += oid -> PlannedLock.Shared
+              // Interim: the guard's check fails closed (RequirementsChecker), so nothing is planned
+              case _: SharedKeyGuard =>
               case _ => slot(oid, LockSlot.Object)
           }
     planned.result()
@@ -201,6 +205,8 @@ object RequirementsLocker extends Logging {
           case r: ExclusiveRevisionLock => release(getState(r.objectPointer.id), transactionId)
 
           case r: SharedRevisionLock => getState(r.objectPointer.id).sharedLocks -= transactionId
+
+          case _: SharedKeyGuard =>
         }
       } catch {
         case e: Throwable => logger.error(s"Unexpected error in transaction lock of $transactionId: $e")
@@ -235,6 +241,8 @@ object RequirementsLocker extends Logging {
             case r: KeyValueUpdate.Exists => give(state, LockSlot.Key(r.key), transactionId)
 
             case r: KeyValueUpdate.MayExist => releaseKey(state, r.key, transactionId)
+
+            case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist =>
 
             case r: KeyValueUpdate.DoesNotExist => give(state, LockSlot.AbsentKey(r.key), transactionId)
 

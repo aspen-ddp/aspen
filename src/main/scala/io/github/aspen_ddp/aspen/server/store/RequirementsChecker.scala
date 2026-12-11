@@ -223,6 +223,9 @@ object RequirementsChecker extends Logging {
 
           case r: SharedRevisionLock =>
             checkRevision(getSharedState(r.objectPointer.id), r.requiredRevision, txTimestamp)
+
+          // Interim: fails closed until the guard's check exists
+          case r: SharedKeyGuard => throw ObjectErr(r.objectPointer.id, RequirementCheckFailure())
         }
         sharedCollision.foreach { (oid, holder) =>
           sharedBlocked += oid -> holder
@@ -534,6 +537,10 @@ object RequirementsChecker extends Logging {
               }
               case Some(_) => checkLock(r.key, kvs)
             }
+
+            // Interim: fail closed until the shared checks exist
+            case _: KeyValueUpdate.SharedKeyRevision | _: KeyValueUpdate.SharedDoesNotExist =>
+              throw ObjectErr(state.objectId, RequirementCheckFailure())
 
             case r: KeyValueUpdate.DoesNotExist => kvs.content.get(r.key) match {
               case None => otherLock(kvs.absentKeyLocks.get(r.key)).foreach { txid =>

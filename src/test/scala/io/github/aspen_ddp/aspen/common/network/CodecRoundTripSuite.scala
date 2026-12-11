@@ -135,6 +135,18 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
         d.requiredRevision shouldBe rev(2)
       case other => fail(s"decoded as $other")
 
+  test("SharedKeyGuard round-trips with and without within"):
+    val items = List(SharedKeyGuard.Item.Present(Key(Array[Byte](1)), rev(2)), SharedKeyGuard.Item.Absent(Key(Array[Byte](3))))
+    for within <- List(Some(ByteArrayKeyOrdering), None) do
+      val original: TransactionRequirement = SharedKeyGuard(kvPtr(1), within, items)
+      Codec.decode(Codec.encode(original)) shouldBe original
+
+  test("SharedKeyRevision and SharedDoesNotExist round-trip in a KeyValueUpdate"):
+    val original: TransactionRequirement = KeyValueUpdate(kvPtr(1), None, None,
+      List(KeyValueUpdate.SharedKeyRevision(Key(Array[Byte](1)), rev(2)),
+           KeyValueUpdate.SharedDoesNotExist(Key(Array[Byte](3)))))
+    Codec.decode(Codec.encode(original)) shouldBe original
+
   test("KeyRequirement round-trip"):
     val key = Key(Array[Byte](1, 2, 3))
     val ts = HLCTimestamp(1000L)

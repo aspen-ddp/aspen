@@ -26,7 +26,7 @@ object RequirementsApplyer extends Logging {
   }
 
   /** Objects the requirements modify: those named by a DataUpdate, KeyValueUpdate, RefcountUpdate or VersionBump.
-    * Objects named only by ExclusiveRevisionLock or SharedRevisionLock are unchanged. Exhaustive, with no wildcard, so a new
+    * Objects named only by ExclusiveRevisionLock SharedRevisionLock or SharedKeyGuard are unchanged. Exhaustive, with no wildcard, so a new
     * requirement must be classified here (an unchanged object gets no backend commit).
     */
   def changedObjects(requirements: List[TransactionRequirement]): Set[ObjectId] =
@@ -38,6 +38,7 @@ object RequirementsApplyer extends Logging {
         case r: VersionBump => Some(r.objectPointer.id)
         case _: ExclusiveRevisionLock => None
         case _: SharedRevisionLock => None
+        case _: SharedKeyGuard => None
         case _: LocalTimeRequirement => None
     }.toSet
 
@@ -181,6 +182,8 @@ object RequirementsApplyer extends Logging {
           case _: ExclusiveRevisionLock =>
 
           case _: SharedRevisionLock =>
+
+          case _: SharedKeyGuard =>
         }
       } catch {
         // Updates are applied in place, so an object that throws partway through is left in a

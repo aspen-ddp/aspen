@@ -47,8 +47,14 @@ which states it depends on, and the stores validate those requirements at commit
   ([Architecture.md, Settled Reads](Architecture.md#settled-reads)).
 
 Declaring a read: `tx.sharedLockRevision(ptr, rev)` for a DataObject read and not written, `tx.exclusiveLockRevision`
-where other readers must also be excluded, and for a KeyValue object a `KeyRevision` or `DoesNotExist` per key read, or
-a `FullContentLock` for the whole content, inside `tx.update`.
+where other readers must also be excluded, and for a KeyValue object `tx.guardKeys(ptr, within, items)` per key read
+(`SharedKeyGuard.Item.Present(key, revision)` or `Item.Absent(key)`; `within` the tree ordering for a TKVL node), or a
+`FullContentLock` for the whole content inside `tx.update`. `guardKeys` is a shared guard: readers of one key do not
+collide, and the guard is lock-only. The builder merges guards per object and folds those on an object the
+transaction updates into that `KeyValueUpdate` (shared items, or the update's own `KeyRevision`/`DoesNotExist` where
+it checks the key already); a key read and also written takes `KeyRevision`/`DoesNotExist` in the writer. For TKVL
+trees: `TieredKeyValueList.prepareGuardKeys`, `RootManager.prepareGuardEmpty`, and `prepareUpdates`'s
+`guardAtRevision`/`guardAbsent`. `KeyRevision`/`DoesNotExist` inside `tx.update` remain available, exclusive.
 
 ## Where it falls short
 
@@ -76,7 +82,13 @@ transaction itself changes the refcount.
 
 ### 4. KeyValue read guards cost what writes cost
 
-The only key-level guards are `KeyValueUpdate` requirements:
+**Key-level fix (2026-12-11):** `SharedKeyGuard` (`tx.guardKeys`) holds keys present at a revision or absent with a
+multi-holder lock class (G) that collides only with writers of the key and whole-object requests, and is lock-only:
+no backend commit, no timestamp move, no missed-update mark (design
+`docs/superpowers/specs/2026-12-11-shared-key-guard-design.md`, transaction-requirements 2.1, 3, 4, R17). What
+follows still holds for the exclusive key requirements, and for range reads, which have no shared guard yet.
+
+Before it, the only key-level guards were `KeyValueUpdate` requirements:
 
 * `KeyRevision`, `Exists` and `DoesNotExist` take single-holder K and N locks, so two transactions that only read the
   same key collide with each other.
@@ -129,11 +141,11 @@ today's semantics and cost: the mode must add nothing to the path of a transacti
 |---|---|---|
 | DataObject (full, byte range, metadata) not written | Shared guard on revision **and refcount** | Revision only (`SharedRevisionLock`); refcount needs a new field or requirement (gap 3) |
 | DataObject also written | The write's own required revision, which must equal the revision read; a different revision means the read is stale, so abort before sending | Yes |
-| KeyValue key read, present | Shared key guard on (key, revision) | No: `KeyRevision` is exclusive and counts as a change (gap 4) |
-| KeyValue key read, absent | Shared absence guard on the key | No: `DoesNotExist` takes an exclusive N lock |
+| KeyValue key read, present | Shared key guard on (key, revision) | Yes: `SharedKeyGuard.Item.Present` (`tx.guardKeys`) |
+| KeyValue key read, absent | Shared absence guard on the key | Yes: `SharedKeyGuard.Item.Absent` (`tx.guardKeys`) |
 | KeyValue key range | Shared range guard: the set of (key, revision) within `[start, end]` is unchanged | No: needs a predicate lock (below) |
 | KeyValue full read | Shared content guard on (key, revision) for all keys, plus the object revision (it covers min/max/left/right) | `FullContentLock` + revision, exclusive and a change |
-| KeyValue object also written | The guards above become requirements of the same `KeyValueUpdate`; a read key the update writes upgrades to `KeyRevision` | Partly: shared items in a `KeyValueUpdate` are new |
+| KeyValue object also written | The guards above become requirements of the same `KeyValueUpdate`; a read key the update writes upgrades to `KeyRevision` | Yes: the builder folds the object's guards into its `KeyValueUpdate` as `SharedKeyRevision`/`SharedDoesNotExist` (plus `WithinRange`), or into the update's own requirement on the key |
 | Object found deleted (`InvalidObject`) | None: ids are never reused and a deleted object never returns | n/a |
 
 Revisions are transaction ids and never repeat, and every refcount change advances `ObjectRefcount.updateSerial`, so
@@ -141,6 +153,11 @@ equality checks cannot miss an intervening change (no ABA). The snapshot read's 
 (`client/internal/read/SnapshotMatch`) already relies on the same facts.
 
 ### Server changes
+
+The key part of items 1 to 4 is done: `SharedKeyGuard(ptr, within, items)` with present and absent items, the G lock
+class, per-key and per-object preference windows, and the safety argument (transaction-requirements R17). G is
+multi-holder, so recovered votes need no `displacedLocks` for it. What remains is `SharedObjectGuard` (gap 3), range
+items and the shared content guard.
 
 1. **New lock-only requirements** in the sealed `TransactionRequirement` hierarchy, for example
    `SharedObjectGuard(ptr, revision, refcount)` and `SharedKeyGuard(ptr, items)`, where an item is a present key at a

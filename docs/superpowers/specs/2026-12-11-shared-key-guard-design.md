@@ -176,10 +176,15 @@ scope:
   does. This lets a split or join through a stream of guards on a hot leaf.
 * **Key scope.** A key-level request on k blocked only by G(k) holders opens `keyGuardWaitUntil(k)`. A guard item on
   k, standalone or step 2, collides with an open window on k. Other keys of the object are unaffected.
+  *Ruling made during implementation:* a key-level request blocked only by guards opens the window of **every**
+  guarded key it names in one attempt, not only the first key met, so a writer of several guarded keys is not starved
+  by their windows expiring one by one.
 
 Step-2 items obey the key window only, not the object window: the update holding them is a key-level writer, and
 key-level writers do not obey the object window today. A split held up by step-2 holders waits as it waits for any
-key-level writer now. (My call.)
+key-level writer now. (My call.) *Ruling R4, made during implementation:* the per-`KeyValueUpdate` scan for
+`GuardedKeyWritten` is structural (a property of the update alone, at vote and apply re-check alike), not part of any
+window.
 
 As today, a window opens only for a transaction whose only errors at this store are these shared collisions. A
 collision raised by an open window names the requesting transaction itself.
@@ -220,8 +225,14 @@ Step-2 shared items are ignored by apply: the update's own operations apply as u
   (`DataUpdate`, `KeyValueUpdate`, `VersionBump`), a `RefcountUpdate` of it (my call: it keeps "lock-only" a property
   of the object, not of a mix), or any other lock on it (X, S, or a second guard). So there is at most one guard per
   object. The builder merges guards (Client API, below), so these rules hold however the callers staged them.
+  *Ruling R7, made during implementation:* the builder does not refuse every guard beside a `RefcountUpdate` of its
+  object. It allows one that folds away entirely into a `FullContentLock` `KeyValueUpdate` of the same object (a TKVL
+  join's update of the node it absorbs and deletes): nothing of the guard reaches the description, so the store-side
+  rule above is unchanged. The check runs at build (`foldKeyGuards`), since the update may be staged after either.
 * Its items are non-empty and name distinct keys.
-* Step 2: shared items name distinct keys, distinct from the update's other key requirements. A key that is read and
+* Step 2: shared items name distinct keys, distinct from the update's other key requirements (*ruling R1, made
+  during implementation:* `WithinRange` is exempt, in the validator, the checker and the builder: it checks no state
+  of the key, and the fold adds one beside a shared item). A key that is read and
   also written takes `KeyRevision`/`DoesNotExist` instead (ACID.md's table). "Not written by the operations" is
   checked at the store (`GuardedKeyWritten`), since the validator does not decode operations, and in the builder,
   which has them.
@@ -269,6 +280,9 @@ and repeated items (key plus optional revision; absent when no revision). It bec
       that is also written must be required with `KeyRevision`/`DoesNotExist` by the writer (ACID.md's table).
   - **A guard beside any other change or lock of the object fails with `ConflictingRequirements`.** That covers
     `exclusiveLockRevision`, `sharedLockRevision`, `setRefcount`, `bumpVersion`, and a DataObject.
+* *Rulings made during implementation:* R2, the fold adds `WithinRange(k, o)` only if the update lacks an identical
+  `WithinRange(k, o)`; R5, it adds it also for items dropped or upgraded against the update's own key requirement
+  (not for items under a `FullContentLock`); R6, `guardKeys` with empty `items` stages nothing.
 * Step 2: the new kinds can also be passed directly in `tx.update`'s requirement list. The builder refuses a shared
   item on a key the operations write, or on a key another requirement of the update names.
 * Missed-update marking skips guarded objects through `lockOnlyObjects` (as cc078365 does for S).
@@ -301,7 +315,8 @@ and repeated items (key plus optional revision; absent when no revision). It bec
     update.
   - A guarded key in a leaf the batch does not write gets a standalone guard on that leaf.
   - A guarded key that the batch itself writes is refused before staging: the caller must use
-    `requireAtRevision`/`requireAbsent` for such a key.
+    `requireAtRevision`/`requireAbsent` for such a key. (*Made during implementation:* `BatchOp.from` refuses a
+    guarded key the batch inserts, deletes or requires.)
   - When the batch rewrites a leaf as a whole (a split or join), the rewrite's `FullContentLock` covers the leaf's
     guarded keys, including moved ones, as the builder's folding rule says. The batch checks the guards against the
     node it read before staging, so a stale guard fails early.

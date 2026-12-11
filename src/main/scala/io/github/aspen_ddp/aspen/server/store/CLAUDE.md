@@ -35,7 +35,7 @@
   the K/N lock of its keys, not with S, R or other guards; key-level requests collide with G on their keys and
   whole-object requests with G on any key, through `sharedCollision` (raised after the request's own checks, and
   opening a preference window, below). G holders are in `lockHolders`, never in `lockedWriteTransactions`. Every G
-  check is behind a `keyGuards.nonEmpty` test
+  check is behind a `keyGuards.nonEmpty` test. Safety argument: transaction-requirements 2.1, 3, 4, R17, 10.5(e)
 - Step-2 shared items (`KeyValueUpdate.SharedKeyRevision`/`SharedDoesNotExist`, inside an update that also writes
   the object) take G on their key too (`PlannedLock.Guard`, released by `unlockKV`). Checked in `checkKVRequirements`
   like a standalone item with no `within` (the update carries its own `WithinRange`), then the K/N lock of the key;
@@ -58,8 +58,8 @@
   store; the shared collision is raised after the requirement's own checks, so another failure (a stale revision)
   is what gets reported, and such a writer opens no window (transaction-requirements 4). Two scopes, the same 250 ms
   (`SharedCollision.scope`): a collision with S, or a whole-object request's collision with G, opens the object window,
-  which refuses new S lockers and guards; a key-level request's collision with G opens the window of every guarded key it names, at once (so a writer of
-  several guarded keys is not starved)
+  which refuses new S lockers and guards; a key-level request's collision with G opens the window of every guarded
+  key it names, at once, so a writer of several guarded keys is not starved
   (`KVObjectState.keyGuardWaitUntil`, `nanoTime` deadlines), which refuses new guards on k only (no object window for
   key guards: one hot key must not bounce every writer of the object). A window's collision names the requester
   itself. Test a key's window with `KVObjectState.keyWindowOpen` (removes the key's expired entry); every check of the

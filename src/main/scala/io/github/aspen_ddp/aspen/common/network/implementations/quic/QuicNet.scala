@@ -22,7 +22,7 @@ import io.github.aspen_ddp.aspen.common.network.implementations.quic.gossip.{Hos
 import io.github.aspen_ddp.aspen.common.network.snapshot.{HostSnapshot, NetworkSnapshotReader, StoreSnapshot}
 import io.github.aspen_ddp.aspen.common.network.tls.CertificateVerifier
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads, EvictingQueue}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads, EvictingQueue, LogRateLimit}
 import io.github.aspen_ddp.aspen.server.network.Messenger as ServerMessenger
 import scribe.Logging
 
@@ -866,7 +866,14 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
         // None: parked on a lookup; storeResolved or createHostEntry sends it later
         metadataManager.getHostEntryOrQueueMessage(storeId, msg).foreach(sendToHost(_, msg))
       catch
-        case NonFatal(e) => logger.debug(s"QUIC send of ${msg.getClass.getSimpleName} to store $storeId failed: $e")
+        case NonFatal(e) => sendFailed(s"QUIC send of ${msg.getClass.getSimpleName} to store $storeId failed: $e")
+
+  /** A send that threw, which a normal drop never does (those return through QuicConnection.drop), so a bug or a race
+    * that loses a message. Rate-limited so a persistent one cannot flood the log */
+  private val sendFailureLog = new LogRateLimit(10_000L)
+
+  private def sendFailed(text: => String): Unit =
+    sendFailureLog.admit().foreach(held => logger.warn(text + LogRateLimit.heldText(held)))
 
   private def sendToHostId(hostId: HostId, msg: Message): Unit =
     if shuttingDown then
@@ -875,7 +882,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
       try
         metadataManager.getHostEntryOrQueueMessage(hostId, msg).foreach(sendToHost(_, msg))
       catch
-        case NonFatal(e) => logger.debug(s"QUIC send of ${msg.getClass.getSimpleName} to host $hostId failed: $e")
+        case NonFatal(e) => sendFailed(s"QUIC send of ${msg.getClass.getSimpleName} to host $hostId failed: $e")
 
   private[quic] def sendToHost(entry: QuicHostEntry, msg: Message): Unit =
     if shuttingDown then
@@ -888,7 +895,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
           val conn = connectionFor(entry)
           conn.submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT, toHost = Some(entry.hostId)))
       catch
-        case NonFatal(e) => logger.debug(s"QUIC send of ${msg.getClass.getSimpleName} to host ${entry.name} failed: $e")
+        case NonFatal(e) => sendFailed(s"QUIC send of ${msg.getClass.getSimpleName} to host ${entry.name} failed: $e")
 
   /** Membership's send path. Scalecube traffic goes back over the connection the peer's own scalecube traffic last
     * arrived on, and only to a host not heard from yet (or whose connection closed) through its host entry.
@@ -915,7 +922,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     val route = clusterRouteMap.get(m.toHost)
     if route != null && !route.isClosed && !shuttingDown then
       try route.submit(QuicMessageCodec.encode(m, PooledByteBufAllocator.DEFAULT, toHost = Some(m.toHost)))
-      catch case NonFatal(e) => logger.debug(s"QUIC send of cluster traffic to host ${m.toHost} failed: $e")
+      catch case NonFatal(e) => sendFailed(s"QUIC send of cluster traffic to host ${m.toHost} failed: $e")
     else
       sendToHostId(m.toHost, m)
 
@@ -930,7 +937,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
         else
           conn.submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT))
       catch
-        case NonFatal(e) => logger.debug(s"QUIC send of ${msg.getClass.getSimpleName} to client ${msg.toClient.uuid} failed: $e")
+        case NonFatal(e) => sendFailed(s"QUIC send of ${msg.getClass.getSimpleName} to client ${msg.toClient.uuid} failed: $e")
 
   private def droppedAfterShutdown(msg: Message): Unit =
     logger.trace(s"QuicNet is shut down; dropping ${msg.getClass.getSimpleName}")
@@ -1280,7 +1287,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
 
   private def forward(conn: QuicConnection, msg: Message): Unit =
     try conn.submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT))
-    catch case NonFatal(e) => logger.debug(s"QUIC forward of ${msg.getClass.getSimpleName} to a client failed: $e")
+    catch case NonFatal(e) => sendFailed(s"QUIC forward of ${msg.getClass.getSimpleName} to a client failed: $e")
 
   /** Any thread. Sends our own client's gossip: in host mode straight into the cluster, in client mode to every relay,
     * or to a few of the hosts we have resolved when there are no relays (a new client's first renewal may not have

@@ -240,6 +240,10 @@ class Frontend(val storeId: StoreId,
 
   // A refused client prepare is warned of once per RefusalLogPeriod at most (refusePrepare)
   private val refusalLog = new LogRateLimit(RefusalLogPeriod.toMillis, wallClockMillis)
+  // The same for the other per-transaction warns of prepare handling: data arriving after finalization, and a start
+  // beyond the clock or join ceiling
+  private val lateDataLog = new LogRateLimit(RefusalLogPeriod.toMillis, wallClockMillis)
+  private val startAheadLog = new LogRateLimit(RefusalLogPeriod.toMillis, wallClockMillis)
 
   /** When the store was loaded on this host: it remembers nothing of transactions it saw before (forgetFloorMillis) */
   val loadedAtMillis: Long = loadedAt.getOrElse(wallClockMillis())
@@ -1732,9 +1736,10 @@ class Frontend(val storeId: StoreId,
       releaseAdmission(m.txd.transactionId)
       // Either a retransmission or this store's data arriving too late to be used
       if m.fromClient && m.objectUpdates.nonEmpty then
-        val age = (HLCTimestamp.now - m.txd.startTimestamp).toMillis
-        logger.warn(s"Client prepare with data for Tx ${m.txd.transactionId} on store ${m.to} arrived after finalization, " +
-          s"${age}ms after the transaction started")
+        lateDataLog.admit().foreach: held =>
+          val age = (HLCTimestamp.now - m.txd.startTimestamp).toMillis
+          logger.warn(s"Client prepare with data for Tx ${m.txd.transactionId} on store ${m.to} arrived after finalization, " +
+            s"${age}ms after the transaction started${LogRateLimit.heldText(held)}")
 
     case None =>
       logger.trace(s"**** CREATING NEW TX: ${m.txd.transactionId}")
@@ -1771,14 +1776,16 @@ class Frontend(val storeId: StoreId,
     val tooFarAhead = !beforeAcceptor && startsTooFarAhead(m.txd)
     val muted = beforeAcceptor || tooFarAhead
     if tooFarAhead then
-      val lead = m.txd.startTimestamp.wallTime - wallClockMillis()
-      if lead > MaxStartLead.toMillis then
-        logger.warn(s"Store $storeId takes no part in transaction ${m.txd.transactionId} yet: it started ${lead}ms " +
-                    s"ahead of this host's clock (limit ${MaxStartLead.toMillis}ms). The client's clock runs fast, " +
-                    s"or this host's runs slow")
-      else
-        logger.warn(s"Store $storeId takes no part in transaction ${m.txd.transactionId} yet: it started at or past " +
-                    s"the host's join ceiling ${joinCeiling.current.getOrElse(0L)}, whose renewal has fallen behind")
+      startAheadLog.admit().foreach: held =>
+        val lead = m.txd.startTimestamp.wallTime - wallClockMillis()
+        if lead > MaxStartLead.toMillis then
+          logger.warn(s"Store $storeId takes no part in transaction ${m.txd.transactionId} yet: it started ${lead}ms " +
+                      s"ahead of this host's clock (limit ${MaxStartLead.toMillis}ms). The client's clock runs fast, " +
+                      s"or this host's runs slow${LogRateLimit.heldText(held)}")
+        else
+          logger.warn(s"Store $storeId takes no part in transaction ${m.txd.transactionId} yet: it started at or past " +
+                      s"the host's join ceiling ${joinCeiling.current.getOrElse(0L)}, whose renewal has fallen behind" +
+                      LogRateLimit.heldText(held))
     val trs = TransactionRecoveryState.initial(m.to, m.txd, m.objectUpdates, adm.takeSerializedTxd(m.txd.transactionId))
     val pointers = m.txd.allHostedObjects(m.to)
     val tx = new Tx(trs, m.txd, this, net, crl, statusCache, pointers,

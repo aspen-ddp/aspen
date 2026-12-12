@@ -1792,7 +1792,7 @@ class Tx( trs: TransactionRecoveryState,
       case None if disposition == TransactionDisposition.VoteCommit =>
         if !lateCommitHeld then
           lateCommitHeld = true
-          logger.debug(s"Tx $transactionId on store $storeId: late commit, looking up its UnackedCommits entry")
+          logger.info(s"Tx $transactionId on store $storeId: late commit, looking up its UnackedCommits entry")
           frontend.requestUnackedLookup(this)
       case _ =>
         applyNothing(committed = true, finalMessage = true, late = true)

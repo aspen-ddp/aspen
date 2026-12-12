@@ -3915,12 +3915,12 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       case other => throw new AssertionError(s"Expected a ReadResponse, got $other")
 
   /** Runs `f`, returning the Tx log lines naming T, with their levels */
-  private def unackedLog(f: => Unit): List[(scribe.Level, String)] = logNaming(unackedTxid)(f)
+  private def unackedLog(f: => Unit): List[(scribe.Level, String)] = logNaming(unackedTxid, scribe.Level.Debug)(f)
 
-  /** Runs `f`, returning the log lines at debug or above naming `txid`, with their levels */
-  private def logNaming(txid: TransactionId)(f: => Unit): List[(scribe.Level, String)] =
+  /** Runs `f`, returning the log lines at `minLevel` or above naming `txid`, with their levels */
+  private def logNaming(txid: TransactionId, minLevel: scribe.Level = scribe.Level.Info)(f: => Unit): List[(scribe.Level, String)] =
     val lines = new LinkedBlockingQueue[(scribe.Level, String)]()
-    val handler = scribe.handler.LogHandler(scribe.Level.Debug): r =>
+    val handler = scribe.handler.LogHandler(minLevel): r =>
       val text = r.logOutput.plainText
       if text.contains(txid.toString) then
         lines.add(r.level -> text)

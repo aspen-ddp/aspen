@@ -14,7 +14,7 @@ import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, atomicWrite}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, GcPauseListener, PauseDetector, atomicWrite}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import io.github.aspen_ddp.aspen.server.crl.simple.SimpleCRL
@@ -866,6 +866,11 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     Thread.setDefaultUncaughtExceptionHandler(logUncaughtExceptions(scribe.Logger.root))
 
     val h = startHost(hostDir, loadJars, storeThreads, ioConfig)
+
+    val slowOps = GlobalOptions.current.slowOps
+    PauseDetector.ensureStarted(slowOps)
+    GcPauseListener.ensureInstalled(slowOps)
+    h.host.startLagProbes(slowOps)
 
     // The storage host is meant to run indefinitely. Blocking the main thread on the IO
     // thread is what keeps the process alive; the IO thread itself is a daemon thread.

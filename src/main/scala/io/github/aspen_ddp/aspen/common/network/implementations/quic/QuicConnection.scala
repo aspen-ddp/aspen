@@ -77,7 +77,7 @@ final class QuicConnection(val loop: EventLoop,
   private val slots = Array.tabulate(nStreams + 1)(new Slot(_))
   private val smallSlot = nStreams
   private val delayReport = new StreamDelayReport((0 until nStreams).map(i => s"stream $i") :+ "small-message stream",
-    StreamDelayReport.PeriodNanos, StreamDelayReport.ReportAtNanos)
+    StreamDelayReport.PeriodNanos, StreamDelayReport.bounds(nStreams))
   private var cursor = 0
   private val inFlight = new java.util.HashSet[ChannelFuture]()
   private val waitingBarriers = new java.util.HashSet[Promise[Void]]()

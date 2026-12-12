@@ -112,6 +112,11 @@ class StoreRouter(ctx: DeviceControl) extends Logging:
         if ! entry.closed then
           task(entry.store)
 
+  /** Calls `f` with each loaded store's id and executor. Used to probe executor queue lag: the caller may only submit
+   *  tiny runnables to the executors. Called on the control thread. */
+  def forEachExecutor(f: (StoreId, StoreExecutor) => Unit): Unit =
+    stores.values.forEach(entry => f(entry.store.storeId, entry.executor))
+
   /** Control side: runs `f` on the store's executor unless its close has started there, and completes with its
    *  result, or None if the store is not loaded or its close started first. */
   def onStore[T](storeId: StoreId)(f: Store => T): Future[Option[T]] =

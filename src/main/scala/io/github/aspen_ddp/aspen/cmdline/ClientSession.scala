@@ -8,7 +8,8 @@ import io.github.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
 import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.{QuicConfig, QuicNet, TlsCredentials}
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
-import io.github.aspen_ddp.aspen.common.util.DaemonThreads
+import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, ExecutorLagProbe, GcPauseListener, PauseDetector, PauseMonitor}
+import io.github.aspen_ddp.aspen.common.util.SlowOpPolicy
 import scribe.Logging
 
 import java.util.concurrent.Executors
@@ -130,13 +131,20 @@ object ClientSession:
                                      session.clientConfig.credentials.privateKey)
 
     val (bridge, network) = createClientNetwork(session.bootstrapConfig, onRefresh, tls, onetworkCacheDir)
-    createAspenClient(session.bootstrapConfig, bridge, network, userTypeFactories)
+    buildClient(session.bootstrapConfig, bridge, network, userTypeFactories, startStallDetectors = true)
 
   /** Builds a client on an existing network and connects `bridge` to it. Hosts use this with their own network. */
   def createAspenClient(bootstrapConfig: BootstrapConfig.Config,
                         bridge: NetworkBridge,
                         network: NetworkPlugin,
-                        userTypeFactories: List[RegisteredTypeFactory]): (AspenClient, NetworkPlugin, KeyValueObjectPointer) = {
+                        userTypeFactories: List[RegisteredTypeFactory]): (AspenClient, NetworkPlugin, KeyValueObjectPointer) =
+    buildClient(bootstrapConfig, bridge, network, userTypeFactories, startStallDetectors = false)
+
+  private def buildClient(bootstrapConfig: BootstrapConfig.Config,
+                          bridge: NetworkBridge,
+                          network: NetworkPlugin,
+                          userTypeFactories: List[RegisteredTypeFactory],
+                          startStallDetectors: Boolean): (AspenClient, NetworkPlugin, KeyValueObjectPointer) = {
 
     // A dropped read request or reply costs this long. A retry asks every store again, so it can't be so short that
     // ordinary reads under load repeat
@@ -164,8 +172,32 @@ object ClientSession:
 
     bridge.oclient = Some(ret._1)
 
+    // Client commands only: a host passes false and starts its own (Main.run_host)
+    if startStallDetectors then
+      startClientStallDetectors(GlobalOptions.current.slowOps, sched, ec)
+
     ret
   }
+
+  /** The JVM detectors, plus a periodic probe of the client's executor that also reports its own timer's lateness.
+    * One probe per client, on the client's scheduler: a late tick or a queued probe means the client's callbacks wait.
+    * Nothing starts when the policy is disabled. */
+  private def startClientStallDetectors(policy: SlowOpPolicy,
+                                        sched: java.util.concurrent.ScheduledExecutorService,
+                                        ec: ExecutionContext): Unit =
+    if policy.enabled then
+      PauseDetector.ensureStarted(policy)
+      GcPauseListener.ensureInstalled(policy)
+      val period = policy.sweepPeriod.toNanos
+      val timer = new PauseMonitor(period, policy.lagReportAt.toNanos, "client timer")
+      val probe = ExecutorLagProbe.forPolicy("client executor", ec.execute(_), policy)
+      var expected = System.nanoTime() + period
+      sched.scheduleAtFixedRate(() =>
+        val now = System.nanoTime()
+        timer.observe(expected, now).foreach(line => scribe.warn(line))
+        expected = now + period
+        probe.probe(),
+        period, period, java.util.concurrent.TimeUnit.NANOSECONDS)
 
   /** Gives outbound messages a chance to leave the process before it exits.
    *

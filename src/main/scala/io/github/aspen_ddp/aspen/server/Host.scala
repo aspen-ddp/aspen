@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionHorizon, TransactionId}
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, ExecutorLagProbe, SlowOpPolicy}
 import io.github.aspen_ddp.aspen.compute.{DurableServiceExecutor, TaskExecutor}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import io.github.aspen_ddp.aspen.server.host.{BackgroundControlScheduler, ClientDeviceMetadata, ControlScheduler, DeviceControl, DeviceMetadata, HostThreading, JoinCeiling, LocalDevices, LocalStorageDeviceState, LockstepThreading, StoreRebuilds}
@@ -433,6 +433,26 @@ class Host(val client: AspenClient,
 
   def getServiceExecutor(): Future[DurableServiceExecutor] = services.getServiceExecutor()
 
+  // Lag probes by name: the control thread's, and one per store, created as stores load. Control thread only
+  private val lagProbes = scala.collection.mutable.Map[String, ExecutorLagProbe]()
+
+  /** Probes every second for queue lag on the control thread and on each loaded store's executor, logging delays of
+    * `policy.lagReportAt` or more. Called by the programs that run a host, never by tests or the constructor. The
+    * timer only posts to the control thread, which probes itself and submits one clock-reading runnable to each
+    * store executor. Idempotent. */
+  def startLagProbes(policy: SlowOpPolicy): Unit = synchronized:
+    if policy.enabled && lagProbeTask.isEmpty then
+      lagProbeTask = Some(backgroundTasks.schedulePeriodic(Duration(1, SECONDS)):
+        threading.controlEvents.execute: () =>
+          lagProbes.getOrElseUpdate("aspen-control",
+            ExecutorLagProbe.forPolicy("aspen-control", threading.controlEvents, policy)).probe()
+          deviceControl.router.forEachExecutor: (storeId, executor) =>
+            val name = s"store $storeId"
+            lagProbes.getOrElseUpdate(name, ExecutorLagProbe.forPolicy(name, executor.execute(_), policy)).probe()
+      )
+
+  private var lagProbeTask: Option[BackgroundTaskManager.ScheduledTask] = None
+
   /** Starts running the host's events. Until then they wait. */
   def start(): Unit = threading.start()
 
@@ -540,6 +560,7 @@ class Host(val client: AspenClient,
     services.shutdown()
     pendingStartTask.cancel()
     heartbeatTask.cancel()
+    synchronized(lagProbeTask).foreach(_.cancel())
     joinCeilingTask.cancel()
     systemTaskHeartbeatTask.cancel()
     checkStorageDeviceTask.cancel()

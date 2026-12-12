@@ -8,10 +8,11 @@ import java.util.concurrent.TimeUnit
   *
   * @param names         what to call each stream in a summary, by index
   * @param periodNanos   the least time between summaries
-  * @param reportAtNanos the longest wait that goes unreported
+  * @param reportAtNanos by stream index, the longest wait that goes unreported
   */
-final class StreamDelayReport(names: IndexedSeq[String], periodNanos: Long, reportAtNanos: Long):
+final class StreamDelayReport(names: IndexedSeq[String], periodNanos: Long, reportAtNanos: IndexedSeq[Long]):
   private val nStreams = names.size
+  require(reportAtNanos.size == nStreams, "one report bound per stream")
   private val maxDelay = new Array[Long](nStreams)
   private val maxPending = new Array[Long](nStreams)
   private val writes = new Array[Long](nStreams)
@@ -29,7 +30,7 @@ final class StreamDelayReport(names: IndexedSeq[String], periodNanos: Long, repo
       None
     else
       val text =
-        if maxDelay.max > reportAtNanos then
+        if (0 until nStreams).exists(s => maxDelay(s) > reportAtNanos(s)) then
           val ms = TimeUnit.NANOSECONDS.toMillis
           val mib = 1024 * 1024
           val streams = (0 until nStreams).map: s =>
@@ -45,4 +46,11 @@ final class StreamDelayReport(names: IndexedSeq[String], periodNanos: Long, repo
 
 object StreamDelayReport:
   val PeriodNanos: Long = TimeUnit.SECONDS.toNanos(1)
-  val ReportAtNanos: Long = TimeUnit.MILLISECONDS.toNanos(500)
+  /** Large-message streams legitimately queue behind bulk transfers */
+  val LargeStreamReportAtNanos: Long = TimeUnit.MILLISECONDS.toNanos(500)
+  /** The small-message stream carries only small messages, so a wait on it is a stall */
+  val SmallStreamReportAtNanos: Long = TimeUnit.MILLISECONDS.toNanos(100)
+
+  /** The bounds for `nStreams` large-message streams followed by the small-message stream */
+  def bounds(nStreams: Int): IndexedSeq[Long] =
+    Vector.fill(nStreams)(LargeStreamReportAtNanos) :+ SmallStreamReportAtNanos

@@ -891,7 +891,7 @@ class Frontend(val storeId: StoreId,
       proceed()
     else
       val done = countDown(txids.size, proceed)
-      logger.info(s"Store $storeId deletes object $oid soon after transactions ${txids.mkString(", ")} allocated it: " +
+      logger.debug(s"Store $storeId deletes object $oid soon after transactions ${txids.mkString(", ")} allocated it: " +
         s"the deletion waits until their CRL state durably holds no update of it")
       txids.foreach: txid =>
         allocations.get(txid) match
@@ -930,7 +930,7 @@ class Frontend(val storeId: StoreId,
         proceed()
       else
         val done = countDown(hazards.size, proceed)
-        logger.info(s"Store $storeId deletes keys of object $oid soon after transactions " +
+        logger.debug(s"Store $storeId deletes keys of object $oid soon after transactions " +
           s"${hazards.map(_._1).mkString(", ")} inserted them: the deletion waits until their CRL state durably holds " +
           s"no update of it")
         hazards.foreach: (txid, r) =>
@@ -1211,14 +1211,14 @@ class Frontend(val storeId: StoreId,
                 case Some(other) if other != incarnation =>
                   // Another incarnation's vote counted (this store was rebuilt since): T committed, but nothing is
                   // owed to this incarnation. See Tx.unackedCommitNotOwed
-                  logger.info(s"Store $storeId (incarnation ${incarnation.uuid}): the UnackedCommits entry for " +
+                  logger.debug(s"Store $storeId (incarnation ${incarnation.uuid}): the UnackedCommits entry for " +
                     s"transaction $txid names incarnation ${other.uuid}: applying nothing through it")
                   tx.unackedCommitNotOwed()
                 case _ =>
                   // Its own incarnation, or none (a driver that did not count the votes never heard from this store).
                   // Forgotten by the Tx itself only for a held late commit: see Tx.unackedCommitFound
                   if found.isEmpty then
-                    logger.info(s"Store $storeId: the UnackedCommits entry for transaction $txid names no " +
+                    logger.debug(s"Store $storeId: the UnackedCommits entry for transaction $txid names no " +
                       s"incarnation: applying through it, as this store holds its own commit vote")
                   tx.unackedCommitFound()
               if tx.provesCommitToItsDriver then
@@ -1444,7 +1444,7 @@ class Frontend(val storeId: StoreId,
   def forgetMuted(tx: Tx): Unit =
     if transactions.get(tx.transactionId).exists(_ eq tx) then
       if acceptorSince.exists(tx.txd.startTimestamp < _) then
-        logger.info(s"Store $storeId takes no part in transaction ${tx.transactionId}: it started before this " +
+        logger.debug(s"Store $storeId takes no part in transaction ${tx.transactionId}: it started before this " +
                     s"rebuilt store's acceptor existed")
       transactions -= tx.transactionId
       finished(tx)

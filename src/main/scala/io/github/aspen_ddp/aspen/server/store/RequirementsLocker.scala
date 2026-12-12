@@ -44,7 +44,7 @@ object RequirementsLocker extends Logging {
         if slot == LockSlot.Object && !recovered then
           logger.error(s"Transaction $transactionId takes the exclusive lock on object ${state.objectId} held by $other")
         else
-          logger.info(s"Transaction $transactionId takes lock $slot on object ${state.objectId} also held by $other")
+          logger.debug(s"Transaction $transactionId takes lock $slot on object ${state.objectId} also held by $other")
         state.displacedLocks = (slot, other) :: state.displacedLocks
     }
     setHolder(state, slot, Some(transactionId))

@@ -3917,10 +3917,10 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   /** Runs `f`, returning the Tx log lines naming T, with their levels */
   private def unackedLog(f: => Unit): List[(scribe.Level, String)] = logNaming(unackedTxid)(f)
 
-  /** Runs `f`, returning the log lines at info or above naming `txid`, with their levels */
+  /** Runs `f`, returning the log lines at debug or above naming `txid`, with their levels */
   private def logNaming(txid: TransactionId)(f: => Unit): List[(scribe.Level, String)] =
     val lines = new LinkedBlockingQueue[(scribe.Level, String)]()
-    val handler = scribe.handler.LogHandler(scribe.Level.Info): r =>
+    val handler = scribe.handler.LogHandler(scribe.Level.Debug): r =>
       val text = r.logOutput.plainText
       if text.contains(txid.toString) then
         lines.add(r.level -> text)
@@ -3948,7 +3948,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       startTimestamp = HLCTimestamp.now))
     frontend.transactions.contains(unackedTxid) shouldBe false
     crl.stubsSaved should contain (unackedTxid) // An applied stub replaces its state (replay-pins addendum A)
-    log.exists((level, text) => level == scribe.Level.Info &&
+    log.exists((level, text) => level == scribe.Level.Debug &&
       text.contains(s"learned committed transaction $unackedTxid") &&
       text.contains("applying its update to objects")) shouldBe true
   }

@@ -289,7 +289,7 @@ class RocksDBBackend(dbPath: os.Path,
 
     def failed(err: Throwable): Unit = (err, retries) match
       case (_: BufferedConsistentRocksDB.DBClosed, _) =>
-        logger.info(s"RocksDBBackend read of $objectId found the database closed")
+        logger.debug(s"RocksDBBackend read of $objectId found the database closed")
         complete(Right(ReadError.CorruptedObject))
       case (e: RocksDBException, _) if isCorruption(e) =>
         logger.error(s"RocksDBBackend found corrupted object $objectId: $e")
@@ -303,7 +303,7 @@ class RocksDBBackend(dbPath: os.Path,
 
     def decoded(oresult: Option[Array[Byte]]): Unit = oresult match
       case None =>
-        logger.info(s"RocksDBBackend ObjectNotFound: $objectId")
+        logger.trace(s"RocksDBBackend ObjectNotFound: $objectId")
         complete(Right(ReadError.ObjectNotFound))
       case Some(value) =>
         Try(decodeDBValue(value)) match

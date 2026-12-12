@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
 import io.github.aspen_ddp.aspen.server.Host
 import io.github.aspen_ddp.aspen.server.transfer.StoreTransferService
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
@@ -93,7 +93,9 @@ final class DeviceControl(val metadata: DeviceMetadata,
                             */
                           val storeLoadedAt: StoreId => Option[Long] = _ => None,
                           /** The host's join ceiling, which its stores join below (Frontend.joinCeiling) */
-                          val joinCeiling: JoinCeiling = JoinCeiling.Unbounded):
+                          val joinCeiling: JoinCeiling = JoinCeiling.Unbounded,
+                          /** When the stores report slow operations (Frontend.slowOps) */
+                          val slowOps: SlowOpPolicy = SlowOpPolicy.Default):
   given ExecutionContext = threading.control
 
   /** Every device's DeviceIo (control-owned), built over this host's threading */

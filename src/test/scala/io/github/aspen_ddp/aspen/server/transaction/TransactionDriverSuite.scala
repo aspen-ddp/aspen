@@ -13,6 +13,7 @@ import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.NoBackgroundTaskManager
 import io.github.aspen_ddp.aspen.server.network.Messenger
 import io.github.aspen_ddp.aspen.server.transaction.TransactionFinalizer.Factory
+import io.github.aspen_ddp.aspen.common.util.SlowOpPolicy
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -384,17 +385,21 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     finals.toSet should be (Set((true, false)))
   }
 
-  test("A driver that has not finalized is reported as stuck, at intervals") {
+  test("A driver that has not finalized is reported as stuck under the slow-op policy, backing off") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val driver = new TTD(ds0, new TMessenger(), mkprep(1, 0, 0, txd), new TFinalizer(), _ => ())
-    val start = System.nanoTime()
+    val policy = SlowOpPolicy.Default
+    val threshold = policy.threshold.toNanos
+    val probe = System.nanoTime()
+    val created = probe - driver.ageNanos(probe)
 
-    assert(!driver.reportIfStuck(start))
+    driver.slowSnapshot(policy, created + threshold - 1) shouldBe None
 
-    val late = start + Tx.StuckReportAfter.toNanos + 1000000000L
-    assert(driver.reportIfStuck(late))
-    assert(!driver.reportIfStuck(late + 1))
-    assert(driver.reportIfStuck(late + Tx.StuckReportEvery.toNanos))
+    val first = created + threshold
+    driver.slowSnapshot(policy, first).get should include(s"Stuck driver of Tx ${txd.transactionId}")
+    driver.slowSnapshot(policy, first + 1) shouldBe None
+    driver.slowSnapshot(policy, first + threshold) shouldBe defined
+    driver.slowSnapshot(SlowOpPolicy.Disabled, first + 100 * threshold) shouldBe None
   }
 
   test("Simple PrepareResponse Handling") {

@@ -14,7 +14,7 @@ import io.github.aspen_ddp.aspen.server.store.backend.{Backend, BackendTiming, C
 import io.github.aspen_ddp.aspen.server.store.cache.ObjectCache
 import io.github.aspen_ddp.aspen.server.transaction.{ExpiryTally, TransactionStatusCache, Tx}
 import io.github.aspen_ddp.aspen.server.rebuild.{RebuildDisk, RebuildingStore}
-import io.github.aspen_ddp.aspen.common.util.{LogRateLimit, Varint}
+import io.github.aspen_ddp.aspen.common.util.{LogRateLimit, SlowOpPolicy, SlowOpReport, Varint}
 import scribe.Logging
 import io.github.aspen_ddp.aspen.server.host.{DeviceIo, JobKind, JoinCeiling}
 import io.github.aspen_ddp.aspen.client.{ReadLocks, ObjectState as ClientObjectState}
@@ -220,7 +220,11 @@ class Frontend(val storeId: StoreId,
                  * Frontend (removeInheritedStateWhenDone) runs as a job on its management lane. None runs it inline:
                  * tests with in-memory backends
                  */
-               val deviceIo: Option[DeviceIo] = None) extends Logging {
+               val deviceIo: Option[DeviceIo] = None,
+               /** When the store reports its slow transactions, drivers and parked reads (Tx.slowSnapshot,
+                 * Store.heartbeat, expireParkedReads), and when a late client prepare or outcome is logged
+                 */
+               val slowOps: SlowOpPolicy = SlowOpPolicy.Default) extends Logging {
 
   /** The limit every growing KeyValue update must fit, at vote, apply re-check and a repair install beside held
     * reservations: maxSliceSize lowered to the pool IDA's IDA.maxKVSliceSize, so the union of committed updates repair
@@ -315,6 +319,24 @@ class Frontend(val storeId: StoreId,
     start > wallClockMillis() + MaxStartLead.toMillis || !joinCeiling.mayJoin(start)
 
   def holdsLocks(txid: TransactionId): Boolean = transactions.get(txid).exists(_.holdsLocks)
+
+  // ---- Slow-operation reports: the report path only, never per transaction ----
+
+  /** `<id> age <ms>ms locked=<b> committing=<b> resolution=<r>`, or `<id> (no Tx here)` */
+  def describeBlocker(txid: TransactionId, now: Long): String =
+    transactions.get(txid) match
+      case Some(tx) => s"$txid ${tx.blockerState(now)}"
+      case None => s"$txid (no Tx here)"
+
+  /** How many of this store's Txs wait for `txid`, to vote or to apply */
+  def waitersOf(txid: TransactionId): Int = transactions.valuesIterator.count(_.waitsFor(txid))
+
+  /** The transactions with a backend commit of `oid` in flight */
+  def inFlightCommitters(oid: ObjectId): List[TransactionId] =
+    inFlight.keysIterator.collect { case (o, txid) if o == oid => txid }.toList
+
+  /** Called once as `tx` is forgotten: logs its phase timings if it was slow */
+  private def finished(tx: Tx): Unit = tx.reportSlowCompletion(System.nanoTime())
 
   /** Callable from any thread: whether the store holds `txid` live (recovered or active), or may once the CRL state it
     * is loading is recovered. Reads one snapshot of each `@volatile` field and touches no other state
@@ -1391,6 +1413,7 @@ class Frontend(val storeId: StoreId,
         s"too few of its peers hold it to ever decide it")
       tx.expire()
       transactions -= tx.transactionId
+      finished(tx)
       expiryRounds.remove(tx.transactionId)
       unackedLookups.remove(tx.transactionId)
       if tx.muted then releaseAdmission(tx.transactionId) else deleteTransactionState(tx.transactionId)
@@ -1413,6 +1436,7 @@ class Frontend(val storeId: StoreId,
   def forget(tx: Tx): Unit =
     if transactions.get(tx.transactionId).exists(_ eq tx) then
       transactions -= tx.transactionId
+      finished(tx)
       tx.releaseObjects() // Already done unless some of its objects had not loaded
 
   /** Drops a muted Tx that was not proven committed (Tx.muted): it holds no locks and saved nothing. One muted for
@@ -1423,6 +1447,7 @@ class Frontend(val storeId: StoreId,
         logger.info(s"Store $storeId takes no part in transaction ${tx.transactionId}: it started before this " +
                     s"rebuilt store's acceptor existed")
       transactions -= tx.transactionId
+      finished(tx)
       tx.releaseObjects()
       stateConcluded(tx.transactionId) // It saved nothing
       releaseAdmission(tx.transactionId)
@@ -1653,6 +1678,7 @@ class Frontend(val storeId: StoreId,
           if tx.receiveFinalized(m) then
             tx.releaseObjects() // Already done unless some of its objects had not loaded
             transactions -= m.transactionId
+            finished(tx)
         case None =>
           // Remembered for a prepare that arrives after this. See receivePrepare
           statusCache.updateStatus(m.transactionId, statusOf(m.committed), finalized = true, late = m.late)
@@ -1910,7 +1936,9 @@ class Frontend(val storeId: StoreId,
     * read whose allocation is still pending, which would otherwise only park again. Called on the store's heartbeat */
   def expireParkedReads(): Unit =
     if parkedReads.nonEmpty then
-      val due = parkedReads.due(wallClockMillis())
+      val nowMillis = wallClockMillis()
+      val due = parkedReads.due(nowMillis)
+      if due.nonEmpty then reportExpiredParkedReads(due, nowMillis)
       due.foreach((objectId, readUUID, _) => parkedReads.remove(objectId, readUUID))
       due.foreach: (objectId, readUUID, r) =>
         if r.allocation && allocationPending(objectId) then
@@ -1918,6 +1946,23 @@ class Frontend(val storeId: StoreId,
             Left(ReadError.AllocationPending)))
         else
           readObjectForNetwork(r.clientId, readUUID, r.pointer, r.readType)
+
+  /** Logs, at warn, each of `due` (expiring now) whose named transactions still hold their locks: its holders, with
+    * their age and state, kept it waiting the whole parkedReadWait. At most `slowOps.maxDetailed` lines, then a summary
+    */
+  private def reportExpiredParkedReads(due: Iterable[(ObjectId, UUID, ParkedRead)], nowMillis: Long): Unit =
+    if slowOps.enabled then
+      val now = System.nanoTime()
+      val candidates = due.iterator.flatMap: (objectId, readUUID, r) =>
+        val locks = servableState(objectId).map(_.lockedWriteTransactions).getOrElse(Set())
+        val holders = r.awaitCommit.filter(locks.contains).toList
+        Option.when(holders.nonEmpty):
+          val waitedMillis = nowMillis - (r.until - parkedReadWait.toMillis)
+          SlowOpReport.Candidate(waitedMillis * 1_000_000L, () => Some(
+            s"Parked read $readUUID of $objectId on store $storeId answered after ${waitedMillis}ms with its " +
+              s"commits still locked: ${holders.map(describeBlocker(_, now)).mkString("; ")}"))
+      .toList
+      SlowOpReport.lines(slowOps, s"parked reads on store $storeId", candidates).foreach(logger.warn(_))
 
   /** Drops every parked read unanswered, as an offline store would: the store fail-stopped or is closing, and the
     * clients retransmit

@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionHorizon, TransactionId}
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
 import io.github.aspen_ddp.aspen.compute.{DurableServiceExecutor, TaskExecutor}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import io.github.aspen_ddp.aspen.server.host.{BackgroundControlScheduler, ClientDeviceMetadata, ControlScheduler, DeviceControl, DeviceMetadata, HostThreading, JoinCeiling, LocalDevices, LocalStorageDeviceState, LockstepThreading, StoreRebuilds}
@@ -248,7 +248,9 @@ class Host(val client: AspenClient,
                    /** What tests replace. See Host.Seams. */
                    seams: Host.Seams = Host.Seams.default,
                    /** See TransactionHorizon. Sizes the status cache */
-                   val transactionHorizon: FiniteDuration = TransactionHorizon.Horizon) extends Logging with RepairTarget {
+                   val transactionHorizon: FiniteDuration = TransactionHorizon.Horizon,
+                   /** When the host's stores report slow transactions, drivers and parked reads (Frontend.slowOps) */
+                   val slowOps: SlowOpPolicy = SlowOpPolicy.Default) extends Logging with RepairTarget {
   import Host._
 
   /** Read before any store loads, and renewed once before any can join (JoinCeiling), then every RenewPeriod below.
@@ -361,7 +363,8 @@ class Host(val client: AspenClient,
     parkedReadWait = seams.parkedReadWait,
     storeLoadedAt = seams.storeLoadedAt,
     transactionHorizon = transactionHorizon,
-    joinCeiling = joinCeiling)
+    joinCeiling = joinCeiling,
+    slowOps = slowOps)
 
   private val shutdownPromise: Promise[Unit] = Promise()
 

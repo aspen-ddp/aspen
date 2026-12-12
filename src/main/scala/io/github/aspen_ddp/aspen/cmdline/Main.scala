@@ -972,7 +972,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       SimpleTransactionDriver.factory(txRetryDelay, txRetryCap),
       txHeartbeatPeriod,
       CheckStorageDevicesPeriod,
-      new StoreTransferManager(hostCfg.storeTransferPort, tls)
+      new StoreTransferManager(hostCfg.storeTransferPort, tls),
+      slowOps = GlobalOptions.current.slowOps
     ) with SimpleDriverRecoveryMixin
 
     networkBridge.ohost = Some(host)

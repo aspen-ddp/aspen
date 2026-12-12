@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.paxos
 import io.github.aspen_ddp.aspen.common.paxos.{Learner, ProposalId, Proposer}
 import io.github.aspen_ddp.aspen.common.store.{StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionDisposition, TransactionId}
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, SlowOpThrottle}
 import io.github.aspen_ddp.aspen.server.network.Messenger
 import scribe.Logging
 
@@ -272,22 +272,28 @@ abstract class TransactionDriver(
   }
 
   private val startNanos: Long = System.nanoTime()
-  private val stuckThrottle = new StuckReportThrottle(startNanos)
+  /** Allocated by the first slow check past the threshold: a driver that finalizes quickly has none */
+  private var stuckThrottle: SlowOpThrottle = null
 
-  /** Logs a driver that has not finalized long after it started, with the stores it has yet to hear from. Repeats
-    * every `Tx.StuckReportEvery`. Returns whether it logged.
+  /** Nanoseconds since the driver was created */
+  def ageNanos(now: Long): Long = now - startNanos
+
+  /** The report line of a driver that has not finalized long after it started, with the stores it has yet to hear
+    * from, when due under `policy` (its store's `Frontend.slowOps`): first at the threshold, then at doubling gaps.
+    * None once finalized, or when not due. Store heartbeat only
     */
-  def reportIfStuck(now: Long = System.nanoTime()): Boolean = synchronized {
-    val due = stuckThrottle.due(now, stuck = !finalized)
-    if (due) {
-      val unresolvedStores = allDataStores.filterNot(knownResolved.contains).map(_.poolIndex).mkString(",")
-      val votes = peerDispositions.values.groupBy(identity).map((d, l) => s"$d=${l.size}").mkString(",")
-      logger.warn(s"Stuck driver of Tx ${txd.transactionId} on store $storeId. " +
-        s"Age: ${Duration(now - startNanos, NANOSECONDS).toMillis}ms. Resolved: $resolved. Value: $resolvedValue. " +
-        s"Votes: $votes. Accepted: ${acceptedPeers.size}. Stores not known resolved: $unresolvedStores. " +
-        s"Finalizer: ${finalizerRunner.debugStatus}")
-    }
-    due
+  def slowSnapshot(policy: SlowOpPolicy, now: Long): Option[String] = synchronized {
+    if finalized || !policy.enabled then None
+    else
+      if stuckThrottle == null then stuckThrottle = new SlowOpThrottle(startNanos)
+      if !stuckThrottle.due(policy, now) then None
+      else
+        val unresolvedStores = allDataStores.filterNot(knownResolved.contains).map(_.poolIndex).mkString(",")
+        val votes = peerDispositions.values.groupBy(identity).map((d, l) => s"$d=${l.size}").mkString(",")
+        Some(s"Stuck driver of Tx ${txd.transactionId} on store $storeId. " +
+          s"Age: ${Duration(now - startNanos, NANOSECONDS).toMillis}ms. Resolved: $resolved. Value: $resolvedValue. " +
+          s"Votes: $votes. Accepted: ${acceptedPeers.size}. Stores not known resolved: $unresolvedStores. " +
+          s"Finalizer: ${finalizerRunner.debugStatus}")
   }
 
   /** A committed transaction this driver has not finalized `FinalizationStallAfter` or longer after resolving it: its
@@ -317,7 +323,6 @@ abstract class TransactionDriver(
     * stores' silence is then at most two periods, well inside `Host.txHeartbeatTimeout`.
     */
   def heartbeat(): Unit = {
-    reportIfStuck()
     // One snapshot under the lock, sent outside it: onFinalized, on another thread, writes `finalized` before the
     // outcome, so unlocked reads could send TxFinalized(committed = false) for a committed transaction
     val (isFinalized, committed, isLate, due, owedNow) = synchronized {

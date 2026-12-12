@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueOp
 import io.github.aspen_ddp.aspen.common.paxos.{Accept, Acceptor, PersistentState, Prepare, ProposalId}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, CarriedRevisions, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
+import io.github.aspen_ddp.aspen.common.util.{SlowOp, SlowOpThrottle}
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.network.Messenger
 import io.github.aspen_ddp.aspen.server.store.backend.{CommitError, CommitState, UpdateForm}
@@ -16,18 +17,11 @@ import scala.concurrent.duration._
 
 
 object Tx {
-  /** How long a transaction may go unapplied before its store logs it */
-  val StuckReportAfter: FiniteDuration = FiniteDuration(2, SECONDS)
-  val StuckReportEvery: FiniteDuration = FiniteDuration(5, SECONDS)
-
   /** How long a transaction waits for a lock holder it is built on (`Tx.awaitableHolders`), or for a colliding
     * committed transaction waiting in lock order (`Tx.lockOrderBlocked`), before voting abort. Checked at the store's
     * heartbeat, so a wait that times out lasts up to one heartbeat (1 s) longer
     */
   val CollisionWait: FiniteDuration = FiniteDuration(500, MILLISECONDS)
-
-  /** How long after a transaction started its client's prepare may first reach a store before the store logs it */
-  val LateClientPrepareAfter: FiniteDuration = FiniteDuration(500, MILLISECONDS)
 
   /** `txd` started more than `horizon` plus `margin` before `nowMillis`, on the host's wall clock (expiry) */
   def pastHorizon(txd: TransactionDescription, nowMillis: Long, horizon: FiniteDuration, margin: FiniteDuration): Boolean =
@@ -63,6 +57,14 @@ class Tx( trs: TransactionRecoveryState,
   private var objectUpdates = trs.objectUpdates
   private val startNanos = System.nanoTime()
   private var clientPrepared = false
+
+  // Milestones on the nanoTime clock, SlowOp.Unset until reached, for the slow completion line
+  // (reportSlowCompletion). A fast transaction pays only these writes
+  private var preparedAt: Long = SlowOp.Unset
+  private var votedAt: Long = SlowOp.Unset
+  private var outcomeAt: Long = SlowOp.Unset
+  private var appliedAt: Long = SlowOp.Unset
+  private var backendCommittedAt: Long = SlowOp.Unset
   private val pointersById: Map[ObjectId, ObjectPointer] = objectPointers.iterator.map(p => p.id -> p).toMap
 
   // Only the requirements of objects this store hosts, plus non-object requirements. Other pools' stores vote on
@@ -638,28 +640,67 @@ class Tx( trs: TransactionRecoveryState,
     s"Age: ${age}ms. Idle: ${idle}ms. Vote: $disposition. Resolution: $oresolution. Finalized: $ofinalized. " +
       s"Locked: $locked. CommitHeld: $commitHeld. Committing: $committing. Committed: $committed. " +
       s"PendingLoads: $pendingObjectLoads. PendingCommits: $pendingObjectCommits. ClientPrepared: $clientPrepared. " +
-      s"Recovered: $recovered. Waiting on: $waitingOn. Awaiting commits of: $awaitingInFlightCommits. " +
-      s"Commit queued: $commitQueued. Apply waits for: $applyWaitingOn. Held aborts: ${heldAborts.size}. " +
+      s"Recovered: $recovered. Waiting on: ${waitingOn.mkString(",")}. " +
+      s"Awaiting commits of: ${awaitingInFlightCommits.mkString(",")}. " +
+      s"Commit queued: $commitQueued. Apply waits for: ${applyWaitingOn.mkString(",")}. " +
+      s"Held aborts: ${heldAborts.size}. " +
       s"Last proposer: $lastProposer. " +
       s"Object revisions: $revisions"
 
-  private val stuckThrottle = new StuckReportThrottle(startNanos)
+  /** Allocated by the first stuck check that finds the transaction stuck: a transaction that never is has none */
+  private var stuckThrottle: SlowOpThrottle = null
 
-  /** Logs a transaction whose store has not applied it long after it started: it holds its locks, has a held commit,
-    * withholds its vote for in-flight commits, or is waiting on the backend. Repeats every `Tx.StuckReportEvery`.
-    * Returns whether it logged.
+  /** Nanoseconds since this store created the Tx */
+  def ageNanos(now: Long): Long = now - startNanos
+
+  /** Holds its locks, has a held commit, withholds its vote for lock holders or in-flight commits, waits in lock order
+    * to apply, or is waiting on the backend
     */
-  def reportIfStuck(now: Long = System.nanoTime()): Boolean =
-    val stuck = locked || commitHeld || awaitingInFlightCommits.nonEmpty || (committing && !committed)
-    val due = stuckThrottle.due(now, stuck)
-    if due then
-      logger.warn(s"Stuck Tx $transactionId on store $storeId. ${stateSummary(now)}")
-    due
+  def isStuck: Boolean =
+    locked || commitHeld || waitingOn.nonEmpty || awaitingInFlightCommits.nonEmpty || applyWaitingOn.nonEmpty ||
+      (committing && !committed)
+
+  /** The report line of a transaction its store has not applied long after it started (`isStuck`), when due under the
+    * store's slow-op policy (`Frontend.slowOps`): first at its threshold, then at doubling gaps. It names the
+    * transactions it waits for, with their age and state, and counts those waiting for it. Store heartbeat only
+    */
+  def slowSnapshot(now: Long): Option[String] =
+    if !isStuck then None
+    else
+      if stuckThrottle == null then stuckThrottle = new SlowOpThrottle(startNanos)
+      if !stuckThrottle.due(frontend.slowOps, now) then None
+      else
+        val inFlightCommitters = awaitingInFlightCommits.iterator.flatMap(frontend.inFlightCommitters)
+        val blockers = (waitingOn.iterator ++ applyWaitingOn.iterator ++ inFlightCommitters)
+          .filter(_ != transactionId).distinct.toList
+        val blockerText =
+          if blockers.isEmpty then "none"
+          else blockers.map(id => s"blocker ${frontend.describeBlocker(id, now)}").mkString("; ")
+        Some(s"Stuck Tx $transactionId on store $storeId, blocking ${frontend.waitersOf(transactionId)}. " +
+          s"Blockers: $blockerText. ${stateSummary(now)}")
+
+  /** `age <ms>ms locked=<b> committing=<b> resolution=<r>`: this Tx as a blocker in another's report */
+  def blockerState(now: Long): String =
+    s"age ${ageNanos(now) / 1_000_000L}ms locked=$locked committing=${committing && !committed} " +
+      s"resolution=$oresolution"
+
+  /** Whether this Tx waits for `holder`: to vote (a collision wait) or to apply (lock order) */
+  def waitsFor(holder: TransactionId): Boolean = waitingOn.contains(holder) || applyWaitingOn.contains(holder)
+
+  /** Logs this Tx's phase timings if it took the slow-op threshold or longer. Called once, as its store forgets it */
+  def reportSlowCompletion(now: Long): Unit =
+    val policy = frontend.slowOps
+    val total = now - startNanos
+    if policy.enabled && total >= policy.threshold.toNanos then
+      val phases = SlowOp.phases(startNanos, List("prepared" -> preparedAt, "voted" -> votedAt,
+        "outcome" -> outcomeAt, "applied" -> appliedAt, "backend committed" -> backendCommittedAt))
+      logger.warn(s"SLOW TX $transactionId on store $storeId finished in ${total / 1_000_000L}ms: $phases")
 
   /** Logs the outcome reaching a store that held the transaction's locks for a long time, naming who told it */
   private def reportLateOutcome(message: String, from: StoreId): Unit =
     val now = System.nanoTime()
-    if locked && oresolution.isEmpty && now - startNanos >= Tx.StuckReportAfter.toNanos then
+    val policy = frontend.slowOps
+    if policy.enabled && locked && oresolution.isEmpty && now - startNanos >= policy.threshold.toNanos then
       logger.warn(s"Late $message from $from for Tx $transactionId on store $storeId. ${stateSummary(now)}")
 
   /** Logs a client's prepare reaching this store long after the transaction started. That prepare carries the store's
@@ -667,7 +708,7 @@ class Tx( trs: TransactionRecoveryState,
     * Returns whether it logged.
     */
   private[aspen] def reportLateClientPrepare(ageMillis: Long): Boolean =
-    val late = ageMillis >= Tx.LateClientPrepareAfter.toMillis
+    val late = frontend.slowOps.enabled && ageMillis >= frontend.slowOps.threshold.toMillis
     if late then
       logger.warn(s"Late client prepare for Tx $transactionId on store $storeId, ${ageMillis}ms after the transaction " +
         s"started. ${stateSummary(System.nanoTime())}")
@@ -1140,6 +1181,7 @@ class Tx( trs: TransactionRecoveryState,
     }}
 
     disposition = if (m.isEmpty && l.isEmpty) TransactionDisposition.VoteCommit else TransactionDisposition.VoteAbort
+    if votedAt == SlowOp.Unset then votedAt = System.nanoTime()
 
     if disposition == TransactionDisposition.VoteAbort && oresolution.isEmpty && !outcomeKnown && mayProve &&
       appliedHere.nonEmpty then
@@ -1228,6 +1270,7 @@ class Tx( trs: TransactionRecoveryState,
       objectCommitErrors = changedHere.toList
     else
       issueCommits()
+    appliedAt = System.nanoTime()
     if wasLocked then frontend.answerParkedReads(objects.keys)
 
     // After the commits are issued, so that they are what the next transactions on these objects wait for
@@ -1422,6 +1465,7 @@ class Tx( trs: TransactionRecoveryState,
 
   private def allObjectCommitsComplete(): Unit = {
     committed = true
+    backendCommittedAt = System.nanoTime()
     // A failed backend commit keeps the object data: a reloaded store recovers the transaction from it and retries the
     // commit through its UnackedCommits entry (keptForReplay). See Frontend.transactionFinalized
     if !keptForReplay then
@@ -1473,6 +1517,7 @@ class Tx( trs: TransactionRecoveryState,
     */
   private def resolved(committed: Boolean, record: Boolean = true): Unit = if (oresolution.isEmpty) {
     oresolution = Some(committed)
+    outcomeAt = System.nanoTime()
     // A held late commit resolved by a non-late outcome no longer waits for its lookup: its answer is dropped, and
     // the Tx concludes as any resolved Tx does (TxFinalized, a late outcome, or expiry: mayExpire)
     lateCommitHeld = false
@@ -1520,6 +1565,7 @@ class Tx( trs: TransactionRecoveryState,
     if m.fromClient then
       if !clientPrepared then
         reportLateClientPrepare((HLCTimestamp.now - txd.startTimestamp).toMillis)
+        preparedAt = System.nanoTime()
       clientPrepared = true
 
     adoptObjectUpdates(m)
@@ -1765,6 +1811,7 @@ class Tx( trs: TransactionRecoveryState,
     delayedPrepare = None
     if oresolution.isEmpty then
       oresolution = Some(committed)
+      outcomeAt = System.nanoTime()
       txStatus = if committed then TransactionStatus.Committed else TransactionStatus.Aborted
     ofinalized = Some(committed)
     lateOutcome = late

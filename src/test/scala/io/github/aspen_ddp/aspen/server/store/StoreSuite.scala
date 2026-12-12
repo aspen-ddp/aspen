@@ -7,7 +7,10 @@ import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, KeyValueUpdate, ObjectUpdate, TransactionDescription, TransactionDisposition, TransactionId, TransactionStatus}
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
+import io.github.aspen_ddp.aspen.LogCapture
+import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
+import java.util.concurrent.LinkedBlockingQueue
 import io.github.aspen_ddp.aspen.server.Host
 import io.github.aspen_ddp.aspen.server.crl.TransactionRecoveryState
 import io.github.aspen_ddp.aspen.server.network.Messenger
@@ -42,17 +45,45 @@ class StoreSuite extends AnyFunSuite with Matchers:
                       wallClockMillis: () => Long = () => System.currentTimeMillis(),
                       unackedLookup: UnackedCommitLookup = UnackedCommitLookup.Never,
                       net: TestNet = new TestNet,
-                      onThisHost: StoreId => Boolean = _ => false) =
+                      onThisHost: StoreId => Boolean = _ => false,
+                      slowOps: SlowOpPolicy = SlowOpPolicy.Default) =
     val backend = backendOverride.getOrElse(new MapBackend(id))
     val crl = new TestCrl
     val store = new Store(StorageDeviceId(new UUID(0, 99)), ExecutionContext.global, backend,
       new HostObjectCache(1024 * 1024).forStore(id), net, backgroundTasks, crl, statusCache,
       null, driverFactory, heartbeatTimeout, None, unackedLookup = unackedLookup, loadedAt = loadedAt,
-      wallClockMillis = wallClockMillis, onThisHost = onThisHost)
+      wallClockMillis = wallClockMillis, onThisHost = onThisHost, slowOps = slowOps)
     backend.setCompletionHandler(op => store.frontend.backendOperationComplete(op))
     val os = mkObjectState(oid1)
     backend.bootstrapAllocate(oid1, os.objectType, os.metadata, os.data)
     (store, net, crl)
+
+  test("heartbeat logs at most maxDetailed stuck Txs plus a summary") {
+    // Every Tx is over a zero threshold at once: no real time passes in the test
+    val policy = SlowOpPolicy.Default.copy(threshold = Duration.Zero, maxDetailed = 5)
+    val (store, _, _) = mkStore(peer, new TransactionStatusCache(), Duration(40, SECONDS), slowOps = policy)
+    val txids = (1 to 8).map(n => TransactionId(new UUID(77, n)))
+    txids.zipWithIndex.foreach: (txid, n) =>
+      val oid = ObjectId(new UUID(78, n))
+      val os = mkObjectState(oid)
+      store.frontend.backend.asInstanceOf[MapBackend].bootstrapAllocate(oid, os.objectType, os.metadata, os.data)
+      val ptr = DataObjectPointer(oid, poolId, Array[Byte]())
+      val d = txd.copy(transactionId = txid, primaryObject = ptr,
+        requirements = List(DataUpdate(ptr, rev0, DataUpdateOperation.Overwrite)))
+      store.receiveTransactionMessage(TxPrepare(peer, leader, d, ProposalId.initialProposal(d.designatedLeaderUID),
+        List(ObjectUpdate(oid, DataBuffer(Array[Byte](1)))), fromClient = true))
+    txids.foreach(txid => store.frontend.transactions(txid).holdsLocks shouldBe true)
+
+    val lines = new LinkedBlockingQueue[String]()
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn): r =>
+      val text = r.logOutput.plainText
+      if txids.exists(t => text.contains(t.toString)) || text.contains(s"more slow transactions on store $peer") then
+        lines.add(text)
+    LogCapture.during(LogCapture.Aspen, handler)(store.heartbeat())
+    val captured = lines.toArray(Array.empty[String]).toList
+    captured.count(_.contains("Stuck Tx")) shouldBe 5
+    captured.count(_.contains("and 3 more slow transactions on store")) shouldBe 1
+  }
 
   test("the status cache outlasts an idle transaction being noticed") {
     val period = Duration(1, SECONDS)

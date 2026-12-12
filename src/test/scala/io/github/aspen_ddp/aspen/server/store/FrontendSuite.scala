@@ -18,7 +18,7 @@ import io.github.aspen_ddp.aspen.TempDirManager
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrlAdmission, StoreRecoveryState,
   TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, LogRateLimit}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, LogRateLimit, SlowOpPolicy}
 import io.github.aspen_ddp.aspen.server.transaction.TransactionDriver
 import io.github.aspen_ddp.aspen.server.crl.simple.SimpleCRL
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildingStore
@@ -271,12 +271,12 @@ object FrontendSuite {
     (frontend, backend, cache)
 
   /** Like mkFrontend but also returns the TestNet and routes backend completions to the Frontend */
-  def mkFrontendWithNet(): (Frontend, MapBackend, ObjectCache, TestNet) =
+  def mkFrontendWithNet(slowOps: SlowOpPolicy = SlowOpPolicy.Default): (Frontend, MapBackend, ObjectCache, TestNet) =
     val backend = new MapBackend(storeId)
     val cache = new HostObjectCache(1024 * 1024).forStore(storeId)
     val net = new TestNet
     val frontend = new Frontend(storeId, backend, cache, net, new TestCrl,
-      new TransactionStatusCache(), loadedAt = FrontendSuite.longLoaded)
+      new TransactionStatusCache(), loadedAt = FrontendSuite.longLoaded, slowOps = slowOps)
     backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
     (frontend, backend, cache, net)
 
@@ -2294,8 +2294,8 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     frontend.receiveTransactionMessage(TxResolved(storeId, storeId, txid, committed, late = false, proof = false))
     net.txMessage()
 
-  def lockFixture(): (Frontend, MapBackend, TestNet) =
-    val (frontend, backend, _, net) = mkFrontendWithNet()
+  def lockFixture(slowOps: SlowOpPolicy = SlowOpPolicy.Default): (Frontend, MapBackend, TestNet) =
+    val (frontend, backend, _, net) = mkFrontendWithNet(slowOps)
     populate(backend)
     (frontend, backend, net)
 
@@ -2403,28 +2403,89 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     r.map(_.disposition).toSet shouldBe Set(TransactionDisposition.VoteCommit)
   }
 
-  test("a transaction holding locks is reported as stuck, at intervals, until it is applied") {
+  /** When `tx` was created, on the nanoTime clock its age counts from */
+  private def createdAt(tx: Tx): Long =
+    val now = System.nanoTime()
+    now - tx.ageNanos(now)
+
+  test("a transaction holding locks is reported as stuck under the slow-op policy, backing off, until it is applied") {
     val (frontend, _, net) = lockFixture()
     prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
     val tx = frontend.transactions(txid1)
-    val start = System.nanoTime()
+    val created = createdAt(tx)
+    val threshold = SlowOpPolicy.Default.threshold.toNanos
 
-    tx.reportIfStuck(start) shouldBe false
+    tx.slowSnapshot(created + threshold - 1) shouldBe None
 
-    val late = start + Tx.StuckReportAfter.toNanos + 1000000000L
-    tx.reportIfStuck(late) shouldBe true
-    tx.reportIfStuck(late + 1) shouldBe false
-    tx.reportIfStuck(late + Tx.StuckReportEvery.toNanos) shouldBe true
+    val first = created + threshold
+    tx.slowSnapshot(first).get should (include(s"Stuck Tx $txid1") and include(s"on store $storeId"))
+    tx.slowSnapshot(first + 1) shouldBe None
+    tx.slowSnapshot(first + threshold) shouldBe defined
+    // The gap doubles
+    tx.slowSnapshot(first + threshold + 2 * threshold - 1) shouldBe None
+    tx.slowSnapshot(first + threshold + 2 * threshold) shouldBe defined
 
     resolve(frontend, net, txid1, committed = true)
-    tx.reportIfStuck(late + 2 * Tx.StuckReportEvery.toNanos) shouldBe false
+    tx.slowSnapshot(first + 100 * threshold) shouldBe None
+  }
+
+  test("a disabled slow-op policy reports no stuck transaction") {
+    val (frontend, _, net) = lockFixture(SlowOpPolicy.Disabled)
+    prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
+    val tx = frontend.transactions(txid1)
+    tx.slowSnapshot(createdAt(tx) + 3600L * 1_000_000_000L) shouldBe None
+  }
+
+  test("stuck Tx snapshot names its blockers with age and state") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
+    sendPrepare(frontend, lockTxd(txid2, List(overwriteAfter(txid1))))
+    val tx2 = frontend.transactions(txid2)
+    val now = createdAt(tx2) + 1_500_000_000L
+
+    tx2.slowSnapshot(now).get should (include(s"Waiting on: $txid1") and include(s"blocker $txid1 age ") and
+      include("locked=true") and include("committing=false") and include("resolution=None"))
+  }
+
+  test("a lock holder's snapshot counts its waiters") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
+    sendPrepare(frontend, lockTxd(txid2, List(overwriteAfter(txid1))))
+    val tx1 = frontend.transactions(txid1)
+
+    tx1.slowSnapshot(createdAt(tx1) + 1_500_000_000L).get should include("blocking 1")
+  }
+
+  test("a Tx finishing over the threshold logs one phase line") {
+    val (frontend, _, net) = lockFixture(SlowOpPolicy.Default.copy(threshold = Duration.Zero))
+    val lines = logNaming(txid1):
+      prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
+      resolve(frontend, net, txid1, committed = true)
+      frontend.receiveTransactionMessage(TxFinalized(storeId, storeId, txid1, committed = true, late = false,
+        owed = Set(), startTimestamp = HLCTimestamp.now))
+    frontend.transactions.contains(txid1) shouldBe false
+    val slow = lines.collect { case (scribe.Level.Warn, l) if l.contains("SLOW TX") => l }
+    slow.size shouldBe 1
+    slow.head should (include(s"SLOW TX $txid1 on store $storeId finished in ") and include("prepared ") and
+      include("voted ") and include("outcome ") and include("applied ") and include("backend committed "))
+  }
+
+  test("a Tx finishing under the threshold logs no phase line") {
+    val (frontend, _, net) = lockFixture(SlowOpPolicy.Default.copy(threshold = FiniteDuration(3600, SECONDS)))
+    val lines = logNaming(txid1):
+      prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
+      resolve(frontend, net, txid1, committed = true)
+      frontend.receiveTransactionMessage(TxFinalized(storeId, storeId, txid1, committed = true, late = false,
+        owed = Set(), startTimestamp = HLCTimestamp.now))
+    frontend.transactions.contains(txid1) shouldBe false
+    lines.filter(_._2.contains("SLOW TX")) shouldBe Nil
   }
 
   test("a client prepare is reported only when it reaches the store late") {
     val (frontend, _, net) = lockFixture()
     prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))
     val tx = frontend.transactions(txid1)
-    val after = Tx.LateClientPrepareAfter.toMillis
+    val after = SlowOpPolicy.Default.threshold.toMillis
 
     tx.reportLateClientPrepare(after - 1) shouldBe false
     tx.reportLateClientPrepare(after) shouldBe true
@@ -6318,7 +6379,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     tx2.checkCollisionWait(start + 10 * Tx.CollisionWait.toNanos)
     prepareResponses(net, txid2) shouldBe empty
     // Reported as stuck while it waits, as a hung backend would leave it
-    tx2.reportIfStuck(start + Tx.StuckReportAfter.toNanos + 1000000000L) shouldBe true
+    tx2.slowSnapshot(createdAt(tx2) + SlowOpPolicy.Default.threshold.toNanos).get should include("Awaiting commits of:")
 
     backend.deliverOne()
     prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
@@ -8014,6 +8075,32 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       frontend.expireParkedReads()
       resolve(frontend, net, txid1, committed = true)
       readResponses(net).size shouldBe 1
+  }
+
+  test("a parked read answered at expiry while still locked is logged with the holder") {
+    withExpiryFrontend: (frontend, _, net, _, _, clock, _) =>
+      prepare(frontend, net, expiringTxd(List(overwrite(op1))))
+      val readUUID = new UUID(2, 77)
+      awaitingRead(frontend, readUUID, Set(txid1))
+      clock.now += Frontend.ParkedReadWait.toMillis
+      val lines = logNaming(txid1)(frontend.expireParkedReads())
+      readResponses(net).map(_.readUUID) shouldBe List(readUUID)
+      val parked = lines.collect { case (scribe.Level.Warn, l) if l.contains(readUUID.toString) => l }
+      parked.size shouldBe 1
+      parked.head should (include(oid1.toString) and include(s"$txid1 age ") and include("locked=true"))
+  }
+
+  test("a parked read answered once its holder released its lock is not logged") {
+    withExpiryFrontend: (frontend, _, net, _, _, clock, _) =>
+      prepare(frontend, net, expiringTxd(List(overwrite(op1))))
+      val readUUID = new UUID(2, 78)
+      awaitingRead(frontend, readUUID, Set(txid1))
+      val lines = logNaming(txid1):
+        resolve(frontend, net, txid1, committed = true)
+        clock.now += Frontend.ParkedReadWait.toMillis
+        frontend.expireParkedReads()
+      readResponses(net).map(_.readUUID) shouldBe List(readUUID)
+      lines.filter(_._2.contains(readUUID.toString)) shouldBe Nil
   }
 
   test("a parked read is answered when its transaction is discarded at expiry") {

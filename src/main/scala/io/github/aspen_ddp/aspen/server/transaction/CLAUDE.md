@@ -7,8 +7,20 @@ messages, finalization/late commits/UnackedCommits. It was not split into files 
 the same flags. `TransactionDriver` is the per-transaction proposer/learner that tallies votes, runs Paxos and delegates
 the finalization actions to its `FinalizerRunner` (creation, the failure backoff and restart, the stores failed finalizers handed off, under the driver's own lock) (`SimpleTransactionDriver` is its factory with the retransmit backoff and failed-driver timing); `ExpiryTally` is the pure expiry decision
 over peers' status replies; `TransactionFinalizer` is the finalizer interface; `TransactionStatusCache` is the host's
-outcome cache; `StuckReportThrottle` is the shared age/repeat throttle behind `Tx.reportIfStuck` and
-`TransactionDriver.reportIfStuck`; `AbortVoteReport` and `FinalizationStallReport` are the periodic log summaries.
+outcome cache; `AbortVoteReport` and `FinalizationStallReport` are the periodic log summaries.
+
+**Slow-operation reports** (under the store's `Frontend.slowOps`, a `common.util.SlowOpPolicy`; `Host.slowOps`, set
+from `GlobalOptions.slowOps` by `startHost`). `Tx.slowSnapshot(now)` and `TransactionDriver.slowSnapshot(policy, now)`
+return a stuck line (a Tx holding locks, a held commit, waiting on lock holders, in-flight commits or lock order, or a
+backend commit; a driver not finalized) when its `SlowOpThrottle` (allocated on the first stuck check, never on the fast
+path) is due: at the threshold, then doubling gaps capped at `maxRepeat`. Age counts from the store's local creation.
+`Store.heartbeat` (`reportSlowOperations`) collects the Txs and drivers at or past the threshold and logs
+`SlowOpReport.lines` of each at warn: at most `maxDetailed`, then one "and N more" line naming the store. A Tx's line
+lists its blockers one level deep (`Frontend.describeBlocker`: age, locked, committing, resolution, or "no Tx here";
+in-flight commit objects resolved to their committers) and counts the Txs waiting for it ("blocking N"), both computed
+on the report path only. A Tx records milestones (prepared, voted, outcome, applied, backend committed; `SlowOp.Unset`
+until reached) and logs one `SLOW TX ... finished in` line as its store forgets it (`Frontend.finished`) if it took the
+threshold or longer. A late client prepare and a late outcome reaching a lock holder are logged past the threshold too.
 
 Store-local mechanics (locks, collisions, in-flight commits, admission): `server/store/CLAUDE.md`. Client-side
 pin rule and finalizer entries: `client/internal/transaction/CLAUDE.md`. Safety arguments: `docs/safety/`.

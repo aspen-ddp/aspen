@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.store.{StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionHorizon, TransactionId, TransactionStatus}
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, SlowOpReport}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrlAdmission}
 import io.github.aspen_ddp.aspen.server.network.Messenger
 import io.github.aspen_ddp.aspen.server.store.backend.Backend
@@ -83,7 +83,9 @@ class Store(val storageDeviceId: StorageDeviceId,
               * I/O, so its disk work (the Frontend's, the router's save file removal, a transfer-out close's save) runs
               * as jobs there. None runs such work inline: tests with in-memory backends
               */
-            val deviceIo: Option[DeviceIo] = None) extends Logging {
+            val deviceIo: Option[DeviceIo] = None,
+            /** When the store reports slow transactions, drivers and parked reads (Frontend.slowOps) */
+            slowOps: SlowOpPolicy = SlowOpPolicy.Default) extends Logging {
 
   /** How long past the horizon an unresolved Tx starts its status queries: Frontend.expiryMargin */
   val expiryMargin: FiniteDuration = Frontend.expiryMargin(
@@ -114,7 +116,7 @@ class Store(val storageDeviceId: StorageDeviceId,
     admissionTier = admissionTier,
     onCommitProven = txid => transactionDrivers.get(txid).foreach(giveProof(txid, _)),
     onExpiryCommit = txd => finalizeExpiryCommit(txd),
-    onKnownCommitHeld = tx => finalizeHeldCommit(tx), deviceIo = deviceIo)
+    onKnownCommitHeld = tx => finalizeHeldCommit(tx), deviceIo = deviceIo, slowOps = slowOps)
 
   /** Expiry decided T committed at this store (ExpiryTally.Decision.Commit): a driver of this store takes the
     * resolution as any other store's, and its finalizer marks every store that does not acknowledge the commit, which
@@ -183,12 +185,28 @@ class Store(val storageDeviceId: StorageDeviceId,
     frontend.expireParkedReads()
     frontend.expiryHeartbeat()
     removeExpiredDrivers()
+    reportSlowOperations(System.nanoTime())
     frontend.transactions.values.foreach { tx =>
-      tx.reportIfStuck()
       if (tx.durationSinceLastEvent > txHeartbeatTimeout && !transactionDrivers.contains(tx.transactionId))
         driveTransaction(tx.txd)
     }
   }
+
+  /** Logs, at warn, this store's transactions and drivers unfinished past the slow-op threshold whose report is due:
+    * the oldest `maxDetailed` of each in detail, then a summary of the rest. Drivers' snapshots take their own locks
+    */
+  private def reportSlowOperations(now: Long): Unit =
+    val policy = frontend.slowOps
+    if policy.enabled then
+      val threshold = policy.threshold.toNanos
+      val txs = frontend.transactions.valuesIterator
+        .filter(tx => tx.ageNanos(now) >= threshold && tx.isStuck)
+        .map(tx => SlowOpReport.Candidate(tx.ageNanos(now), () => tx.slowSnapshot(now))).toList
+      SlowOpReport.lines(policy, s"transactions on store $storeId", txs).foreach(logger.warn(_))
+      val drivers = transactionDrivers.valuesIterator
+        .filter(d => d.ageNanos(now) >= threshold && !d.isFinalized)
+        .map(d => SlowOpReport.Candidate(d.ageNanos(now), () => d.slowSnapshot(policy, now))).toList
+      SlowOpReport.lines(policy, s"transaction drivers on store $storeId", drivers).foreach(logger.warn(_))
 
   /** Stops and removes each driver of a transaction past the horizon plus the expiry margin that has learned no outcome
     * and whose store holds no Tx for it: its Tx expired (Frontend.expiryHeartbeat) or never existed. Past the horizon

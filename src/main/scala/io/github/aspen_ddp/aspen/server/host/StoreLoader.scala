@@ -790,6 +790,7 @@ class StoreLoader(ctx: DeviceControl) extends Logging:
                 arrivedAt = if isNew then None else read.flatMap(_.arrivedAt),
                 joinCeiling = ctx.joinCeiling,
                 heartbeatPeriod = FiniteDuration(ctx.heartbeatPeriod.toMillis, MILLISECONDS),
+                slowOps = ctx.slowOps,
                 // On the store's executor: only posts to the control thread
                 onFailStop = (s, err) => ctx.post(Host.StoreFailStopped(s, err, StoreRebuilds.FailStopped)))
               madeStore = Some(store)

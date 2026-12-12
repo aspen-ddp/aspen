@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{ReadLocks, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRefcount, Value}
@@ -199,6 +199,76 @@ class RepairProofsSuite extends IntegrationTestSuite:
       after match
         case io: io.github.aspen_ddp.aspen.client.InvalidObject => io.provesDeletion shouldBe true
         case other => fail(s"the read after the proofs ended $other, not a proven deletion")
+
+  private val k2 = Key(Array[Byte](2))
+
+  private def kvObject3(): Future[KeyValueObjectPointer] =
+    for
+      ptr <- kvObject()
+      _ <- insert(ptr, k1)
+      _ <- insert(ptr, k2)
+    yield ptr
+
+  /** Ids of the transactions whose prepares the stores saw while `f` ran */
+  private def observedTxIds[T](f: => Future[T]): Future[(T, Set[io.github.aspen_ddp.aspen.common.transaction.TransactionId])] =
+    val seen = java.util.concurrent.ConcurrentHashMap.newKeySet[io.github.aspen_ddp.aspen.common.transaction.TransactionId]()
+    net.dropTxMessage = m =>
+      seen.add(m.transactionId)
+      false
+    f.flatMap(r => net.waitForTransactionsToComplete().map(_ => r)).map: r =>
+      net.dropTxMessage = _ => false
+      (r, scala.jdk.CollectionConverters.SetHasAsScala(seen).asScala.toSet)
+
+  test("proveHeld proves every deferred key in one transaction under the given id"):
+    val ids = HeldProofIds.fresh()
+    for
+      ptr <- kvObject3()
+      read <- client.read(ptr)
+      (locks, seen) <- observedTxIds(RepairProofs.proveHeld(client, read, Set(k0, k1, k2), false, ids))
+    yield
+      locks shouldBe ReadLocks(Set(k0, k1, k2), false)
+      seen shouldBe Set(ids.keys)
+
+  test("proveHeld proves nothing for the keys when one key changed after the read"):
+    val ids = HeldProofIds.fresh()
+    for
+      ptr <- kvObject3()
+      read <- client.read(ptr)
+      _ <- insert(ptr, k1)
+      _ <- net.waitForTransactionsToComplete()
+      locks <- RepairProofs.proveHeld(client, read, Set(k0, k1, k2), false, ids)
+    yield
+      locks shouldBe ReadLocks(Set(), false)
+
+  test("proveHeld proves the object level under its own id"):
+    val ids = HeldProofIds.fresh()
+    for
+      ptr <- kvObject3()
+      read <- client.read(ptr)
+      (locks, seen) <- observedTxIds(RepairProofs.proveHeld(client, read, Set(k0), true, ids))
+    yield
+      locks shouldBe ReadLocks(Set(k0), true)
+      seen shouldBe ids.all
+
+  test("proveHeld with no keys runs only the object-level proof, and rejects keys of a DataObject read"):
+    val ids = HeldProofIds.fresh()
+    for
+      ptr <- kvObject()
+      read <- client.read(ptr)
+      (locks, seen) <- observedTxIds(RepairProofs.proveHeld(client, read, Set(), true, ids))
+      dptr <- client.transactUntilSuccessful: tx =>
+                given Transaction = tx
+                tx.replaySafe("test")
+                for
+                  pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+                  p <- new PoolObjectAllocator(client, pool).allocateDataObject(DataBuffer(Array[Byte](1)))
+                yield p
+      _ <- net.waitForTransactionsToComplete()
+      dread <- client.read(dptr)
+    yield
+      locks shouldBe ReadLocks(Set(), true)
+      seen shouldBe Set(ids.objectLevel)
+      an[IllegalArgumentException] should be thrownBy RepairProofs.proveHeld(client, dread, Set(k0), false, ids)
 
   test("proof transactions that change nothing disable missed-update tracking"):
     Future.successful:

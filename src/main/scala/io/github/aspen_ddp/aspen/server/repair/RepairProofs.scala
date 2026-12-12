@@ -1,8 +1,9 @@
 package io.github.aspen_ddp.aspen.server.repair
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectState, Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectState, ReadLocks, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
+import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import scribe.Logging
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -24,6 +25,14 @@ import scala.util.control.NonFatal
   * None carries a pin (the object-level proof sets the refcount it requires), and none needs one: a replay changes
   * nothing either, so every proof is marked `replaySafe`.
   */
+/** The transaction ids a held-object proof runs under: one for all the keys' proof, one for the object level */
+final case class HeldProofIds(keys: TransactionId, objectLevel: TransactionId):
+  def all: Set[TransactionId] = Set(keys, objectLevel)
+
+object HeldProofIds:
+  def fresh(): HeldProofIds = HeldProofIds(TransactionId(java.util.UUID.randomUUID()),
+                                           TransactionId(java.util.UUID.randomUUID()))
+
 object RepairProofs extends Logging:
 
   /** `KeyRevision(key, revision)`, or `DoesNotExist(key)` when the read saw the key absent, on an update with no
@@ -35,6 +44,40 @@ object RepairProofs extends Logging:
       case Some(revision) => KeyRevision(key, revision)
       case None => DoesNotExist(key)
     prove(client, s"key of ${ptr.id}")(_.update(ptr, None, None, List(requirement), Nil))
+
+  /** The proofs of a held object (the write-hold path), under preset transaction ids so the holding stores can
+    * recognise them and exempt them from the hold.
+    *
+    * All of `keys` are proven in one transaction under `ids.keys`: a KeyValue update with no operations holding a
+    * `KeyRevision` (or `DoesNotExist`, for a key the read lacked) per key, as `proveKey` does. Then, if `objectLevel`,
+    * the object-level proof of `proveObjectLevel` runs under `ids.objectLevel`. They run in sequence, never in
+    * parallel (parallel proofs of one object would collide). Each proof stands alone: the result holds the keys only
+    * if the key proof committed, and `objectLevel` only if the object-level proof committed.
+    *
+    * `keys` must be empty unless `read` is a KeyValueObjectState (the key proof is a KeyValue update);
+    * otherwise this throws IllegalArgumentException.
+    */
+  def proveHeld(client: AspenClient, read: ObjectState, keys: Set[Key], objectLevel: Boolean,
+                ids: HeldProofIds): Future[ReadLocks] =
+    given ExecutionContext = client.clientContext
+    val keysProof: Future[Boolean] =
+      if keys.isEmpty then Future.successful(false)
+      else
+        read match
+          case kvos: KeyValueObjectState =>
+            val reqs = keys.toList.map: key =>
+              kvos.contents.get(key) match
+                case Some(v) => KeyRevision(key, v.revision)
+                case None => DoesNotExist(key)
+            prove(client, s"keys of ${read.pointer.id}", Some(ids.keys))(
+              _.update(kvos.pointer, None, None, reqs, Nil))
+          case _ =>
+            throw new IllegalArgumentException(s"Key proofs need a KeyValue read, not ${read.pointer.id}")
+    keysProof.flatMap: keysCommitted =>
+      val levelProof =
+        if objectLevel then proveObjectLevelAs(client, read, Some(ids.objectLevel)) else Future.successful(false)
+      levelProof.map: levelCommitted =>
+        ReadLocks(if keysCommitted then keys else Set(), levelCommitted)
 
   /** The object level of either object type: its refcount and its revision (a DataObject's data, a KeyValue object's
     * min, max, left and right), proven together in one transaction, as of one moment. Neither part covers the other:
@@ -52,18 +95,25 @@ object RepairProofs extends Logging:
     * (`TransactionBuilder`, `DescriptionValidator`), so both fit in one transaction. Keys have proofs of their own
     */
   def proveObjectLevel(client: AspenClient, read: ObjectState): Future[Boolean] =
-    prove(client, s"object level of ${read.pointer.id}"): tx =>
+    proveObjectLevelAs(client, read, None)
+
+  private def proveObjectLevelAs(client: AspenClient, read: ObjectState, id: Option[TransactionId]): Future[Boolean] =
+    prove(client, s"object level of ${read.pointer.id}", id): tx =>
       tx.setRefcount(read.pointer, read.refcount, read.refcount)
       tx.sharedLockRevision(read.pointer, read.revision)
 
   /** The transaction a proof is built on: missed-update tracking disabled */
   private[repair] def newProofTransaction(client: AspenClient): Transaction = client.newRepairTransaction()
 
-  private def prove(client: AspenClient, what: String)(build: Transaction => Unit): Future[Boolean] =
+  /** `id`: the transaction id to commit under, or a fresh one */
+  private def prove(client: AspenClient, what: String, id: Option[TransactionId] = None)(
+      build: Transaction => Unit): Future[Boolean] =
     given ExecutionContext = client.clientContext
     Future.unit
       .flatMap: _ =>
-        val tx = newProofTransaction(client)
+        val tx = id match
+          case Some(txid) => client.newRepairTransaction(txid)
+          case None => newProofTransaction(client)
         tx.replaySafe("repair proof changes nothing")
         build(tx)
         tx.commit()

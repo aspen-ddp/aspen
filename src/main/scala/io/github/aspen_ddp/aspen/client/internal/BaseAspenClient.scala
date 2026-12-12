@@ -20,7 +20,7 @@ import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, uuid2byte}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, uuid2byte}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, ServiceEntry}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
@@ -52,7 +52,8 @@ abstract class BaseAspenClient(
     override val txStatusCache: TransactionStatusCache,
     readDriverFactory: ReadDriver.Factory,
     txDriverFactory: ClientTransactionDriver.Factory,
-    userTypeFactories: List[RegisteredTypeFactory]) extends AspenClient:
+    userTypeFactories: List[RegisteredTypeFactory],
+    override val slowOps: SlowOpPolicy = SlowOpPolicy.Default) extends AspenClient:
 
   given ec: ExecutionContext = executionContext
 
@@ -91,6 +92,12 @@ abstract class BaseAspenClient(
   private[client] val txManager = new TransactionManager(this, txDriverFactory)
 
   def clientContext: ExecutionContext = executionContext
+
+  private val slowOpSweeper = new SlowOpSweeper(slowOps, () => rmgr.inFlight, () => txManager.inFlight)
+
+  // Not started when disabled, so the client's scheduler is not created for it
+  private val slowOpTask: BackgroundTaskManager.ScheduledTask =
+    if slowOps.enabled then slowOpSweeper.start(backgroundTaskManager) else BackgroundTaskManager.NoTask
 
   // ---- Extension points (recovery dials) ----
 
@@ -724,6 +731,7 @@ abstract class BaseAspenClient(
   /** Terminal: its timers stop, a timer not yet due never fires (BackgroundTaskManager.shutdown), and its retry loops
    *  start no further attempt (RetryStrategy.shutdown), so no work of a shut-down client reaches its executor */
   override def shutdown(): Unit =
+    slowOpTask.cancel()
     retryStrategy.shutdown()
     backgroundTaskManager.shutdown(Duration(50, MILLISECONDS))
 

@@ -71,6 +71,10 @@ class ReadManager(val client: ReadDriverClient, val driverFactory: ReadDriver.Fa
       synchronized { outstandingReads -= m.readUUID }
   }
 
+  /** A copy of the reads not yet completed, taken under the lock. Callers use the drivers only after it is released:
+    * shutdown holds this lock while taking driver locks, and a driver can take this lock while holding its own */
+  private[internal] def inFlight: Iterable[ReadDriver] = synchronized { outstandingReads.values.toList }
+
   private[internal] def outstandingReadCount: Int = synchronized { outstandingReads.size }
 
   def receive(m: TransactionCompletionResponse): Unit = synchronized {

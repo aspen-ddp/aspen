@@ -22,7 +22,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionHorizon, TransactionId}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, printStack}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, printStack}
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.server.{RegisteredTransactionFinalizerFactory, Host, StorageDeviceConfig, transaction}
 import io.github.aspen_ddp.aspen.server.host.{HostThreading, JoinCeiling, LockstepThreading}
@@ -155,7 +155,9 @@ object TestNetwork {
                                transactionHorizon: FiniteDuration = TransactionHorizon.Horizon,
                                /** The client records its transactions' outcomes, as a production client does
                                  * (SimpleAspenClient), so its reads know its own commits. Default: NoCache */
-                               clientStatusCache: Boolean = false)
+                               clientStatusCache: Boolean = false,
+                               /** The client's slow-operation reporting. Off unless a test is about it */
+                               clientSlowOps: SlowOpPolicy = SlowOpPolicy.Disabled)
 
   /** Opens a fresh no-op CRL for each device, creating the crl directory a real one would, so discovery does not
     * take the device's stores to have lost theirs */
@@ -173,7 +175,8 @@ object TestNetwork {
                 ida: IDA,
                 userTypeFactories: List[RegisteredTypeFactory] = Nil,
                 txDriverFactory: ClientTransactionDriver.Factory = ClientTransactionDriver.noErrorRecoveryFactory,
-                statusCache: TransactionStatusCache = TransactionStatusCache.NoCache)
+                statusCache: TransactionStatusCache = TransactionStatusCache.NoCache,
+                slowOps: SlowOpPolicy = SlowOpPolicy.Disabled)
     extends BaseAspenClient(
       executionContext,
       radicle,
@@ -182,7 +185,8 @@ object TestNetwork {
       statusCache,
       BaseReadDriver.noErrorRecoveryReadDriver,
       txDriverFactory,
-      userTypeFactories):
+      userTypeFactories,
+      slowOps):
 
     // Fixed IDA for the bootstrap pool: resolving it per-read would recurse, since the pool states live in it.
     // Other pools are resolved from their state (read through the bootstrap pool), so objects in pools of another
@@ -588,7 +592,8 @@ class TestNetwork(executionContext: ExecutionContext,
 
   val client: AspenClient = new TClient(executionContext, cliMessenger, radicle, ida, userTypeFactories,
     clientDriverFactory,
-    if hostOptions.clientStatusCache then new TransactionStatusCache() else TransactionStatusCache.NoCache)
+    if hostOptions.clientStatusCache then new TransactionStatusCache() else TransactionStatusCache.NoCache,
+    hostOptions.clientSlowOps)
   FinalizerFactory.client = client
 
   /** The CRL of every store the bootstrap host loads */

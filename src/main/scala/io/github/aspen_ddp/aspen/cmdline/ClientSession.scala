@@ -159,7 +159,8 @@ object ClientSession:
       maxReadDelay,
       txRetransmitDelay,
       allocationRetransmitDelay,
-      userTypeFactories),  network, Radicle.pointer)
+      userTypeFactories,
+      GlobalOptions.current.slowOps),  network, Radicle.pointer)
 
     bridge.oclient = Some(ret._1)
 

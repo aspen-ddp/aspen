@@ -18,6 +18,11 @@ class TransactionManager(val client: AspenClient,
   /** The transactions whose drivers have not concluded */
   private[transaction] def pending: Set[TransactionId] = synchronized { transactions.keySet }
 
+  /** A copy of the transactions whose drivers have not concluded, taken under the lock. Callers use the drivers only
+    * after it is released: shutdown holds this lock while taking driver locks, and a driver's stop() can take this
+    * lock while holding its own */
+  private[internal] def inFlight: Iterable[ClientTransactionDriver] = synchronized { transactions.values.toList }
+
   def shutdown(): Unit = synchronized {
     transactions.values.foreach(_.shutdown())
   }

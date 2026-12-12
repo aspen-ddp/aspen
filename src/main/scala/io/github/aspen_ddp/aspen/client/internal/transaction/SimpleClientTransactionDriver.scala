@@ -75,7 +75,7 @@ class SimpleClientTransactionDriver(
 
   private def giveUp(): Unit = {
     if (result.isCompleted)
-      logger.info(s"Client Transaction ${txd.transactionId} is past the transaction horizon; it committed by its " +
+      logger.debug(s"Client Transaction ${txd.transactionId} is past the transaction horizon; it committed by its " +
         s"votes, and the leader's outcome never arrived. ${renderSnapshot(nanoClock())}")
     else
       logger.warn(s"Client Transaction ${txd.transactionId} is past the transaction horizon: outcome unknown. " +

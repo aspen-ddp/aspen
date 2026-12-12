@@ -1008,7 +1008,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   private[aspen] def sendBestEffortHostMessage(msg: HostMessage): Unit =
     try sendHostMessage(msg)
     catch
-      case t: Throwable => logger.warn(s"Failed to send best-effort host message $msg: $t")
+      case t: Throwable => logger.debug(s"Failed to send best-effort host message $msg: $t")
 
   def sendServiceMessage(serviceUUID: UUID, encodedContent: Array[Byte]): Future[Unit] =
     given ExecutionContext = clientContext

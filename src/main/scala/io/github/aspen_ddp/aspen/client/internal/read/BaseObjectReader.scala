@@ -179,7 +179,7 @@ abstract class BaseObjectReader[PointerType <: ObjectPointer, StoreStateType <: 
         catch
           case NotRestorable(reason) =>
             lastRestoreError = Some(reason)
-            logger.info(s"Read $readUUID object ${pointer.id} cannot be restored due to: $reason")
+            logger.debug(s"Read $readUUID object ${pointer.id} cannot be restored due to: $reason")
             None
 }
 

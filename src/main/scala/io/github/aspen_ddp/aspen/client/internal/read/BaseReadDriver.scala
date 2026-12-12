@@ -216,7 +216,7 @@ abstract class BaseReadDriver(
 
   def timeOut(): Unit = synchronized {
     if !promise.isCompleted then
-      logger.info(s"Read UUID $readUUID: Timed out reading object ${objectPointer.id}")
+      logger.debug(s"Read UUID $readUUID: Timed out reading object ${objectPointer.id}")
       reportIfSlow("timed out")
       promise.failure(new ReadTimeout(objectPointer))
       onComplete()

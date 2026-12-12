@@ -31,18 +31,21 @@ object SlowOp:
   /** Marks a milestone that has not happened. 0 and negative nanoTime values are real times */
   val Unset: Long = Long.MinValue
 
-  /** "label 12ms, label 950ms, ..." from successive set marks. Unset marks are skipped and each duration is measured
-    * from the previous set mark (or `start`)
+  /** "label 12ms, label 950ms, ..." from the set marks in time order (unset marks are dropped; marks set at the same
+    * time keep their given order). Each duration is measured from the previous mark, the first from `start`, so marks
+    * reached out of their usual order (a vote before the client's prepare, an apply after the backend's commit) never
+    * give a negative or misattributed duration
     */
   def phases(start: Long, marks: Seq[(String, Long)]): String =
     var prev = start
-    val parts = marks.flatMap: (label, at) =>
-      if at == Unset then None
-      else
-        val ms = (at - prev) / 1_000_000L
-        prev = at
-        Some(s"$label ${ms}ms")
-    parts.mkString(", ")
+    marks.filter(_._2 != Unset).sortBy(_._2).map: (label, at) =>
+      val ms = (at - prev) / 1_000_000L
+      prev = at
+      s"$label ${ms}ms"
+    .mkString(", ")
+
+  /** How long a summary of one kind waits before the next: it carries the latest count, so nothing is lost */
+  val SummaryEveryNanos: Long = 10_000_000_000L
 
 /** Owner-thread backoff: due at the threshold, then after gaps of threshold, 2x, 4x ... capped at maxRepeat. Not
   * thread-safe: each owner holds one and calls it from its own thread
@@ -66,23 +69,75 @@ final class SlowOpThrottle(startNanos: Long):
   /** True once a report has been made */
   def reported: Boolean = lastReport.isDefined
 
-object SlowOpReport:
-  /** One slow operation: its age and a deferred rendering, None if it should not be reported after all */
-  final case class Candidate(ageNanos: Long, render: () => Option[String])
+/** The slow-operation report of one kind for one owner (a client's transactions or reads; a store's transactions,
+  * drivers or parked reads). Each pass logs at most `policy.maxDetailed` detailed lines, oldest first, then one
+  * summary of the rest, at most once per `SlowOp.SummaryEveryNanos`. Owner-thread only
+  *
+  * @param kind what the summary calls the operations, e.g. "transactions on store S"
+  */
+final class SlowOpReport(kind: String):
+  private var lastSummary: Long = SlowOp.Unset
 
-  /** Oldest first: up to maxDetailed rendered lines (render returning None is skipped), then one
-    * "and N more slow <kind>, oldest <ms>ms" line counting the rest, whose oldest is the oldest not shown in detail.
-    * Empty input gives Nil
+  /** Oldest first: up to maxDetailed rendered lines (render returning None, a candidate not due, is not shown), then
+    * "and N more slow <kind>, oldest <ms>ms" if any candidate was not shown and no summary was given in the last
+    * `SlowOp.SummaryEveryNanos`. N counts every candidate not shown in detail this pass, and oldest is the oldest of
+    * them. `candidates` must hold every operation of the kind past the threshold
     */
-  def lines(policy: SlowOpPolicy, kind: String, candidates: Seq[Candidate]): List[String] =
+  def lines(policy: SlowOpPolicy, candidates: Seq[SlowOpReport.Candidate], now: Long): List[String] =
     val sorted = candidates.sortBy(c => -c.ageNanos).iterator
     val detailed = List.newBuilder[String]
     var shown = 0
+    var oldestNotShown = SlowOp.Unset
     while shown < policy.maxDetailed && sorted.hasNext do
-      sorted.next().render().foreach: line =>
-        detailed += line
-        shown += 1
-    val rest = sorted.toList
-    val summary = rest.headOption.map: oldest =>
-      s"and ${rest.size} more slow $kind, oldest ${oldest.ageNanos / 1_000_000L}ms"
-    detailed.result() ++ summary.toList
+      val c = sorted.next()
+      c.render() match
+        case Some(line) =>
+          detailed += line
+          shown += 1
+        case None =>
+          if oldestNotShown == SlowOp.Unset then oldestNotShown = c.ageNanos
+    if sorted.hasNext && oldestNotShown == SlowOp.Unset then oldestNotShown = sorted.next().ageNanos
+    val notShown = candidates.size - shown
+    val summaryDue = notShown > 0 && (lastSummary == SlowOp.Unset || now - lastSummary >= SlowOp.SummaryEveryNanos)
+    if summaryDue then
+      lastSummary = now
+      detailed += s"and $notShown more slow $kind, oldest ${oldestNotShown / 1_000_000L}ms"
+    detailed.result()
+
+object SlowOpReport:
+  /** One slow operation: its age and a deferred rendering, None if it should not be reported now */
+  final case class Candidate(ageNanos: Long, render: () => Option[String])
+
+/** Caps the "completed slowly" and late-message lines of one owner (a client, or a store) at `policy.maxDetailed` per
+  * period (a client sweep, a store heartbeat), so a stall that clears at once does not log one line per operation.
+  * The lines held back are counted, and the owner's next summary (`newPeriod`) reports them. Touched only by
+  * operations already proven slow, never on the fast path. Thread-safe: client drivers call it under their own locks
+  *
+  * @param what what the summary calls the held-back lines, e.g. "slow completions on store S"
+  */
+final class SlowCompletionLimit(policy: SlowOpPolicy, what: String):
+  private var admitted: Int = 0
+  private var held: Long = 0L
+  private var lastSummary: Long = SlowOp.Unset
+
+  /** Whether to log one more line in this period. False counts it as held back */
+  def admit(): Boolean = synchronized:
+    if admitted < policy.maxDetailed then
+      admitted += 1
+      true
+    else
+      held += 1
+      false
+
+  /** Starts the next period. Returns "and N more <what> not shown" if lines were held back and no such summary was
+    * given in the last `SlowOp.SummaryEveryNanos`; the count carries over until one is
+    */
+  def newPeriod(now: Long): Option[String] = synchronized:
+    admitted = 0
+    if held > 0 && (lastSummary == SlowOp.Unset || now - lastSummary >= SlowOp.SummaryEveryNanos) then
+      lastSummary = now
+      val n = held
+      held = 0
+      Some(s"and $n more $what not shown")
+    else
+      None

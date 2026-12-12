@@ -14,7 +14,7 @@ import io.github.aspen_ddp.aspen.server.store.backend.{Backend, BackendTiming, C
 import io.github.aspen_ddp.aspen.server.store.cache.ObjectCache
 import io.github.aspen_ddp.aspen.server.transaction.{ExpiryTally, TransactionStatusCache, Tx}
 import io.github.aspen_ddp.aspen.server.rebuild.{RebuildDisk, RebuildingStore}
-import io.github.aspen_ddp.aspen.common.util.{LogRateLimit, SlowOpPolicy, SlowOpReport, Varint}
+import io.github.aspen_ddp.aspen.common.util.{LogRateLimit, SlowCompletionLimit, SlowOpPolicy, SlowOpReport, Varint}
 import scribe.Logging
 import io.github.aspen_ddp.aspen.server.host.{DeviceIo, JobKind, JoinCeiling}
 import io.github.aspen_ddp.aspen.client.{ReadLocks, ObjectState as ClientObjectState}
@@ -65,6 +65,9 @@ object Frontend {
 
   /** The most reads a store parks at once. A read arriving with this many parked is answered at once */
   val MaxParkedReads: Int = 1024
+
+  /** Frontend.slowParkedReads: the read was reported */
+  private val ParkedReadReported: Long = Long.MinValue
 
   /** How long a UnackedCommits lookup may go unanswered before the store heartbeat warns of it. It is not made again:
     * its read retries until the tree is readable, and its answer always reaches this Frontend (see retryUnackedLookups)
@@ -244,6 +247,13 @@ class Frontend(val storeId: StoreId,
   // beyond the clock or join ceiling
   private val lateDataLog = new LogRateLimit(RefusalLogPeriod.toMillis, wallClockMillis)
   private val startAheadLog = new LogRateLimit(RefusalLogPeriod.toMillis, wallClockMillis)
+
+  /** Caps the store's per-transaction slow lines, "SLOW TX ... finished" (Tx.reportSlowCompletion) and the late client
+    * prepare and late outcome warns, at slowOps.maxDetailed per heartbeat: after a stall clears every Tx would log at
+    * once. The store's heartbeat starts each period and reports the lines held back (Store.reportSlowOperations)
+    */
+  val slowCompletions: SlowCompletionLimit =
+    new SlowCompletionLimit(slowOps, s"slow completions or late-message warnings on store $storeId")
 
   /** When the store was loaded on this host: it remembers nothing of transactions it saw before (forgetFloorMillis) */
   val loadedAtMillis: Long = loadedAt.getOrElse(wallClockMillis())
@@ -1868,8 +1878,8 @@ class Frontend(val storeId: StoreId,
     else if dropForReadBound() then
       logger.trace(s"Store $storeId dropped read $readUUID: its device's read backlog is over the bound")
     else
-      parkedReads.remove(pointer.id, readUUID)
-      if awaitCommit.isEmpty || !parkRead(clientId, readUUID, pointer, readType, awaitCommit) then
+      val previous = parkedReads.remove(pointer.id, readUUID)
+      if awaitCommit.isEmpty || !parkRead(clientId, readUUID, pointer, readType, awaitCommit, previous) then
         readForNetwork(clientId, readUUID, pointer, readType)
 
   /** True while the device's outstanding backend reads are over its bound (Backend.readsOverBound): a client read is
@@ -1895,13 +1905,16 @@ class Frontend(val storeId: StoreId,
     * Safety is unaffected: a parked read only delays its own answer
     */
   private def parkRead(clientId: ClientId, readUUID: UUID, pointer: ObjectPointer, readType: ReadType,
-                       awaitCommit: Set[TransactionId]): Boolean =
+                       awaitCommit: Set[TransactionId], previous: Option[ParkedRead]): Boolean =
     val objectId = pointer.id
     val waits = servableState(objectId).exists(_.lockedWriteTransactions.exists(awaitCommit.contains))
     if waits && parkedReads.hasRoom then
       logger.trace(s"Store $storeId: read $readUUID of $objectId waits for the commit of $awaitCommit to apply")
+      val now = wallClockMillis()
+      // A resent read still parked keeps waiting from when it first parked
+      val since = previous.fold(now)(_.parkedAt)
       parkedReads.add(objectId, readUUID,
-        new ParkedRead(clientId, pointer, readType, awaitCommit, wallClockMillis() + parkedReadWait.toMillis))
+        new ParkedRead(clientId, pointer, readType, awaitCommit, now + parkedReadWait.toMillis, parkedAt = since))
       true
     else
       false
@@ -1916,10 +1929,11 @@ class Frontend(val storeId: StoreId,
   private def parkAllocationRead(netRead: NetworkRead, pointer: ObjectPointer): Boolean =
     if parkedReads.hasRoom then
       logger.trace(s"Store $storeId: read ${netRead.requestUUID} of ${pointer.id} waits for its allocation to apply")
-      parkedReads.remove(pointer.id, netRead.requestUUID)
+      val now = wallClockMillis()
+      val since = parkedReads.remove(pointer.id, netRead.requestUUID).fold(now)(_.parkedAt)
       parkedReads.add(pointer.id, netRead.requestUUID,
-        new ParkedRead(netRead.clientId, pointer, netRead.readType, Set(), wallClockMillis() + parkedReadWait.toMillis,
-          allocation = true))
+        new ParkedRead(netRead.clientId, pointer, netRead.readType, Set(), now + parkedReadWait.toMillis,
+          allocation = true, parkedAt = since))
       true
     else
       false
@@ -1954,22 +1968,37 @@ class Frontend(val storeId: StoreId,
         else
           readObjectForNetwork(r.clientId, readUUID, r.pointer, r.readType)
 
-  /** Logs, at warn, each of `due` (expiring now) whose named transactions still hold their locks: its holders, with
-    * their age and state, kept it waiting the whole parkedReadWait. At most `slowOps.maxDetailed` lines, then a summary
+  /** Reads whose park expired with a named transaction still locked, by read UUID: when the read first parked
+    * (wallClockMillis), so a read the client parks again after each expiry is timed from its first park, or
+    * ParkedReadReported once it has been reported. Touched only on expiry (a read that waited the whole
+    * parkedReadWait). At most MaxParkedReads, oldest dropped. Store executor only
+    */
+  private val slowParkedReads = scala.collection.mutable.LinkedHashMap[UUID, Long]()
+  private val parkedReadReport = new SlowOpReport(s"parked reads on store $storeId")
+
+  /** Logs, at warn, each of `due` (expiring now) whose named transactions still hold their locks and that has waited
+    * the slow-op threshold or longer since it first parked: its holders, with their age and state. Each read is
+    * reported once. At most `slowOps.maxDetailed` lines, then a rate-limited summary (SlowOpReport)
     */
   private def reportExpiredParkedReads(due: Iterable[(ObjectId, UUID, ParkedRead)], nowMillis: Long): Unit =
     if slowOps.enabled then
       val now = System.nanoTime()
+      val thresholdMillis = slowOps.threshold.toMillis
       val candidates = due.iterator.flatMap: (objectId, readUUID, r) =>
         val locks = servableState(objectId).map(_.lockedWriteTransactions).getOrElse(Set())
         val holders = r.awaitCommit.filter(locks.contains).toList
-        Option.when(holders.nonEmpty):
-          val waitedMillis = nowMillis - (r.until - parkedReadWait.toMillis)
-          SlowOpReport.Candidate(waitedMillis * 1_000_000L, () => Some(
-            s"Parked read $readUUID of $objectId on store $storeId answered after ${waitedMillis}ms with its " +
-              s"commits still locked: ${holders.map(describeBlocker(_, now)).mkString("; ")}"))
+        if holders.isEmpty then None
+        else
+          val since = slowParkedReads.getOrElseUpdate(readUUID, r.parkedAt)
+          if slowParkedReads.size > MaxParkedReads then slowParkedReads.remove(slowParkedReads.head._1)
+          val waitedMillis = nowMillis - since
+          Option.when(since != ParkedReadReported && waitedMillis >= thresholdMillis):
+            SlowOpReport.Candidate(waitedMillis * 1_000_000L, () =>
+              slowParkedReads(readUUID) = ParkedReadReported
+              Some(s"Parked read $readUUID of $objectId on store $storeId answered after waiting ${waitedMillis}ms " +
+                s"with its commits still locked: ${holders.map(describeBlocker(_, now)).mkString("; ")}"))
       .toList
-      SlowOpReport.lines(slowOps, s"parked reads on store $storeId", candidates).foreach(logger.warn(_))
+      parkedReadReport.lines(slowOps, candidates, now).foreach(logger.warn(_))
 
   /** Drops every parked read unanswered, as an offline store would: the store fail-stopped or is closing, and the
     * clients retransmit

@@ -192,8 +192,13 @@ class Store(val storageDeviceId: StorageDeviceId,
     }
   }
 
+  private val txReport = new SlowOpReport(s"transactions on store $storeId")
+  private val driverReport = new SlowOpReport(s"transaction drivers on store $storeId")
+
   /** Logs, at warn, this store's transactions and drivers unfinished past the slow-op threshold whose report is due:
-    * the oldest `maxDetailed` of each in detail, then a summary of the rest. Drivers' snapshots take their own locks
+    * the oldest `maxDetailed` of each in detail, then a rate-limited summary of the rest (SlowOpReport). Then starts
+    * the next period of the store's cap on completion and late-message lines (Frontend.slowCompletions), logging how
+    * many it held back. Drivers' snapshots take their own locks
     */
   private def reportSlowOperations(now: Long): Unit =
     val policy = frontend.slowOps
@@ -202,11 +207,12 @@ class Store(val storageDeviceId: StorageDeviceId,
       val txs = frontend.transactions.valuesIterator
         .filter(tx => tx.ageNanos(now) >= threshold && tx.isStuck)
         .map(tx => SlowOpReport.Candidate(tx.ageNanos(now), () => tx.slowSnapshot(now))).toList
-      SlowOpReport.lines(policy, s"transactions on store $storeId", txs).foreach(logger.warn(_))
+      txReport.lines(policy, txs, now).foreach(logger.warn(_))
       val drivers = transactionDrivers.valuesIterator
         .filter(d => d.ageNanos(now) >= threshold && !d.isFinalized)
         .map(d => SlowOpReport.Candidate(d.ageNanos(now), () => d.slowSnapshot(policy, now))).toList
-      SlowOpReport.lines(policy, s"transaction drivers on store $storeId", drivers).foreach(logger.warn(_))
+      driverReport.lines(policy, drivers, now).foreach(logger.warn(_))
+      frontend.slowCompletions.newPeriod(now).foreach(logger.warn(_))
 
   /** Stops and removes each driver of a transaction past the horizon plus the expiry margin that has learned no outcome
     * and whose store holds no Tx for it: its Tx expired (Frontend.expiryHeartbeat) or never existed. Past the horizon

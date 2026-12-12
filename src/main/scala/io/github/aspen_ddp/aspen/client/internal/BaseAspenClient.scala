@@ -93,7 +93,7 @@ abstract class BaseAspenClient(
 
   def clientContext: ExecutionContext = executionContext
 
-  private val slowOpSweeper = new SlowOpSweeper(slowOps, () => rmgr.inFlight, () => txManager.inFlight)
+  private val slowOpSweeper = new SlowOpSweeper(slowOps, () => rmgr.inFlight, () => txManager.inFlight, slowCompletions)
 
   // Not started when disabled, so the client's scheduler is not created for it
   private val slowOpTask: BackgroundTaskManager.ScheduledTask =

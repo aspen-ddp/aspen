@@ -21,6 +21,9 @@ object ClientOutcome:
   def apply(committed: Boolean): ClientOutcome = if committed then Committed else Aborted
 
 object ClientTransactionDriver {
+  /** A store's first vote and when it arrived (nanoClock), for the slow snapshot's "how long ago" */
+  final case class Vote(disposition: TransactionDisposition.Value, at: Long)
+
   type Factory = (ReadDriverClient, TransactionDescription, Map[StoreId, TransactionData]) => ClientTransactionDriver
 
   def noErrorRecoveryFactory(
@@ -86,7 +89,8 @@ class ClientTransactionDriver(
       if result.isCompleted then "outcome known from votes; waiting for the leader"
       else if votes.isEmpty then "waiting for votes"
       else "waiting for more votes"
-    val voteText = stores.flatMap(s => votes.get(s).map(d => s"${name(s)}=$d")).mkString(",")
+    val voteText = stores.flatMap(s => votes.get(s).map(v =>
+      s"${name(s)}=${v.disposition}@${(now - v.at) / 1_000_000L}ms ago")).mkString(",")
     val silent = stores.filterNot(votes.contains).map(name).mkString(",")
     val leader = name(StoreId(txd.primaryObject.poolId, txd.designatedLeaderUID))
     val giveUp = giveUpInMillis.map(ms => s"${math.max(0L, ms)}ms").getOrElse("n/a")
@@ -97,7 +101,7 @@ class ClientTransactionDriver(
   protected val promise: Promise[ClientOutcome] = Promise()
 
   private val stoppedPromise: Promise[Unit] = Promise()
-  private var votes = Map[StoreId, TransactionDisposition.Value]()
+  private var votes = Map[StoreId, ClientTransactionDriver.Vote]()
 
   def result: Future[ClientOutcome] = promise.future
 
@@ -139,7 +143,7 @@ class ClientTransactionDriver(
   private def logIfSlow(outcome: ClientOutcome): Unit =
     val policy = client.slowOps
     val total = completedAt - startNanos
-    if policy.enabled && total >= policy.threshold.toNanos then
+    if policy.enabled && total >= policy.threshold.toNanos && client.slowCompletions.admit() then
       val phases = SlowOp.phases(startNanos, List("send" -> firstSent, "first vote" -> firstVote,
         "outcome from votes" -> outcomeFromVotes, "leader outcome" -> leaderOutcome, "completed" -> completedAt))
       logger.warn(s"SLOW TX ${txd.transactionId} completed $outcome in ${total / 1_000_000L}ms: $phases")
@@ -162,12 +166,13 @@ class ClientTransactionDriver(
     if (vote.disposition != TransactionDisposition.Undetermined)
       votes.get(vote.fromStore) match
         case Some(first) =>
-          if (first != vote.disposition)
-            logger.error(s"Store ${vote.fromStore} voted $first, then ${vote.disposition} on transaction " +
-              s"${txd.transactionId}; ignoring the later vote")
+          if (first.disposition != vote.disposition)
+            logger.error(s"Store ${vote.fromStore} voted ${first.disposition}, then ${vote.disposition} on " +
+              s"transaction ${txd.transactionId}; ignoring the later vote")
         case None =>
-          votes += vote.fromStore -> vote.disposition
-          if firstVote == SlowOp.Unset then firstVote = nanoClock()
+          val now = nanoClock()
+          votes += vote.fromStore -> ClientTransactionDriver.Vote(vote.disposition, now)
+          if firstVote == SlowOp.Unset then firstVote = now
           if (commitCertain)
             if outcomeFromVotes == SlowOp.Unset then outcomeFromVotes = nanoClock()
             complete(ClientOutcome.Committed)
@@ -178,7 +183,7 @@ class ClientTransactionDriver(
     txd.allReferencedObjectsSet.forall { ptr =>
       val ida = txd.poolIDAMap(ptr.poolId)
       val commits = (0 until ida.width).count { i =>
-        votes.get(StoreId(ptr.poolId, i.toByte)).contains(TransactionDisposition.VoteCommit)
+        votes.get(StoreId(ptr.poolId, i.toByte)).exists(_.disposition == TransactionDisposition.VoteCommit)
       }
       commits >= ida.writeThreshold
     }

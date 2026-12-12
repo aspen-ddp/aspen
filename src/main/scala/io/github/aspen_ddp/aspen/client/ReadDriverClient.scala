@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.client
 
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger
 import io.github.aspen_ddp.aspen.common.network.ClientId
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowCompletionLimit, SlowOpPolicy}
 
 import scala.concurrent.ExecutionContext
 
@@ -26,6 +26,9 @@ trait ReadDriverClient:
 
   /** Tunes the reporting of slow reads and transactions */
   def slowOps: SlowOpPolicy = SlowOpPolicy.Default
+
+  /** Caps the client's "completed slowly" lines per slow-operation sweep (SlowOpSweeper starts each period) */
+  lazy val slowCompletions: SlowCompletionLimit = new SlowCompletionLimit(slowOps, "slow completions")
 
   /** Not a read concern. It is here so that BaseReadDriver.noErrorRecoveryReadDriver can
    *  name the running test in its hung-read logs without threading a label through

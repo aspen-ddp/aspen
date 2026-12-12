@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.internal.read.ReadDriver
 import io.github.aspen_ddp.aspen.client.internal.transaction.ClientTransactionDriver
 import io.github.aspen_ddp.aspen.client.ObjectState
 import io.github.aspen_ddp.aspen.common.network.ReadResponse
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowCompletionLimit, SlowOpPolicy}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -18,8 +18,11 @@ object SlowOpSweeperSuite:
   /** A transaction driver that is slow for as long as the test says: only its age and snapshot are real */
   class StubTx(age: Long, line: String)
     extends ClientTransactionDriver(null, null, Map()):
+    val snapshots = new AtomicInteger(0)
     override def ageNanos(now: Long): Long = age
-    override private[internal] def slowSnapshot(now: Long): Option[String] = Some(line)
+    override private[internal] def slowSnapshot(now: Long): Option[String] =
+      snapshots.incrementAndGet()
+      Some(line)
 
   class StubRead(age: Long, line: String) extends ReadDriver:
     override def readResult: Future[ObjectState] = Future.never
@@ -37,8 +40,9 @@ object SlowOpSweeperSuite:
 class SlowOpSweeperSuite extends AnyFunSuite with Matchers:
   import SlowOpSweeperSuite.*
 
-  private def sweeper(policy: SlowOpPolicy, reads: List[ReadDriver], txs: List[ClientTransactionDriver]) =
-    new SlowOpSweeper(policy, () => reads, () => txs, () => 10 * Second)
+  private def sweeper(policy: SlowOpPolicy, reads: List[ReadDriver], txs: List[ClientTransactionDriver],
+                      completions: SlowCompletionLimit = SlowCompletionLimit(SlowOpPolicy(), "slow completions")) =
+    new SlowOpSweeper(policy, () => reads, () => txs, completions, () => 10 * Second)
 
   test("sweep reports transactions and reads, capped per kind"):
     val lines = sweeper(SlowOpPolicy(maxDetailed = 5), List(read(0)), (0 until 7).toList.map(tx(_))).sweep()
@@ -53,6 +57,19 @@ class SlowOpSweeperSuite extends AnyFunSuite with Matchers:
 
   test("operations younger than the threshold are not reported"):
     sweeper(SlowOpPolicy(), List(read(0, age = Second / 2)), List(tx(0, age = Second / 2))).sweep() shouldBe Nil
+
+  test("an operation younger than the threshold is never asked for its snapshot"):
+    val young = tx(0, age = Second / 2)
+    sweeper(SlowOpPolicy(), Nil, List(young)).sweep() shouldBe Nil
+    young.snapshots.get shouldBe 0
+
+  test("each sweep starts a completion period and reports the completion lines held back"):
+    val completions = SlowCompletionLimit(SlowOpPolicy(maxDetailed = 1), "slow completions")
+    completions.admit() shouldBe true
+    completions.admit() shouldBe false
+    val s = sweeper(SlowOpPolicy(), Nil, Nil, completions)
+    s.sweep() shouldBe List("and 1 more slow completions not shown")
+    completions.admit() shouldBe true
 
   test("nothing in flight reports nothing"):
     sweeper(SlowOpPolicy(), Nil, Nil).sweep() shouldBe Nil

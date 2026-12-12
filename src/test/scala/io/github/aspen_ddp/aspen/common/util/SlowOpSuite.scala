@@ -31,6 +31,15 @@ class SlowOpSuite extends AnyFunSuite with Matchers:
     SlowOp.phases(-5_000_000L, Seq("sent" -> 0L, "vote" -> SlowOp.Unset, "done" -> 10_000_000L)) shouldBe
       "sent 5ms, done 10ms"
 
+  test("phases orders marks by time, so marks reached out of their usual order give no negative duration"):
+    // The outcome was learned before the vote, and the backend's commit completed before the apply was recorded
+    SlowOp.phases(0L, Seq("voted" -> 30_000_000L, "outcome" -> 10_000_000L, "applied" -> 50_000_000L,
+      "backend committed" -> 40_000_000L, "never" -> SlowOp.Unset)) shouldBe
+      "outcome 10ms, voted 20ms, backend committed 10ms, applied 10ms"
+
+  test("phases keeps the given order of marks reached at the same time"):
+    SlowOp.phases(0L, Seq("b" -> 5_000_000L, "a" -> 5_000_000L)) shouldBe "b 5ms, a 0ms"
+
   test("sweepPeriod clamps"):
     SlowOpPolicy(threshold = 100.millis).sweepPeriod shouldBe 100.millis
     SlowOpPolicy(threshold = 10.seconds).sweepPeriod shouldBe 1.second

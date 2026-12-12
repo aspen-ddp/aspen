@@ -302,7 +302,8 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       vote(d, poolId, 0)
       d.tick()
       val s = d.slowSnapshot(f.nanos + 3 * sec / 2).get
-      s should (include(d.txd.transactionId.toString) and include("no reply: 1,2") and include("0=VoteCommit") and
+      s should (include(d.txd.transactionId.toString) and include("no reply: 1,2") and
+        include("votes 0=VoteCommit@1500ms ago") and
         include("retransmits 1") and include("leader") and include("give-up in"))
     finally f.done()
 
@@ -370,6 +371,20 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       slow should have size 1
       slow.head._1 shouldBe scribe.Level.Warn
       slow.head._2 should (include("completed Committed in 1200ms") and include("first vote 900ms"))
+    finally f.done()
+
+  test("the client logs at most maxDetailed slow completions per sweep period, and counts the rest"):
+    val f = new Fixture
+    try
+      f.client.policy = SlowOpPolicy(maxDetailed = 1)
+      val ds = List(f.driver(0.millis), f.driver(0.millis))
+      ds.foreach(_.begin())
+      f.nanos += 2 * sec
+      val lines = ds.flatMap: d =>
+        logNaming(d.txd.transactionId):
+          d.receive(TransactionFinalized(client0, StoreId(poolId, 1), d.txd.transactionId, true))
+      lines.count(_._2.contains("SLOW TX")) shouldBe 1
+      f.client.slowCompletions.newPeriod(f.nanos) shouldBe Some("and 1 more slow completions not shown")
     finally f.done()
 
   test("completing under the threshold logs nothing"):

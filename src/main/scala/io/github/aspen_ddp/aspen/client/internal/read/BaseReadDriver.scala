@@ -57,7 +57,8 @@ abstract class BaseReadDriver(
   private var thresholdReached: Long = SlowOp.Unset
   private var completed: Long = SlowOp.Unset
   private var throttle: SlowOpThrottle = null // Allocated on first use: fast reads never need it
-  private var lastResponses: Map[StoreId, Either[ReadError.Value, ReadResponse.CurrentState]] = Map()
+  /** Each store's last reply and when it arrived (nanoTime), for the slow lines' "how long ago" */
+  private var lastResponses: Map[StoreId, BaseReadDriver.Reply] = Map()
   private var committedLockRereads = 0
   private var committedLockStoresReported: Set[StoreId] = Set()
 
@@ -78,7 +79,7 @@ abstract class BaseReadDriver(
       Set()
     else
       val othersApplied = lastResponses.iterator.collect:
-        case (s, Right(cs)) if s != store => cs.revision.lastUpdateTxUUID
+        case (s, BaseReadDriver.Reply(Right(cs), _)) if s != store => cs.revision.lastUpdateTxUUID
       .toSet
       locks.filter: txid =>
         othersApplied.contains(txid.uuid) || objectReader.appliedElsewhere(store, txid.uuid) ||
@@ -182,27 +183,30 @@ abstract class BaseReadDriver(
     val silent = (0 until ida.width).map(i => StoreId(objectPointer.poolId, i.toByte)).filterNot(lastResponses.contains)
       .map(_.poolIndex).mkString(",")
     s"SLOW READ $readUUID ${objectPointer.objectType} ${objectPointer.id} age ${(now - startNanos) / 1_000_000L}ms, " +
-      s"resends ${math.max(0, retryCount - 1)}, comment \"$comment\": $responseSummary; no reply: $silent"
+      s"resends ${math.max(0, retryCount - 1)}, comment \"$comment\": ${responseSummary(now)}; no reply: $silent"
   }
 
-  /** The last reply of each store: revision, timestamp and write locks, or the error */
-  private def responseSummary: String =
-    lastResponses.toList.sortBy(_._1.poolIndex).map {
-      case (store, Left(err)) => s"${store.poolIndex}: $err"
-      case (store, Right(cs)) =>
-        s"${store.poolIndex}: ${cs.revision.lastUpdateTxUUID}@${cs.timestamp} " +
-          s"locks=${BaseReadDriver.lockSummary(cs.lockedWriteTransactions)}"
+  /** The last reply of each store: revision, timestamp and write locks, or the error, and how long before `now` it
+    * arrived */
+  private def responseSummary(now: Long): String =
+    lastResponses.toList.sortBy(_._1.poolIndex).map { (store, reply) =>
+      val ago = s"${(now - reply.at) / 1_000_000L}ms ago"
+      reply.result match
+        case Left(err) => s"${store.poolIndex}: $err, $ago"
+        case Right(cs) =>
+          s"${store.poolIndex}: ${cs.revision.lastUpdateTxUUID}@${cs.timestamp} " +
+            s"locks=${BaseReadDriver.lockSummary(cs.lockedWriteTransactions)}, $ago"
     }.mkString("; ")
 
   /** A slow read: every store's last reply shows what the result was chosen from */
   private def reportIfSlow(outcome: String): Unit =
     if completed == SlowOp.Unset then completed = nanoTime()
-    if isSlow then
+    if isSlow && client.slowCompletions.admit() then
       val phases = SlowOp.phases(startNanos, List("to first request" -> firstSent, "to first response" -> firstResponse,
         "to threshold" -> thresholdReached, "to completion" -> completed))
       logger.warn(s"SLOW READ $readUUID of object ${objectPointer.id} took ${elapsedMillis}ms and $outcome. " +
         s"Retries: $retryCount. Re-reads for locks of committed transactions: $committedLockRereads. " +
-        s"Phases: $phases. Last replies: $responseSummary")
+        s"Phases: $phases. Last replies: ${responseSummary(completed)}")
 
   protected val promise: Promise[ObjectState] = Promise()
 
@@ -251,8 +255,9 @@ abstract class BaseReadDriver(
   def receiveReadResponse(response:ReadResponse): Boolean = synchronized {
     logger.trace(s"Read UUID $readUUID: Received read response from store ${response.fromStore}")
 
-    if firstResponse == SlowOp.Unset then firstResponse = nanoTime()
-    lastResponses += response.fromStore -> response.result
+    val now = nanoTime()
+    if firstResponse == SlowOp.Unset then firstResponse = now
+    lastResponses += response.fromStore -> BaseReadDriver.Reply(response.result, now)
 
     undecidedLockStores -= response.fromStore
 
@@ -290,7 +295,7 @@ abstract class BaseReadDriver(
         if isSlow && !committedLockStoresReported.contains(response.fromStore) then
           committedLockStoresReported += response.fromStore
           logger.warn(s"Read UUID $readUUID of object ${objectPointer.id}: store ${response.fromStore} still holds a " +
-            s"lock of a committed transaction after ${elapsedMillis}ms. Replies so far: $responseSummary")
+            s"lock of a committed transaction after ${elapsedMillis}ms. Replies so far: ${responseSummary(nanoTime())}")
       if settleLocks.nonEmpty && !hasLocksForKnownCommittedTransactions then
         rereadSettling(response.fromStore, settleLocks)
       else
@@ -354,6 +359,9 @@ abstract class BaseReadDriver(
 }
 
 object BaseReadDriver:
+
+  /** A store's last reply to a read and when it arrived (the driver's nanoTime) */
+  final case class Reply(result: Either[ReadError.Value, ReadResponse.CurrentState], at: Long)
 
   /** noErrorRecoveryReadDriver: how often an incomplete read is re-sent, when it is reported hung, and how many
     * resends it makes before giving up (a test that has failed must not keep posting reads) */

@@ -694,13 +694,16 @@ class BaseReadDriverSuite  extends AsyncFunSuite with Matchers {
   private val Sec = 1_000_000_000L
 
   test("slow snapshot lists each store's last reply or silence") {
-    val (r, _) = clockedReader(slowClient())
+    val (r, setNow) = clockedReader(slowClient())
     r.begin()
     reply(r, ds0, rev, Set(t))
+    setNow(Start + 500_000_000L)
     reply(r, ds2, tRev, Set()) // disagree: the read stays open
     val text = r.slowSnapshot(Start + 1_500_000_000L).get
     text should (include(readUUID.toString) and include("no reply: 1") and include("locks=") and include("resends") and
       include("age 1500ms") and include("SLOW READ"))
+    // How long ago each store's last reply arrived
+    text should (include regex ("0: [^;]*, 1500ms ago") and include regex ("2: [^;]*, 1000ms ago"))
     r.ageNanos(Start + Sec) should be (Sec)
   }
 

@@ -654,11 +654,13 @@ class Tx( trs: TransactionRecoveryState,
   def ageNanos(now: Long): Long = now - startNanos
 
   /** Holds its locks, has a held commit, withholds its vote for lock holders or in-flight commits, waits in lock order
-    * to apply, or is waiting on the backend
+    * to apply, is waiting on the backend, or has neither voted nor learned the outcome: it waits for the client's
+    * prepare (awaitingClientPrepare) or for its objects to load (PendingLoads), the store's side of a client's
+    * "no reply". Only reporting reads it (Store.reportSlowOperations): it changes no protocol behaviour
     */
   def isStuck: Boolean =
     locked || commitHeld || waitingOn.nonEmpty || awaitingInFlightCommits.nonEmpty || applyWaitingOn.nonEmpty ||
-      (committing && !committed)
+      (committing && !committed) || (disposition == TransactionDisposition.Undetermined && oresolution.isEmpty)
 
   /** The report line of a transaction its store has not applied long after it started (`isStuck`), when due under the
     * store's slow-op policy (`Frontend.slowOps`): first at its threshold, then at doubling gaps. It names the
@@ -687,28 +689,33 @@ class Tx( trs: TransactionRecoveryState,
   /** Whether this Tx waits for `holder`: to vote (a collision wait) or to apply (lock order) */
   def waitsFor(holder: TransactionId): Boolean = waitingOn.contains(holder) || applyWaitingOn.contains(holder)
 
-  /** Logs this Tx's phase timings if it took the slow-op threshold or longer. Called once, as its store forgets it */
+  /** Logs this Tx's phase timings if it took the slow-op threshold or longer, within the store's cap on such lines
+    * (Frontend.slowCompletions). Called once, as its store forgets it: the last phase, `forgotten`, is the wait from
+    * the last milestone until then (for finalization, usually)
+    */
   def reportSlowCompletion(now: Long): Unit =
     val policy = frontend.slowOps
     val total = now - startNanos
-    if policy.enabled && total >= policy.threshold.toNanos then
-      val phases = SlowOp.phases(startNanos, List("prepared" -> preparedAt, "voted" -> votedAt,
-        "outcome" -> outcomeAt, "applied" -> appliedAt, "backend committed" -> backendCommittedAt))
+    if policy.enabled && total >= policy.threshold.toNanos && frontend.slowCompletions.admit() then
+      val phases = SlowOp.phases(startNanos, List("client prepare" -> preparedAt, "voted" -> votedAt,
+        "outcome" -> outcomeAt, "applied" -> appliedAt, "backend committed" -> backendCommittedAt, "forgotten" -> now))
       logger.warn(s"SLOW TX $transactionId on store $storeId finished in ${total / 1_000_000L}ms: $phases")
 
   /** Logs the outcome reaching a store that held the transaction's locks for a long time, naming who told it */
   private def reportLateOutcome(message: String, from: StoreId): Unit =
     val now = System.nanoTime()
     val policy = frontend.slowOps
-    if policy.enabled && locked && oresolution.isEmpty && now - startNanos >= policy.threshold.toNanos then
+    if policy.enabled && locked && oresolution.isEmpty && now - startNanos >= policy.threshold.toNanos &&
+      frontend.slowCompletions.admit() then
       logger.warn(s"Late $message from $from for Tx $transactionId on store $storeId. ${stateSummary(now)}")
 
-  /** Logs a client's prepare reaching this store long after the transaction started. That prepare carries the store's
-    * object data, so a late one can leave the store unable to vote or apply, behind on the object until it is repaired.
-    * Returns whether it logged.
+  /** Logs a client's prepare reaching this store long after the transaction started, within the store's cap on such
+    * lines (Frontend.slowCompletions). That prepare carries the store's object data, so a late one can leave the store
+    * unable to vote or apply, behind on the object until it is repaired. Returns whether it logged.
     */
   private[aspen] def reportLateClientPrepare(ageMillis: Long): Boolean =
-    val late = frontend.slowOps.enabled && ageMillis >= frontend.slowOps.threshold.toMillis
+    val late = frontend.slowOps.enabled && ageMillis >= frontend.slowOps.threshold.toMillis &&
+      frontend.slowCompletions.admit()
     if late then
       logger.warn(s"Late client prepare for Tx $transactionId on store $storeId, ${ageMillis}ms after the transaction " +
         s"started. ${stateSummary(System.nanoTime())}")

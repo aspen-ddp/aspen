@@ -3,6 +3,17 @@ Backlog
 
 --- Near term ---
 
+Hybrid Store
+  * metadata on SSD
+  * raw data on spinning disk / tape
+  * objects TKVL: ObjectId -> (offset, KeyValueObjectPointer) - Per-store metadata: revision, timestamp, crc
+  * cache TKVL: ObjectId -> DataObjectPointer (kv not supported)
+  * io TKVL: offset -> READ(ObjectId) | WRITE(ObjectId)
+  * IOSweeper
+    - DurableService (or dedicated node... need to think that through)
+      - nudge + scan
+      - sweeps the io TKVL and issues direct read/write requests in sequential order
+        - Turns random I/O into sequential sweeps
 
 --- Mid Term ---
 

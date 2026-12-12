@@ -186,33 +186,38 @@ TODO
      hot object while one store is muted (FastCommitIntegrationSuite-style drop rules), then write it in a tight
      loop and check the store catches up within a few scans.
 
-5. Investigate: flaky "no buffer leaks were reported" in the QUIC suites (Netty ByteBuf leak)
+5. Investigate: the rest of the flaky QUIC "no buffer leaks were reported" (Netty ByteBuf leak), and a port flake
 
-   Symptom
-   - In one of four full sbt test runs on 2026-12-12 (branch stability-hunt), QuicNetRoutingSuite and
-     QuicConnectionSuite both failed their "no buffer leaks were reported" test (leakWatch.leaks() shouldBe Nil,
-     QuicTestPeer.watchLeaks). The other three runs passed, and the suites passed when rerun alone. The
-     stability-hunt changes do not touch the QUIC plugin, so this predates them. Flaky tests are not permitted.
-   - The leak record: a CompositeByteBuf (AdvancedLeakAwareCompositeByteBuf) last touched in
-     io.netty.channel.PendingWriteQueue.add, from QuicheQuicStreamChannel$QuicStreamChannelUnsafe
-     .writeWithoutCheckChannelState via QuicStreamChannel.write. So a frame was queued on a QUIC stream's pending
-     write queue and never written or released. A likely path is a stream or connection closed (or shut down by a
-     test's teardown) while writes were still pending, with the queue dropped without release.
-   - The full log of the failing run is saved at
-     /tmp/claude-1000/s/577661953705/scratchpad/quic-leak-run.log (scratch: copy it out if needed).
+   Found and fixed (2026-12-12)
+   - Netty QUIC copies a frame with heap-backed parts (heap DataBuffer payloads) into one direct buffer when it is
+     written (QuicheQuicStreamChannel.filterMsg). That copy catches only UnsupportedOperationException. Anything else,
+     such as "OutOfMemoryError: Cannot reserve N bytes of direct buffer memory", fails the write and leaves the frame
+     unreleased. QuicConnection.writeDone assumed Netty always releases a failed write's frame. It now releases
+     whatever is left (test: QuicConnectionSuite "a write that fails while Netty copies the frame to direct memory
+     releases the frame").
+   - Reproduced by looping the QUIC package under CPU load with paranoid leak detection: about 1 run in 15 to 80
+     failed "peer restart mid-transfer recovers" (its 64 MiB frame never released) plus the leak checks. The leak
+     records end at "HeadContext will handle the message": the write never reached the stream. With
+     -XX:MaxDirectMemorySize=640m, out-of-memory write failures are common and the same three failures recur
+     without the fix. With it, six such runs had 83 failed writes and no leaks.
 
-   How to troubleshoot
-   1. Netty's leak detector is JVM-wide and reports when the buffer is garbage-collected, so the leaking test may
-      be in another suite that ran in parallel. Run the QUIC suites (and the integration suites using QUIC) in a
-      loop under load, with -Dio.netty.leakDetection.level=paranoid and more access records
-      (-Dio.netty.leakDetection.targetRecords), to get the allocation site and the full touch history.
-   2. Check every place the plugin closes a stream or connection with writes outstanding (send budget, MTU
-      handling, endpoint repair, WrongHost; common/network/implementations/quic/CLAUDE.md), and the plugin's
-      shutdown(linger) path, for a PendingWriteQueue whose buffers are dropped without release
-      (removeAndFailAll releases them; clearing or abandoning the queue does not).
-   3. If the leak is in test code (a QuicTestPeer write after close, or a teardown racing an in-flight write), fix
-      the test. If it is in the plugin, fix the release and add a test that closes a stream with queued writes
-      and asserts no leak.
+   Still open
+   - The stability-hunt record was a different shape: a small cluster (gossip) frame, partly written, then queued
+     in a stream's PendingWriteQueue (last touch PendingWriteQueue.add) and never released. It was not reproduced.
+     Candidate, unconfirmed: QuicheQuicChannel.doClose (Netty 4.2.19) calls connectionSend, which allocates direct
+     packet buffers, before the try/finally whose closeStreams fails, and so releases, queued stream writes. An
+     OutOfMemoryError there would strand them.
+   - Whether a full sbt test really runs out of direct memory (default limit = the 4 GiB heap) is inferred, not
+     measured. The JDK direct pool also counts unreleased garbage. QUIC-only runs peaked around 1.3 GiB (sampled
+     with BufferPoolMXBean "direct"). Next step: sample the direct pool across a full sbt test, and loop full runs
+     with paranoid leak detection until the PendingWriteQueue shape recurs or 10+ runs pass.
+   - The original log is at /tmp/claude-1000/s/577661953705/scratchpad/quic-leak-run.log (scratch).
+   - Seen once under heavy CPU load while looping: QuicNetCacheSuite "a host restarted with a warm cache reaches a
+     non-bootstrap host without a lookup" failed with "BindException: QUIC data port N is already in use" when
+     restarting host D on its port after d1.net.closeForTests(). The test had run past 20 s. Likely
+     closeForTests returned before the datagram channels' close completed (each wait is bounded by 5 s), so the
+     port was still bound when the new net probed it. Flaky tests are not permitted: make closeForTests (or the
+     test) wait until the port is free.
 
 6. Fix: deleting a just-allocated object collides with its allocation finalizer
 

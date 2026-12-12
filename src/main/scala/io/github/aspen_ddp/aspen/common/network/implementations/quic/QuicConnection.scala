@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.common.network.implementations.quic
 
+import io.netty.buffer.{ByteBuf, ByteBufAllocator}
 import io.netty.channel.{ChannelFuture, ChannelFutureListener, ChannelHandler, ChannelHandlerContext,
   ChannelInboundHandlerAdapter, ChannelOption, EventLoop, WriteBufferWaterMark}
 import io.netty.handler.codec.quic.{QuicChannel, QuicDatagramExtensionEvent, QuicStreamChannel, QuicStreamType}
@@ -85,6 +86,9 @@ final class QuicConnection(val loop: EventLoop,
   private var lastWriteNanos = System.nanoTime() // last outbound stream write or keepalive
   private var keepaliveNanos = 0L // 0: keepalive not started
   private var keepaliveTask: NFuture[?] = null
+
+  /** Tests only: the allocator of the streams this connection opens from now on (Netty's default when null) */
+  private[quic] var streamAllocatorForTests: ByteBufAllocator = null
 
   private val drainTask: Runnable = () => drain()
   private val activateTask: Runnable = () => activate()
@@ -388,11 +392,12 @@ final class QuicConnection(val loop: EventLoop,
     else
       val s = slot.stream
       val size = enc.size
-      val f = s.write(enc.toStreamFrame(s.alloc()))
+      val frame = enc.toStreamFrame(s.alloc())
+      val f = s.write(frame)
       lastWriteNanos = System.nanoTime()
       if !touchedStreams.contains(s) then
         touchedStreams.add(s)
-      track(f, slot, size)
+      track(f, frame, slot, size)
       if slot.pending > maxPending then
         maxPending = slot.pending
 
@@ -438,31 +443,38 @@ final class QuicConnection(val loop: EventLoop,
           val s = f.getNow
           // Set as specified, though Netty QUIC streams ignore it; see pickStream
           s.config().setOption(ChannelOption.WRITE_BUFFER_WATER_MARK, streamWaterMark)
+          if streamAllocatorForTests != null then
+            s.config().setAllocator(streamAllocatorForTests)
           slot.stream = s
     if slot.stream != null then slot else null
 
-  private def track(f: ChannelFuture, slot: Slot, size: Long): Unit =
+  private def track(f: ChannelFuture, frame: ByteBuf, slot: Slot, size: Long): Unit =
     slot.pending += size
     pendingTotal += size
     pool.add(size)
     delayReport.written(slot.index, slot.pending)
     if f.isDone then
-      writeDone(f, slot, size, 0)
+      writeDone(f, frame, slot, size, 0)
     else
       val started = System.nanoTime()
       inFlight.add(f)
       f.addListener: (_: ChannelFuture) =>
         inFlight.remove(f)
-        writeDone(f, slot, size, System.nanoTime() - started)
+        writeDone(f, frame, slot, size, System.nanoTime() - started)
 
-  private def writeDone(f: ChannelFuture, slot: Slot, size: Long, delayNanos: Long): Unit =
+  private def writeDone(f: ChannelFuture, frame: ByteBuf, slot: Slot, size: Long, delayNanos: Long): Unit =
     slot.pending -= size
     pendingTotal -= size
     pool.add(-size)
     delayReport.completed(slot.index, delayNanos, System.nanoTime())
       .foreach(text => logger.warn(s"QUIC connection $remoteName: $text"))
     if !f.isSuccess then
-      // Netty releases the message of a failed write
+      // Netty releases the message of a failed write, except when its stream channel throws anything but an
+      // UnsupportedOperationException while copying a frame with heap components to direct memory (e.g. an
+      // OutOfMemoryError when direct memory is exhausted): the write fails and the frame is left to its caller.
+      // Nothing else holds a failed frame, so whatever reference is left is ours to drop.
+      if frame.refCnt() > 0 then
+        frame.release()
       countDrop(s"write failed: ${f.cause()}")
 
   private def startBarrier(p: Promise[Void]): Unit =

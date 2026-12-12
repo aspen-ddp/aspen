@@ -6,7 +6,11 @@
 - UDP sockets request 16 MiB buffers; a smaller OS grant is logged. With epoll, packets go out in UDP GSO batches and
   come in through GRO and `recvmmsg` (`udpOffload`), and path MTU discovery, with don't-fragment set, raises them from
   1200 to `maxUdpPayloadBytes` (1452).
-- Payloads are not copied on send and are copied exactly once on receive.
+- The plugin never copies payloads on send, but Netty QUIC copies a frame with heap-backed parts (heap `DataBuffer`
+  payloads) into one direct buffer when writing it. Payloads are copied exactly once on receive.
+- Netty releases the frame of a failed stream write, except when that copy throws (an `OutOfMemoryError` once direct
+  memory is exhausted): it fails the write and leaves the frame. `QuicConnection.writeDone` releases whatever is left
+  of a failed write's frame (`QuicConnectionSuite` covers it with an allocator that fails large direct buffers).
 - Send buffering (`QuicConfig`): one host-wide `SendBudget` (a quarter of the heap, at least 256 MiB) shared by all
   connections; a connection may queue below its floor (256 KiB) always, or below its ceiling (a quarter of that
   budget, at least 64 MiB) while the shared budget has room. `StreamDelayReport` (per connection, once a second) logs a stream whose writes waited over 500 ms, or the

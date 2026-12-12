@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.common.network.implementations.quic
 
-import io.netty.buffer.PooledByteBufAllocator
+import io.netty.buffer.{AbstractByteBufAllocator, ByteBuf, PooledByteBufAllocator}
 import io.netty.channel.EventLoop
 import io.netty.handler.codec.quic.QuicChannel
 import io.netty.util.ResourceLeakDetector
@@ -470,6 +470,21 @@ class QuicConnectionSuite extends AnyFunSuite with Matchers with BeforeAndAfterA
     fx.conn.isClosed shouldBe true
     enc.prefix.refCnt() shouldBe 0
 
+  test("a write that fails while Netty copies the frame to direct memory releases the frame"):
+    // Netty QUIC copies a frame with heap components (here the TxPrepare's payload) into one direct buffer, and an
+    // allocation failure there (an OutOfMemoryError once direct memory is exhausted) fails the write without
+    // releasing the frame
+    val fx = fixture()
+    fx.conn.streamAllocatorForTests = new FailingLargeDirectAllocator(4096)
+    fx.dialAndWait()
+    val (ok, enc) = fx.submit(sized(1, 64 * 1024))
+    ok shouldBe true
+    eventually("the failed write is counted as a drop")(fx.conn.drops == 1)
+    enc.prefix.refCnt() shouldBe 0
+    // The connection is still usable
+    fx.submit(sized(2, 200))._1 shouldBe true
+    fx.srv.awaitReceived()
+
   test("no buffer leaks were reported"):
     leakWatch.leaks() shouldBe Nil
 
@@ -498,6 +513,16 @@ object QuicConnectionSuite:
       payload(i) = (i * 31 + seq).toByte
       i += 1
     dataPrepareOf(seq, DataBuffer(payload))
+
+  /** Pooled buffers, except that a direct buffer of at least `limit` bytes fails as exhausted direct memory does */
+  final class FailingLargeDirectAllocator(limit: Int) extends AbstractByteBufAllocator(true):
+    override def isDirectBufferPooled: Boolean = true
+    override protected def newHeapBuffer(initialCapacity: Int, maxCapacity: Int): ByteBuf =
+      PooledByteBufAllocator.DEFAULT.heapBuffer(initialCapacity, maxCapacity)
+    override protected def newDirectBuffer(initialCapacity: Int, maxCapacity: Int): ByteBuf =
+      if initialCapacity >= limit then
+        throw new OutOfMemoryError(s"Cannot reserve $initialCapacity bytes of direct buffer memory (simulated)")
+      PooledByteBufAllocator.DEFAULT.directBuffer(initialCapacity, maxCapacity)
 
   def runnable(body: => Unit): Runnable = () => body
 

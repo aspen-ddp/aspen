@@ -226,6 +226,10 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
 
   private val loops: Array[EventLoop] = group.iterator().asScala.map(_.asInstanceOf[EventLoop]).toArray
 
+  /** Each event loop, for the lag probes: a stalled loop delays every stream and datagram it owns */
+  override def ioExecutors: Seq[(String, java.util.concurrent.Executor)] =
+    loops.toSeq.zipWithIndex.map((loop, i) => (s"quic event loop $i", loop))
+
   /** Outbound connections, and inbound ones until they close. Membership is how `closeForTests` finds them. */
   private val liveConnections = ConcurrentHashMap.newKeySet[QuicConnection]()
   private val inboundConnections = ConcurrentHashMap.newKeySet[QuicConnection]()

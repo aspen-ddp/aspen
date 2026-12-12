@@ -20,6 +20,21 @@ class StallDetectorsSuite extends AnyWordSpec with Matchers:
       val p = ExecutorLagProbe("x", _ => submitted += 1, 1L, 1L, () => 0L)
       p.probe()
       submitted shouldBe 1
+    "lag probe of an executor that rejects it is skipped" in:
+      val p = ExecutorLagProbe("x", _ => throw new java.util.concurrent.RejectedExecutionException("shut down"), 1L,
+        1L, () => 0L)
+      noException should be thrownBy p.probe()
+    "pause detector reports at most one pause per gap, counting those held back" in:
+      var millis = 0L
+      val limit = LogRateLimit(PauseDetector.MinGapMillis, () => millis)
+      val m = PauseMonitor(50_000_000L, 200_000_000L)
+      PauseDetector.report(m, limit, 0L, 300_000_000L).get should startWith("JVM pause, timer overshoot 300ms")
+      millis = 1_000L
+      PauseDetector.report(m, limit, 0L, 300_000_000L) shouldBe None
+      PauseDetector.report(m, limit, 0L, 100_000_000L) shouldBe None // under the bound: not counted
+      millis = PauseDetector.MinGapMillis
+      PauseDetector.report(m, limit, 0L, 400_000_000L).get should
+        (include("400ms") and include("(1 more like it since the last report)"))
     "detectors are no-ops when disabled" in:
       PauseDetector.ensureStarted(SlowOpPolicy.Disabled)
       GcPauseListener.ensureInstalled(SlowOpPolicy.Disabled)

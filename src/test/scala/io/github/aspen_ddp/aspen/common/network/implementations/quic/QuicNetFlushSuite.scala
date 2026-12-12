@@ -294,6 +294,16 @@ class QuicNetFlushSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     joiner.start()
     joined.get(2, TimeUnit.SECONDS)
 
+  test("each event loop is offered to the lag probes, and probing one after shutdown is harmless"):
+    val c = fx.client()
+    val execs = c.net.ioExecutors
+    execs.map(_._2) shouldBe c.net.eventLoopsForTests
+    execs.map(_._1) shouldBe execs.indices.map(i => s"quic event loop $i")
+    val probe = new io.github.aspen_ddp.aspen.common.util.ExecutorLagProbe("loop", execs.head._2, Long.MaxValue, 0L)
+    probe.probe()
+    c.net.shutdown(Duration.Zero)
+    noException should be thrownBy probe.probe()
+
   test("flush on an event loop thread is rejected"):
     val c = fx.client()
     val f = c.net.eventLoopsForTests.last.submit(callable(c.net.awaitPendingMessagesSent(Duration(1, SECONDS))))

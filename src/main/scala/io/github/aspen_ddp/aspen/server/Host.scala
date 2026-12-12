@@ -436,11 +436,12 @@ class Host(val client: AspenClient,
   // The probes of the control executor and of each loaded store's executor. Control thread only
   private var lagProbes: Option[ExecutorLagProbes] = None
 
-  /** Probes every second for queue lag on the control thread and on each loaded store's executor, logging delays of
-    * `policy.lagReportAt` or more. Called by the programs that run a host, never by tests or the constructor. The
-    * timer only posts to the control thread, which probes itself and submits one clock-reading runnable to each
-    * store executor. Idempotent. */
-  def startLagProbes(policy: SlowOpPolicy): Unit = synchronized:
+  /** Probes every second for queue lag on the control thread, on each loaded store's executor and on each of
+    * `ioExecutors` (the network's event loops: NetworkPlugin.ioExecutors), logging delays of `policy.lagReportAt` or
+    * more. Called by the programs that run a host, never by tests or the constructor. The timer only posts to the
+    * control thread, which probes itself and submits one clock-reading runnable to each other executor. Idempotent. */
+  def startLagProbes(policy: SlowOpPolicy,
+                     ioExecutors: Seq[(String, java.util.concurrent.Executor)] = Nil): Unit = synchronized:
     if policy.enabled && lagProbeTask.isEmpty then
       val probes = new ExecutorLagProbes((name, executor) => ExecutorLagProbe.forPolicy(name, executor, policy))
       lagProbeTask = Some(backgroundTasks.schedulePeriodic(Duration(1, SECONDS)):
@@ -449,6 +450,7 @@ class Host(val client: AspenClient,
             ("aspen-control", threading, threading.controlEvents))
           deviceControl.router.forEachExecutor: (storeId, executor) =>
             current += ((s"store $storeId", executor, executor.execute(_)))
+          ioExecutors.foreach((name, executor) => current += ((name, executor, executor)))
           probes.tick(current.toSeq)
       )
 

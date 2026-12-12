@@ -870,7 +870,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     val slowOps = GlobalOptions.current.slowOps
     PauseDetector.ensureStarted(slowOps)
     GcPauseListener.ensureInstalled(slowOps)
-    h.host.startLagProbes(slowOps)
+    h.host.startLagProbes(slowOps, h.network.ioExecutors)
 
     // The storage host is meant to run indefinitely. Blocking the main thread on the IO
     // thread is what keeps the process alive; the IO thread itself is a daemon thread.

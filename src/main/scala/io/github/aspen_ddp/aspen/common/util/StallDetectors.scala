@@ -12,14 +12,13 @@ import java.util.concurrent.atomic.AtomicBoolean
   *
   * @param periodNanos   the timer's period
   * @param reportAtNanos the lateness at or above which a wake is reported
-  * @param label         what the report calls the delayed timer
   */
-final class PauseMonitor(periodNanos: Long, reportAtNanos: Long, label: String = "JVM pause, timer overshoot"):
+final class PauseMonitor(periodNanos: Long, reportAtNanos: Long):
   /** A report if the wake came `reportAtNanos` or more after it was expected */
   def observe(expectedWake: Long, actualWake: Long): Option[String] =
     val overshoot = actualWake - expectedWake
     if overshoot >= reportAtNanos then
-      Some(s"$label ${overshoot / 1_000_000L}ms (period ${periodNanos / 1_000_000L}ms)")
+      Some(s"JVM pause, timer overshoot ${overshoot / 1_000_000L}ms (period ${periodNanos / 1_000_000L}ms)")
     else
       None
 
@@ -34,9 +33,11 @@ final class ExecutorLagProbe(name: String,
   private var lastReport: Long = 0L
   private var reported = false
 
+  /** A shut-down executor (a network's event loop, a store's mailbox) rejects the probe, which is then skipped */
   def probe(): Unit =
     val queuedAt = nanoClock()
-    executor.execute(() => record(queuedAt, nanoClock()).foreach(line => logger.warn(line)))
+    try executor.execute(() => record(queuedAt, nanoClock()).foreach(line => logger.warn(line)))
+    catch case _: java.util.concurrent.RejectedExecutionException => ()
 
   /** A report if the delay is at least the bound and none was reported within `minGapNanos`. Synchronized as the
     * executor's thread calls it
@@ -77,20 +78,29 @@ object ExecutorLagProbe:
   def forPolicy(name: String, executor: Executor, policy: SlowOpPolicy): ExecutorLagProbe =
     new ExecutorLagProbe(name, executor, policy.lagReportAt.toNanos, MinGapNanos)
 
-/** One daemon thread per JVM that sleeps in 50 ms steps and reports oversleeps of `policy.pauseReportAt` or more */
+/** One daemon thread per JVM that sleeps in 50 ms steps and reports oversleeps of `policy.pauseReportAt` or more, at
+  * most one line per `MinGapMillis` with the count of those held back
+  */
 object PauseDetector extends Logging:
   val PeriodNanos: Long = 50_000_000L
+  val MinGapMillis: Long = 5_000L
   private val started = new AtomicBoolean(false)
+
+  /** The line to log for a wake at `actualWake`, if it overshot and `limit` lets it through, with the count held back */
+  private[util] def report(monitor: PauseMonitor, limit: LogRateLimit, expectedWake: Long,
+                           actualWake: Long): Option[String] =
+    monitor.observe(expectedWake, actualWake).flatMap(line => limit.admit().map(held => line + LogRateLimit.heldText(held)))
 
   def ensureStarted(policy: SlowOpPolicy): Unit =
     if policy.enabled && started.compareAndSet(false, true) then
       val monitor = new PauseMonitor(PeriodNanos, policy.pauseReportAt.toNanos)
+      val limit = new LogRateLimit(MinGapMillis)
       val t = DaemonThreads.thread("aspen-pause-detector"):
         var expected = System.nanoTime() + PeriodNanos
         while true do
           Thread.sleep(PeriodNanos / 1_000_000L)
           val now = System.nanoTime()
-          monitor.observe(expected, now).foreach(line => logger.warn(line))
+          report(monitor, limit, expected, now).foreach(line => logger.warn(line))
           expected = now + PeriodNanos
       t.start()
 

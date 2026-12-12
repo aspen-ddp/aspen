@@ -31,6 +31,11 @@ trait NetworkPlugin:
    */
   def isStoreOffline(storeId: StoreId): Boolean = false
 
+  /** The plugin's IO threads as named executors, for the process's executor lag probes (ExecutorLagProbe): a task
+   *  queued on one waits behind every send and receive it handles. Empty for a plugin without its own threads.
+   */
+  def ioExecutors: Seq[(String, java.util.concurrent.Executor)] = Nil
+
   /** Blocks until the plugin's network IO has terminated. */
   def joinIoThread(): Unit
 

@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
 import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.{QuicConfig, QuicNet, TlsCredentials}
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads, ExecutorLagProbe, GcPauseListener, PauseDetector, PauseMonitor}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads, ExecutorLagProbe, GcPauseListener, PauseDetector}
 import io.github.aspen_ddp.aspen.common.util.SlowOpPolicy
 import scribe.Logging
 
@@ -174,30 +174,26 @@ object ClientSession:
 
     // Client commands only: a host passes false and starts its own (Main.run_host)
     if startStallDetectors then
-      startClientStallDetectors(GlobalOptions.current.slowOps, ret._1.backgroundTaskManager, ec)
+      startClientStallDetectors(GlobalOptions.current.slowOps, ret._1.backgroundTaskManager, ec, network)
 
     ret
   }
 
-  /** The JVM detectors, plus a periodic probe of the client's executor that also reports its own timer's lateness.
-    * One probe per client, on the client's BackgroundTaskManager: a late tick or a queued probe means the client's callbacks wait.
-    * Nothing starts when the policy is disabled. */
+  /** The JVM detectors, plus periodic lag probes of the client's executor and of the network's IO threads
+    * (NetworkPlugin.ioExecutors), on the client's BackgroundTaskManager: a queued probe means the client's callbacks,
+    * or its sends and receives, wait. Nothing starts when the policy is disabled. */
   private def startClientStallDetectors(policy: SlowOpPolicy,
                                         btm: BackgroundTaskManager,
-                                        ec: ExecutionContext): Unit =
+                                        ec: ExecutionContext,
+                                        network: NetworkPlugin): Unit =
     if policy.enabled then
       PauseDetector.ensureStarted(policy)
       GcPauseListener.ensureInstalled(policy)
-      val period = policy.sweepPeriod.toNanos
-      val timer = new PauseMonitor(period, policy.lagReportAt.toNanos, "client timer")
-      val probe = ExecutorLagProbe.forPolicy("client executor", ec.execute(_), policy)
-      var expected = System.nanoTime() + period
+      val probes = ExecutorLagProbe.forPolicy("client executor", ec.execute(_), policy) ::
+        network.ioExecutors.toList.map((name, executor) => ExecutorLagProbe.forPolicy(name, executor, policy))
       // On the client's BackgroundTaskManager, so client.shutdown() stops it
       btm.schedulePeriodic(policy.sweepPeriod):
-        val now = System.nanoTime()
-        timer.observe(expected, now).foreach(line => scribe.warn(line))
-        expected = now + period
-        probe.probe()
+        probes.foreach(_.probe())
 
   /** Gives outbound messages a chance to leave the process before it exits.
    *

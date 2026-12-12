@@ -214,10 +214,11 @@ TODO
    - The original log is at /tmp/claude-1000/s/577661953705/scratchpad/quic-leak-run.log (scratch).
    - Seen once under heavy CPU load while looping: QuicNetCacheSuite "a host restarted with a warm cache reaches a
      non-bootstrap host without a lookup" failed with "BindException: QUIC data port N is already in use" when
-     restarting host D on its port after d1.net.closeForTests(). The test had run past 20 s. Likely
-     closeForTests returned before the datagram channels' close completed (each wait is bounded by 5 s), so the
-     port was still bound when the new net probed it. Flaky tests are not permitted: make closeForTests (or the
-     test) wait until the port is free.
+     restarting host D on its port after d1.net.closeForTests(). The test had run past 20 s. Two candidates:
+     another session's sbt JVM was running on the machine at the time, and JVMs collide on the shared test port
+     range (10000-19999, QuicNetFixture.freeUdpPort); or closeForTests returned before the datagram channels'
+     close completed (each wait is bounded by 5 s), so the port was still bound when the new net probed it. Rerun
+     with no other JVM running before changing anything.
 
 6. Fix: deleting a just-allocated object collides with its allocation finalizer
 

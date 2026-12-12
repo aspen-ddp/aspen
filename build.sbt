@@ -22,7 +22,7 @@ lazy val root = (project in file(".")).
       "com.github.scopt"                 %% "scopt"                   % "4.1.0",
       "com.outr"                         %% "scribe"                  % "3.19.0",
       "com.outr"                         %% "scribe-slf4j2"           % "3.19.0",
-      "org.yaml"                         %  "snakeyaml"               % "1.25",
+      "org.yaml"                         %  "snakeyaml"               % "2.0",
       "io.scalecube"                     %  "scalecube-cluster"       % "2.7.12",
       "com.thesamet.scalapb"             %% "scalapb-runtime"         % scalapbVersion % "protobuf",
       "com.lihaoyi"                      %% "os-lib"                  % "0.11.5",

@@ -5,7 +5,7 @@ import java.util.UUID
 import scala.util.Using
 
 import io.github.aspen_ddp.aspen.AspenError
-import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.{LoaderOptions, Yaml}
 import org.yaml.snakeyaml.constructor.SafeConstructor
 
 object YamlFormat {
@@ -29,7 +29,7 @@ object YamlFormat {
     */
   def loadYamlFile(file: os.Path): Object = {
     val doc = Using.resource(os.read.inputStream(file)) { in =>
-      new Yaml(new SafeConstructor).load[Object](in)
+      new Yaml(new SafeConstructor(new LoaderOptions)).load[Object](in)
     }
 
     if (doc == null)
@@ -52,7 +52,7 @@ object YamlFormat {
     * caller guarding this must therefore catch NonFatal, not FormatError.
     */
   def loadYamlString(yaml: String): Object = {
-    val doc = new Yaml(new SafeConstructor).load[Object](yaml)
+    val doc = new Yaml(new SafeConstructor(new LoaderOptions)).load[Object](yaml)
 
     if (doc == null)
       throw new FormatError("Empty YAML document")

@@ -92,3 +92,24 @@ object RepairPolicy:
       kvos.contents.get(StoragePoolState.RepairPolicyKey) match
         case Some(vs) => decode(vs.value.bytes)
         case None => Default
+
+/** How a repair uses a write hold (repair-process 8.4) when its first reconcile of an object is deferred by a lock:
+  * it holds new writers of the object, lets the ones in flight drain, reads again and proves what is still locked,
+  * all in the same pass (StoreRepairer.repairUpdate). A failed attempt falls back to counting lock-deferred passes
+  * toward `RepairPolicy.proofAfterDeferrals`.
+  *
+  * @param enabled   whether a lock-deferred pass escalates to a held attempt
+  * @param limit     how long each store keeps the hold at most (its expiry, the fallback for a lost release)
+  * @param openWait  how long the attempt waits for a write threshold of stores to open the hold
+  * @param drainWait how long the attempt waits for the admitted in-flight writers to drain
+  */
+final case class WriteHoldPolicy(enabled: Boolean, limit: scala.concurrent.duration.FiniteDuration,
+                                 openWait: scala.concurrent.duration.FiniteDuration,
+                                 drainWait: scala.concurrent.duration.FiniteDuration)
+
+object WriteHoldPolicy:
+  import scala.concurrent.duration.DurationInt
+
+  val Default: WriteHoldPolicy = WriteHoldPolicy(true, 2.seconds, 300.millis, 1.second)
+
+  val Disabled: WriteHoldPolicy = Default.copy(enabled = false)

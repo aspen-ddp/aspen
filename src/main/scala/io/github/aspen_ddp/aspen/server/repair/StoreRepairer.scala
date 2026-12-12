@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.server.repair
 import io.github.aspen_ddp.aspen.common.metadata.HostId
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ReadLocks, ReadTimeout,
-                                   StoragePool, Transaction, ObjectState as ClientObjectState}
+                                   StoragePool, Transaction, WriteHold, ObjectState as ClientObjectState}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateFinalizationAction, UnackedCommitEntry}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
@@ -97,7 +97,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
                     /** Test seam: sees an entry deletion's transaction just before it commits */
                     testingOnlyBeforeEntryDelete: (PoolId, Transaction) => Unit = (_, _) => (),
                     /** How long one object read may take before its entry is deferred (ObjectReadTimeout) */
-                    objectReadTimeout: FiniteDuration = StoreRepairer.ObjectReadTimeout)
+                    objectReadTimeout: FiniteDuration = StoreRepairer.ObjectReadTimeout,
+                    /** Whether and how a lock-deferred pass escalates to a held proof in the same pass */
+                    writeHold: WriteHoldPolicy = WriteHoldPolicy.Default)
                    (using ec: ExecutionContext) extends Logging:
 
   import StoreRepairer.*
@@ -575,8 +577,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
   private def repairUpdate(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp, entryKey: Key,
                            policy: RepairPolicy, deferral: DeferralState,
                            allowProof: Boolean): Future[ReconcileResult] =
-    val snapshot = Promise[RepairSnapshot]()
-    target.snapshot(storeId, ptr, snapshot)
+    val snapshot = takeSnapshot(storeId, ptr)
 
     def reconcile(snap: RepairSnapshot, os: ClientObjectState): Future[ReconcileResult] =
       val reconciled = Promise[ReconcileResult]()
@@ -589,7 +590,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
             dropOccupant(storeId, ptr, e.occupant).map(_ => ReconcileResult(Set(), false, stale = true))
 
     for
-      taken <- snapshot.future
+      taken <- snapshot
       // Narrowing to the deferred keys serves proofs. Without them (the sweep) every pass reconciles the whole object:
       // a later untracked write the store missed records nothing, so `complete` must mean the whole copy matches
       // An object stale for several passes since its last complete one has a busy copy here: the store waits for it
@@ -598,9 +599,17 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
                         minTimestamp = minTimestamp,
                         awaitSettle = allowProof && deferral.staleCount(entryKey) >= ParkAfterStalePasses)
       // A full read: only full reads report the stores' locks
-      os <- readObject(ptr)
+      firstRead <- readObject(ptr)
       _ <- testingOnlyBeforeReconcile(storeId, ptr)
-      first <- reconcile(snap, os)
+      firstResult <- reconcile(snap, firstRead)
+      // A pass deferred by a lock tries a held proof at once (repair-process 8.4): its result, from its own read,
+      // replaces the first. Only a failed attempt leaves the first, and the per-pass counting below is the fallback
+      attempt <-
+        if allowProof && writeHold.enabled && lockDeferred(firstResult) then
+          heldAttempt(storeId, ptr, minTimestamp, reconcile, Attempt(snap, firstRead, firstResult))
+        else
+          Future.successful(Attempt(snap, firstRead, firstResult))
+      Attempt(snap, os, first) = attempt
       passes = deferral.record(entryKey, first)
       result <-
         if !allowProof || passes < policy.proofAfterDeferrals then
@@ -631,6 +640,71 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       else
         logger.info(s"Sweep of node ${ptr.id} on store $storeId left $result. The next sweep retries it")
       result
+
+  private def takeSnapshot(storeId: StoreId, ptr: ObjectPointer): Future[RepairSnapshot] =
+    val snapshot = Promise[RepairSnapshot]()
+    target.snapshot(storeId, ptr, snapshot)
+    snapshot.future
+
+  private def lockDeferred(result: ReconcileResult): Boolean =
+    result.deferredKeys.nonEmpty || result.objectLevelDeferred
+
+  /** `f`, or a failure with WriteHoldTimedOut once `limit` has passed */
+  private def within[T](f: Future[T], limit: FiniteDuration, what: String): Future[T] =
+    Future.firstCompletedOf(List(f, client.after(limit).flatMap(_ => Future.failed(WriteHoldTimedOut(what, limit)))))
+
+  /** The held attempt of a pass whose first reconcile (`first`) was deferred by a lock (repair-process 8.4): opens a
+    * write hold on the object at its stores, exempting the proofs' preallocated ids, admits the writers the stores
+    * report in flight and waits for them to drain, then snapshots the store again, reads the object again and
+    * reconciles from that read. Whatever that reconcile still defers is proven under the hold (RepairProofs.proveHeld)
+    * and reconciled from the same read. The hold is released on every outcome, after the last install answered.
+    *
+    * Completes with the attempt that stands for the pass: the held read's, or `first` when the attempt failed before
+    * its reconcile (too few stores answered, the drain timed out, the read failed). A failed proof leaves the held
+    * read's reconcile. Never fails
+    */
+  private def heldAttempt(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp,
+                          reconcile: (RepairSnapshot, ClientObjectState) => Future[ReconcileResult],
+                          first: Attempt): Future[Attempt] =
+    val ids = HeldProofIds.fresh()
+    @volatile var hold: Option[WriteHold] = None
+
+    def done(a: Attempt): (Attempt, String) = (a, if a.result.complete then "completed" else s"left ${a.result}")
+
+    val heldRead = Future.unit.flatMap: _ =>
+      val h = client.openWriteHold(ptr, ids.all, writeHold.limit)
+      hold = Some(h)
+      for
+        inFlight <- within(h.opened, writeHold.openWait, "open")
+        _ <- within(h.admit(inFlight), writeHold.drainWait, "drain")
+        taken <- takeSnapshot(storeId, ptr)
+        snap = taken.copy(only = None, minTimestamp = minTimestamp, awaitSettle = true)
+        os <- readObject(ptr)
+        _ <- testingOnlyBeforeReconcile(storeId, ptr)
+        held <- reconcile(snap, os)
+      yield Attempt(snap, os, held)
+
+    val attempt: Future[(Attempt, String)] = heldRead.transformWith:
+      case scala.util.Failure(err) =>
+        Future.successful((first, s"failed: $err"))
+      case scala.util.Success(held) if !lockDeferred(held.result) =>
+        Future.successful(done(held))
+      case scala.util.Success(held) =>
+        Future.unit
+          .flatMap: _ =>
+            RepairProofs.proveHeld(client, held.read, held.result.deferredKeys, held.result.objectLevelDeferred, ids)
+          .flatMap: proven =>
+            testingOnlyOnProof(storeId, ptr, proven)
+            if proven.keys.isEmpty && !proven.objectLevel then Future.successful(done(held))
+            else reconcile(held.snap.copy(proven = proven), held.read).map(r => done(held.copy(result = r)))
+          .recover:
+            case scala.util.control.NonFatal(err) => (held, s"failed: $err (left ${held.result})")
+
+    attempt.transform: t =>
+      hold.foreach(_.release())
+      t.map: (a, what) =>
+        logger.info(s"Repair of object ${ptr.id} on store $storeId: held proof attempt $what")
+        a
 
   /** Proves the parts `result` left deferred by a lock, from `read`, one proof at a time: proofs of one object would
     * otherwise collide with each other. Completes with the parts proven
@@ -695,6 +769,13 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         Future.failed(new IllegalStateException(s"Repair entry $key is gone"))
 
 object StoreRepairer:
+
+  /** One reconcile of a pass: the snapshot and read it used, and its result */
+  private final case class Attempt(snap: RepairSnapshot, read: ClientObjectState, result: ReconcileResult)
+
+  /** A wait of a held attempt (StoreRepairer.heldAttempt) that did not complete within its WriteHoldPolicy bound */
+  private final case class WriteHoldTimedOut(what: String, limit: FiniteDuration)
+    extends Exception(s"write hold $what did not complete within $limit")
 
   /** How long a scan may rely on one read of the pool's entry for its store before an entry delete reads it again */
   val OwnershipRecheck: FiniteDuration = 1.second

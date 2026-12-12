@@ -12,7 +12,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer, ObjectId,
                                            ObjectPointer, ObjectRefcount, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
-import io.github.aspen_ddp.aspen.common.network.{TxPrepare, TxResolved}
+import io.github.aspen_ddp.aspen.common.network.{AdmitWrites, OpenWriteHold, TxPrepare, TxResolved}
 import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
 import io.github.aspen_ddp.aspen.server.store.backend.RepairSlotOccupied
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StoragePoolState}
@@ -1371,7 +1371,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     @volatile var target: Option[ObjectId] = None
     val reconciles = java.util.concurrent.atomic.AtomicInteger(0)
     val seam = SeamTarget()
-    val repairer = StoreRepairer(client, seam, testingOnlyBeforeReconcile = (s, ptr) =>
+    val repairer = StoreRepairer(client, seam, writeHold = WriteHoldPolicy.Disabled, testingOnlyBeforeReconcile = (s, ptr) =>
       if s == sid(2) && target.contains(ptr.id) then reconciles.incrementAndGet()
       Future.unit)
     for
@@ -1774,7 +1774,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   test("one permanently locked key is deferred while every other key of the object is reconciled at once"):
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
     val deferral = DeferralState()
     for
       (kvPtr, entryKey) <- lockedKeyScenario(target)
@@ -1788,7 +1788,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   test("a key deferred for proofAfterDeferrals passes is proven and reconciled"):
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
     val deferral = DeferralState()
     val n = RepairPolicy.Default.proofAfterDeferrals
     for
@@ -1811,7 +1811,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     // does. The rewritten entry keeps its counts, and starts over only with a whole-object pass
     @volatile var proofs = 0
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled, testingOnlyOnProof = (_, _, _) => proofs += 1)
     val deferral = DeferralState()
     val n = RepairPolicy.Default.proofAfterDeferrals
     def remark(kvPtr: KeyValueObjectPointer): Future[Unit] =
@@ -1859,7 +1859,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
                              p: Promise[ReconcileResult]): Unit =
         if storeId == sid(2) && !snapshot.awaitSettle then p.success(ReconcileResult(Set(), false, stale = true))
         else super.reconcile(storeId, snapshot, read, p)
-    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled, testingOnlyOnProof = (_, _, _) => proofs += 1)
     val deferral = DeferralState()
     for
       (kvPtr, entryKey) <- lockedKeyScenario(target)
@@ -1915,7 +1915,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     val target = SeamTarget()
     @volatile var writeK2: Option[KeyValueObjectPointer] = None
     @volatile var proofs: List[ReadLocks] = Nil
-    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, proven) => proofs = proofs :+ proven,
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled, testingOnlyOnProof = (_, _, proven) => proofs = proofs :+ proven,
                                  testingOnlyBeforeReconcile = (s, ptr) =>
       writeK2.filter(p => s == sid(2) && p.id == ptr.id) match
         case Some(p) =>
@@ -1951,7 +1951,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   test("a refcount under an object lock is deferred and then proven"):
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
     val deferral = DeferralState()
     val n = RepairPolicy.Default.proofAfterDeferrals
     for
@@ -1981,7 +1981,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     @volatile var armed = false
     @volatile var proofs = List[ReadLocks]()
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target,
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled,
       testingOnlyBeforeReconcile = (s, ptr) =>
         if armed && s == sid(2) then
           armed = false
@@ -2017,6 +2017,252 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       stored(2, dataPtr.id).map(_.data.getByteArray.toSeq) shouldBe Some(Seq[Byte](2))
       stored(2, dataPtr.id).map(_.metadata.revision) shouldBe Some(after.revision)
       storeRefcount(2, dataPtr) shouldBe Some(expected)
+
+  // ---- Write holds: a lock-deferred pass escalates to a held proof in the same pass ---------------------------------
+
+  /** A SeamTarget whose first reconcile of `target` on store 2 reports `keys` (and the object level, if
+    * `objectLevel`) locked, as a read taken while a writer held them would. Later reconciles see only the real locks,
+    * so the first pass is lock-deferred whatever the writer's timing, and what follows is the real hold
+    */
+  private class FirstReadLocked(keys: Set[Key] = Set(), objectLevel: Boolean = false) extends SeamTarget:
+    @volatile var target: Option[ObjectId] = None
+    private val first = AtomicBoolean(true)
+    override def reconcile(storeId: StoreId, snapshot: RepairSnapshot, read: ClientObjectState,
+                           p: Promise[ReconcileResult]): Unit =
+      if storeId == sid(2) && target.contains(read.pointer.id) && first.compareAndSet(true, false) then
+        read.readLocks = ReadLocks(read.readLocks.keys ++ keys, read.readLocks.objectLevel || objectLevel)
+      super.reconcile(storeId, snapshot, read, p)
+
+  /** A background writer: runs `step(n)` for n = 0, 1, ... one after another until stopped or a step fails. Steps
+    * make progress only while the test drains events (pump, settle)
+    */
+  private final class Writer(step: Int => Future[Unit]):
+    @volatile private var stopped = false
+    @volatile var commits = 0
+    @volatile var failures: List[Throwable] = Nil
+    private val done = Promise[Unit]()
+
+    private def loop(n: Int): Unit =
+      if stopped then
+        done.trySuccess(())
+      else
+        Future.unit.flatMap(_ => step(n)).onComplete:
+          case scala.util.Success(_) =>
+            commits += 1
+            loop(n + 1)
+          case scala.util.Failure(e) =>
+            failures = e :: failures
+            done.trySuccess(())
+
+    loop(0)
+
+    /** Completes once `n` steps have committed, draining events meanwhile */
+    def untilCommits(n: Int, until: Long = deadline()): Future[Unit] =
+      if commits >= n || done.isCompleted then Future.unit
+      else if System.nanoTime() > until then Future.failed(new AssertionError("the writer never got going"))
+      else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => untilCommits(n, until))
+
+    /** Stops the writer: completes once its last step finished, draining events meanwhile */
+    def stop(): Future[Unit] =
+      stopped = true
+      pump(done.future, deadline())
+
+  /** Runs `f`, and stops `writer` on every outcome before completing with it */
+  private def stoppingWriter[T](writer: Writer)(f: => Future[T]): Future[T] =
+    Future.unit.flatMap(_ => f).transformWith(t => writer.stop().transformWith(_ => Future.fromTry(t)))
+
+  /** Inserts a fresh key into `ptr`, untracked: a commit that store 2 misses records no entry that would race the
+    * repair's entry delete. A newRepairTransaction is otherwise an ordinary writer: it locks, votes and is held
+    */
+  private def kvWriterStep(ptr: KeyValueObjectPointer)(n: Int): Future[Unit] =
+    val key = Key(Array[Byte](10) ++ ByteBuffer.allocate(4).putInt(n).array())
+    val tx = TestTransactions.replaySafe(client.newRepairTransaction())
+    tx.update(ptr, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array[Byte](1))))
+    tx.commit().map(_ => ())
+
+  /** Overwrites `ptr`'s data at its current revision, untracked (kvWriterStep) */
+  private def dataWriterStep(ptr: DataObjectPointer)(n: Int): Future[Unit] =
+    client.read(ptr).flatMap: os =>
+      val tx = client.newRepairTransaction()
+      tx.overwrite(ptr, os.revision, DataBuffer(Array[Byte](n.toByte)))
+      tx.commit().map(_ => ())
+
+  /** Counts the OpenWriteHold requests sent */
+  private def countHoldOpens(): java.util.concurrent.atomic.AtomicInteger =
+    val opens = java.util.concurrent.atomic.AtomicInteger(0)
+    net.dropClientRequest =
+      case _: OpenWriteHold => opens.incrementAndGet(); false
+      case _ => false
+    opens
+
+  test("a store missing a hot KeyValue object catches up in one pass while a writer keeps writing"):
+    val target = FirstReadLocked(keys = Set(k0))
+    val repairer = StoreRepairer(client, target)
+    val opens = countHoldOpens()
+    @volatile var allocated: Option[KeyValueObjectPointer] = None
+    for
+      _ <- missedByTxAsync(2, client.newTransaction()): tx =>
+             given Transaction = tx
+             for
+               pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+               p <- new PoolObjectAllocator(client, pool).allocateKeyValueObject(Map(k0 -> Value(Array[Byte](0))))
+             yield allocated = Some(p)
+      kvPtr = allocated.get
+      _ = target.target = Some(kvPtr.id)
+      marked <- errorEntries(2)
+      _ = withClue("store 2 missed the allocation: "):
+            storeHasObject(2, kvPtr.id) shouldBe false
+            marked should not be empty
+      writer = Writer(kvWriterStep(kvPtr))
+      result <- stoppingWriter(writer):
+                  writer.untilCommits(3).flatMap(_ => pump(repairer.scan(sid(2), RepairPolicy.Default), deadline()))
+      _ <- settle()
+      remaining <- errorEntries(2)
+    yield
+      opens.get should be > 0
+      writer.failures shouldBe Nil
+      writer.commits should be >= 3
+      result.deferred shouldBe 0
+      storeHasObject(2, kvPtr.id) shouldBe true
+      withClue("store 2 holds every committed write, those withheld by the hold included: "):
+        storeKeys(2, kvPtr) shouldBe storeKeys(0, kvPtr)
+      remaining shouldBe empty
+
+  test("a store with a stale copy of a hot DataObject catches up in one pass"):
+    val target = FirstReadLocked(objectLevel = true)
+    val repairer = StoreRepairer(client, target)
+    val opens = countHoldOpens()
+    for
+      dataPtr <- sharedDataObject()
+      before <- client.read(dataPtr)
+      _ <- missedBy(2)(_.overwrite(dataPtr, before.revision, DataBuffer(Array[Byte](2))))
+      _ = target.target = Some(dataPtr.id)
+      marked <- errorEntries(2)
+      _ = withClue("store 2 holds the older revision: "):
+            stored(2, dataPtr.id).map(_.metadata.revision) shouldBe Some(before.revision)
+            marked should not be empty
+      writer = Writer(dataWriterStep(dataPtr))
+      result <- stoppingWriter(writer):
+                  writer.untilCommits(3).flatMap(_ => pump(repairer.scan(sid(2), RepairPolicy.Default), deadline()))
+      _ <- settle()
+      after <- client.read(dataPtr)
+      remaining <- errorEntries(2)
+    yield
+      opens.get should be > 0
+      writer.failures shouldBe Nil
+      writer.commits should be >= 3
+      result.deferred shouldBe 0
+      stored(2, dataPtr.id).map(_.metadata.revision) shouldBe Some(after.revision)
+      stored(2, dataPtr.id).map(_.data.getByteArray.toSeq) shouldBe Some(after.data.getByteArray.toSeq)
+      remaining shouldBe empty
+
+  test("a held attempt whose read finds no locks completes without a proof"):
+    @volatile var proofs = 0
+    @volatile var writer: Option[Writer] = None
+    val target = FirstReadLocked(keys = Set(k0))
+    // The writer stops between the pass's first read and its reconcile, so before the held read
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1,
+      testingOnlyBeforeReconcile = (s, ptr) =>
+        if s == sid(2) && target.target.contains(ptr.id) then
+          writer.fold(Future.unit): w =>
+            writer = None
+            w.stop()
+        else
+          Future.unit)
+    val opens = countHoldOpens()
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ = target.target = Some(kvPtr.id)
+      w = Writer(kvWriterStep(kvPtr))
+      _ = writer = Some(w)
+      result <- stoppingWriter(w):
+                  w.untilCommits(3).flatMap(_ => pump(repairer.scan(sid(2), RepairPolicy.Default), deadline()))
+      _ <- settle()
+      remaining <- errorEntries(2)
+    yield
+      writer shouldBe None
+      opens.get should be > 0
+      w.failures shouldBe Nil
+      proofs shouldBe 0
+      result.deferred shouldBe 0
+      storeKeys(2, kvPtr) shouldBe storeKeys(0, kvPtr)
+      storeKeys(2, kvPtr) should contain (k1)
+      remaining shouldBe empty
+
+  /** A write of `key` into `ptr`, which commits only once no store holds new writers of `ptr` (no heartbeats run, so
+    * a hold left open would never expire here)
+    */
+  private def writeCommits(ptr: KeyValueObjectPointer, key: Key): Future[Unit] =
+    val tx = TestTransactions.replaySafe(client.newTransaction())
+    kvUpdate(ptr, List(Insert(key, Array[Byte](9))))(tx)
+    pump(tx.commit(), System.nanoTime() + Duration(5, SECONDS).toNanos).flatMap(_ => settle()).map(_ => ())
+
+  test("a hold whose drain never completes is released and falls back to per-pass counting"):
+    @volatile var proofs = 0
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1,
+                                 writeHold = WriteHoldPolicy.Default.copy(drainWait = FiniteDuration(50, MILLISECONDS)))
+    val deferral = DeferralState()
+    val admits = java.util.concurrent.atomic.AtomicInteger(0)
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      _ = net.dropClientRequest =
+            case _: AdmitWrites => admits.incrementAndGet(); true
+            case _ => false
+      result <- pass(2, repairer, deferral)
+      _ = net.dropClientRequest = _ => false
+      remaining <- unackedEntries(2)
+      _ <- writeCommits(kvPtr, k3)
+    yield
+      admits.get should be > 0
+      proofs shouldBe 0
+      result.deferred shouldBe 1
+      remaining should not be empty
+      storeKeys(2, kvPtr) shouldBe Set(k0, k2, k3)
+      deferral.deferredKeys(entryKey) shouldBe Some(Set(k2))
+      withClue("the pass counted one lock deferral: "):
+        deferral.record(entryKey, ReconcileResult(Set(k2), false, stale = false)) shouldBe 2
+
+  test("a hold whose proof collides is released and falls back"):
+    // After the held read, every store's hold expires (as one past its limit does) and a writer inserts k2, which the
+    // held read saw absent: the held proof requires it absent and aborts
+    @volatile var reads = 0
+    @volatile var proofs: List[ReadLocks] = Nil
+    @volatile var collide: Option[KeyValueObjectPointer] = None
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, proven) => proofs = proofs :+ proven,
+      testingOnlyBeforeReconcile = (s, ptr) =>
+        collide.filter(p => s == sid(2) && p.id == ptr.id) match
+          case Some(p) =>
+            reads += 1
+            if reads < 2 then
+              Future.unit
+            else
+              collide = None
+              net.stores.indices.foreach: i =>
+                net.smgr.control.router.post(sid(i))(_.frontend.expireWriteHolds(Long.MaxValue))
+              val tx = TestTransactions.replaySafe(client.newTransaction())
+              kvUpdate(p, List(Insert(k2, Array[Byte](7))))(tx)
+              pump(tx.commit(), deadline()).flatMap(_ => settle())
+          case None => Future.unit)
+    val deferral = DeferralState()
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      _ = collide = Some(kvPtr)
+      result <- pass(2, repairer, deferral)
+      remaining <- unackedEntries(2)
+      _ <- writeCommits(kvPtr, k3)
+    yield
+      collide shouldBe None
+      withClue("the held proof ran and proved nothing: "):
+        proofs shouldBe List(ReadLocks(Set(), false))
+      result.deferred shouldBe 1
+      remaining should not be empty
+      deferral.deferredKeys(entryKey) shouldBe Some(Set(k2))
+      withClue("the pass counted one lock deferral: "):
+        deferral.record(entryKey, ReconcileResult(Set(k2), false, stale = false)) shouldBe 2
+      all((0 until net.stores.size).map(i => storeKeys(i, kvPtr))) should contain (k3)
 
   test("a future dated entry is never eligible for deletion repair"):
     Future.successful:
@@ -2087,7 +2333,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   test("repair proofs of a key and of a DataObject's object level are marked replay-safe"):
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
     val deferral = DeferralState()
     val n = RepairPolicy.Default.proofAfterDeferrals
     for
@@ -2101,9 +2347,18 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       audit2 = new PinAudit(client)
       proven <- RepairProofs.proveObjectLevel(client, before)
       _ = audit2.stop()
+      // A held proof, on the first pass of another object's entry
+      _ = target.lockedKeys = Map()
+      (heldPtr, _) <- lockedKeyScenario(target)
+      audit3 = new PinAudit(client)
+      held <- pass(2, StoreRepairer(client, target), DeferralState())
+      _ = audit3.stop()
     yield
       audit.unpinned shouldBe empty
       audit.replaySafeWith("repair proof changes nothing") should not be empty
+      held.deferred shouldBe 0
+      audit3.unpinned shouldBe empty
+      audit3.replaySafeWith("repair proof changes nothing") should not be empty
       proven shouldBe true
       audit2.unpinned shouldBe empty
       audit2.replaySafeWith("repair proof changes nothing").size shouldBe 1

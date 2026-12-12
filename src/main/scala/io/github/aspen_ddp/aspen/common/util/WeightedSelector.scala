@@ -31,19 +31,3 @@ class WeightedSelector[A](items: Seq[(A, Double)]):
       val index = if ip >= 0 then ip else -ip - 1
 
       Some(values(index).asInstanceOf[A])
-
-
-@main def runWeightedSelector(): Unit =
-  val selector = WeightedSelector(List(
-    ("Cherry", 60.0),
-    ("Apple", 5.0),
-    ("Orange", 70.0),
-    ("Banana", 30.0),
-  ))
-
-  // Rapid sampling
-  val samples = List.fill(10000)(selector.next()).flatten
-  println(s"Apple count:  ${samples.count(_ == "Apple")}")  // ~1000
-  println(s"Banana count: ${samples.count(_ == "Banana")}") // ~3000
-  println(s"Cherry count: ${samples.count(_ == "Cherry")}") // ~6000
-  println(s"Orange count: ${samples.count(_ == "Orange")}") // ~6000

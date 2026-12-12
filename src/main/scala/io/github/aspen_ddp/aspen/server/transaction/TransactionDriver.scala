@@ -237,12 +237,10 @@ abstract class TransactionDriver(
       "Designated Leader"
     else
       "Transaction Recovery"
-    logger.info(s"Driving transaction to completion ($kind): ${txd.shortString}")
+    logger.trace(s"Driving transaction to completion ($kind): ${txd.shortString}")
   }
 
-  //complete.foreach(_ => logger.info(s"Transaction driven to completion: ${txd.transactionId}"))
-
-  def printState(print: String => Unit = println): Unit = synchronized {
+  def printState(print: String => Unit): Unit = synchronized {
     val sb = new StringBuilder
 
     sb.append("\n")
@@ -621,9 +619,6 @@ abstract class TransactionDriver(
         TxPrepare(to, storeId, txd, proposalId, Nil, fromClient = false))
     }
 
-//    if (messages.nonEmpty)
-//      logger.trace(s"Sending ${messages.head.getClass.getSimpleName}(${txd.transactionId) to ${messages.head.to.poolId}:${messages.map(_.to.poolIndex).toList}")
-
     messenger.sendTransactionMessages(messages.toList)
   }
 
@@ -632,11 +627,9 @@ abstract class TransactionDriver(
 
     ofinal match {
       case Some(result) =>
-        //logger.trace(s"Sending TxResolved(${txd.transactionId}) committed = $result to $toStoreId")
         messenger.sendTransactionMessage(TxResolved(toStoreId, storeId, txd.transactionId, result, isLate, proof = false))
 
       case None =>
-        //logger.trace(s"Sending TxPrepare(${txd.transactionId}) to $toStoreId")
         messenger.sendTransactionMessage(TxPrepare(toStoreId, storeId, txd, proposalId, Nil, fromClient = false))
     }
   }
@@ -778,8 +771,6 @@ abstract class TransactionDriver(
         val messages = (allDataStores.iterator ++ txd.notifyOnResolution.iterator).map { toStoreId =>
           TxResolved(toStoreId, storeId, txd.transactionId, committed, late, proof = false)
         }.toList
-
-        //logger.trace(s"Sending TxResolved(${txd.transactionId}) committed = $committed to ${messages.head.to.poolId}:(${messages.map(_.to.poolIndex)})")
 
         queueTxMessages(messages)
 

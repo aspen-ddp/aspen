@@ -22,7 +22,7 @@ abstract class BaseReadDriver(
                                val readType: ReadType = FullObject()
                     ) extends ReadDriver with Logging {
 
-  logger.info(s"Read UUID $readUUID: Beginning read of ${objectPointer.objectType} object ${objectPointer.id}. Comment: $comment")
+  logger.trace(s"Read UUID $readUUID: Beginning read of ${objectPointer.objectType} object ${objectPointer.id}. Comment: $comment")
 
   /** Reads that return only part of the object (some keys, a key range, byte ranges) or none of its content
     * (metadata only) */
@@ -205,7 +205,6 @@ abstract class BaseReadDriver(
       retryCount += 1
       // debugLogStatus restores the object and prints every key, so it must not run unless its output is wanted
       if (retryCount > 3 && logger.includes(Level.Trace)) {
-        //logger.debug(s"RESENDING READ REQUESTS for Read UUID $readUUID")
         objectReader.debugLogStatus(s"RESENDING READ REQUESTS for Read UUID $readUUID",
           s => logger.trace(s))
       }
@@ -288,18 +287,18 @@ abstract class BaseReadDriver(
 
           result match {
             case Left(err) =>
-              logger.info(s"Read UUID $readUUID: Failed to read object ${objectPointer.id}. Reason: $err")
+              logger.trace(s"Read UUID $readUUID: Failed to read object ${objectPointer.id}. Reason: $err")
               reportIfSlow(s"failed: $err")
               promise.failure(err)
               onComplete()
 
             case Right(obj) =>
               obj match {
-                case rs: DataObjectRangeState => logger.info(s"Read UUID $readUUID: Successfully read DataObject range of ${objectPointer.id} Rev ${rs.revision} Ref ${rs.refcount} Offset ${rs.offset} Size ${rs.data.size}")
-                case rs: DataObjectRangesState => logger.info(s"Read UUID $readUUID: Successfully read DataObject ranges of ${objectPointer.id} Rev ${rs.revision} Ref ${rs.refcount} Ranges ${rs.ranges.size}")
-                case dos: DataObjectState => logger.info(s"Read UUID $readUUID: Successfully read DataObject ${objectPointer.id} Rev ${dos.revision} Ref ${dos.refcount} Size ${dos.data.size} Hash ${dos.data.hashString}")
-                case kvos: KeyValueObjectState => logger.info(s"Read UUID $readUUID: Successfully read KeyValueObject ${objectPointer.id} Rev ${kvos.revision} Ref ${kvos.refcount} Num Entries ${kvos.contents.size}")
-                case mos: MetadataObjectState => logger.info(s"Read UUID $readUUID: Successfully read MetadataObject ${objectPointer.id} Rev ${mos.revision} Ref ${mos.refcount}")
+                case rs: DataObjectRangeState => logger.trace(s"Read UUID $readUUID: Successfully read DataObject range of ${objectPointer.id} Rev ${rs.revision} Ref ${rs.refcount} Offset ${rs.offset} Size ${rs.data.size}")
+                case rs: DataObjectRangesState => logger.trace(s"Read UUID $readUUID: Successfully read DataObject ranges of ${objectPointer.id} Rev ${rs.revision} Ref ${rs.refcount} Ranges ${rs.ranges.size}")
+                case dos: DataObjectState => logger.trace(s"Read UUID $readUUID: Successfully read DataObject ${objectPointer.id} Rev ${dos.revision} Ref ${dos.refcount} Size ${dos.data.size} Hash ${dos.data.hashString}")
+                case kvos: KeyValueObjectState => logger.trace(s"Read UUID $readUUID: Successfully read KeyValueObject ${objectPointer.id} Rev ${kvos.revision} Ref ${kvos.refcount} Num Entries ${kvos.contents.size}")
+                case mos: MetadataObjectState => logger.trace(s"Read UUID $readUUID: Successfully read MetadataObject ${objectPointer.id} Rev ${mos.revision} Ref ${mos.refcount}")
               }
               reportIfSlow(s"returned revision ${obj.revision.lastUpdateTxUUID}")
               promise.success(obj)

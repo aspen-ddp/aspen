@@ -37,8 +37,6 @@ class TransactionImpl(val client: AspenClient,
   private  var releaseDeferred = false
   private  val attachments = scala.collection.mutable.HashMap[AnyRef, AnyRef]()
 
-  private  val stack = io.github.aspen_ddp.aspen.common.util.getStack // for debugging
-
   def isEmpty: Boolean = synchronized { !havePendingUpdates }
 
   /** Runs `f` against the builder while holding the monitor. Once commit() has been called the
@@ -376,9 +374,9 @@ class TransactionImpl(val client: AspenClient,
             //---- Tx Debugging ----
             result.onComplete {
               case Success(_) =>
-                logger.info(s"TX SUCCESS: ${txd.shortString}\n${txd.shortString}")
+                logger.trace(s"TX SUCCESS: ${txd.shortString}")
               case Failure(e) =>
-                logger.info(s"TX FAILURE: ${txd.shortString}: $e\n$stack")
+                logger.debug(s"TX FAILURE: ${txd.shortString}: $e")
             }
             //---------------------
 

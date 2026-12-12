@@ -7,6 +7,7 @@ import io.github.aspen_ddp.aspen.common.network.{TransactionFinalized, Transacti
 import io.github.aspen_ddp.aspen.common.paxos.ProposalId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionDisposition}
+import io.github.aspen_ddp.aspen.common.util.{SlowOp, SlowOpThrottle}
 import scribe.Logging
 
 import scala.concurrent.{Future, Promise}
@@ -31,7 +32,66 @@ object ClientTransactionDriver {
 class ClientTransactionDriver(
                                val client: ReadDriverClient,
                                val txd: TransactionDescription,
-                               val updateData: Map[StoreId, TransactionData]) extends Logging {
+                               val updateData: Map[StoreId, TransactionData],
+                               nanoClock: () => Long = System.nanoTime) extends Logging {
+
+  // Milestones, in nanoClock time. SlowOp.Unset until reached. Written under the driver's lock: a fast transaction
+  // pays only these Long writes
+  private var createdNanos: Long = nanoClock()
+  private var commitCalled: Long = SlowOp.Unset
+  private var firstSent: Long = SlowOp.Unset
+  private var firstVote: Long = SlowOp.Unset
+  private var outcomeFromVotes: Long = SlowOp.Unset
+  private var leaderOutcome: Long = SlowOp.Unset
+  private var completedAt: Long = SlowOp.Unset
+  private var throttle = new SlowOpThrottle(createdNanos)
+
+  /** When `TransactionImpl.commit` was called, SlowOp.Unset if unknown */
+  def commitCalledNanos: Long = synchronized { commitCalled }
+
+  /** Set once by `TransactionImpl`: the age of the transaction counts from its commit, not the driver's creation */
+  private[transaction] def markCommitCalled(at: Long): Unit = synchronized {
+    if commitCalled == SlowOp.Unset && at != SlowOp.Unset then
+      commitCalled = at
+      throttle = new SlowOpThrottle(at)
+  }
+
+  private def startNanos: Long = if commitCalled == SlowOp.Unset then createdNanos else commitCalled
+
+  /** Age from `commitCalledNanos`, else from the driver's creation */
+  def ageNanos(now: Long): Long = synchronized { now - startNanos }
+
+  /** Number of retransmits so far, for the slow snapshot */
+  protected def retryCount: Int = 0
+
+  /** Milliseconds until the client gives up on the transaction, for the slow snapshot. None if it never does */
+  protected def giveUpInMillis: Option[Long] = None
+
+  /** The report line for this transaction if it is slow and due under `client.slowOps`. None once it is completed and
+    * stopped, or when not due
+    */
+  private[internal] def slowSnapshot(now: Long): Option[String] = synchronized {
+    if result.isCompleted && stopped.isCompleted then None
+    else if !throttle.due(client.slowOps, now) then None
+    else Some(renderSnapshot(now))
+  }
+
+  /** The snapshot text, ignoring the throttle */
+  protected def renderSnapshot(now: Long): String = synchronized {
+    val stores = txd.allDataStores.toList.sortBy(s => (s.poolId.uuid.toString, s.poolIndex))
+    val onePool = stores.map(_.poolId).distinct.size <= 1
+    def name(s: StoreId): String = if onePool then s.poolIndex.toString else s.toString
+    val state =
+      if result.isCompleted then "outcome known from votes; waiting for the leader"
+      else if votes.isEmpty then "waiting for votes"
+      else "waiting for more votes"
+    val voteText = stores.flatMap(s => votes.get(s).map(d => s"${name(s)}=$d")).mkString(",")
+    val silent = stores.filterNot(votes.contains).map(name).mkString(",")
+    val leader = name(StoreId(txd.primaryObject.poolId, txd.designatedLeaderUID))
+    val giveUp = giveUpInMillis.map(ms => s"${math.max(0L, ms)}ms").getOrElse("n/a")
+    s"SLOW TX ${txd.transactionId} age ${(now - startNanos) / 1_000_000L}ms: $state; votes $voteText; " +
+      s"no reply: $silent; retransmits $retryCount; leader $leader; give-up in $giveUp; objects ${txd.shortString}"
+  }
 
   protected val promise: Promise[ClientOutcome] = Promise()
 
@@ -68,17 +128,29 @@ class ClientTransactionDriver(
       logger.trace(s"Client Transaction Completed: ${txd.transactionId}")
       HLCTimestamp.update(txd.startTimestamp)
       promise.success(outcome)
+      completedAt = nanoClock()
+      logIfSlow(outcome)
     }
     if (!retransmits)
       stop()
   }
 
+  private def logIfSlow(outcome: ClientOutcome): Unit =
+    val policy = client.slowOps
+    val total = completedAt - startNanos
+    if policy.enabled && total >= policy.threshold.toNanos then
+      val phases = SlowOp.phases(startNanos, List("send" -> firstSent, "first vote" -> firstVote,
+        "outcome from votes" -> outcomeFromVotes, "leader outcome" -> leaderOutcome, "completed" -> completedAt))
+      logger.warn(s"SLOW TX ${txd.transactionId} completed $outcome in ${total / 1_000_000L}ms: $phases")
+
   def receive(finalized: TransactionFinalized): Unit = synchronized {
+    if leaderOutcome == SlowOp.Unset then leaderOutcome = nanoClock()
     complete(ClientOutcome(finalized.committed))
     stop()
   }
 
   def receive(resolved: TransactionResolved): Unit = synchronized {
+    if leaderOutcome == SlowOp.Unset then leaderOutcome = nanoClock()
     complete(ClientOutcome(resolved.committed))
     stop()
   }
@@ -94,7 +166,9 @@ class ClientTransactionDriver(
               s"${txd.transactionId}; ignoring the later vote")
         case None =>
           votes += vote.fromStore -> vote.disposition
+          if firstVote == SlowOp.Unset then firstVote = nanoClock()
           if (commitCertain)
+            if outcomeFromVotes == SlowOp.Unset then outcomeFromVotes = nanoClock()
             complete(ClientOutcome.Committed)
   }
 
@@ -110,7 +184,10 @@ class ClientTransactionDriver(
   }
 
   protected def sendPrepareMessages(): Unit = {
-    val isCompleted = stopped.isCompleted
+    val isCompleted = synchronized {
+      if firstSent == SlowOp.Unset then firstSent = nanoClock()
+      stopped.isCompleted
+    }
 
     if (!isCompleted) {
       val poolId = txd.primaryObject.poolId

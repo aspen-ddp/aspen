@@ -5,13 +5,13 @@ import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMess
 import io.github.aspen_ddp.aspen.client.{ReadDriverClient, TransactionStatusCache}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.network.{ClientId, ClientRequest, HostMessage, TransactionResolved, TransactionVote, TxMessage, TxPrepare}
+import io.github.aspen_ddp.aspen.common.network.{ClientId, ClientRequest, HostMessage, TransactionFinalized, TransactionResolved, TransactionVote, TxMessage, TxPrepare}
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId, ObjectRefcount}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{RefcountUpdate, TransactionDescription, TransactionDisposition, TransactionHorizon, TransactionId}
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOp, SlowOpPolicy}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -44,6 +44,8 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
 
   private class TestClient(msgr: CountingMessenger, val tasks: BackgroundTaskManager) extends ReadDriverClient:
     val clientId: ClientId = ClientId(new UUID(0, 1))
+    var policy: SlowOpPolicy = SlowOpPolicy.Default
+    override def slowOps: SlowOpPolicy = policy
     val txStatusCache: TransactionStatusCache = TransactionStatusCache.NoCache
     def clientContext: ExecutionContext = ExecutionContext.global
     def backgroundTaskManager: BackgroundTaskManager = tasks
@@ -63,9 +65,10 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
     val msgr = new CountingMessenger
     val client = new TestClient(msgr, tasks)
     var now = 1_000_000L
+    var nanos = 5_000_000_000L
     def driver(age: FiniteDuration): SimpleClientTransactionDriver =
       val txd = mktxd(now - age.toMillis)
-      SimpleClientTransactionDriver.factory(1.hour, horizon, () => now)(client, txd, Map())
+      SimpleClientTransactionDriver.factory(1.hour, horizon, () => now, () => nanos)(client, txd, Map())
         .asInstanceOf[SimpleClientTransactionDriver]
     def done(): Unit = tasks.shutdown(Duration.Zero)
 
@@ -145,7 +148,7 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
   test("each object needs its own pool's write threshold"):
     val f = new Fixture
     try
-      val d = SimpleClientTransactionDriver.factory(1.hour, horizon, () => f.now)(f.client, mktxd2(f.now), Map())
+      val d = SimpleClientTransactionDriver.factory(1.hour, horizon, () => f.now, () => f.nanos)(f.client, mktxd2(f.now), Map())
       d.begin()
       vote(d, poolId, 0); vote(d, poolId, 1)
       vote(d, pool2, 0); vote(d, pool2, 1)
@@ -276,14 +279,115 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       log.head._2 should not include "outcome unknown"
     finally f.done()
 
-  test("an undecided transaction still logs that it is hung and warns that its outcome is unknown at give-up"):
+  test("an undecided transaction warns that its outcome is unknown at give-up, with a snapshot"):
     val f = new Fixture
     try
       val d = f.driver(0.millis)
       d.begin()
-      logNaming(d.txd.transactionId)((0 until 3).foreach(_ => d.tick())).map(_._2).exists(_.contains("HUNG")) shouldBe
-        true
       f.now += giveUp.toMillis + 1
       val log = logNaming(d.txd.transactionId)(d.tick())
-      log.exists((level, text) => level == scribe.Level.Warn && text.contains("outcome unknown")) shouldBe true
+      val warn = log.filter((level, text) => level == scribe.Level.Warn && text.contains("outcome unknown"))
+      warn should have size 1
+      warn.head._2 should (include("SLOW TX") and include("no reply: 0,1,2"))
+    finally f.done()
+
+  private val sec = 1_000_000_000L
+  private val ms = 1_000_000L
+
+  test("slow snapshot names silent stores, votes, retransmits and the leader"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      vote(d, poolId, 0)
+      d.tick()
+      val s = d.slowSnapshot(f.nanos + 3 * sec / 2).get
+      s should (include(d.txd.transactionId.toString) and include("no reply: 1,2") and include("0=VoteCommit") and
+        include("retransmits 1") and include("leader") and include("give-up in"))
+    finally f.done()
+
+  test("a snapshot is throttled: due at the threshold, then after a doubled gap"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      d.slowSnapshot(f.nanos + 500 * ms) shouldBe None
+      d.slowSnapshot(f.nanos + sec).isDefined shouldBe true
+      d.slowSnapshot(f.nanos + sec + 500 * ms) shouldBe None
+      d.slowSnapshot(f.nanos + 2 * sec).isDefined shouldBe true
+    finally f.done()
+
+  test("no snapshot once completed and stopped"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      resolved(d, true)
+      d.slowSnapshot(f.nanos + 5 * sec) shouldBe None
+    finally f.done()
+
+  test("waiting only on the leader is said so"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      vote(d, poolId, 0); vote(d, poolId, 1)
+      d.slowSnapshot(f.nanos + 3 * sec / 2).get should include("outcome known from votes; waiting for the leader")
+    finally f.done()
+
+  test("a disabled policy gives no snapshot"):
+    val f = new Fixture
+    try
+      f.client.policy = SlowOpPolicy.Disabled
+      val d = f.driver(0.millis)
+      d.begin()
+      d.slowSnapshot(f.nanos + 5 * sec) shouldBe None
+    finally f.done()
+
+  test("age counts from the commit call when marked"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.commitCalledNanos shouldBe SlowOp.Unset
+      d.ageNanos(f.nanos + 10 * ms) shouldBe 10 * ms
+      d.markCommitCalled(f.nanos - 5 * ms)
+      d.commitCalledNanos shouldBe f.nanos - 5 * ms
+      d.ageNanos(f.nanos + 10 * ms) shouldBe 15 * ms
+    finally f.done()
+
+  test("completing over the threshold logs one phase line"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      val txid = d.txd.transactionId
+      val log = logNaming(txid):
+        f.nanos += 900 * ms
+        vote(d, poolId, 0)
+        f.nanos += 300 * ms
+        d.receive(TransactionFinalized(client0, StoreId(poolId, 1), txid, true))
+      val slow = log.filter(_._2.contains("SLOW TX"))
+      slow should have size 1
+      slow.head._1 shouldBe scribe.Level.Warn
+      slow.head._2 should (include("completed Committed in 1200ms") and include("first vote 900ms"))
+    finally f.done()
+
+  test("completing under the threshold logs nothing"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      val txid = d.txd.transactionId
+      logNaming(txid):
+        f.nanos += 900 * ms
+        d.receive(TransactionFinalized(client0, StoreId(poolId, 1), txid, true))
+      .shouldBe(Nil)
+    finally f.done()
+
+  test("tick no longer logs HUNG"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      logNaming(d.txd.transactionId)((0 until 3).foreach(_ => d.tick())).exists(_._2.contains("HUNG")) shouldBe false
     finally f.done()

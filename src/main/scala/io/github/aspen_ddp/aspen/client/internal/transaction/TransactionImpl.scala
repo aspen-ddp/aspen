@@ -348,6 +348,7 @@ class TransactionImpl(val client: AspenClient,
 
     if (!promise.isCompleted && !commitStarted) {
       commitStarted = true
+      val commitNanos = System.nanoTime()
 
       if bldr.isEmpty then {
         // Completely empty transactions succeed immediately
@@ -384,7 +385,7 @@ class TransactionImpl(val client: AspenClient,
               promise.success(txd.startTimestamp)
             else
 
-              txManager.runTransaction(txd, transactionData, transactionDriverStrategy) onComplete {
+              txManager.runTransaction(txd, transactionData, transactionDriverStrategy, commitNanos) onComplete {
                 case Failure(cause) =>
                   client.txStatusCache.transactionAborted(txd.transactionId)
                   promise.failure(cause)

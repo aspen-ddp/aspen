@@ -6,6 +6,8 @@ import io.github.aspen_ddp.aspen.common.network.{TransactionFinalized, Transacti
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
+import io.github.aspen_ddp.aspen.common.util.SlowOp
+
 import scala.concurrent.{ExecutionContext, Future}
 
 class TransactionManager(val client: AspenClient,
@@ -23,8 +25,10 @@ class TransactionManager(val client: AspenClient,
   def runTransaction(
                       txd: TransactionDescription,
                       updateData: Map[StoreId, TransactionData],
-                      driverFactory: Option[ClientTransactionDriver.Factory]): Future[ClientOutcome] = {
+                      driverFactory: Option[ClientTransactionDriver.Factory],
+                      commitCalledNanos: Long = SlowOp.Unset): Future[ClientOutcome] = {
     val td = driverFactory.getOrElse(defaultDriverFactory)(client, txd, updateData)
+    td.markCommitCalled(commitCalledNanos)
 
     synchronized {
       transactions += (txd.transactionId -> td)

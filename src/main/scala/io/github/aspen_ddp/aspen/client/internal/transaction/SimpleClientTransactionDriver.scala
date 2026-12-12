@@ -14,12 +14,13 @@ object SimpleClientTransactionDriver {
 
   def factory(retransmitDelay: Duration,
               horizon: FiniteDuration = TransactionHorizon.Horizon,
-              nowMillis: () => Long = () => HLCTimestamp.now.wallTime): ClientTransactionDriver.Factory = {
+              nowMillis: () => Long = () => HLCTimestamp.now.wallTime,
+              nanoClock: () => Long = System.nanoTime): ClientTransactionDriver.Factory = {
     def f(
            client: ReadDriverClient,
            txd: TransactionDescription,
            updateData: Map[StoreId, TransactionData]): ClientTransactionDriver =
-      new SimpleClientTransactionDriver(retransmitDelay, horizon, nowMillis, client, txd, updateData)
+      new SimpleClientTransactionDriver(retransmitDelay, horizon, nowMillis, client, txd, updateData, nanoClock)
 
     f
   }
@@ -37,8 +38,9 @@ class SimpleClientTransactionDriver(
                                      nowMillis: () => Long,
                                      client: ReadDriverClient,
                                      txd: TransactionDescription,
-                                     updateData: Map[StoreId, TransactionData])
-    extends ClientTransactionDriver(client, txd, updateData) with Logging {
+                                     updateData: Map[StoreId, TransactionData],
+                                     nanoClock: () => Long = System.nanoTime)
+    extends ClientTransactionDriver(client, txd, updateData, nanoClock) with Logging {
 
   private given ExecutionContext = client.clientContext
 
@@ -46,6 +48,11 @@ class SimpleClientTransactionDriver(
 
   private def pastGiveUp: Boolean =
     nowMillis() - txd.startTimestamp.wallTime > TransactionHorizon.clientGiveUp(horizon).toMillis
+
+  override protected def retryCount: Int = synchronized { retries }
+
+  override protected def giveUpInMillis: Option[Long] =
+    Some(TransactionHorizon.clientGiveUp(horizon).toMillis - (nowMillis() - txd.startTimestamp.wallTime))
 
   /** One retransmit tick: gives up if past the horizon, else resends. Run by the periodic task; tests call it directly */
   private[transaction] def tick(): Unit = {
@@ -57,9 +64,6 @@ class SimpleClientTransactionDriver(
         false
       } else {
         retries += 1
-        // A transaction committed by its votes only waits for the leader's reply; it is not hung
-        if (retries % 3 == 0 && !result.isCompleted)
-          logger.info(s"***** HUNG Client Transaction ${txd.transactionId}")
         true
       }
     }
@@ -72,9 +76,10 @@ class SimpleClientTransactionDriver(
   private def giveUp(): Unit = {
     if (result.isCompleted)
       logger.info(s"Client Transaction ${txd.transactionId} is past the transaction horizon; it committed by its " +
-        "votes, and the leader's outcome never arrived")
+        s"votes, and the leader's outcome never arrived. ${renderSnapshot(nanoClock())}")
     else
-      logger.warn(s"Client Transaction ${txd.transactionId} is past the transaction horizon: outcome unknown")
+      logger.warn(s"Client Transaction ${txd.transactionId} is past the transaction horizon: outcome unknown. " +
+        renderSnapshot(nanoClock()))
     complete(ClientOutcome.Unknown)
     stop()
   }

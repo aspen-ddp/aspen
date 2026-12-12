@@ -258,7 +258,16 @@ That is margin loss from asynchrony alone (a transfer overlapping a pool creatio
 `docs/safety/repair-process.md` 8.4). A repair pass whose read of an object is deferred by a lock now escalates in the
 same pass to a write hold. The object's stores withhold the votes of new writers for at most 2 s and let the writers
 already in flight drain; the repair then reads again and commits its proof uncontested. The hold only delays votes,
-never changes one, and takes no locks. The end-to-end rerun of `cluster.sh all` is the remaining confirmation.
+never changes one, and takes no locks.
+
+Rerun (`cluster.sh all --duration 120`, 2026-12-12 17:20-17:22): load clean (hung=0, failed=0, stale-reads=0). The
+same shape recurred: store `…05:1` missed a load-pool metadata object (`MissingObject`). It logged 2,842 failed
+applies, all in the 26 s between the load's start and that store's first repair scan (17:21:07), which repaired the
+object while the load went on writing it for another 94 s; no failure after that. Total failed applies: 3,040 (was
+24,797), the rest small counts on bootstrap stores, mostly during setup before the load. Store `SLOW TX` lines:
+about 1,500 (was 4,409), none of them `errorTimeout` finalization waits for a behind store. The held path ran once
+(store `…05:2`, the same object, "held proof attempt completed"); `…05:1`'s first pass happened to read the object
+unlocked. What remains is the scan floor: a store is behind until its first scan (up to 30 s), a stated non-goal.
 
 One check is left (Todo.txt item 4). The bootstrap tree sweep never proves, so holds do not reach the bootstrap
 pool's own ErrorTree and UnackedCommits nodes. The `…01:2` `RevisionMismatch` on two hot tree nodes may be that

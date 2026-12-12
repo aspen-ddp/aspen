@@ -154,6 +154,8 @@ TODO
    docs/safety/repair-process.md 8.4. End-to-end check: rerun scripts/stability/cluster.sh all, starting the load
    while rebalancing still moves stores; "cannot apply the committed update" and store SLOW TX counts should stay
    near zero rather than track the load.
+   Done 2026-12-12: the behind store logged failed applies only until its first repair scan (26 s into a 120 s
+   load), then none; 3,040 failed applies in all (was about 24,800). Details in StabilityReport.md item 7.
 
    Remaining check
    - In the same run, bootstrap store ...01:2 (host a) logged about 6,800 failed applies, RevisionMismatch, on two

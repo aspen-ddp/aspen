@@ -1,10 +1,11 @@
 package io.github.aspen_ddp.aspen
 
-import io.github.aspen_ddp.aspen.client.TestTransactions
+import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.client.internal.SlowOpSweeper
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
   TransactionVote, TxAccept, TxMessage, TxPrepare}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.util.SlowOpPolicy
 
@@ -154,21 +155,45 @@ class SlowOpIntegrationSuite extends IntegrationTestSuite:
         storeLine should (include ("with its commits still locked") and include ("locked=true"))
     .andThen(_ => release())
 
+  // Suites run in parallel in one JVM, and every TestNetwork's stores share their IDs and log through the same
+  // loggers, so lines of other suites' operations (whose stores report at the default 1 s) reach this capture. Only
+  // lines naming this test's own transactions or its object are this test's: an allocation and 5 overwrites of a
+  // fresh object, each read back
   atest(fastTest):
     val lines = new ConcurrentLinkedQueue[String]()
-    val slowLine = List("SLOW", "Stuck", "Parked read", "Late ", "more slow", "not shown")
+    val slowLine = List("SLOW", "Stuck", "Parked read", "Late ")
+    val ids = new ConcurrentLinkedQueue[String]()
 
     LogCapture.duringFuture(LogCapture.Aspen, collector(lines)):
-      def insert(i: Int): Future[Unit] =
-        val key = Key(Array[Byte](90, i.toByte))
-        val tx = TestTransactions.replaySafe(client.newTransaction())
+      def allocate(): Future[DataObjectPointer] =
+        given tx: Transaction = TestTransactions.replaySafe(client.newTransaction())
+        ids.add(tx.id.uuid.toString)
+        val key = Key(Array[Byte](90))
         tx.update(radicle, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array[Byte](1))))
-        tx.commit().map(_ => ())
+        for
+          pool <- client.getStoragePool(Radicle.poolId)
+          dp <- pool.allocator.allocateDataObject(DataBuffer(Array[Byte](0)))
+          _ <- tx.commit()
+        yield
+          ids.add(dp.id.uuid.toString)
+          dp
+
+      def overwrite(dp: DataObjectPointer, i: Int): Future[Unit] =
+        for
+          before <- client.read(dp)
+          _ <-
+            val tx = client.newTransaction()
+            ids.add(tx.id.uuid.toString)
+            tx.overwrite(dp, before.revision, DataBuffer(Array[Byte](i.toByte)))
+            tx.commit()
+        yield ()
 
       for
-        _ <- (1 to 5).foldLeft(Future.unit)((prev, i) => prev.flatMap(_ => insert(i)))
-        kvos <- client.read(radicle)
+        dp <- allocate()
+        _ <- (1 to 5).foldLeft(Future.unit)((prev, i) => prev.flatMap(_ => overwrite(dp, i)))
+        last <- client.read(dp)
         _ <- net.waitForTransactionsToComplete()
       yield
-        kvos.contents.size should be >= 5
-        lines.asScala.filter(l => slowLine.exists(l.contains)).toList shouldBe Nil
+        last.data.getByteArray.toList shouldBe List[Byte](5)
+        val own = ids.asScala.toList
+        lines.asScala.filter(l => slowLine.exists(l.contains) && own.exists(l.contains)).toList shouldBe Nil

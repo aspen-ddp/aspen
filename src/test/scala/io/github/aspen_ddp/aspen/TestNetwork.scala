@@ -157,7 +157,9 @@ object TestNetwork {
                                  * (SimpleAspenClient), so its reads know its own commits. Default: NoCache */
                                clientStatusCache: Boolean = false,
                                /** The client's slow-operation reporting. Off unless a test is about it */
-                               clientSlowOps: SlowOpPolicy = SlowOpPolicy.Disabled)
+                               clientSlowOps: SlowOpPolicy = SlowOpPolicy.Disabled,
+                               /** The hosts' stores' slow-operation reporting (Frontend.slowOps) */
+                               hostSlowOps: SlowOpPolicy = SlowOpPolicy.Default)
 
   /** Opens a fresh no-op CRL for each device, creating the crl directory a real one would, so discovery does not
     * take the device's stores to have lost theirs */
@@ -671,7 +673,7 @@ class TestNetwork(executionContext: ExecutionContext,
     seams = Host.Seams(unloadedDeviceCrl = Some(crl), wrapUnackedLookup = hostOptions.wrapUnackedLookup,
       missingDataWait = hostOptions.missingDataWait, parkedReadWait = hostOptions.parkedReadWait, storeLoadedAt = storeLoadedAt, joinCeiling = Some(smgrCeiling),
       joinCeilingStep = CeilingStep, verifyCopyRegistry = true),
-    transactionHorizon = hostOptions.transactionHorizon)
+    transactionHorizon = hostOptions.transactionHorizon, slowOps = hostOptions.hostSlowOps)
 
   // Stand in for each store's StoreConfig.effectiveMaxSliceSize and ida, which Host reads from the store config file
   private val storesLoaded = (stores ++ metadataStores).map(s => smgr.loadStore(storageDeviceId, s, storeMaxSliceSize, Some(ida)))
@@ -733,7 +735,7 @@ class TestNetwork(executionContext: ExecutionContext,
       seams = Host.Seams(unloadedDeviceCrl = Some(crl), wrapUnackedLookup = hostOptions.wrapUnackedLookup,
         missingDataWait = hostOptions.missingDataWait, parkedReadWait = hostOptions.parkedReadWait, storeLoadedAt = storeLoadedAt, joinCeiling = Some(ceiling),
         joinCeilingStep = CeilingStep, verifyCopyRegistry = true),
-      transactionHorizon = hostOptions.transactionHorizon)
+      transactionHorizon = hostOptions.transactionHorizon, slowOps = hostOptions.hostSlowOps)
     synchronized:
       ceilings = (host, ceiling) :: ceilings
     host

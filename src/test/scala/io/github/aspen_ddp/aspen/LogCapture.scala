@@ -20,6 +20,13 @@ object LogCapture:
   def remove(loggerName: String, handler: LogHandler): Unit = synchronized:
     scribe.Logger(loggerName).withoutHandler(handler).replace()
 
+  /** Runs `f` with `handler` on the logger named `loggerName` until the future `f` returns completes, or `f` throws */
+  def duringFuture[A](loggerName: String, handler: LogHandler)(f: => scala.concurrent.Future[A])
+                     (using scala.concurrent.ExecutionContext): scala.concurrent.Future[A] =
+    add(loggerName, handler)
+    val fut = try f catch case e: Throwable => scala.concurrent.Future.failed(e)
+    fut.andThen(_ => remove(loggerName, handler))
+
   /** Runs `f` with `handler` on the logger named `loggerName` */
   def during[A](loggerName: String, handler: LogHandler)(f: => A): A =
     add(loggerName, handler)

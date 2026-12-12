@@ -18,7 +18,11 @@
   of entry are left for a later pass while the store may still join the entry's transaction
   (`RepairTarget.mayJoinTransaction`: T's start, which both carry, at or above the store's forget floor). Otherwise a
   replay's Tx created after the `holdsTransaction` check could apply T after the reconcile, and the entry would be
-  deleted under it (repair-process 5.4). The delay is at most the horizon plus `MaxStartLead` (about 22 s).
+  deleted under it (repair-process 5.4). The delay is at most the horizon plus `MaxStartLead` (about 22 s). Only the
+  delete waits for an ErrorTree entry: its listed object is reconciled meanwhile (an absent one waits, since its
+  handling may delete the store's copy). A mark moves the entry to the newest miss, so the entry of an object written
+  more often than every 22 s stays joinable while the writes go on, and the store, behind on it, votes abort on each
+  write and is marked again; reconciling lets it catch up, the marks stop, and a later pass deletes the entry.
   Applied stubs are not repair's: each store expires its own (`server/transaction/CLAUDE.md`, transaction-recovery 5.4)
 - An entry is deleted through its tree (`TieredKeyValueList.deleteIfPresent`, under the entry's `KeyRevision`), not
   through the node the walk handed over, so a delete that empties a node registers the join/tail-removal finalization

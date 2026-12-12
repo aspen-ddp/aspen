@@ -78,6 +78,15 @@
   them (`Frontend.parkRead`, `server/store/CLAUDE.md`), so the re-read is answered once with the applied commit
   rather than spinning on the lock. A store that answers it anyway (cap, `ParkedReadWait`) is re-read again as before.
   First reads and full resends carry it empty
+- Re-reads of disagreeing replies (`BaseReadDriver.rereadIfStalled`): once at least `consistentRestoreThreshold`
+  stores' replies have gone to the object reader and the object still cannot be restored (stores answered within
+  milliseconds at different revisions while commits were in flight, often with no lock this client knows committed),
+  the driver re-reads each of those stores, naming that store's last reply's locks in `awaitCommit` (the store parks
+  it until they release), after a backoff of `StallRereadStart` (10 ms) doubling to `StallRereadMax` (500 ms). A
+  round needs a threshold of fresh reader replies; replies withheld for another re-read (known-committed locks,
+  settling, `AllocationPending`, `StoreNotFound`) do not count. At most one is scheduled, on `backgroundTaskManager`;
+  it sends nothing once the read completed. Without it such a read idled until the full resend (`initialReadDelay`,
+  2 s). Settled reads use it too. Counted in the `SLOW READ` completion line
 - Settled reads (`ReadManager.read(..., settled = true)`, `BaseReadDriver.settle`; public forms `AspenClient.settledReader`
   (untimed) and `settledReaderBy(deadline)` (every read ends by one deadline), both `internal/ClientObjectReader`):
   the result reflects every transaction that committed before the read began, even one no store has applied and this

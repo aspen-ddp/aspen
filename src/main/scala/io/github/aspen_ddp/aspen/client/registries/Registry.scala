@@ -18,10 +18,22 @@ class Registry(val client: AspenClient,
 
   private val tkvl = TieredKeyValueList(client, KVObjectRootManager(client, treeRootKey, containingObjectPtr))
 
+  /** The same tree read with settled reads (AspenClient.settledReader), which reflect every transaction committed
+    * before they began */
+  private lazy val settledTkvl = TieredKeyValueList(client,
+    KVObjectRootManager(client, treeRootKey, containingObjectPtr, readWith = Some(client.settledReader)))
+
+  /** Fails with NoSuchElementException if no entry holds the key. A miss is confirmed with a settled read: an ordinary
+    * read can miss a registration that committed but that no store has applied yet, from the commit voters' replies
+    * (client/internal/CLAUDE.md, Settled reads), such as a name just registered by another process that learned the
+    * commit from the votes and exited before the leader resolved it. A found entry costs nothing more
+    */
   def get(key: Key): Future[Value] =
-    tkvl.get(key).map:
-      case None => throw new NoSuchElementException(key.toString)
-      case Some(vs) => vs.value
+    tkvl.get(key).flatMap:
+      case Some(vs) => Future.successful(vs.value)
+      case None => settledTkvl.get(key).map:
+        case None => throw new NoSuchElementException(key.toString)
+        case Some(vs) => vs.value
 
   def scan(prefix: String): Future[List[(Key, Value)]] =
     val minKey = Key(s"$prefix.")

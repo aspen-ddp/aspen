@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventLogEntry, EventLog
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.*
 import io.github.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
-import io.github.aspen_ddp.aspen.common.rebalancing.{RebalancingDurableService, StartResult, TransferStarter}
+import io.github.aspen_ddp.aspen.common.rebalancing.{RebalancingDurableService, StartResult, TransferSafety, TransferStarter}
 import io.netty.handler.codec.quic.Quic
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.{QuicConfig, QuicNet, TlsCredentials}
 import io.github.aspen_ddp.aspen.common.network.*
@@ -1783,7 +1783,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
             case StartResult.Started => Right(())
             case StartResult.Rejected => Left(
               "The transfer is not safe right now: the store is not Active, the destination host is " +
-              "offline, or moving it would take the pool below its redundancy floor. " +
+              "offline, moving it would take the pool below its redundancy floor, or another store of the pool " +
+              "is still catching up on updates it missed (it moved less than " +
+              s"${TransferSafety.SettleAfterPoolChange.toSeconds} s ago, or has repair entries). " +
               "Use --force to transfer anyway")
             // --force is not suggested: it skips this check, but the store still would not fit
             case StartResult.NoRoom => Left(

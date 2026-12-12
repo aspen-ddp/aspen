@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxAcceptResponse, TxC
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueOperation, Metadata, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ReadError}
 import io.github.aspen_ddp.aspen.common.paxos.{Accept, Acceptor, PersistentState, Prepare, ProposalId}
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, CarriedRevisions, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
+import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, CarriedRevisions, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, RevisionMismatch, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
 import io.github.aspen_ddp.aspen.common.util.{SlowOp, SlowOpThrottle}
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.network.Messenger
@@ -546,7 +546,8 @@ class Tx( trs: TransactionRecoveryState,
     * commit as long as its own locks: that needs failures beyond the write threshold's margin, and is alarmed
     */
   private def awaitLockOrder(): Boolean =
-    val held = !(committing || committed || locked || appliesNothing) &&
+    val mayWait = !(committing || committed || locked || appliesNothing)
+    val held = mayWait &&
       changedHere.exists(oid => objects.get(oid).exists(_.lockHolders.exists(_ != transactionId)))
     val waitFor =
       if !held then Set[TransactionId]()
@@ -554,13 +555,17 @@ class Tx( trs: TransactionRecoveryState,
         val writes = KVWrites.from(requirements, objectUpdates.iterator.map(ou => ou.objectId -> ou.data).toMap)
         RequirementsChecker.lockHolders(transactionId, requirements, objects, writes, changedHere)
           .filter(h => frontend.holdsLocks(h) && changedHere.exists(frontend.changes(h, _)))
-    if waitFor.nonEmpty then
+    // Never once queued for its turn (commitQueued): it is then in the Frontend's heldCommits, where a predecessor's
+    // own commit would queue behind it (holdForTurn) while it waited for that predecessor
+    val predecessors = if mayWait && !commitQueued then unappliedPredecessors() else Set[TransactionId]()
+    if waitFor.nonEmpty || predecessors.nonEmpty then
       if !lockOrderWaitRegistered then
         logger.debug(s"Tx $transactionId on store $storeId committed: its apply waits for the commit votes of " +
-          s"$waitFor, which hold locks on objects it changes")
+          s"$waitFor, which hold locks on objects it changes, and the predecessors $predecessors it builds on")
       lockOrderWaitRegistered = true
-      applyWaitingOn = waitFor
+      applyWaitingOn = waitFor ++ predecessors
       frontend.awaitLockOrder(changedHere, waitFor, this)
+      predecessors.foreach(frontend.awaitLocksReleased(_, this))
       true
     else
       applyWaitingOn = Set()
@@ -781,8 +786,46 @@ class Tx( trs: TransactionRecoveryState,
     else
       val holders = objectErrors.toList.map:
         case (oid, TransactionCollision(holder)) if buildsOn(oid, holder) && frontend.holdsLocks(holder) => Some(holder)
+        case (oid, RevisionMismatch()) => unappliedPredecessor(oid)
         case _ => None
       if holders.forall(_.isDefined) then Some(holders.flatten.toSet) else None
+
+  /** The transaction whose revision of `oid` this one requires, when this store holds it but has not applied it yet:
+    * a single writer's next transaction arriving before the previous one applied here, with no lock to wait for. That
+    * happens when the previous one's prepare reached this store after its outcome was known (it votes abort unchecked,
+    * OutcomeKnown, and applies as a non-voter once its objects load) or before it decided a vote. Its apply makes the
+    * requirement pass; voting abort instead would leave this store behind on the object until repair, since every
+    * later write of it requires a revision the store then never gets. The predecessor releases its objects
+    * (releaseObjects -> Frontend.locksReleased) once it has applied or learned it aborted
+    */
+  private def unappliedPredecessor(oid: ObjectId): Option[TransactionId] =
+    requiredRevisionOf(oid).map(_.lastUpdateTxUUID).map(TransactionId(_))
+      .filter(holder => holder != transactionId && frontend.holdsUnapplied(holder))
+
+  /** The held, unapplied transactions (unappliedPredecessor) whose revisions of objects this committed transaction
+    * changes it requires, where the object here is not at that revision yet. Its apply waits for them: they committed
+    * (this transaction's commit voters held their revisions), and their outcomes can reach this store after this
+    * one's, each from its own leader, at a store that voted in neither. Applied first, this one fails its re-check
+    * and leaves the store behind on the object until repair, every later write of it failing the same way. Each
+    * releases its objects once applied or concluded, so the wait ends; it holds no locks and is not in
+    * lockOrderWaiters, so no vote waits for it, and a predecessor never waits for its successor
+    */
+  private def unappliedPredecessors(): Set[TransactionId] =
+    changedHere.flatMap: oid =>
+      unappliedPredecessor(oid).filter: p =>
+        !objects.get(oid).exists(_.metadata.revision == ObjectRevision(p))
+
+  /** The revision of `oid` this transaction's requirements on it require, if any */
+  private def requiredRevisionOf(oid: ObjectId): Option[ObjectRevision] =
+    requirements.collectFirst:
+      case r: DataUpdate if r.objectPointer.id == oid => r.requiredRevision
+      case r: VersionBump if r.objectPointer.id == oid => r.requiredRevision
+      case r: ExclusiveRevisionLock if r.objectPointer.id == oid => r.requiredRevision
+      case r: SharedRevisionLock if r.objectPointer.id == oid => r.requiredRevision
+      case r: KeyValueUpdate if r.objectPointer.id == oid && r.requiredRevision.isDefined => r.requiredRevision.get
+
+  /** This Tx has not yet released its objects (releaseObjects): it has neither applied its commit here nor concluded */
+  def holdsObjects: Boolean = !objectsReleased
 
   /** Whether one of this transaction's requirements on `oid` requires the revision that `holder` writes */
   private def buildsOn(oid: ObjectId, holder: TransactionId): Boolean =

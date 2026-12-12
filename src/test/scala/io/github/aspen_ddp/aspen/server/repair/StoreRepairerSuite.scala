@@ -1446,7 +1446,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       remaining shouldBe empty
       storeKeys(2, kvPtr) shouldBe Set(k0)
 
-  test("an errorTree entry whose transaction the store may still join is left for a later pass"):
+  test("an errorTree entry whose transaction the store may still join is reconciled but kept for a later pass"):
     val target = SeamTarget()
     val repairer = StoreRepairer(client, target)
     for
@@ -1462,10 +1462,12 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       remaining <- errorEntries(2)
     yield
       before should not be empty
-      withClue("while the store may join the missed transaction its entry is neither reconciled nor deleted: "):
+      // A mark moves the entry to the newest miss, so the entry of an object written continually stays joinable:
+      // the store must catch up on the object meanwhile, or it votes abort on every write and is marked again
+      withClue("while the store may join the missed transaction its object is reconciled, but its entry kept: "):
         held shouldBe before
         result.deferred shouldBe before.size
-        keysWhileJoinable shouldBe Set(k0)
+        keysWhileJoinable shouldBe Set(k0, k1)
       remaining shouldBe empty
       storeKeys(2, kvPtr) shouldBe Set(k0, k1)
 

@@ -2387,6 +2387,93 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     prepareResponses(net, txid2).size shouldBe 1
   }
 
+  // A single writer's next transaction can reach a store before the previous one applied there with no lock to wait
+  // for: the previous one's prepare came late (after its outcome was known, so it voted abort unchecked) or has not
+  // decided a vote yet. Voting abort would leave the store behind on the object until repair (Tx.unappliedPredecessor)
+  test("a transaction built on a held transaction that has not voted yet waits for it to apply, then votes commit") {
+    val (frontend, _, net) = lockFixture()
+    // Only the driver's prepare has arrived: txid1 waits for its client's, undecided and holding no locks
+    frontend.receiveTransactionMessage(mkPrepare(lockTxd(txid1, List(overwrite(op1))), fromClient = false))
+    net.txMessage()
+    frontend.transactions(txid1).holdsLocks shouldBe false
+
+    sendPrepare(frontend, lockTxd(txid2, List(overwriteAfter(txid1))))
+    prepareResponses(net, txid2) shouldBe empty
+
+    sendPrepare(frontend, lockTxd(txid1, List(overwrite(op1))))
+    prepareResponses(net, txid1).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+    prepareResponses(net, txid2) shouldBe empty
+    resolve(frontend, net, txid1, committed = true)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  test("a wait for an unapplied predecessor ends with an abort vote after CollisionWait") {
+    val (frontend, _, net) = lockFixture()
+    frontend.receiveTransactionMessage(mkPrepare(lockTxd(txid1, List(overwrite(op1))), fromClient = false))
+    sendPrepare(frontend, lockTxd(txid2, List(overwriteAfter(txid1))))
+    val tx2 = frontend.transactions(txid2)
+    val start = System.nanoTime()
+    tx2.checkCollisionWait(start)
+    prepareResponses(net, txid2) shouldBe empty
+    tx2.checkCollisionWait(start + Tx.CollisionWait.toNanos)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
+  }
+
+  // At a store that voted in neither, a single writer's two transactions can be resolved out of order, each by its own
+  // leader. The later one committed only on the earlier one's revision, so it waits for the earlier one to apply rather
+  // than failing its re-check and leaving the store behind on the object (Tx.unappliedPredecessors)
+  test("a committed transaction resolved before the predecessor it builds on applies after it") {
+    val (frontend, backend, net) = lockFixture()
+    // Driver prepares carrying the data: neither transaction votes here (each waits for its client's prepare)
+    def driverPrepare(txd: TransactionDescription): Unit =
+      frontend.receiveTransactionMessage(mkPrepare(txd, fromClient = false)
+        .copy(objectUpdates = List(ObjectUpdate(oid1, DataBuffer(Array[Byte](1))))))
+    driverPrepare(lockTxd(txid1, List(overwrite(op1))))
+    driverPrepare(lockTxd(txid2, List(overwriteAfter(txid1))))
+    net.txMessage()
+
+    resolve(frontend, net, txid2, committed = true)
+    backend.get(oid1).get.metadata.revision shouldBe rev0
+    resolve(frontend, net, txid1, committed = true)
+    backend.get(oid1).get.metadata.revision shouldBe ObjectRevision(txid2)
+  }
+
+  // A committed successor already queued for its turn must not start waiting for a predecessor that arrives later:
+  // the predecessor's commit queues behind it (holdForTurn), and each would wait for the other
+  test("a successor queued for its turn does not wait for a predecessor that arrived after it was queued") {
+    val backend = new DeferredCommitBackend
+    val net = new TestNet
+    val frontend = new Frontend(storeId, backend, new HostObjectCache(1024 * 1024).forStore(storeId), net, new TestCrl,
+      new TransactionStatusCache(), loadedAt = FrontendSuite.longLoaded)
+    backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
+    populate(backend)
+    def driverPrepare(txd: TransactionDescription): Unit =
+      frontend.receiveTransactionMessage(mkPrepare(txd, fromClient = false)
+        .copy(objectUpdates = List(ObjectUpdate(oid1, DataBuffer(Array[Byte](1))))))
+    // txid3's commit is applied in memory but in flight in the backend
+    prepare(frontend, net, lockTxd(txid3, List(overwrite(op1)))).disposition shouldBe TransactionDisposition.VoteCommit
+    resolve(frontend, net, txid3, committed = true)
+    // txid2 builds on txid1, which builds on txid3. txid2 is resolved first and queues behind txid3's commit
+    driverPrepare(lockTxd(txid2, List(overwriteAfter(txid1))))
+    resolve(frontend, net, txid2, committed = true)
+    driverPrepare(lockTxd(txid1, List(DataUpdate(op1, ObjectRevision(txid3), DataUpdateOperation.Overwrite))))
+    resolve(frontend, net, txid1, committed = true)
+
+    backend.deliverCommits()
+    backend.deliverCommits()
+    backend.deliverCommits()
+    withClue("both successors applied or concluded: "):
+      frontend.transactions.get(txid1).forall(!_.holdsObjects) shouldBe true
+      frontend.transactions.get(txid2).forall(!_.holdsObjects) shouldBe true
+    backend.get(oid1).get.metadata.revision shouldBe ObjectRevision(txid1)
+  }
+
+  test("a transaction requiring the revision of a transaction the store does not hold votes abort at once") {
+    val (frontend, _, net) = lockFixture()
+    sendPrepare(frontend, lockTxd(txid2, List(overwriteAfter(txid1))))
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
+  }
+
   test("prepares that arrive during a wait are answered when it ends, the latest proposal included") {
     val (frontend, _, net) = lockFixture()
     prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))

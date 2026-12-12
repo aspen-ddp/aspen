@@ -334,6 +334,11 @@ class Frontend(val storeId: StoreId,
 
   def holdsLocks(txid: TransactionId): Boolean = transactions.get(txid).exists(_.holdsLocks)
 
+  /** Whether this store holds `txid` and it has not yet applied or concluded here (Tx.holdsObjects): a transaction
+    * requiring the revision it writes may wait for it (Tx.unappliedPredecessor)
+    */
+  def holdsUnapplied(txid: TransactionId): Boolean = transactions.get(txid).exists(_.holdsObjects)
+
   // ---- Slow-operation reports: the report path only, never per transaction ----
 
   /** `<id> age <ms>ms locked=<b> committing=<b> resolution=<r>`, or `<id> (no Tx here)` */

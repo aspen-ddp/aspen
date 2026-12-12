@@ -11,6 +11,7 @@ import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import DeviceMetadata.{AdoptOutcome, RebuildOutcome, ShutdownOutcome, TransferOutcome}
 import scribe.Logging
 
@@ -316,8 +317,13 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
           poolCfg.stores(storeId.poolIndex) = StoragePoolState.StoreEntry(toDev.hostId, toDeviceid)
           val poolReqs = List(KeyRevision(StoragePoolState.ConfigKey,
                                           poolKvos.contents(StoragePoolState.ConfigKey).revision))
-          val poolOps = List(Insert(StoragePoolState.ConfigKey, poolCfg.encode()))
-          tx.update(poolPtr, None, None, poolReqs, poolOps)
+          // The repoint key's timestamp marks when the store came online here (TransferSafety, CATCHING UP)
+          val repointKey = StoragePoolState.getStoreRepointKey(storeId.poolIndex)
+          val repointReq = poolKvos.contents.get(repointKey) match
+            case Some(vs) => KeyRevision(repointKey, vs.revision)
+            case None => KeyValueUpdate.DoesNotExist(repointKey)
+          val poolOps = List(Insert(StoragePoolState.ConfigKey, poolCfg.encode()), Insert(repointKey, Array[Byte]()))
+          tx.update(poolPtr, None, None, repointReq :: poolReqs, poolOps)
 
           val newFromStores = fromDev.stores - storeId
           val newFromDev = fromDev.copy(stores = newFromStores)
@@ -636,9 +642,12 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
    *
    *  May throw rather than return a failed Future. startDeviceCheck treats the two alike, so an
    *  override is free to do either.
-   */
+   *
+   *  A settled read: a nudge is sent once its writer learned the commit, possibly from the votes alone, before any
+   *  store applied it, and an ordinary read could then miss the change (a new pool's Initializing entry), leaving it
+   *  for the periodic check an hour away. A settled read begun after the nudge arrived reflects that commit. */
   def lookupStorageDeviceState(storageDeviceId: StorageDeviceId): Future[StorageDeviceState] =
-    client.getStorageDeviceState(storageDeviceId)
+    client.getStorageDeviceState(storageDeviceId, client.settledReader)
 
   /** Reads the source device of a transfer in, which the reconcile's TransferringIn pass re-reads
    *  on every check so a source that has moved, shut down or failed is seen. The `Host.Seams` metadata seam lets a

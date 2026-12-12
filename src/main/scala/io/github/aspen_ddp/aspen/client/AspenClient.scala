@@ -203,9 +203,14 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
         (HostState(kvos), kvos.contents(HostState.StateKey).timestamp)
   
   def getStorageDeviceState(storageDeviceId: StorageDeviceId): Future[StorageDeviceState] =
+    getStorageDeviceState(storageDeviceId, this)
+
+  /** The device's state read through `reader`: `settledReader` for a host acting on a nudge, which must see the commit
+   *  that sent it even when no store has applied it yet */
+  def getStorageDeviceState(storageDeviceId: StorageDeviceId, reader: ObjectReader): Future[StorageDeviceState] =
     given ExecutionContext = this.clientContext
     getStorageDevicePointer(storageDeviceId).flatMap: pointer =>
-      read(pointer).map: kvos =>
+      reader.read(pointer).map: kvos =>
         StorageDeviceState(kvos)
 
   def getAllocationGroupState(allocationGroupId: AllocationGroupId): Future[AllocationGroupState] =

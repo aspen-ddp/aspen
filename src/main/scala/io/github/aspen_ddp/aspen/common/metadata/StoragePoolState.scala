@@ -32,6 +32,11 @@ object StoragePoolState:
 
   def getStoreUsageKey(poolIndex: Byte): Key = Key(s"sz${poolIndex}")
 
+  /** Written (empty) by the transaction that repoints the pool at a store's new device at the end of a transfer, so
+    * its timestamp says when the store came online there: rebalancing waits for such a store to catch up on the
+    * updates it missed in transit (TransferSafety, CATCHING UP) */
+  def getStoreRepointKey(poolIndex: Byte): Key = Key(s"rp${poolIndex}")
+
   def apply(cfg: Array[Byte]): StoragePoolState = Codec.decode(codec.StoragePoolState.parseFrom(cfg))
 
   def apply(kvos: KeyValueObjectState): StoragePoolState = StoragePoolState(kvos.contents(ConfigKey).value.bytes)

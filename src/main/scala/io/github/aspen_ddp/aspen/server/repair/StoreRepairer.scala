@@ -331,10 +331,20 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
 
         if target.mayJoinTransaction(storeId, errorEntry.missedTimestamp) then
           // As for UnackedCommits entries: a replay may still create a Tx for the missed transaction here and apply
-          // it after this entry's reconcile, and the entry would be gone (repair-process 5.4)
-          logger.debug(s"Deferring error entry of $objectId on $storeId: the store may still join its transaction")
+          // it after this entry's reconcile, so the entry must stay (repair-process 5.4). The object is reconciled
+          // all the same: a mark moves the entry's missedTimestamp to the newest miss, so the entry of an object
+          // written more often than the forget floor's lag stays joinable for as long as the writes go on, while
+          // the store, behind on the object, votes abort on each of them and is marked again. Reconciling is safe at
+          // any time (the bootstrap sweep has no such gate); only the delete waits. An object the allocation tree
+          // does not list waits too: its handling may delete the store's copy
+          logger.debug(s"Keeping error entry of $objectId on $storeId: the store may still join its transaction")
           counts.deferred.incrementAndGet()
-          Future.unit
+          pool.allocationTree.get(Key(objectId.toBytes)).flatMap:
+            case Some(allocation) =>
+              repairListed(storeId, ObjectPointer(allocation.value.bytes), errorEntry.missedTimestamp, entryKey,
+                           policy, deferral).map: complete =>
+                if complete then deferral.clear(entryKey)
+            case None => Future.unit
         else for
           oAllocation <- pool.allocationTree.get(Key(objectId.toBytes))
           _ <- oAllocation match

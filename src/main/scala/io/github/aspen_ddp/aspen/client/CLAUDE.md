@@ -26,6 +26,14 @@
   cmdline sessions pass `GlobalOptions.slowOps` (`--slow-op-threshold`, `--no-slow-op-reports`). Lines and use:
   `docs/diagnosing-slow-operations.md`; mechanism: `internal/CLAUDE.md`
 
+### Name registries
+- `client.registries.Registry` (name-to-id maps such as pool, group and device-set names, each a TKVL). `get`
+  confirms a miss with a settled read (`settledReader` through `KVObjectRootManager.readWith`): an ordinary read can
+  miss a registration that committed but no store has applied, as when the registering process learned the commit
+  from the votes and exited before the leader resolved it, and another process looks the name up at once (seen with
+  `aspen create-pool` followed by a lookup). A hit costs nothing more; a true miss waits out the lock holders of the
+  node its first replies showed
+
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to
   every other client, clients inside hosts included. They can be lost, repeated, late or reordered, so they may only

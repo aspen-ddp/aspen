@@ -358,6 +358,13 @@ transaction started before its acceptor (`acceptorSince`, `Frontend.createTx`): 
 committed (`Frontend.forgetMuted`); while it exists, `holdsTransaction` skips the UnackedCommits entry. The wait is at most the horizon plus `MaxStartLead` (2 s) plus clock skew (the margin is
 shorter than the horizon). For an ErrorTree entry the check uses
 `missedTimestamp`, the newest merged miss; older merged misses started earlier and are below the floor too.
+Only the entry's delete waits: its listed object is still reconciled while the store may join. A reconcile is safe at
+any time (installing committed state is what every pass does, and the bootstrap sweep reconciles with no such gate);
+what the floor protects is the entry outliving a late apply, and the entry is kept. Without this, an object written
+more often than the floor's lag keeps its entry joinable for as long as the writes go on (every mark moves
+`missedTimestamp` forward) while the store, behind on the object, votes abort on each write: margin lost to
+asynchrony alone. An object the AllocationTree does not list still waits whole, since its handling may delete the
+store's copy.
 
 ### 5.5 Entry deletion and its guard
 

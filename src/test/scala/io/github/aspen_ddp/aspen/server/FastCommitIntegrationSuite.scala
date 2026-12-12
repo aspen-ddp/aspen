@@ -5,9 +5,13 @@ import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, Read, TransactionFinalized, TransactionResolved,
   TransactionVote, TxAccept, TxMessage}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceState
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Insert, Key, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.client.registries.Registry
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, SinglePoolNodeAllocator}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDisposition, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.server.store.Frontend
 
 import scala.concurrent.Future
@@ -267,6 +271,73 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
       val fullPerStore = fullReads.asScala.toList.groupMapReduce(_.toStore)(_ => 1)(_ + _)
       withClue(s"re-reads naming T per store: $perStore; full reads per store: $fullPerStore: "):
         perStore.filter((store, n) => n > fullPerStore.getOrElse(store, 0)) shouldBe empty
+
+  // A name registered by a transaction whose commit is known only from the votes: no store has applied it, and each
+  // voter answers a read with the node T replaces and T's lock. A client that does not know T committed (this test's
+  // client keeps no status cache, like another process) reads the old node from a threshold of matching replies, so
+  // an ordinary lookup missed the name its creator had just been told was registered. Registry.get confirms a miss with
+  // a settled read, which waits for the voters' locks and finds the name
+  test("a registry lookup finds a name whose registration committed but no store has applied"):
+    val treeKey = Key(Array[Byte](100))
+    val key = Key("pool.fresh")
+    for
+      ikvos <- client.read(radicle)
+      pool <- client.getStoragePool(Radicle.poolId)
+      ptr <- client.transactUntilSuccessful: tx =>
+               given Transaction = tx
+               tx.replaySafe("test")
+               tx.exclusiveLockRevision(radicle, ikvos.revision)
+               pool.allocator.allocateKeyValueObject()
+      _ <- client.transactUntilSuccessful: tx =>
+             given Transaction = tx
+             tx.replaySafe("test")
+             KVObjectRootManager.createNewTree(client, ptr, treeKey, ByteArrayKeyOrdering,
+               SinglePoolNodeAllocator(client, Radicle.poolId), Map())
+      _ <- settle(clock = false)
+      registry = Registry(client, ptr, treeKey)
+      tx = client.newTransaction()
+      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ <- registry.prepareRegister(key, Value(Array[Byte](7)))(using tx)
+      result <- outcome(tx.commit(), clock = false)
+      _ = result shouldBe a[Success[?]]
+      lookup = registry.get(key)
+      _ <- pumpFor(Duration(300, MILLISECONDS), clock = false)
+      _ = withClue("the lookup neither misses nor completes while the registration is unapplied: "):
+            lookup.isCompleted shouldBe false
+      _ = net.dropTxMessage = _ => false
+      found <- pump(lookup, clock = true)
+    yield
+      found.bytes.toSeq shouldBe Seq[Byte](7)
+
+  // A host acts on a CheckStorageDevice nudge by reading its device's state. The nudge's sender may have learned its
+  // change committed from the votes alone and sent it at once (aspen create-pool, then exiting), so the read can
+  // reach the stores before any applied it. An ordinary read then returned the old state, and the host saw no new
+  // store to create until its periodic check an hour later. The host reads through the settled reader, which waits
+  // for the voters' locks and returns the committed state
+  test("a device state read through the settled reader sees a change that committed but no store has applied"):
+    val deviceId = net.storageDeviceId
+    for
+      ptr <- client.getStorageDevicePointer(deviceId)
+      kvos <- client.read(ptr)
+      before = StorageDeviceState(kvos)
+      tx = client.newTransaction()
+      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ = tx.update(ptr, None, None,
+            List(KeyRevision(StorageDeviceState.StateKey, kvos.contents(StorageDeviceState.StateKey).revision)),
+            List(Insert(StorageDeviceState.StateKey, before.copy(currentUsage = before.currentUsage + 1).encode())))
+      result <- outcome(tx.commit(), clock = false)
+      _ = result shouldBe a[Success[?]]
+      ordinary <- client.getStorageDeviceState(deviceId)
+      _ = withClue("an ordinary read misses the unapplied change: "):
+            ordinary.currentUsage shouldBe before.currentUsage
+      settled = client.getStorageDeviceState(deviceId, client.settledReader)
+      _ <- pumpFor(Duration(300, MILLISECONDS), clock = false)
+      _ = withClue("the settled read neither returns the old state nor completes while the change is unapplied: "):
+            settled.isCompleted shouldBe false
+      _ = net.dropTxMessage = _ => false
+      after <- pump(settled, clock = true)
+    yield
+      after.currentUsage shouldBe before.currentUsage + 1
 
   // The client learns an allocation committed from the votes, before any store applies it. Each commit voter then
   // misses the object in its backend and holds the allocation unapplied, so it answers a read AllocationPending. That

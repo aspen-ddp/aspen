@@ -1,16 +1,21 @@
 package io.github.aspen_ddp.aspen.common.rebalancing
 
 import io.github.aspen_ddp.aspen.client.AspenClient
-import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetState}
+import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 
 import scala.concurrent.{ExecutionContext, Future}
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.Random
 
 /** Outcome of `TransferStarter.start`. */
 enum StartResult:
-  /** The admission rule failed on fresh state; nothing was started. */
+  /** The admission rule failed on fresh state, or a store of the pool is still catching up on the
+   *  updates it missed (TransferSafety, CATCHING UP); nothing was started. */
   case Rejected
   /** The destination lacks room for the store beside what it is already receiving; nothing was
    *  started. Unlike `Rejected` this will not clear on its own soon, so the caller should pick
@@ -37,7 +42,9 @@ object TransferStarter:
    *  instant of the start. It contains the race as follows:
    *
    *    1. Re-read the pool's state immediately before the start and check `isSafe` against it and
-   *       the current `offlineHosts()`. Fails -> `Rejected`, nothing started. Then check that the
+   *       the current `offlineHosts()`, counting the pool's stores that are catching up as offline
+   *       (`catchingUp`), or failing to read whether they are. Fails -> `Rejected`, nothing
+   *       started. Then check that the
    *       store fits on the destination beside the stores it is already committed to receive
    *       (`StorageDeviceSetState.availableSpace`). Fails -> `NoRoom`, nothing started. The fit
    *       check races competing starts the same way admission does, but it is not verified
@@ -85,10 +92,20 @@ object TransferStarter:
         else
           Future.successful(StartResult.Started)
 
-    readState().flatMap: before =>
-      val source = before.devices.values.find(_.stores.contains(storeId)).map(_.deviceId)
-      val admitted = source.exists: src =>
-        TransferSafety.isSafe(before, client.offlineHosts(), Plan.Transfer(storeId, src, destination))
+    // The floor is checked first, without the catching-up stores, so a transfer it rules out costs no tree reads
+    // (catchingUp reads two trees per store of the pool): a polling task meets that case on most passes
+    def safeWith(before: State.PlanningState, behind: Set[StoreId]): Boolean =
+      before.devices.values.find(_.stores.contains(storeId)).map(_.deviceId).exists: src =>
+        TransferSafety.isSafe(before, client.offlineHosts(), Plan.Transfer(storeId, src, destination), behind)
+
+    val admission =
+      readState().flatMap: before =>
+        if !safeWith(before, Set()) then
+          Future.successful((before, false))
+        else
+          catchingUp(client, storeId.poolId).map(behind => (before, behind.exists(safeWith(before, _))))
+
+    admission.flatMap: (before, admitted) =>
       if !admitted then
         Future.successful(StartResult.Rejected)
       else
@@ -108,6 +125,48 @@ object TransferStarter:
                 result <- verify()
               yield result
         yield result
+
+  /** How long `catchingUp` waits for the pool's trees before treating the pool as catching up */
+  val CatchingUpReadTimeout: FiniteDuration = 30.seconds
+
+  /** The pool's stores that are still missing updates (TransferSafety, CATCHING UP): those that came
+   *  online on a new device within `TransferSafety.SettleAfterPoolChange` (the pool's repoint key
+   *  for them; their missed-update marks may not be written yet), and those with entries in the
+   *  pool's ErrorTree or UnackedCommits tree (repair deletes an entry once the store has the
+   *  update). None when the trees cannot be read within `CatchingUpReadTimeout`: a read that
+   *  cannot finish is itself a sign that the pool is degraded. */
+  private[rebalancing] def catchingUp(client: AspenClient, poolId: PoolId): Future[Option[Set[StoreId]]] =
+    given ExecutionContext = client.clientContext
+
+    // Both trees' keys start with the store's pool index (StoreRepairer.scan), so the first key at
+    // or above that index says whether the store has an entry
+    def hasEntry(tree: TieredKeyValueList, poolIndex: Byte): Future[Boolean] =
+      var first: Option[Key] = None
+      tree.foreachFrom(Key(Array[Byte](poolIndex)), (_, key, _) =>
+        if first.isEmpty then first = Some(key)
+        Future.unit,
+        stopWhen = () => first.nonEmpty)
+      .map(_ => first.exists(k => k.bytes.nonEmpty && k.bytes(0) == poolIndex))
+
+    val check =
+      for
+        poolPtr <- client.getStoragePoolPointer(poolId)
+        kvos <- client.read(poolPtr, "transfer admission")
+        now = HLCTimestamp.now
+        width = StoragePoolState(kvos).ida.width
+        pool <- client.getStoragePool(poolId)
+        behind <- Future.sequence((0 until width).map: i =>
+                    val index = i.toByte
+                    val repointed = kvos.contents.get(StoragePoolState.getStoreRepointKey(index))
+                      .exists(vs => now - vs.timestamp < TransferSafety.SettleAfterPoolChange)
+                    if repointed then
+                      Future.successful(Some(StoreId(poolId, index)))
+                    else
+                      hasEntry(pool.errorTree, index).zip(hasEntry(pool.unackedCommitsTree, index)).map:
+                        (e, u) => if e || u then Some(StoreId(poolId, index)) else None)
+      yield Some(behind.flatten.toSet)
+
+    Future.firstCompletedOf(List(check, client.after(CatchingUpReadTimeout).map(_ => None)))
 
 /** Per-store exponential backoff for starts that were `RolledBack` (or otherwise failed).
  *

@@ -782,6 +782,10 @@ device (project 3's job), and a false Hung must never come from a merely busy de
 ### Host and StorageDevice Management
 - Most administration is done by reading and writing host and device objects containing the desired state
 - Hosts will poll these instances and act on changes
+  - A device check reads the device's state through the settled reader (`ClientDeviceMetadata.lookupStorageDeviceState`):
+    a `CheckStorageDevice` nudge's sender may have learned its commit from the votes and sent it before any store
+    applied it (`aspen create-pool`, which then exits), and an ordinary read would then miss the change, a new pool's
+    Initializing entry included, until the periodic check (`Main.CheckStorageDevicesPeriod`, an hour)
   - This approach is preferred over sending messages directly to the host, since those messages could be lost
   - An example is seeing that a DataStore is marked for transfer in or out. When seen, the host will start the process
 - Each storage device has its own CRL (`<device>/crl`, opened when the device loads; `server/crl/CLAUDE.md`) shared by

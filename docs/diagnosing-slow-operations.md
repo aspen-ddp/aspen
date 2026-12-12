@@ -70,9 +70,11 @@ An unfinished client read. `replies` is each store's last reply and how long ago
 `index: <error>, <ms>ms ago`. `no reply` lists stores never heard from. A store showing locks is held
 behind a transaction in flight: look that transaction up (below).
 
-### `SLOW READ <readUUID> of object <id> took <ms>ms and <outcome>. Retries: <n>. Re-reads for locks of committed transactions: <n>. Phases: <p>. Last replies: <r>`
+### `SLOW READ <readUUID> of object <id> took <ms>ms and <outcome>. Retries: <n>. Re-reads for locks of committed transactions: <n>. Re-reads of disagreeing replies: <n>. Phases: <p>. Last replies: <r>`
 
-A read that finished or timed out slowly. Phases: `to first request`, `to first response`, `to threshold` (read
+A read that finished or timed out slowly. `Re-reads of disagreeing replies` counts the rounds in which a threshold of
+stores had answered but could not be restored (commits in flight) and every answering store was read again
+(`BaseReadDriver.rereadIfStalled`). Phases: `to first request`, `to first response`, `to threshold` (read
 threshold reached), `to completion`. `Last replies` reads as in the snapshot above, the ages measured at completion.
 
 ## Host lines (one per store involved)

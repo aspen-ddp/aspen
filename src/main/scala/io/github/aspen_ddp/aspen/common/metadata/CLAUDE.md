@@ -113,6 +113,15 @@ restarted instance picks up where a crashed one stopped.
 - `MigratePoolToSetDurableTask`: moves a pool's stores onto its target set, as many transfers at once as
   `common.rebalancing.TransferSafety` admits. A store is migrated iff its device is in the target set; the target
   is re-read every pass, so a retarget needs no task change
+- Catching-up gate (`TransferStarter.start`, the one entry point for rebalance, migration and `transfer-store`): a
+  transfer is admitted only if `TransferSafety.isSafe` still holds with every other store of the pool that is
+  catching up counted offline (`TransferStarter.catchingUp`): one whose pool repoint key (`rp<index>`,
+  `StoragePoolState.getStoreRepointKey`, written with the PoolRepointed step of `DeviceMetadata`) is younger than
+  `TransferSafety.SettleAfterPoolChange` (30 s), or that has ErrorTree or UnackedCommits entries. A transferred store
+  always misses at least its own repoint write, so moving a second store before the first caught up can leave a
+  pool's objects decidable only through a store in transit (seen with the bootstrap pool on a 3-host cluster: every
+  Radicle read hung). Unknown (the check timed out, `CatchingUpReadTimeout`, 30 s) is `Rejected`; callers poll again.
+  The floor is checked first without them, so a transfer it rules out (most passes of a polling task) reads no trees
 - `FailedStorageDeviceDurableTask`: step 1 tombstones the device (leaves its set and host, status Failed, ids
   zeroed); step 2 moves one store per pass to a device from its pool's set, marked Rebuilding. The tombstone's store
   map is the work list. It skips entries that are stale bookkeeping (TransferringIn, or the pool no longer names this

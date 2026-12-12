@@ -676,6 +676,73 @@ class BaseReadDriverSuite  extends AsyncFunSuite with Matchers {
     awaitedBy(m) should be (List.fill(3)(ds0 -> Set(t)))
   }
 
+  // Re-reads of disagreeing replies (BaseReadDriver.rereadIfStalled)
+
+  private val u = TransactionId(new UUID(0, 8))
+  private val uRev = ObjectRevision(u)
+
+  test("replies that reach the threshold but disagree are re-read after a short delay, lock holders awaiting their locks") {
+    val m = new SchedulingClient
+    val r = mkReader(m)
+    // Three revisions, one store each: commits are mid-flight, and this client knows none of them committed
+    reply(r, ds0, rev, Set())
+    m.scheduler.pending shouldBe empty // below the threshold: the other stores' replies are still to come
+    reply(r, ds1, tRev, Set(u))
+    m.requests shouldBe Nil
+    m.scheduler.pending.size shouldBe 1
+    reply(r, ds2, uRev, Set())
+    m.scheduler.pending.size shouldBe 1 // one re-read at a time
+
+    m.scheduler.runNext() shouldBe BaseReadDriver.StallRereadStart
+    awaitedBy(m).toSet shouldBe Set(ds0 -> Set(), ds1 -> Set(u), ds2 -> Set())
+
+    // The re-read's replies still disagree: the next waits twice as long
+    reply(r, ds0, rev, Set())
+    m.scheduler.pending shouldBe empty // a threshold of fresh replies is needed again
+    reply(r, ds2, uRev, Set())
+    m.scheduler.pending.size shouldBe 1
+    m.scheduler.runNext() shouldBe BaseReadDriver.StallRereadStart * 2
+
+    // Settled: the read completes and schedules nothing more
+    reply(r, ds1, uRev, Set())
+    r.readResult.value.get.get.revision should be (uRev)
+    m.scheduler.pending shouldBe empty
+  }
+
+  test("the delay between re-reads of disagreeing replies is capped below the full resend") {
+    val m = new SchedulingClient
+    val r = mkReader(m)
+    val delays = (1 to 10).map: _ =>
+      reply(r, ds0, rev, Set())
+      reply(r, ds1, tRev, Set())
+      m.scheduler.runNext()
+    delays.max shouldBe BaseReadDriver.StallRereadMax
+    BaseReadDriver.StallRereadMax should be < 2.seconds
+  }
+
+  test("replies being re-read for a known-committed lock do not count toward a re-read of disagreeing replies") {
+    val m = new SchedulingClient:
+      override val txStatusCache: TransactionStatusCache = new TransactionStatusCache()
+    val r = mkReader(m)
+    m.txStatusCache.transactionCommitted(t)
+    reply(r, ds0, rev, Set(t))
+    reply(r, ds1, rev, Set(t))
+    reply(r, ds2, tRev, Set())
+    m.scheduler.pending shouldBe empty
+  }
+
+  test("a scheduled re-read of disagreeing replies is not sent once the read has completed") {
+    val m = new SchedulingClient
+    val r = mkReader(m)
+    reply(r, ds0, rev, Set())
+    reply(r, ds1, tRev, Set())
+    m.scheduler.pending.size shouldBe 1
+    reply(r, ds2, tRev, Set())
+    r.readResult.value.get.get.revision should be (tRev)
+    m.scheduler.runNext()
+    m.requests shouldBe Nil
+  }
+
   // Slow-read diagnostics
 
   private def slowClient(policy: SlowOpPolicy = SlowOpPolicy.Default): RecordingClient =

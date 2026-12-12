@@ -137,7 +137,9 @@
   missed-update repair. A collision is an ordinary abort vote, even with an already-completed transaction, except
   one with a lock holder the transaction is built on (it requires the revision the holder writes): the store then
   withholds its vote until the holder releases its locks, or for `Tx.CollisionWait` (500 ms, checked at heartbeat),
-  so a single writer's next transaction need not abort while a store is behind on the previous one's outcome
+  so a single writer's next transaction need not abort while a store is behind on the previous one's outcome. A
+  `RevisionMismatch` on the revision of a transaction the store holds but has not applied waits the same way, and a
+  committed transaction applies only after such a predecessor (`server/transaction/CLAUDE.md`, Unapplied predecessors)
 - Store identity: `StoreIncarnationFile` keeps the store's incarnation UUID in its directory's `incarnation` file (written
   with `DurableFiles.write` by `StoreCreation` when the directory is made, and replaced by a rebuild's `finish`). It
   survives restarts and transfers (the archive is the whole directory) and changes only on a rebuild. A load only reads

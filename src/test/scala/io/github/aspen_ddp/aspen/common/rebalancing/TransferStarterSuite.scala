@@ -5,7 +5,11 @@ import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState,
                                             StorageDeviceState}
+import io.github.aspen_ddp.aspen.client.TestTransactions
+import io.github.aspen_ddp.aspen.common.metadata.StoragePoolState
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.store.StoreId
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -171,6 +175,68 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
              tx.overwrite(setPtr, setDos.revision, DataBuffer(StorageDeviceSetState(setDos).copy(
                pendingTransfers = List((store0, sourceId, net.secondDeviceId))).toBytes))
              Future.unit
+      _ <- waitForTransactionsToComplete()
+      result <- TransferStarter.start(client, store0, net.secondDeviceId)
+    yield
+      result should be(StartResult.Started)
+
+  /** Writes the repoint key a completed transfer of `storeId` leaves in its pool's state, as of now */
+  private def markRepointed(storeId: StoreId): Future[Unit] =
+    given ExecutionContext = executionContext
+    val key = StoragePoolState.getStoreRepointKey(storeId.poolIndex)
+    client.transactUntilSuccessful: tx =>
+      for
+        ptr <- client.getStoragePoolPointer(storeId.poolId)
+        kvos <- client.read(ptr)
+      yield
+        tx.replaySafe("test")
+        val req = kvos.contents.get(key) match
+          case Some(vs) => KeyValueUpdate.KeyRevision(key, vs.revision)
+          case None => KeyValueUpdate.DoesNotExist(key)
+        tx.update(ptr, None, None, List(req), List(Insert(key, Array[Byte]())))
+
+  /** Puts an entry for `storeId` in its pool's ErrorTree, as a missed update would */
+  private def addErrorEntry(storeId: StoreId): Future[Unit] =
+    given ExecutionContext = executionContext
+    for
+      pool <- client.getStoragePool(storeId.poolId)
+      tx = TestTransactions.withoutMissedUpdateTracking(TestTransactions.replaySafe(client.newTransaction()))
+      _ <- pool.errorTree.set(Key(Array[Byte](storeId.poolIndex, 7)), Value(Array[Byte](1)))(using tx)
+      _ <- tx.commit()
+    yield ()
+
+  atest("start is Rejected while another store of the pool came online on a new device within the settle period"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ <- markRepointed(store1)
+      _ <- waitForTransactionsToComplete()
+      result <- TransferStarter.start(client, store0, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      src <- statusOf(sourceId, store0)
+    yield
+      result should be(StartResult.Rejected)
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+
+  atest("start is Rejected while another store of the pool has a repair entry"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ <- addErrorEntry(store1)
+      _ <- waitForTransactionsToComplete()
+      result <- TransferStarter.start(client, store0, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      src <- statusOf(sourceId, store0)
+    yield
+      result should be(StartResult.Rejected)
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+
+  atest("a store catching up may itself be moved: the others hold everything it missed"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ <- addErrorEntry(store0)
+      _ <- markRepointed(store0)
       _ <- waitForTransactionsToComplete()
       result <- TransferStarter.start(client, store0, net.secondDeviceId)
     yield

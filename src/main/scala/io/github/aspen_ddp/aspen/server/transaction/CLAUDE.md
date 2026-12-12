@@ -358,6 +358,20 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   then votes abort naming the waiter: a waiter may wait on a holder that needs a vote another store's waiter
   withholds, and the abort ends such a cross-store cycle. A holder that never resolves (undecidable expiry tally)
   holds the waiter for as long as its locks: beyond the write threshold's margin, alarmed, no way out
+- Unapplied predecessors (`Tx.unappliedPredecessor`, `Frontend.holdsUnapplied`): a single writer's next transaction
+  can reach a store before the previous one applied there with no lock to wait for, when that store voted on neither
+  (its votes were not needed, or arrived after the outcome: `OutcomeKnown`). A requirement whose required revision is
+  that of a transaction this store holds and has not yet released (`releaseObjects`: applied or concluded) is waited
+  for like a lock holder. At vote: a `RevisionMismatch` on such a revision joins `awaitableHolders` (withheld at most
+  `Tx.CollisionWait`, then the check repeats and votes as it finds). At apply: a committed transaction that holds no
+  locks waits in `awaitLockOrder` for each such predecessor of an object it changes whose revision the object is not
+  at yet (`unappliedPredecessors`), through `awaitLocksReleased` only, never `lockOrderWaiters`, so no vote waits for
+  it and a predecessor never waits for its successor. Never once queued for its turn (`commitQueued`): it is then in
+  `heldCommits`, where the predecessor's own commit would queue behind it (`holdForTurn`), each waiting for the other. Sound: the successor committed on the predecessor's revision,
+  so the predecessor committed; each outcome comes from its own leader, so they can arrive in either order. Without
+  it the successor fails its re-check, the store is behind on the object, and every later write of it fails the same
+  way until repair (each one marked, each finalization waiting `errorTimeout`). A required revision this store holds
+  no transaction for is a real conflict or a store already behind: it votes abort at once, as before
 - A commit decision can overtake the data too. The store holds the commit until the data, a client's prepare, or
   TxFinalized arrives, then applies it and sends TxCommitted, so the driver marks no missed update for that store
   if the data beat the finalizer's `errorTimeout` (2 s). Stores that miss it are marked in the ErrorTree

@@ -60,6 +60,13 @@ abstract class BaseReadDriver(
   /** Each store's last reply and when it arrived (nanoTime), for the slow lines' "how long ago" */
   private var lastResponses: Map[StoreId, BaseReadDriver.Reply] = Map()
   private var committedLockRereads = 0
+  private var stallRereads = 0
+
+  /** Stalled reads (`rereadIfStalled`): the delay before the next re-read, and whether one is scheduled */
+  private var stallBackoff: FiniteDuration = BaseReadDriver.StallRereadStart
+  private var stallRereadPending = false
+  /** Stores whose latest reply went to the object reader; one being re-read for another reason is not among them */
+  private var readerReplies: Set[StoreId] = Set()
   private var committedLockStoresReported: Set[StoreId] = Set()
 
   /** Stores whose last reply went to the object reader holding locks of transactions not then known to have
@@ -92,8 +99,36 @@ abstract class BaseReadDriver(
       case (store, locks) if holdsKnownCommittedLock(store, locks) => store -> knownCommitted(store, locks)
     ready.foreach: (store, committed) =>
       undecidedLockStores -= store
+      readerReplies -= store
       committedLockRereads += 1
       sendReadRequest(store, committed)
+
+  /** Re-reads the stores whose replies went to the object reader, after a short backoff, when at least
+    * `consistentRestoreThreshold` of them have and the object still cannot be restored: their replies disagree because commits are mid-flight (some
+    * stores applied a transaction, others hold its lock or have not seen it yet), and none of them holds a lock this
+    * client knows committed, so nothing else would re-read before the next full resend (`initialReadDelay`, 2 s).
+    * Such commits settle in milliseconds. A store whose reply held locks is re-read with `awaitCommit` naming them,
+    * so it parks the reply until they resolve either way (Frontend.parkRead) rather than answering with them again.
+    * The backoff starts at `StallRereadStart` and doubles to `StallRereadMax` per read; one re-read is scheduled at
+    * a time. A settled read uses it too: a settling store's re-read names the locks its reply held, as
+    * `rereadSettling` would, and the backoff bounds a store at Frontend.MaxParkedReads answering at once */
+  private def rereadIfStalled(): Unit =
+    if !promise.isCompleted && !stallRereadPending &&
+       readerReplies.size >= ida.consistentRestoreThreshold then
+      stallRereadPending = true
+      val delay = stallBackoff
+      stallBackoff = (stallBackoff * 2).min(BaseReadDriver.StallRereadMax)
+      client.backgroundTaskManager.schedule(delay):
+        synchronized:
+          stallRereadPending = false
+          if !promise.isCompleted then
+            stallRereads += 1
+            readerReplies.foreach: store =>
+              val locks = lastResponses.get(store).flatMap(_.result.toOption)
+                .map(_.lockedWriteTransactions).getOrElse(Set[TransactionId]())
+              undecidedLockStores -= store
+              sendReadRequest(store, locks)
+            readerReplies = Set()
 
   /** A settled read (`settle`) hands the object reader no store's reply until that store holds none of the write locks
     * its first reply held: such a reply is re-read with `awaitCommit` naming them, so the store parks it until they
@@ -206,6 +241,7 @@ abstract class BaseReadDriver(
         "to threshold" -> thresholdReached, "to completion" -> completed))
       logger.warn(s"SLOW READ $readUUID of object ${objectPointer.id} took ${elapsedMillis}ms and $outcome. " +
         s"Retries: $retryCount. Re-reads for locks of committed transactions: $committedLockRereads. " +
+        s"Re-reads of disagreeing replies: $stallRereads. " +
         s"Phases: $phases. Last replies: ${responseSummary(completed)}")
 
   protected val promise: Promise[ObjectState] = Promise()
@@ -287,6 +323,7 @@ abstract class BaseReadDriver(
     val isAllocationPending = response.result == Left(ReadError.AllocationPending)
 
     if (isUnknownStoreResponse || isAllocationPending || hasLocksForKnownCommittedTransactions || settleLocks.nonEmpty) {
+      readerReplies -= response.fromStore
       // We know for certain that the response from this store has out-of-date information, or a settled read awaits
       // the locks its first reply held. Transactions _should_ resolve quickly so we re-read from the store at once (a
       // settled re-read the store answered without parking backs off first: rereadSettling)
@@ -305,6 +342,7 @@ abstract class BaseReadDriver(
       if settling then
         settleBackoff -= response.fromStore
         settleSentAt -= response.fromStore
+      readerReplies += response.fromStore
       response.result.foreach: cs =>
         if cs.lockedWriteTransactions.nonEmpty then
           undecidedLockStores += response.fromStore -> cs.lockedWriteTransactions
@@ -352,6 +390,8 @@ abstract class BaseReadDriver(
     }
     if !promise.isCompleted && undecidedLockStores.nonEmpty then
       rereadStoresWithNewlyCommittedLocks()
+    if !promise.isCompleted then
+      rereadIfStalled()
     objectReader.receivedResponsesFromAllStores
   }
 
@@ -374,6 +414,11 @@ object BaseReadDriver:
     * one that can */
   val SettleBackoffStart: FiniteDuration = FiniteDuration(10, MILLISECONDS)
   val SettleBackoffMax: FiniteDuration = io.github.aspen_ddp.aspen.server.store.Frontend.ParkedReadWait
+
+  /** Stalled reads (`rereadIfStalled`): the first and largest delay before re-reading stores whose replies disagree.
+    * The largest stays below the client's full resend (`initialReadDelay`, 2 s) */
+  val StallRereadStart: FiniteDuration = FiniteDuration(10, MILLISECONDS)
+  val StallRereadMax: FiniteDuration = FiniteDuration(500, MILLISECONDS)
 
   /** An object under load can hold thousands of locks, and every client thread waits while a line is written */
   val MaxLocksReported: Int = 3

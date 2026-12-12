@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse}
 import io.github.aspen_ddp.aspen.common.objects.{ByteRanges, DataObjectPointer, FullObject, KeyRange, KeySet, KeyValueObjectPointer, MetadataOnly, ObjectPointer, ReadError, ReadType}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
+import io.github.aspen_ddp.aspen.common.util.{SlowOp, SlowOpThrottle}
 import scribe.{Level, Logging}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -45,7 +46,17 @@ abstract class BaseReadDriver(
 
   protected var retryCount = 0
 
-  private val startNanos = System.nanoTime()
+  /** The clock settled re-reads and slow-read diagnostics are timed by; tests override it */
+  protected def nanoTime(): Long = System.nanoTime()
+
+  // Milestones, in nanoTime() time. SlowOp.Unset until reached. Written under the driver's lock: a fast read costs a
+  // few Long writes and nothing else
+  private val startNanos: Long = nanoTime()
+  private var firstSent: Long = SlowOp.Unset
+  private var firstResponse: Long = SlowOp.Unset
+  private var thresholdReached: Long = SlowOp.Unset
+  private var completed: Long = SlowOp.Unset
+  private var throttle: SlowOpThrottle = null // Allocated on first use: fast reads never need it
   private var lastResponses: Map[StoreId, Either[ReadError.Value, ReadResponse.CurrentState]] = Map()
   private var committedLockRereads = 0
   private var committedLockStoresReported: Set[StoreId] = Set()
@@ -111,9 +122,6 @@ abstract class BaseReadDriver(
   private var settleBackoff: Map[StoreId, FiniteDuration] = Map()
   private var settleDelayed: Set[StoreId] = Set()
 
-  /** The clock settled re-reads are timed by; tests override it */
-  protected def nanoTime(): Long = System.nanoTime()
-
   def settle(): Unit = synchronized { settling = true }
 
   /** Re-reads a settling store awaiting `locks`. A parked re-read names the awaited locks and is answered early only
@@ -151,7 +159,31 @@ abstract class BaseReadDriver(
       awaitedLocks += store -> pending
       pending
 
-  private def elapsedMillis: Long = (System.nanoTime() - startNanos) / 1000000
+  private def elapsedMillis: Long = (nanoTime() - startNanos) / 1000000
+
+  private def isSlow: Boolean =
+    val policy = client.slowOps
+    policy.enabled && nanoTime() - startNanos >= policy.threshold.toNanos
+
+  override def ageNanos(now: Long): Long = synchronized { now - startNanos }
+
+  /** The report line for this read if it is slow and due under `client.slowOps`. None once complete, or when not due */
+  override def slowSnapshot(now: Long): Option[String] = synchronized {
+    if promise.isCompleted then None
+    else
+      if throttle == null then throttle = new SlowOpThrottle(startNanos)
+      if !throttle.due(client.slowOps, now) then None
+      else Some(renderSnapshot(now))
+  }
+
+  /** The snapshot text, ignoring the throttle. Bounded: object content is never described, only each store's last
+    * reply summary and the stores not heard from */
+  protected def renderSnapshot(now: Long): String = synchronized {
+    val silent = (0 until ida.width).map(i => StoreId(objectPointer.poolId, i.toByte)).filterNot(lastResponses.contains)
+      .map(_.poolIndex).mkString(",")
+    s"SLOW READ $readUUID ${objectPointer.objectType} ${objectPointer.id} age ${(now - startNanos) / 1_000_000L}ms, " +
+      s"resends ${math.max(0, retryCount - 1)}, comment \"$comment\": $responseSummary; no reply: $silent"
+  }
 
   /** The last reply of each store: revision, timestamp and write locks, or the error */
   private def responseSummary: String =
@@ -164,10 +196,13 @@ abstract class BaseReadDriver(
 
   /** A slow read: every store's last reply shows what the result was chosen from */
   private def reportIfSlow(outcome: String): Unit =
-    if elapsedMillis >= BaseReadDriver.SlowReadMillis then
-      logger.warn(s"Read UUID $readUUID of object ${objectPointer.id} took ${elapsedMillis}ms and $outcome. " +
+    if completed == SlowOp.Unset then completed = nanoTime()
+    if isSlow then
+      val phases = SlowOp.phases(startNanos, List("to first request" -> firstSent, "to first response" -> firstResponse,
+        "to threshold" -> thresholdReached, "to completion" -> completed))
+      logger.warn(s"SLOW READ $readUUID of object ${objectPointer.id} took ${elapsedMillis}ms and $outcome. " +
         s"Retries: $retryCount. Re-reads for locks of committed transactions: $committedLockRereads. " +
-        s"Last replies: $responseSummary")
+        s"Phases: $phases. Last replies: $responseSummary")
 
   protected val promise: Promise[ObjectState] = Promise()
 
@@ -195,6 +230,7 @@ abstract class BaseReadDriver(
   /** Sends a Read request to the specified store. */
   protected def sendReadRequest(dataStoreId: StoreId, awaitCommit: Set[TransactionId] = Set()): Unit = {
     logger.trace(s"Read UUID $readUUID: Sending read request for object ${objectPointer.id} to store $dataStoreId. Comment: $comment")
+    if firstSent == SlowOp.Unset then firstSent = nanoTime()
     client.messenger.sendClientRequest(Read(dataStoreId, client.clientId, readUUID, objectPointer, readType, awaitCommit))
   }
 
@@ -215,6 +251,7 @@ abstract class BaseReadDriver(
   def receiveReadResponse(response:ReadResponse): Boolean = synchronized {
     logger.trace(s"Read UUID $readUUID: Received read response from store ${response.fromStore}")
 
+    if firstResponse == SlowOp.Unset then firstResponse = nanoTime()
     lastResponses += response.fromStore -> response.result
 
     undecidedLockStores -= response.fromStore
@@ -250,7 +287,7 @@ abstract class BaseReadDriver(
       // settled re-read the store answered without parking backs off first: rereadSettling)
       if hasLocksForKnownCommittedTransactions then
         committedLockRereads += 1
-        if elapsedMillis >= BaseReadDriver.SlowReadMillis && !committedLockStoresReported.contains(response.fromStore) then
+        if isSlow && !committedLockStoresReported.contains(response.fromStore) then
           committedLockStoresReported += response.fromStore
           logger.warn(s"Read UUID $readUUID of object ${objectPointer.id}: store ${response.fromStore} still holds a " +
             s"lock of a committed transaction after ${elapsedMillis}ms. Replies so far: $responseSummary")
@@ -269,6 +306,7 @@ abstract class BaseReadDriver(
 
       objectReader.receiveReadResponse(response).foreach { e =>
         if (!promise.isCompleted) {
+          thresholdReached = nanoTime()
           val result = e match {
             case Left(err) => Left(err)
             case Right(os) =>
@@ -329,9 +367,6 @@ object BaseReadDriver:
   val SettleBackoffStart: FiniteDuration = FiniteDuration(10, MILLISECONDS)
   val SettleBackoffMax: FiniteDuration = io.github.aspen_ddp.aspen.server.store.Frontend.ParkedReadWait
 
-  /** Reads slower than this are logged with every store's last reply */
-  val SlowReadMillis: Long = 2000
-
   /** An object under load can hold thousands of locks, and every client thread waits while a line is written */
   val MaxLocksReported: Int = 3
 
@@ -369,7 +404,7 @@ object BaseReadDriver:
           if !promise.isCompleted then
             ec.execute(() => if !promise.isCompleted then sendReadRequests())
           if count * ResendEvery.toMillis == HungAfter.toMillis then
-            objectReader.debugLogStatus(s"*** HUNG READ in test $test", s => logger.warn(s))
+            logger.warn(s"*** HUNG READ in test $test: ${renderSnapshot(nanoTime())}")
 
       val checkerThread = new Thread(myRunnable, "waitForReadCompleteThread")
 

@@ -27,6 +27,13 @@ trait ReadDriver {
 
   /** Returns True when all stores have been heard from */
   def receiveReadResponse(response:ReadResponse): Boolean
+
+  /** Nanoseconds since the read started, on the clock `now` is read from. Used to order slow reads */
+  def ageNanos(now: Long): Long = 0L
+
+  /** The report line for this read if it is slow and due under the client's slow-operation policy. None once the read
+    * is complete, or when not due */
+  def slowSnapshot(now: Long): Option[String] = None
 }
 
 object ReadDriver {

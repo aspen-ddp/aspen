@@ -13,7 +13,8 @@ import io.github.aspen_ddp.aspen.server.store.{KVObjectState, ValueState => Stor
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
-import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.LogCapture
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
 import org.scalatest.funsuite.AsyncFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -673,5 +674,96 @@ class BaseReadDriverSuite  extends AsyncFunSuite with Matchers {
     (1 to 3).foreach(_ => reply(r, ds0, rev, Set(t)))
     m.scheduler.pending shouldBe empty
     awaitedBy(m) should be (List.fill(3)(ds0 -> Set(t)))
+  }
+
+  // Slow-read diagnostics
+
+  private def slowClient(policy: SlowOpPolicy = SlowOpPolicy.Default): RecordingClient =
+    new RecordingClient:
+      override def slowOps: SlowOpPolicy = policy
+
+  /** A read whose clock the test sets. The clock starts at 1_000_000_000 */
+  private def clockedReader(m: ReadDriverClient, pointer: ObjectPointer = ptr): (BaseReadDriver, Long => Unit) =
+    var now = 1_000_000_000L
+    val r = new BaseReadDriver(m, pointer, ida, readUUID, "why", FullObject()):
+      given ec: ExecutionContext = this.client.clientContext
+      override protected def nanoTime(): Long = now
+    (r, (to: Long) => now = to)
+
+  private val Start = 1_000_000_000L
+  private val Sec = 1_000_000_000L
+
+  test("slow snapshot lists each store's last reply or silence") {
+    val (r, _) = clockedReader(slowClient())
+    r.begin()
+    reply(r, ds0, rev, Set(t))
+    reply(r, ds2, tRev, Set()) // disagree: the read stays open
+    val text = r.slowSnapshot(Start + 1_500_000_000L).get
+    text should (include(readUUID.toString) and include("no reply: 1") and include("locks=") and include("resends") and
+      include("age 1500ms") and include("SLOW READ"))
+    r.ageNanos(Start + Sec) should be (Sec)
+  }
+
+  test("snapshot of a large KV object is bounded") {
+    val (r, _) = clockedReader(slowClient(), kvptr)
+    val ts = HLCTimestamp.now
+    val big = Some(KVObjectState.encode(None, None, None, None,
+      (0 until 10_000).map(i => Key(java.nio.ByteBuffer.allocate(4).putInt(i).array()) ->
+        new StoreValueState(Value(Array[Byte](1)), ObjectRevision(TransactionId(new UUID(1, i))), ts)).toMap))
+    r.receiveReadResponse(ReadResponse(client, ds0, readUUID, ts,
+      Right(ReadResponse.CurrentState(rev, ref, ts, 5, big, Set(t)))))
+    r.receiveReadResponse(ReadResponse(client, ds1, readUUID, ts,
+      Right(ReadResponse.CurrentState(tRev, ref, ts, 5, big, Set(t, later)))))
+    r.readResult.isCompleted should be (false)
+    r.slowSnapshot(Start + 1_500_000_000L).get.length should be < 2000
+  }
+
+  test("snapshot is throttled, and none once completed") {
+    val (r, _) = clockedReader(slowClient())
+    r.slowSnapshot(Start + 500_000_000L) should be (None)
+    r.slowSnapshot(Start + 1_100_000_000L).isDefined should be (true)
+    r.slowSnapshot(Start + 1_200_000_000L) should be (None)
+    reply(r, ds0, rev, Set())
+    reply(r, ds1, rev, Set())
+    r.readResult.isCompleted should be (true)
+    r.slowSnapshot(Start + 60 * Sec) should be (None)
+  }
+
+  test("a disabled policy gives no snapshot") {
+    val (r, _) = clockedReader(slowClient(SlowOpPolicy.Disabled))
+    r.slowSnapshot(Start + 60 * Sec) should be (None)
+  }
+
+  test("completed-slowly line uses the policy threshold and phases") {
+    val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn): rec =>
+      val text = rec.messages.map(_.logOutput.plainText).mkString
+      if text.contains(readUUID.toString) then lines.add(text)
+    val (r, setNow) = clockedReader(slowClient(SlowOpPolicy(threshold = 500.millis)))
+    LogCapture.during(LogCapture.Aspen, handler):
+      r.begin()
+      setNow(Start + 100_000_000L)
+      reply(r, ds0, rev, Set())
+      setNow(Start + 600_000_000L)
+      reply(r, ds1, rev, Set())
+    r.readResult.isCompleted should be (true)
+    val slow = lines.toArray.map(_.toString).filter(_.contains("SLOW READ"))
+    slow.length should be (1)
+    slow.head should (include("first response") and include("600ms"))
+  }
+
+  test("a read faster than the policy threshold logs nothing") {
+    val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn): rec =>
+      val text = rec.messages.map(_.logOutput.plainText).mkString
+      if text.contains(readUUID.toString) then lines.add(text)
+    val (r, setNow) = clockedReader(slowClient(SlowOpPolicy(threshold = 500.millis)))
+    LogCapture.during(LogCapture.Aspen, handler):
+      r.begin()
+      setNow(Start + 400_000_000L)
+      reply(r, ds0, rev, Set())
+      reply(r, ds1, rev, Set())
+    r.readResult.isCompleted should be (true)
+    lines.size should be (0)
   }
 }

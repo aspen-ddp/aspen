@@ -720,7 +720,7 @@ abstract class TransactionDriver(
       if (resolved && !resolvedValue)
         splitDecision("late commit after an abort resolution; ignored")
       else {
-        logger.info(s"Tx ${txd.transactionId} on store $storeId: late commit, finalization actions already ran")
+        logger.debug(s"Tx ${txd.transactionId} on store $storeId: late commit, finalization actions already ran")
         late = true
         resolved = true
         resolvedValue = true

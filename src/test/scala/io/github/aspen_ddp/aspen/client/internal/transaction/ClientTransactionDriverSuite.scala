@@ -223,7 +223,7 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
     */
   private def logNaming(txid: TransactionId)(f: => Unit): List[(scribe.Level, String)] =
     val lines = new java.util.concurrent.LinkedBlockingQueue[(scribe.Level, String)]()
-    val handler = scribe.handler.LogHandler(scribe.Level.Info): r =>
+    val handler = scribe.handler.LogHandler(scribe.Level.Debug): r =>
       val text = r.logOutput.plainText
       if text.contains(txid.toString) then lines.add((r.level, text))
     LogCapture.during(classOf[SimpleClientTransactionDriver].getName, handler)(f)
@@ -275,7 +275,7 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       f.now += giveUp.toMillis + 1
       val log = logNaming(d.txd.transactionId)(d.tick())
       d.stopped.isCompleted shouldBe true
-      log.map(_._1) shouldBe List(scribe.Level.Info)
+      log.map(_._1) shouldBe List(scribe.Level.Debug)
       log.head._2 should not include "outcome unknown"
     finally f.done()
 

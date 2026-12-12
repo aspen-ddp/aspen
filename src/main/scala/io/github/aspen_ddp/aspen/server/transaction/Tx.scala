@@ -556,7 +556,7 @@ class Tx( trs: TransactionRecoveryState,
           .filter(h => frontend.holdsLocks(h) && changedHere.exists(frontend.changes(h, _)))
     if waitFor.nonEmpty then
       if !lockOrderWaitRegistered then
-        logger.info(s"Tx $transactionId on store $storeId committed: its apply waits for the commit votes of " +
+        logger.debug(s"Tx $transactionId on store $storeId committed: its apply waits for the commit votes of " +
           s"$waitFor, which hold locks on objects it changes")
       lockOrderWaitRegistered = true
       applyWaitingOn = waitFor
@@ -1130,7 +1130,7 @@ class Tx( trs: TransactionRecoveryState,
       // safe, ends any cycle of such waits across stores (lockOrderBlocked)
       waitingOn = Set()
       awaitingInFlightCommits = Set()
-      logger.info(s"Tx $transactionId on store $storeId votes abort: committed transactions waiting in lock order " +
+      logger.debug(s"Tx $transactionId on store $storeId votes abort: committed transactions waiting in lock order " +
         s"to apply over the objects ${lockWaits.keySet} withheld its vote for ${Tx.CollisionWait}")
       decideDisposition(lockWaits.map((oid, waiter) => oid -> TransactionCollision(waiter)), Nil)
     else if inFlight.nonEmpty && oresolution.isEmpty && !outcomeKnown then
@@ -1221,7 +1221,7 @@ class Tx( trs: TransactionRecoveryState,
     * owed the commit.
     */
   private def proveCommitted(): Unit =
-    logger.info(s"Tx $transactionId on store $storeId: objects $appliedHere already show its update, so it committed. " +
+    logger.debug(s"Tx $transactionId on store $storeId: objects $appliedHere already show its update, so it committed. " +
       s"Telling $lastProposer")
     provenCommitted = true
     // A response held for the objects to load stays: its promise was given, and it may answer a driver's post-proof
@@ -1256,13 +1256,13 @@ class Tx( trs: TransactionRecoveryState,
     // non-voter is not counted toward the write threshold, so this costs at most a repair pass
     if appliesNothing then
       if notOwedHere then
-        logger.info(s"Tx $transactionId. Store $storeId is owed nothing through its UnackedCommits entry: nothing " +
+        logger.debug(s"Tx $transactionId. Store $storeId is owed nothing through its UnackedCommits entry: nothing " +
           s"is applied")
       else if recoveredNonVoter then
-        logger.info(s"Tx $transactionId. Store $storeId recovered it without a commit vote: nothing is applied, its " +
+        logger.debug(s"Tx $transactionId. Store $storeId recovered it without a commit vote: nothing is applied, its " +
           s"objects $changedHere are reported for repair")
       else
-        logger.info(s"Tx $transactionId. Store $storeId holds an applied stub for it: nothing is applied again")
+        logger.debug(s"Tx $transactionId. Store $storeId holds an applied stub for it: nothing is applied again")
       pendingObjectCommits = 0
       issuedCommits = Set()
       // Reported as not committed here: a store holding a stub may never have seen the transaction (owed, no Tx), so
@@ -1345,7 +1345,7 @@ class Tx( trs: TransactionRecoveryState,
       allocatedOver) ++
       recoveredApplied
     if alreadyApplied.nonEmpty then
-      logger.info(s"Tx $transactionId. Store $storeId already holds the committed update of objects $alreadyApplied")
+      logger.debug(s"Tx $transactionId. Store $storeId already holds the committed update of objects $alreadyApplied")
 
     result.skippedReasons.filterNot((objectId, _) => failedHere.contains(objectId) || alreadyApplied.contains(objectId))
       .foreach { (objectId, reason) =>
@@ -1370,7 +1370,7 @@ class Tx( trs: TransactionRecoveryState,
     // A recovered transaction that did not vote commit here never gets this far: it applies nothing (doCommit)
     val reportedReinserts = toCommit.map(_.objectId).filter(reinserts.contains)
     if reportedReinserts.nonEmpty then
-      logger.info(s"Tx $transactionId. Store $storeId applies a blind Insert of an absent key to objects " +
+      logger.debug(s"Tx $transactionId. Store $storeId applies a blind Insert of an absent key to objects " +
         s"${reportedReinserts.mkString(", ")}, on which a later write may have deleted it: reported for repair")
 
     // Assigned before the commit loop: a synchronous backend completes inside it
@@ -1783,7 +1783,7 @@ class Tx( trs: TransactionRecoveryState,
         // through a late or relay path): an entry may name this store, so it looks first (addendum A, case 3)
         if !forgetLookupHeld then
           forgetLookupHeld = true
-          logger.info(s"Tx $transactionId on store $storeId: late commit of an applied transaction, looking up its " +
+          logger.debug(s"Tx $transactionId on store $storeId: late commit of an applied transaction, looking up its " +
             s"UnackedCommits entry before forgetting it")
           frontend.requestUnackedLookup(this)
       case None if disposition == TransactionDisposition.VoteCommit && frontend.hasAppliedStub(transactionId) =>
@@ -1792,7 +1792,7 @@ class Tx( trs: TransactionRecoveryState,
       case None if disposition == TransactionDisposition.VoteCommit =>
         if !lateCommitHeld then
           lateCommitHeld = true
-          logger.info(s"Tx $transactionId on store $storeId: late commit, looking up its UnackedCommits entry")
+          logger.debug(s"Tx $transactionId on store $storeId: late commit, looking up its UnackedCommits entry")
           frontend.requestUnackedLookup(this)
       case _ =>
         applyNothing(committed = true, finalMessage = true, late = true)
@@ -1823,7 +1823,7 @@ class Tx( trs: TransactionRecoveryState,
     statusCache.updateStatus(transactionId,
       if committed then TransactionStatus.Committed else TransactionStatus.Aborted, finalized = finalMessage,
       late = late)
-    logger.info(s"Tx $transactionId on store $storeId applies nothing of its ${if late then "late " else ""}" +
+    logger.debug(s"Tx $transactionId on store $storeId applies nothing of its ${if late then "late " else ""}" +
       s"${if committed then "commit" else "abort"}: ${if provenCommitted then "it proved the commit" else "not owed"}")
     frontend.forget(this)
 
@@ -1868,7 +1868,7 @@ class Tx( trs: TransactionRecoveryState,
       // A late commit of a transaction applied here (lateCommit): the store already holds the update
       forgetLookupHeld = false
       stubDue = true
-      logger.info(s"Store $storeId found its UnackedCommits entry for applied transaction $transactionId: an " +
+      logger.debug(s"Store $storeId found its UnackedCommits entry for applied transaction $transactionId: an " +
         s"applied stub replaces its state")
       finalized(true)
       frontend.forget(this)
@@ -1906,7 +1906,7 @@ class Tx( trs: TransactionRecoveryState,
           s"applying its update to objects ${ids(issuedCommits)}" +
             (if issuedCommits.size < changed.size then s", skipping ${ids(changed -- issuedCommits)}" else "")
       val kind = if late then "late commit of transaction" else "committed transaction"
-      logger.info(s"Store $storeId learned $kind $transactionId from the UnackedCommits tree: $outcome")
+      logger.debug(s"Store $storeId learned $kind $transactionId from the UnackedCommits tree: $outcome")
       if late then
         frontend.forget(this)
 

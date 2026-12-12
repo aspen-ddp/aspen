@@ -39,6 +39,20 @@ class CommandLineProgramSuite extends AnyFunSuite with Matchers:
     execute(demo, "two")._1 shouldBe 7
     demo.ran shouldBe List("two")
 
+  test("execute strips global flags and reports a bad one as an error"):
+    val demo = Demo()
+    execute(demo, "--log-level=warn", "two", "--no-slow-op-reports")._1 shouldBe 7
+    demo.ran shouldBe List("two")
+    val (rc, out, _) = execute(demo, "one", "--slow-op-threshold=soon")
+    rc shouldBe 1
+    out should (startWith("Error:") and include("--slow-op-threshold"))
+    demo.ran shouldBe List("two")
+    GlobalOptions.current = GlobalOptions()
+
+  test("the top level help lists the global flags"):
+    execute(Demo(), "--help")._2 should (include("--log-level") and include("--slow-op-threshold") and
+      include("--no-slow-op-reports"))
+
   test("execute answers --help without running the command"):
     val demo = Demo()
     val (rc, out, _) = execute(demo, "one", "--help")

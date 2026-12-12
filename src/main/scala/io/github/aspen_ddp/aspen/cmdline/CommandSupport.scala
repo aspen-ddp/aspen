@@ -23,14 +23,11 @@ object CommandSupport:
   /** One line per record, the same on the terminal and in a log file. */
   val logFormat: scribe.format.Formatter = formatter"$dateFull $classNameSimple.$methodName:$line $messages$mdc"
 
-  /** Logs to the terminal and, when `extra` is given, also to that writer. */
+  /** Logs to the terminal and, when `extra` is given, also to that writer, at the levels of the command line's
+    * `--log-level` flags (info by default)
+    */
   def configureLogging(extra: Option[scribe.writer.Writer] = None): Unit =
-    val terminal = scribe.Logger.root
-      .clearHandlers()
-      .withHandler(formatter = logFormat, minimumLevel = Some(scribe.Level.Trace))
-    extra.fold(terminal)(w => terminal.withHandler(formatter = logFormat, writer = w,
-        minimumLevel = Some(scribe.Level.Trace)))
-      .replace()
+    LogSettings(GlobalOptions.current.log, extra)
 
   /** Awaits `f` and then runs `report` on the calling thread.
    *

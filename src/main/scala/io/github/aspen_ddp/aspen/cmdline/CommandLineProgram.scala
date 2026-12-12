@@ -182,6 +182,9 @@ abstract class CommandLineProgram[A <: ProgramArgs[A]](val programName: String):
      "" ::
      row(HelpFlag, "Prints this usage text") ::
      "" ::
+     "Global options, accepted anywhere on the command line:" ::
+     GlobalOptions.helpLines.map(row) :::
+     "" ::
      "Commands:" ::
      Commands.map(c => row(c.name, c.description)) :::
      "" ::
@@ -205,7 +208,16 @@ abstract class CommandLineProgram[A <: ProgramArgs[A]](val programName: String):
         case None => topLevelHelp)
 
   /** Runs the command line and returns its exit code, without draining the network or exiting */
-  def execute(args: Seq[String]): Int =
+  def execute(allArgs: Seq[String]): Int =
+    GlobalOptions.extract(allArgs) match
+      case Left(msg) =>
+        println(s"Error: $msg")
+        1
+      case Right((options, args)) =>
+        GlobalOptions.current = options
+        executeCommand(args)
+
+  private def executeCommand(args: Seq[String]): Int =
     // Before the parser, and before anything is started: a help request builds no client and
     // no network.
     helpRequest(args) match

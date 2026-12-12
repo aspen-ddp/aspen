@@ -143,3 +143,98 @@ TODO
       lock-wait case: how a store handles a prepare blocked behind a guard's shared lock past the horizon.
    5. Once settled, turn AmoebaIndexedFeatureTest on by default in amoebagraph-tinkerpop (its Backlog.txt,
       "Upstream: a stuck transaction in TestNetwork").
+
+4. Fix: a store that missed a hot object stays behind on it while writes continue (failure margin lost)
+
+   Symptom (scripts/stability/cluster.sh all, 3 hosts, default load mix, 2026-12-12; StabilityReport.md item 7)
+   - The load was clean (0 hung, failed or stale reads), but stores logged about 24,800 "cannot apply the committed
+     update" lines and about 4,400 store SLOW TX lines (2 s finalization waits). Almost all came from two stores:
+     - a metadata-pool store (...05:1, host c): about 17,200 failed applies, all on one object, MissingObject,
+       with no copy of the object on the store;
+     - bootstrap store ...01:2 (host a): about 6,800, RevisionMismatch, on two hot tree nodes.
+   - Both rates tracked the load and stopped when it stopped. The next repair scan after the writes stopped
+     repaired everything (336 repaired, 0 deferred).
+
+   Cause
+   - Rebalancing was still moving stores when the load began. ...05:1 arrived on host c 7 s before create-pool
+     ran. A just-arrived store mutes transactions started within its 10 s arrival margin (forget floor,
+     server/store/CLAUDE.md), so it missed the allocation of a load-pool metadata node. Every alloc-delete then
+     wrote that node, about 140 times a second.
+   - Each write committed with the other two stores. The behind store voted abort, failed its apply and was
+     marked, and each finalizer waited errorTimeout for it (hence the SLOW TX lines).
+   - Repair found the ErrorTree entry on every scan, but each pass deferred it. At that write rate a repair read
+     nearly always reports the object locked by an in-flight writer, and locked parts are deferred
+     (server/repair/CLAUDE.md). The proof that breaks lock deferrals (RepairProofs) runs only after
+     RepairPolicy.proofAfterDeferrals (10) deferred passes: 5 minutes at the 30 s scan floor, longer than the load.
+
+   Why it matters
+   - No data is lost: the object is on the two other stores, which meet the write threshold. But the pool has no
+     failure margin on that object for as long as the writes go on: one more lost store blocks writes to it. That
+     is margin loss from asynchrony alone (a transfer overlapping a pool creation), which must be fixed.
+
+   Suggested fixes (each touches the repair-process safety arguments; settle them in docs/safety/repair-process.md
+   first)
+   - Prove sooner for an entry whose object stays locked: count deferrals per attempt instead of per scan, and
+     retry such an entry a few times within a pass with a short backoff, proving once a small attempt count is
+     reached. The proof transaction collides with the writers, so give it the exclusive-preference treatment or
+     retry it promptly. Retrying alone won't help: at this rate the object is almost always locked.
+   - A store that lacks the object entirely holds nothing that conflicts with a lock holder's update. Consider
+     letting it take a whole-object install from a proven read instead of deferring on locks.
+   - Rescan a store sooner (below the 30 s floor) while one of its entries keeps being rewritten by new marks:
+     the entry's moving missedTimestamp says the store is behind on a live object.
+   - To reproduce: run cluster.sh all and start the load while rebalancing is still moving stores, or allocate a
+     hot object while one store is muted (FastCommitIntegrationSuite-style drop rules), then write it in a tight
+     loop and check the store catches up within a few scans.
+
+5. Investigate: flaky "no buffer leaks were reported" in the QUIC suites (Netty ByteBuf leak)
+
+   Symptom
+   - In one of four full sbt test runs on 2026-12-12 (branch stability-hunt), QuicNetRoutingSuite and
+     QuicConnectionSuite both failed their "no buffer leaks were reported" test (leakWatch.leaks() shouldBe Nil,
+     QuicTestPeer.watchLeaks). The other three runs passed, and the suites passed when rerun alone. The
+     stability-hunt changes do not touch the QUIC plugin, so this predates them. Flaky tests are not permitted.
+   - The leak record: a CompositeByteBuf (AdvancedLeakAwareCompositeByteBuf) last touched in
+     io.netty.channel.PendingWriteQueue.add, from QuicheQuicStreamChannel$QuicStreamChannelUnsafe
+     .writeWithoutCheckChannelState via QuicStreamChannel.write. So a frame was queued on a QUIC stream's pending
+     write queue and never written or released. A likely path is a stream or connection closed (or shut down by a
+     test's teardown) while writes were still pending, with the queue dropped without release.
+   - The full log of the failing run is saved at
+     /tmp/claude-1000/s/577661953705/scratchpad/quic-leak-run.log (scratch: copy it out if needed).
+
+   How to troubleshoot
+   1. Netty's leak detector is JVM-wide and reports when the buffer is garbage-collected, so the leaking test may
+      be in another suite that ran in parallel. Run the QUIC suites (and the integration suites using QUIC) in a
+      loop under load, with -Dio.netty.leakDetection.level=paranoid and more access records
+      (-Dio.netty.leakDetection.targetRecords), to get the allocation site and the full touch history.
+   2. Check every place the plugin closes a stream or connection with writes outstanding (send budget, MTU
+      handling, endpoint repair, WrongHost; common/network/implementations/quic/CLAUDE.md), and the plugin's
+      shutdown(linger) path, for a PendingWriteQueue whose buffers are dropped without release
+      (removeAndFailAll releases them; clearing or abandoning the queue does not).
+   3. If the leak is in test code (a QuicTestPeer write after close, or a teardown racing an in-flight write), fix
+      the test. If it is in the plugin, fix the release and add a test that closes a stream with queued writes
+      and asserts no leak.
+
+6. Fix: deleting a just-allocated object collides with its allocation finalizer
+
+   Symptom (load tool, alloc-delete op: allocate an object, then delete it at once)
+   - About 1 in 60 deletes aborts with TransactionCollision. Finalizer transactions that run after the delete
+     fail with MissingObject, logged by stores as "cannot apply the committed update ... MissingObject()". Retries
+     succeed and nothing is lost, but every collision costs a retry and every failed finalizer adds log noise.
+
+   Cause
+   - AllocationFinalizationAction (client/internal/allocation/AllocationFinalizationAction.scala) records the new
+     object in the pool's AllocationTree in a transaction that also takes tx.sharedLockRevision(newObject,
+     state.revision). The lock makes the transaction replay-safe (it cannot add the entry once the object is
+     deleted, because the lock fails). But it collides with any writer of the object, including the delete that
+     follows the allocation straight away.
+
+   Suggested fixes (settle the safety argument first: repair-process 9.2 treats absence from the AllocationTree as
+   possibly a late finalizer, never as a deletion)
+   - Have the delete wait for, or run after, its object's allocation finalizer when it comes from the same client
+     (the client knows which allocations it has in flight), so the two never race.
+   - Or have the finalizer, on a collision with a refcount-0 commit of the object, stop retrying: a proven
+     deletion (InvalidObject.provesDeletion) means there is nothing to record. It already skips an object that is
+     proven deleted before it starts.
+   - Or replace the shared revision lock with a requirement that does not collide with the deleting writer but
+     still fails once the deletion has applied (for example a requirement on the refcount being non-zero, if one
+     can be made that does not take an X lock). That needs a new or changed requirement kind and its own design.

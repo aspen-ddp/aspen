@@ -96,7 +96,7 @@ Production defaults (`cmdline/Main`; the client's in `cmdline/ClientSession`): h
 | `Frontend.MissingDataWait` | 5 s | `Tx.awaitingClientPrepare` | A Tx that has seen no client prepare withholds promise and vote this long (from its creation), then votes abort (`NoClientPrepare`), requirements unchecked |
 | `Frontend.UnackedLookupTimeout` | 5 s | `Frontend.retryUnackedLookups` | Logs an UnackedCommits lookup still unanswered (it is not re-issued); a failed one is retried at the next heartbeat |
 | `prepareResponseCache` | 10 s, 1000 entries | `Store` | Prepare responses arriving before the store's driver exists, replayed into it |
-| `Tx.StuckReportAfter/Every` | 2 s / 5 s | `Tx.reportIfStuck`, `TransactionDriver.reportIfStuck` | Logging only |
+| `SlowOpPolicy.threshold` / `maxRepeat` | 1 s / 30 s (doubling gaps) | `Tx.slowSnapshot`, `TransactionDriver.slowSnapshot` | Logging only (`docs/diagnosing-slow-operations.md`) |
 
 Required relationships:
 

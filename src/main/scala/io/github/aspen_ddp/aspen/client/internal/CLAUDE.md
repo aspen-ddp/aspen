@@ -5,6 +5,11 @@
 - There are two key Managers:
   - ReadManager - Ensures reads complete
   - TransactionManager - Ensures transactions complete
+- `SlowOpSweeper` (started by `BaseAspenClient` on its BackgroundTaskManager every `slowOps.sweepPeriod`, never when
+  the policy is disabled) logs `SLOW TX` / `SLOW READ` lines for in-flight drivers at warn: the managers' `inFlight`
+  copies are taken under their locks and released before any driver is read. Each driver's `slowSnapshot(now)` owns a
+  `SlowOpThrottle` allocated on first check; a driver that finishes slowly logs one completion line with phase
+  timings (milestone fields set with `SlowOp.Unset` as "not reached"). Lines: `docs/diagnosing-slow-operations.md`
 - `GossipDispatcher` (one per client) runs the gossip listeners, one task per listener on the client's
   ExecutionContext, and drops repeats by message id. A sent message's id is recorded before the send, so its echo from
   a relay is a repeat

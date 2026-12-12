@@ -76,6 +76,9 @@
   errors is marked only for the objects it reported, again minus the lock-only ones. A client's `MissedUpdateMarker`
   writes one batch per pool at a time and merges waiting entries by key, so a slow spell makes batches larger rather
   than adding colliding writes. Repair: `server/repair/CLAUDE.md`
+- `ClientTransactionDriver` records milestones (first send, first vote, outcome from votes, leader outcome) for the
+  `SLOW TX` snapshot and completion lines; `SimpleClientTransactionDriver` supplies the retransmit count and give-up
+  time. They cost a few field writes on the fast path (`docs/diagnosing-slow-operations.md`)
 - ErrorTree entry: key `[poolIndex:1][objectId:16]`, value `[missedTimestamp:8][objectType:1][storePointer]`
   (`encodeErrorEntry`; type 0 Data, 1 KeyValue, 2 unknown). With the tree's pool these rebuild the object's pointer
   (`ErrorEntry.pointer`), which repair needs to read an object the AllocationTree no longer lists (repair-process 2.2).

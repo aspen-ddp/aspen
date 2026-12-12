@@ -798,8 +798,8 @@ ignores an Accept; one whose aborted state was deleted answers it with `TxResolv
 
 A driver's prepare that overtakes the client's makes the store wait for the client's prepare (6.2). A commit that
 overtakes the data is held (9.1). A client prepare with data that arrives after `TxFinalized` is ignored with a
-warning (`Frontend.receivePrepare`); the store is repaired. A client prepare first reaching a store 500 ms or more after
-T started is logged (`Tx.LateClientPrepareAfter`).
+warning (`Frontend.receivePrepare`); the store is repaired. A client prepare first reaching a store the slow-op threshold (1 s) or more after
+T started is logged (`Tx.reportLateClientPrepare`, at the slow-op threshold).
 
 ### 10.5 Proofs and late commits
 

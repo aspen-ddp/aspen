@@ -20,7 +20,8 @@ lists its blockers one level deep (`Frontend.describeBlocker`: age, locked, comm
 in-flight commit objects resolved to their committers) and counts the Txs waiting for it ("blocking N"), both computed
 on the report path only. A Tx records milestones (prepared, voted, outcome, applied, backend committed; `SlowOp.Unset`
 until reached) and logs one `SLOW TX ... finished in` line as its store forgets it (`Frontend.finished`) if it took the
-threshold or longer. A late client prepare and a late outcome reaching a lock holder are logged past the threshold too.
+threshold or longer. A late client prepare and a late outcome reaching a lock holder are logged past the threshold too (`Tx.reportLateClientPrepare`, `reportLateOutcome`). Line formats and how to
+follow a transaction across hosts: `docs/diagnosing-slow-operations.md`.
 
 Store-local mechanics (locks, collisions, in-flight commits, admission): `server/store/CLAUDE.md`. Client-side
 pin rule and finalizer entries: `client/internal/transaction/CLAUDE.md`. Safety arguments: `docs/safety/`.

@@ -9,7 +9,9 @@
 - Payloads are not copied on send and are copied exactly once on receive.
 - Send buffering (`QuicConfig`): one host-wide `SendBudget` (a quarter of the heap, at least 256 MiB) shared by all
   connections; a connection may queue below its floor (256 KiB) always, or below its ceiling (a quarter of that
-  budget, at least 64 MiB) while the shared budget has room. A stream whose writes wait over 500 ms is logged. The
+  budget, at least 64 MiB) while the shared budget has room. `StreamDelayReport` (per connection, once a second) logs a stream whose writes waited over 500 ms, or the
+  small-message stream's over 100 ms (it carries only small messages, so any wait there is a stall).
+  `sendFailed` rate-limits (`LogRateLimit`, 10 s) the warn for a send that threw. The
   pre-handshake queue has its own bound (16 MiB) outside the shared budget
 - Client gossip: a client sends `ClientGossip` to all its relays, since one may have died unnoticed, on the caller's
   thread so that `awaitPendingMessagesSent` covers it. Arriving directly at a host it is a submission: the host spreads

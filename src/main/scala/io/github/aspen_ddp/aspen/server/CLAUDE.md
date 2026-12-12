@@ -24,7 +24,7 @@
   `<host-dir>/jars/<version>/` (may be a symlink, e.g. `latest`) via `UserJarLoader`: one URLClassLoader,
   parent-first, `AspenTypeProvider` classes found with ServiceLoader. Duplicate UUIDs (including against built-ins)
   fail startup naming both classes and jars
-- Periodic diagnostics: `AbortVoteReport` (`transaction/`) logs a host's abort votes by failed requirement once a
+- Periodic diagnostics (every line, its fields and a worked example: `docs/diagnosing-slow-operations.md`): `AbortVoteReport` (`transaction/`) logs a host's abort votes by failed requirement once a
   second while they happen; `BackendTiming` (`store/backend/`) logs each host's write stages about once a second while
   writes happen: the store's view of a commit, RocksDB's pool wait and write, and FSIF's commit, journaled commit,
   device journal write and batch (`fsif journal write`; `fsif journal batch (records)`: the oldest append's time

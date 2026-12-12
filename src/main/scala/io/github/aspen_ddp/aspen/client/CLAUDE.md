@@ -21,6 +21,10 @@
   changes; like `settledReader` it waits out lock holders, and objects that never stop changing never settle. Untimed
   unless given a deadline: then `ReadTimeout` or `SnapshotNotStable`. Any read error (an `InvalidObject` for an object
   deleted while it runs) fails the whole read. Mechanism: `internal/CLAUDE.md` "Snapshot reads"
+- Slow-operation reports: `SimpleAspenClient`/`BaseAspenClient` take a trailing `slowOps: SlowOpPolicy` (default
+  `SlowOpPolicy.Default`: 1 s threshold; `Disabled` turns every report off), exposed as `ReadDriverClient.slowOps`. The
+  cmdline sessions pass `GlobalOptions.slowOps` (`--slow-op-threshold`, `--no-slow-op-reports`). Lines and use:
+  `docs/diagnosing-slow-operations.md`; mechanism: `internal/CLAUDE.md`
 
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to

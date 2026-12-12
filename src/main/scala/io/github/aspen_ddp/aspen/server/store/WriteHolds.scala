@@ -24,6 +24,9 @@ final class WriteHolds:
 
   def heldObjects: Set[ObjectId] = byObject.keySet
 
+  /** The expiry of the open hold `holdId`, if it is open */
+  def expiresAt(holdId: UUID): Option[Long] = byId.get(holdId).map(_.expiresAtNanos)
+
   /** Idempotent: reopening a known id changes nothing. */
   def open(holdId: UUID, oid: ObjectId, exempt: Set[TransactionId], expiresAtNanos: Long): Unit =
     if !byId.contains(holdId) then

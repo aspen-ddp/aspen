@@ -174,6 +174,12 @@ class StoreRouter(ctx: DeviceControl) extends Logging:
       // rebuild's quorum
       route(r.toStore, () => ())(_.frontend.receiveCurrentAllocationsRequest(r))
 
+    // Write holds (hot-object repair) are the store's state: handled on its executor. An unknown store says nothing:
+    // it holds nothing, and the repairer counts it as not held
+    case r: OpenWriteHold => route(r.toStore, () => ())(_.frontend.receiveOpenWriteHold(r))
+    case r: AdmitWrites => route(r.toStore, () => ())(_.frontend.receiveAdmitWrites(r))
+    case r: ReleaseWriteHold => route(r.toStore, () => ())(_.frontend.receiveReleaseWriteHold(r))
+
     case s: TransactionCompletionQuery =>
       // Reads only the thread-safe txStatusCache, so it is answered in the dispatch step
       ctx.threading.dispatch.execute: () =>

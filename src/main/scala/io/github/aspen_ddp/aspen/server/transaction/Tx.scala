@@ -206,6 +206,10 @@ class Tx( trs: TransactionRecoveryState,
 
   /** The objects whose in-flight commits this transaction waits for before voting: see determineDisposition */
   private var awaitingInFlightCommits: Set[ObjectId] = Set()
+  /** The objects whose write holds withhold this vote (Frontend.writeHeld): no locks and no timer of its own, unlike a
+    * collision wait. Each is dropped when a hold on it changes (writeHoldsEnded); once none is left the vote is
+    * decided fresh, and waits again if a hold still covers it. A hold only delays a vote, never decides one */
+  private var heldByWriteHolds: Set[ObjectId] = Set()
 
   /** When this vote was first withheld for a colliding commit waiting in lock order (lockOrderBlocked), or 0 while it
     * is not. Once that has lasted Tx.CollisionWait (checkCollisionWait) the vote aborts instead (lockWaitBlockExpired)
@@ -647,6 +651,7 @@ class Tx( trs: TransactionRecoveryState,
       s"PendingLoads: $pendingObjectLoads. PendingCommits: $pendingObjectCommits. ClientPrepared: $clientPrepared. " +
       s"Recovered: $recovered. Waiting on: ${waitingOn.mkString(",")}. " +
       s"Awaiting commits of: ${awaitingInFlightCommits.mkString(",")}. " +
+      s"Held by write holds on: ${heldByWriteHolds.mkString(",")}. " +
       s"Commit queued: $commitQueued. Apply waits for: ${applyWaitingOn.mkString(",")}. " +
       s"Held aborts: ${heldAborts.size}. " +
       s"Last proposer: $lastProposer. " +
@@ -768,7 +773,20 @@ class Tx( trs: TransactionRecoveryState,
   private def waitingForCollision: Boolean = waitingOn.nonEmpty
 
   /** The vote is withheld: waiting out a collision, or for in-flight commits of this transaction's objects */
-  private def withholdingVote: Boolean = waitingForCollision || awaitingInFlightCommits.nonEmpty
+  private def withholdingVote: Boolean =
+    waitingForCollision || awaitingInFlightCommits.nonEmpty || heldByWriteHolds.nonEmpty
+
+  /** Holds its requirement locks, which cover `oid`: an in-flight writer of it for a write hold (Frontend) */
+  def locksObject(oid: ObjectId): Boolean = locked && pointersById.contains(oid)
+
+  /** The Frontend: a write hold on `oid` changed (released, expired or admitted). Once no held object is left, the
+    * vote is decided as a collision wait's end decides it, and waits again if a hold still covers it
+    */
+  def writeHoldsEnded(oid: ObjectId): Unit =
+    if heldByWriteHolds.contains(oid) then
+      heldByWriteHolds -= oid
+      if heldByWriteHolds.isEmpty then
+        endCollisionWait()
 
   /** The lock holders this transaction may wait for instead of voting abort: every failed requirement is a collision
     * with a holder that this transaction is built on, one whose revision of the object it requires, and each holder
@@ -904,6 +922,9 @@ class Tx( trs: TransactionRecoveryState,
     waitingOn = Set()
     pendingCollisionPrepare = None
     stopAwaitingInFlightCommits()
+    if heldByWriteHolds.nonEmpty then
+      frontend.stopAwaitingWriteHolds(heldByWriteHolds, this)
+      heldByWriteHolds = Set()
 
   /** Releases the locks and answers the reads parked on them (Frontend.answerParkedReads) */
   private def unlock(): Unit = if locked then
@@ -1129,8 +1150,9 @@ class Tx( trs: TransactionRecoveryState,
   /** Decides the vote, or withholds it. A muted transaction is proven committed or takes no part, its requirements
     * unchecked. One that has seen no client prepare votes abort, or proves the commit, its requirements unchecked
     * (prefer-abort, see awaitingClientPrepare). An object whose backend commit failed on this store, or that a rebuilt store's inherited votes may lock (Frontend.inheritedVoteLock) gets an abort
-    * vote. One with a commit in flight, whether or not this transaction builds on it, makes the transaction wait with
-    * its vote withheld and no locks taken (see Frontend.hasPendingCommit); the requirements are checked against the
+    * vote. A live undecided one on an object a write hold covers (Frontend.writeHeld) waits with its vote withheld,
+    * no locks and no timer, until the hold changes (writeHoldsEnded). One with a commit in flight, whether or not
+    * this transaction builds on it, makes the transaction wait with its vote withheld and no locks taken (see Frontend.hasPendingCommit); the requirements are checked against the
     * state as it is once the commit persists. Otherwise the requirements are checked now, and a collision may be waited out.
     */
   private def determineDisposition(): Unit = if undecidedFrozen then {
@@ -1144,6 +1166,10 @@ class Tx( trs: TransactionRecoveryState,
     val inherited = pointersById.keysIterator.filter(frontend.inheritedVoteLock).toList
     val lockWaits = lockOrderBlocked()
     val inFlight = pointersById.keysIterator.filter(frontend.hasPendingCommit).toSet ++ lockWaits.keySet
+    // Only a live, undecided vote is held: never a recovered Tx's, nor one whose outcome is known
+    lazy val held =
+      if recovered || oresolution.nonEmpty || outcomeKnown then Set[ObjectId]()
+      else pointersById.keysIterator.filter(frontend.writeHeld(_, transactionId)).toSet
 
     if muted && oresolution.isEmpty && !outcomeKnown then
       // Not checked and so not waiting on anything. It never votes commit, and the abort it holds is never sent: it
@@ -1183,6 +1209,14 @@ class Tx( trs: TransactionRecoveryState,
       logger.debug(s"Tx $transactionId on store $storeId votes abort: committed transactions waiting in lock order " +
         s"to apply over the objects ${lockWaits.keySet} withheld its vote for ${Tx.CollisionWait}")
       decideDisposition(lockWaits.map((oid, waiter) => oid -> TransactionCollision(waiter)), Nil)
+    else if held.nonEmpty then
+      // A write hold (hot-object repair): the vote waits, no locks taken and nothing checked, until the holds covering
+      // it change (writeHoldsEnded). Not a collision wait: checkCollisionWait never ends it
+      waitingOn = Set()
+      awaitingInFlightCommits = Set()
+      heldByWriteHolds = held
+      frontend.awaitWriteHolds(held, this)
+      logger.trace(s"Tx $transactionId waits for the write holds on $held before voting")
     else if inFlight.nonEmpty && oresolution.isEmpty && !outcomeKnown then
       // Once the outcome is known the vote no longer matters, so nothing waits for it: a resolved transaction may
       // decide here only because its objects finished loading after the resolution
@@ -1651,7 +1685,7 @@ class Tx( trs: TransactionRecoveryState,
       // completeLoad left the vote undecided if the Tx was waiting for the client's prepare then. A wait for in-flight
       // commits ends only when they persist. A recovered Tx left undecided decides here too, once completeLoad ran
       if loadCompleted && oresolution.isEmpty && disposition == TransactionDisposition.Undetermined &&
-        awaitingInFlightCommits.isEmpty then
+        awaitingInFlightCommits.isEmpty && heldByWriteHolds.isEmpty then
         determineDisposition()
         lock()
 

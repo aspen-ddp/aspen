@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.server.store
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import java.util.UUID
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
-import io.github.aspen_ddp.aspen.common.network.{ClientId, CurrentAllocationsReply, CurrentAllocationsRequest, HeldVote, PendingAllocation, ReadResponse, TxAccept, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxResolved, TxStatusRequest, TxStatusResponse}
+import io.github.aspen_ddp.aspen.common.network.{AdmitWrites, ClientId, CurrentAllocationsReply, CurrentAllocationsRequest, HeldVote, OpenWriteHold, PendingAllocation, ReadResponse, ReleaseWriteHold, TxAccept, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxResolved, TxStatusRequest, TxStatusResponse, WriteHoldOpened, WritesDrained}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Metadata, ObjectId, ObjectPointer, ObjectType, ReadError, ReadType, Value}
 import io.github.aspen_ddp.aspen.common.store.{ReadState, StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, ObjectUpdate, TransactionHorizon, RefcountUpdate, TransactionDescription, TransactionDisposition, TransactionId, TransactionStatus}
@@ -412,6 +412,98 @@ class Frontend(val storeId: StoreId,
     currentAllocations().foreach: allocations =>
       net.sendClientResponse(CurrentAllocationsReply(req.fromClient, storeId, req.queryUUID, allocations, heldVotes()))
 
+  // ---- Write holds (hot-object repair design, section 4.2) ----
+  //
+  // A repairer holds an object so its proof commits uncontested. A transaction on a held object that the holds neither
+  // admit nor exempt withholds its vote before deciding it (Tx.determineDisposition), with no locks and no timer: it
+  // waits in writeHoldWaiters until a hold on the object changes, then decides fresh, and waits again if still held.
+  // In memory only, never in the CRL. Close and fail-stop drop the holds and their waiters without waking them: such a
+  // store's Txs do nothing more (Store.heartbeat), and a client's retransmit reaches the store's next instance, which
+  // holds nothing
+
+  private val writeHolds = new WriteHolds
+
+  /** Transactions withholding their vote for holds on the object (Tx.writeHoldsEnded) */
+  private val writeHoldWaiters = scala.collection.mutable.HashMap[ObjectId, List[Tx]]()
+
+  /** Repairers waiting for the admitted writers of their hold's object to drain, by hold: (object, repairer) */
+  private val drainWaiters = scala.collection.mutable.HashMap[UUID, (ObjectId, ClientId)]()
+
+  /** Holds released, by id, with their original expiry: a resent open of one is answered but opens nothing, until
+    * that time passes (pruned by expireWriteHolds) */
+  private val endedWriteHolds = scala.collection.mutable.HashMap[UUID, Long]()
+
+  /** Whether a hold on `oid` holds `txid`'s vote. One emptiness test while no hold is open */
+  def writeHeld(oid: ObjectId, txid: TransactionId): Boolean = !writeHolds.isEmpty && writeHolds.holds(oid, txid)
+
+  /** `tx` withholds its vote until a hold on one of `oids` changes: told through Tx.writeHoldsEnded, once per object */
+  def awaitWriteHolds(oids: Set[ObjectId], tx: Tx): Unit =
+    oids.foreach(oid => writeHoldWaiters(oid) = writeHoldWaiters.getOrElse(oid, Nil).filterNot(_ eq tx) :+ tx)
+
+  /** `tx` no longer waits for holds on `oids`: its outcome is known, or it expired */
+  def stopAwaitingWriteHolds(oids: Set[ObjectId], tx: Tx): Unit =
+    oids.foreach(oid => removeFrom(writeHoldWaiters, oid, tx))
+
+  /** The transactions holding locks on `oid` here: in flight when a hold opens, so the repairer admits them */
+  def inFlightWriters(oid: ObjectId): Set[TransactionId] =
+    transactions.valuesIterator.filter(_.locksObject(oid)).map(_.transactionId).toSet
+
+  def receiveOpenWriteHold(m: OpenWriteHold): Unit =
+    if !endedWriteHolds.contains(m.holdId) then
+      writeHolds.open(m.holdId, m.objectId, m.exempt, System.nanoTime() + m.limitMillis * 1_000_000L)
+    net.sendClientResponse(WriteHoldOpened(m.fromClient, storeId, m.holdId, inFlightWriters(m.objectId)))
+
+  def receiveAdmitWrites(m: AdmitWrites): Unit =
+    writeHolds.admit(m.holdId, m.admitted).foreach: oid =>
+      drainWaiters(m.holdId) = (oid, m.fromClient)
+      wakeWriteHoldWaiters(oid)
+      checkDrained(oid)
+
+  def receiveReleaseWriteHold(m: ReleaseWriteHold): Unit =
+    val expiry = writeHolds.expiresAt(m.holdId)
+    writeHolds.release(m.holdId).foreach: oid =>
+      expiry.foreach(endedWriteHolds(m.holdId) = _)
+      drainWaiters.remove(m.holdId)
+      wakeWriteHoldWaiters(oid)
+
+  /** Ends every hold whose expiry has passed, and forgets released holds past their expiry. Store heartbeat */
+  def expireWriteHolds(now: Long = System.nanoTime()): Unit =
+    if endedWriteHolds.nonEmpty then
+      endedWriteHolds.filterInPlace((_, expiry) => expiry > now)
+    if !writeHolds.isEmpty then
+      val expired = writeHolds.expire(now)
+      if expired.nonEmpty then
+        drainWaiters.filterInPlace((holdId, _) => writeHolds.expiresAt(holdId).nonEmpty)
+        expired.foreach(wakeWriteHoldWaiters)
+
+  /** Close and fail-stop: every hold ends, and nothing waits for one. The held Txs are not woken (see above) */
+  private def dropWriteHolds(): Unit =
+    writeHolds.clear()
+    writeHoldWaiters.clear()
+    drainWaiters.clear()
+    endedWriteHolds.clear()
+
+  /** The holds on `oid` changed: each Tx waiting for them decides again, and waits again if still held. Removed
+    * first, so one that waits again registers anew */
+  private def wakeWriteHoldWaiters(oid: ObjectId): Unit =
+    writeHoldWaiters.remove(oid).foreach(_.foreach(_.writeHoldsEnded(oid)))
+
+  /** No Tx here holds locks on `oid` and no commit of it is pending */
+  private def writesDrained(oid: ObjectId): Boolean =
+    !hasPendingCommit(oid) && !transactions.valuesIterator.exists(_.locksObject(oid))
+
+  /** Answers, once each, the repairers waiting for `oid` to drain, if it has */
+  private def checkDrained(oid: ObjectId): Unit =
+    val waiting = drainWaiters.filter((_, w) => w._1 == oid)
+    if waiting.nonEmpty && writesDrained(oid) then
+      waiting.foreach: (holdId, w) =>
+        drainWaiters.remove(holdId)
+        net.sendClientResponse(WritesDrained(w._2, storeId, holdId))
+
+  /** Re-checks every drain waiter: after a lock release, whose objects the releaser may no longer name */
+  private def checkAllDrained(): Unit =
+    drainWaiters.valuesIterator.map(_._1).toSet.foreach(checkDrained)
+
   // ---- Inherited votes (a rebuilt store; cross-document-review.md, locks across crashes and copies) ----
   //
   // A commit vote of this store's lost incarnation still counts for its transaction T (a driver's round, a client's
@@ -646,6 +738,8 @@ class Frontend(val storeId: StoreId,
   /** `holder` released its locks, so the transactions waiting for it decide their votes */
   def locksReleased(holder: TransactionId): Unit =
     lockReleaseWaiters.remove(holder).foreach(_.foreach(_.collisionHolderReleased(holder)))
+    if drainWaiters.nonEmpty then
+      checkAllDrained()
 
   /** Outstanding backend commits of transactions' changes, deletions included, by object: commit with
     * `commit`, and repair writes (see reconcile)
@@ -765,6 +859,9 @@ class Frontend(val storeId: StoreId,
         heldCommits.get(oid) match
           case Some(next :: _) => next.commitPersisted(oid)
           case _ => inFlightCommitWaiters.remove(oid).foreach(_.foreach(_.commitPersisted(oid)))
+    // Last, so a commit the turn just started counts as pending
+    if drainWaiters.nonEmpty then
+      checkDrained(oid)
 
   /** Outstanding backend commits, oldest first. Each holds a reference to its state (see retain) from commit until
     * the backend reports it complete, so the state is served and checked from memory rather than read from a backend
@@ -1488,6 +1585,7 @@ class Frontend(val storeId: StoreId,
     * were admitted for stays counted, retained for the store (retainAdmissions) */
   def close(): Future[Unit] =
     closed = true
+    dropWriteHolds()
     failParkedRepairs()
     dropParkedReads()
     retainAdmissions()
@@ -1662,6 +1760,7 @@ class Frontend(val storeId: StoreId,
   def failStop(reason: String): Unit =
     if !stopped then
       stopped = true
+      dropWriteHolds()
       failParkedRepairs()
       dropParkedReads()
       logger.error(s"Store $storeId fail-stops: $reason. It handles nothing more and will be rebuilt")

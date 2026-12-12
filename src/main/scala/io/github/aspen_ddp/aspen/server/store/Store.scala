@@ -183,6 +183,7 @@ class Store(val storageDeviceId: StorageDeviceId,
     frontend.retryHeldVoteQuery()
     frontend.expireParkedRepairs()
     frontend.expireParkedReads()
+    frontend.expireWriteHolds()
     frontend.expiryHeartbeat()
     removeExpiredDrivers()
     reportSlowOperations(System.nanoTime())

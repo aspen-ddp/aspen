@@ -9,6 +9,14 @@ import scribe.Logging
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
+/** The transaction ids a held-object proof runs under: one for all the keys' proof, one for the object level */
+final case class HeldProofIds(keys: TransactionId, objectLevel: TransactionId):
+  def all: Set[TransactionId] = Set(keys, objectLevel)
+
+object HeldProofIds:
+  def fresh(): HeldProofIds = HeldProofIds(TransactionId(java.util.UUID.randomUUID()),
+                                           TransactionId(java.util.UUID.randomUUID()))
+
 /** Proof transactions: the repair scan's fallback for parts of an object that stay locked across
   * `RepairPolicy.proofAfterDeferrals` passes.
   *
@@ -25,14 +33,6 @@ import scala.util.control.NonFatal
   * None carries a pin (the object-level proof sets the refcount it requires), and none needs one: a replay changes
   * nothing either, so every proof is marked `replaySafe`.
   */
-/** The transaction ids a held-object proof runs under: one for all the keys' proof, one for the object level */
-final case class HeldProofIds(keys: TransactionId, objectLevel: TransactionId):
-  def all: Set[TransactionId] = Set(keys, objectLevel)
-
-object HeldProofIds:
-  def fresh(): HeldProofIds = HeldProofIds(TransactionId(java.util.UUID.randomUUID()),
-                                           TransactionId(java.util.UUID.randomUUID()))
-
 object RepairProofs extends Logging:
 
   /** `KeyRevision(key, revision)`, or `DoesNotExist(key)` when the read saw the key absent, on an update with no

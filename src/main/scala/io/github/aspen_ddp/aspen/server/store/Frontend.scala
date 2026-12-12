@@ -448,9 +448,9 @@ class Frontend(val storeId: StoreId,
   def inFlightWriters(oid: ObjectId): Set[TransactionId] =
     transactions.valuesIterator.filter(_.locksObject(oid)).map(_.transactionId).toSet
 
-  def receiveOpenWriteHold(m: OpenWriteHold): Unit =
+  def receiveOpenWriteHold(m: OpenWriteHold, now: Long = System.nanoTime()): Unit =
     if !endedWriteHolds.contains(m.holdId) then
-      writeHolds.open(m.holdId, m.objectId, m.exempt, System.nanoTime() + m.limitMillis * 1_000_000L)
+      writeHolds.open(m.holdId, m.objectId, m.exempt, now + m.limitMillis * 1_000_000L)
     net.sendClientResponse(WriteHoldOpened(m.fromClient, storeId, m.holdId, inFlightWriters(m.objectId)))
 
   def receiveAdmitWrites(m: AdmitWrites): Unit =

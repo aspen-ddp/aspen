@@ -11,7 +11,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOpera
 import io.github.aspen_ddp.aspen.server.crl.TransactionRecoveryState
 import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 import io.github.aspen_ddp.aspen.server.store.cache.HostObjectCache
-import io.github.aspen_ddp.aspen.server.transaction.TransactionStatusCache
+import io.github.aspen_ddp.aspen.server.transaction.{TransactionStatusCache, Tx}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -53,8 +53,9 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
   private def votes(net: TestNet, txid: TransactionId): List[TransactionDisposition.Value] =
     net.sentTx.collect { case r: TxPrepareResponse if r.transactionId == txid => r.disposition }
 
-  private def open(frontend: Frontend, id: UUID = holdId, limitMillis: Long = 2000L): Unit =
-    frontend.receiveOpenWriteHold(OpenWriteHold(storeId, repairer, id, oid1, Set(), limitMillis))
+  private def open(frontend: Frontend, id: UUID = holdId, limitMillis: Long = 2000L,
+                   now: Long = System.nanoTime()): Unit =
+    frontend.receiveOpenWriteHold(OpenWriteHold(storeId, repairer, id, oid1, Set(), limitMillis), now)
 
   private def admit(frontend: Frontend, admitted: Set[TransactionId], id: UUID = holdId): Unit =
     frontend.receiveAdmitWrites(AdmitWrites(storeId, repairer, id, admitted))
@@ -148,6 +149,33 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
     votes(net, txid1) shouldBe empty
     withClue("nothing locks the object, so it is drained: ")(drained(net).size shouldBe 1)
 
+  test("time held counts toward no collision wait: a writer that collision-waited, then was held, waits afresh"):
+    val (frontend, _, net) = fixture()
+    prepare(frontend, write(txid1))
+    votes(net, txid1) shouldBe List(TransactionDisposition.VoteCommit)
+    // Built on txid1's write: it waits for txid1 to release its locks
+    val afterTx1 = mktxd().copy(transactionId = txid2,
+      requirements = List(DataUpdate(op1, ObjectRevision(txid1), DataUpdateOperation.Overwrite)))
+    val start = System.nanoTime()
+    prepare(frontend, afterTx1)
+    votes(net, txid2) shouldBe empty
+
+    // A hold opens; the collision wait expires, and the re-decided vote is held instead of voting abort
+    open(frontend)
+    val tx2 = frontend.transactions(txid2)
+    tx2.checkCollisionWait(start + Tx.CollisionWait.toNanos)
+    votes(net, txid2) shouldBe empty
+    tx2.checkCollisionWait(start + 3 * Tx.CollisionWait.toNanos)
+    votes(net, txid2) shouldBe empty
+
+    // Released while txid1 still holds its locks: the collision is waited out afresh, not voted abort at once
+    release(frontend)
+    votes(net, txid2) shouldBe empty
+    tx2.checkCollisionWait(System.nanoTime())
+    votes(net, txid2) shouldBe empty
+    resolve(frontend, txid1, committed = true)
+    votes(net, txid2) shouldBe List(TransactionDisposition.VoteCommit)
+
   test("a writer waits for every hold on its object"):
     val (frontend, _, net) = fixture()
     open(frontend)
@@ -161,12 +189,13 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
 
   test("an expired hold lets its writers vote"):
     val (frontend, _, net) = fixture()
-    open(frontend, limitMillis = 2000L)
+    val t0 = 1_000_000_000L
+    open(frontend, limitMillis = 2000L, now = t0)
     prepare(frontend, write(txid1))
 
-    frontend.expireWriteHolds(later(Duration(1, SECONDS)))
+    frontend.expireWriteHolds(t0 + Duration(2, SECONDS).toNanos - 1)
     votes(net, txid1) shouldBe empty
-    frontend.expireWriteHolds(later(Duration(2, SECONDS)))
+    frontend.expireWriteHolds(t0 + Duration(2, SECONDS).toNanos)
     votes(net, txid1) shouldBe List(TransactionDisposition.VoteCommit)
 
   test("admit and release of an unknown hold are no-ops"):

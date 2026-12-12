@@ -59,13 +59,17 @@
   a pass with `allowProof` (never the bootstrap sweep) whose first reconcile is lock-deferred (`deferredKeys` non-empty
   or `objectLevelDeferred`) escalates in the same pass to `StoreRepairer.heldAttempt`, governed by the constructor's
   `WriteHoldPolicy` (`Default`: enabled, `limit` 2 s, `openWait` 300 ms, `drainWait` 1 s). It preallocates
-  `HeldProofIds` (`keys`, `objectLevel`), opens a hold exempting both (`client.openWriteHold`), admits the in-flight set
-  and waits for the drain, takes a fresh snapshot (whole object, `awaitSettle` set), reads again and reconciles; what
+  `HeldProofIds` (`keys`, `objectLevel`), opens a hold exempting both (`client.openWriteHold`, `drainExcluding` the
+  repaired store; `opened` waits for every store until `openWait`, then a write threshold), admits the in-flight set
+  (late open replies admit their writers too) and waits for the drain at a write threshold of the other stores, takes
+  a fresh snapshot (whole object, `awaitSettle` set), reads again and reconciles; what
   that reconcile still defers is proven by `RepairProofs.proveHeld` (one key proof for all keys under `ids.keys`, then
   the object-level proof under `ids.objectLevel`, in sequence; each `ReadLocks` part only if its proof committed) and
-  reconciled from the same read. The hold is released on every outcome, after the last install answered. A failure at
-  or before the held reconcile (too few opens, drain or read timeout) yields the first attempt; a failed proof yields
-  the held reconcile's result. `DeferralState.record` runs once per pass, on the attempt that stands (its snapshot,
+  reconciled from the same read, unless `WriteHoldPolicy.proofDeadline` (`limit` less `ProofMargin`, 500 ms) has
+  passed since the open: then the proof is skipped, as a failed one. The hold is released on every outcome (the
+  release guarded, so the attempt never fails), after the last install answered. A failure at or before the held
+  reconcile (too few opens, drain or read timeout) yields the first attempt; a failed or skipped proof yields the held
+  reconcile's result. `DeferralState.record` runs once per pass, on the attempt that stands (its snapshot,
   read and result together, so the fallback proof uses that read). `proofAfterDeferrals` remains the fallback.
   `testingOnlyBeforeReconcile` runs twice on a held pass (first and held read). Tests with locks that never clear
   (`SeamTarget.lockedKeys`/`objectLocked`) are proven by the held proof in their first pass; tests that want per-pass

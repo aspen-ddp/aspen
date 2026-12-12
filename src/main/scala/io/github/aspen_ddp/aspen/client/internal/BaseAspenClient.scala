@@ -763,9 +763,10 @@ abstract class BaseAspenClient(
   private val writeHolds = new java.util.concurrent.ConcurrentHashMap[UUID, WriteHoldSession]()
 
   override private[aspen] def openWriteHold(pointer: ObjectPointer, exempt: Set[TransactionId],
-                                            limit: FiniteDuration): WriteHold =
+                                            limit: FiniteDuration, openWait: FiniteDuration,
+                                            drainExcluding: Option[StoreId]): WriteHold =
     val session = new WriteHoldSession(clientId, messenger.sendClientRequest, backgroundTaskManager, pointer.id,
-      exempt, limit, id => writeHolds.remove(id))
+      exempt, limit, openWait, drainExcluding, id => writeHolds.remove(id))
     writeHolds.put(session.holdId, session)
     // The pool's IDA says which stores there are and how many answers are needed
     given ExecutionContext = clientContext

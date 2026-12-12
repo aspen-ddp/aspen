@@ -87,9 +87,10 @@
   does not use system tasks for this: they take about twice the transactions per delete, all in one cluster-wide tree
 
 ## Write holds (client side)
-`AspenClient.openWriteHold(pointer, exempt, limit)` (`private[aspen]`) returns a `WriteHold` backed by
-`internal/WriteHoldSession`: it sends `OpenWriteHold` to every store of the pool's IDA (the IDA is resolved first, as
-pointers do not carry it), resends every 100 ms to stores that have not answered (opens, and the admit once asked)
-until released, and completes `opened`/`admit` at a write threshold of answers. Callers bound the futures and always
-`release()`. `newRepairTransaction(id)` / `newTransactionWithId(id)` build a transaction under a caller-chosen id (a
+`AspenClient.openWriteHold(pointer, exempt, limit, openWait, drainExcluding)` (`private[aspen]`) returns a `WriteHold`
+backed by `internal/WriteHoldSession`: it sends `OpenWriteHold` to every store of the pool's IDA (the IDA is resolved
+first, as pointers do not carry it), resends every 100 ms to stores that have not answered (opens, and the admit once
+asked) until released. `opened` completes once every store answered, or at `openWait` with a write threshold (fails
+with fewer); `admit` completes at a write threshold of drains from stores other than `drainExcluding`, and a late
+open reply admits its writers too. Callers bound the drain and always `release()` (which never throws). `newRepairTransaction(id)` / `newTransactionWithId(id)` build a transaction under a caller-chosen id (a
 hold's exempt set names it before the transaction exists).

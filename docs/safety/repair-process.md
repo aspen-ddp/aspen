@@ -779,29 +779,41 @@ repair's held attempt catches the rebuilt store up on it.
 
 **At the client** (`AspenClient.openWriteHold`, `client/internal/WriteHoldSession`): the pool's IDA is resolved first
 (a pointer does not carry it); the open goes to every one of the `w` stores, the behind store included, so it too
-withholds votes until it has caught up. `opened` completes at `t` answers with the union of their in-flight sets;
-`admit` (at most once per hold) goes to every store and completes at `t` `WritesDrained`. Requests are resent every
-100 ms to the stores that have not answered them; a reply arriving after its future completed is still recorded, so
-that store is not resent to. `release()` sends `ReleaseWriteHold` to every store, best effort, and stops the resends.
+withholds votes until it has caught up. `opened` completes with the union of the in-flight sets once all `w` stores
+answered, or, once `openWait` has passed, at `t` answers (with fewer it fails). Waiting for every store matters: a
+writer locked only at the store that answered last would otherwise go unlisted, stay locked there and make the proof
+collide. `admit` (at most once per hold) goes to every store and completes at `t` `WritesDrained` from stores other
+than the behind one (`drainExcluding`): the behind store holds no locks and votes abort on the proof, so its drain
+says nothing; with fewer than `t` other stores the admit fails at once. An open answer arriving after the admit that
+names writers not yet admitted adds them: every store is sent the union and every drain is asked for again. Requests
+are resent every 100 ms to the stores that have not answered them; a reply arriving after its future completed is
+still recorded, so that store is not resent to. `release()` sends `ReleaseWriteHold` to every store, best effort (a
+failed send skips no other), and stops the resends.
 
 **The held attempt** (`StoreRepairer.heldAttempt`, `WriteHoldPolicy`: enabled, `limit` 2 s, `openWait` 300 ms,
 `drainWait` 1 s), run when a pass's first reconcile is lock-deferred and `allowProof` is set:
 
 1. Preallocate the proofs' ids (`HeldProofIds`: one for the key proof, one for the object-level proof) and open the
    hold with both exempt.
-2. Wait at most `openWait` for `opened`, admit the in-flight set, and wait at most `drainWait` for the drain.
+2. Wait for `opened` (every store, or a write threshold once `openWait` has passed), admit the in-flight set (late
+   open answers admit theirs too), and wait at most `drainWait` for the drain at `t` stores other than the behind one.
 3. Take a fresh snapshot (whole object, the entry's minimum timestamp, `awaitSettle` set), read the object again (a
    full read) and reconcile. With the writers drained this read usually reports no locks, and the object then
    completes with no proof. The parts to prove are what this reconcile defers, not the first one.
 4. Prove what it still defers (`RepairProofs.proveHeld`, 8.3) and reconcile from the same read with
-   `snapshot.proven`. `awaitSettle` makes a busy copy at the behind store park (8.2) rather than answer stale; nothing
+   `snapshot.proven`, unless `WriteHoldPolicy.proofDeadline` (`limit` less `ProofMargin`, 500 ms) has passed since the
+   open: the attempt then skips the proof, as a failed one, rather than hold writers to the end of the limit. `awaitSettle` makes a busy copy at the behind store park (8.2) rather than answer stale; nothing
    new can start there while it is held, so the park is short.
 5. Release the hold on every outcome, after the last install answered.
 
 The pass's result is the held reconcile's whenever the attempt reached it (a failed proof leaves that reconcile's
 result), and the first one's when the attempt failed before it: too few stores opened, the drain timed out, the
-snapshot or read failed. The whole attempt is a few round trips and at most two commits, inside the 2 s limit. A
-store whose hold expires mid-attempt only lets writers through; the proof then collides and aborts, a failed attempt.
+snapshot or read failed; a skipped proof (past the deadline) counts as a failed one. The whole attempt is a few round
+trips and at most two commits: open (`openWait` 300 ms at most), drain (`drainWait` 1 s at most), a read, the proofs
+and their install. Its waits are bounded so that the proof starts at least `ProofMargin` before the 2 s limit, or not
+at all; the proofs and install themselves are not bounded by the limit, and a store whose hold expires mid-attempt
+only lets writers through, so the proof then collides and aborts, a failed attempt. The release is guarded, so the
+attempt never fails.
 
 **It changes no outcome.** A withheld vote is allowed: Paxos lets an acceptor stay silent, and drivers and the client
 retransmit. The held Tx takes no locks, and after the hold it votes exactly as it would have, from a fresh decision
@@ -815,21 +827,31 @@ transaction under the same id.
 **It trusts no read.** Installing a part a read reported locked still requires a committed proof (8.3). The hold only
 makes the proof commit at once, uncontested; a lock-free read after the drain is reconciled exactly as any read is.
 
-**No deadlock.** A held Tx holds no locks, so nothing waits for it. The writers in flight when the hold opened are
-admitted everywhere, so the drain waits only for transactions no hold blocks; every writer that decides a vote at an
-answering store after the open is held, unless admitted or exempt, or recovered (a recovered Tx that relocks after
-the open is not admitted, and at worst makes the drain time out). The proofs are exempt from every hold on the
-object. Every hold expires.
+**No deadlock.** A held Tx holds no locks, so nothing waits for it. Every writer an answering store reports in flight
+is admitted everywhere, those named in answers that arrive after the admit included, so for this hold the drain at
+an answering store waits only for transactions it does not block; every writer that decides a vote at an answering
+store after the open is held, unless admitted or exempt, or recovered (a recovered Tx that relocks after the open is
+not admitted, and at worst makes the drain time out). A writer locked only at a store that never answers is never
+listed: it is held at the answering stores, holds no locks there and so delays none of their drains (the proof may
+collide with it, a residual below). Another hold can still block an admitted writer (residuals); `drainWait` bounds
+that. The proofs are exempt from every hold on the object. Every hold expires.
 
-**Residuals**, each bounded. The first three can fail an attempt (the pass then falls back to 8.1's counting):
+**Residuals**, each bounded. The first four can fail an attempt (the pass then falls back to 8.1's counting):
 
-* A store that did not answer the open (down or slow) holds nothing and may have writers no one listed. If the proof
-  needs it for its write threshold, the proof may collide. That is a peer down or slow, an exceptional case.
-* An admitted writer whose prepare reaches a store after that store answered `WritesDrained` locks there normally; the
-  proof may collide with it, and the attempt falls back.
+* A store that has not answered the open by the time the attempt reads (down, or slower than `openWait` plus the
+  drain) holds nothing and may have writers no one listed. If the proof needs it for its write threshold, the proof
+  may collide. That is a peer down or slow, an exceptional case. (A slow store's answer that arrives during the drain
+  admits its writers and restarts the drain.)
+* An admitted writer whose prepare reaches a store after that store answered `WritesDrained` locks there normally
+  (likewise a `WritesDrained` already on its way when a late open answer restarted the drain); the proof may collide
+  with it, and the attempt falls back.
 * Two holds on one object (two repairers, for two behind stores) coexist: a Tx waits for every hold that neither
   admits nor exempts it, and a writer admitted by one hold may still be held by the other, so one drain may time out.
   Two stores of one object behind at once is the exceptional case.
+* Holds on two objects can wait on each other: a writer of both, admitted by the hold on one (it is locked there) and
+  held by the hold on the other, keeps the first drain waiting, and a writer the other way round does the same to the
+  second. Each attempt's wait ends at its `drainWait`, the attempt releases its hold and falls back, which frees the
+  writers held by it; bounded.
 * A stray hold: an open resent after its hold expired (only released ids are remembered) can recreate one short
   hold, and a client resend racing the release can open a hold at a store that never saw the open. Each delays that
   object's writes for at most one limit (plus a heartbeat).

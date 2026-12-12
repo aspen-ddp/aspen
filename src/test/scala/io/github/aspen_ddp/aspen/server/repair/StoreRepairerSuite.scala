@@ -2264,6 +2264,89 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
         deferral.record(entryKey, ReconcileResult(Set(k2), false, stale = false)) shouldBe 2
       all((0 until net.stores.size).map(i => storeKeys(i, kvPtr))) should contain (k3)
 
+  test("a writer locked only at a store whose open reply came late is admitted and drained, in one pass"):
+    // W locks the object at store 1 only. Store 1 hears the open only after the admit went out, so `opened` completes
+    // without it at openWait. Its late reply names W: W is admitted at stores 0 and 2, where it was held, commits, and
+    // drains at store 1. The drain does not count store 2, the behind one, and the held proof then commits
+    @volatile var proofs: List[ReadLocks] = Nil
+    @volatile var admitSent = false
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, proven) => proofs = proofs :+ proven)
+    val deferral = DeferralState()
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      _ <- settle()
+      w = TestTransactions.replaySafe(client.newTransaction())
+      _ = kvUpdate(kvPtr, List(Insert(k3, Array[Byte](3))))(w)
+      _ = net.recordTxMessage = m => m.transactionId == w.id
+      _ = net.dropTxMessage = m => m.transactionId == w.id
+      _ = net.unreachableStores = Set(sid(1))
+      committed = w.commit().map(_ => ())
+      prepares <- untilPreparesSent(w.id)
+      _ = net.unreachableStores = Set()
+      // W votes and locks at store 1; its vote is dropped, so it stays there
+      _ = prepares.filter(_.to == sid(1)).foreach(net.deliverTransactionMessage)
+      _ = net.dropClientRequest =
+            case r: OpenWriteHold => r.toStore == sid(1) && !admitSent
+            case _: AdmitWrites => admitSent = true; false
+            case _ => false
+      scan = repairer.scan(sid(2), RepairPolicy.Default, deferral)
+      result <- pumpDelivering(scan, () => admitSent): () =>
+                  net.recordTxMessage = _ => false
+                  net.dropTxMessage = _ => false
+                  prepares.filterNot(_.to == sid(1)).foreach(net.deliverTransactionMessage)
+      _ = net.dropClientRequest = _ => false
+      _ <- pump(committed, deadline())
+      _ <- settle()
+    yield
+      admitSent shouldBe true
+      withClue("the held proof committed: "):
+        proofs shouldBe List(ReadLocks(Set(k2), false))
+      result.deferred shouldBe 0
+      storeKeys(0, kvPtr) should contain (k3)
+      storeKeys(2, kvPtr) shouldBe storeKeys(0, kvPtr)
+
+  /** The client prepares of transaction `txid` (recorded), once one has been sent to every store */
+  private def untilPreparesSent(txid: TransactionId, until: Long = deadline()): Future[List[TxPrepare]] =
+    val held = scala.collection.mutable.ListBuffer[TxPrepare]()
+    def loop(): Future[List[TxPrepare]] =
+      held ++= net.takeRecordedTxMessages().collect { case p: TxPrepare if p.transactionId == txid => p }
+      if held.map(_.to).toSet.size == net.stores.size then Future.successful(held.toList)
+      else if System.nanoTime() > until then Future.failed(new AssertionError("prepares never sent"))
+      else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => loop())
+    loop()
+
+  /** `pump`, running `action` once, on the test's thread, as soon as `when` holds */
+  private def pumpDelivering[T](f: Future[T], when: () => Boolean, until: Long = deadline())
+                               (action: () => Unit): Future[T] =
+    var done = false
+    def loop(): Future[T] =
+      if !done && when() then
+        done = true
+        action()
+      if f.isCompleted then f
+      else if System.nanoTime() > until then Future.failed(new AssertionError("Timed out pumping events"))
+      else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => loop())
+    loop()
+
+  test("a held attempt past its proof deadline releases without a proof and falls back"):
+    // A limit no larger than the proof margin leaves no time for a proof
+    @volatile var proofs = 0
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1,
+                                 writeHold = WriteHoldPolicy.Default.copy(limit = WriteHoldPolicy.ProofMargin))
+    val deferral = DeferralState()
+    for
+      (kvPtr, entryKey) <- lockedKeyScenario(target)
+      result <- pass(2, repairer, deferral)
+      _ <- writeCommits(kvPtr, k3)
+    yield
+      proofs shouldBe 0
+      result.deferred shouldBe 1
+      deferral.deferredKeys(entryKey) shouldBe Some(Set(k2))
+      withClue("the hold was released: "):
+        storeKeys(0, kvPtr) should contain (k3)
+
   test("a future dated entry is never eligible for deletion repair"):
     Future.successful:
       val now = HLCTimestamp(1_756_742_400_000L << 16)

@@ -25,10 +25,16 @@
   answers. Sessions are keyed by hold id in `BaseAspenClient.writeHolds`, which routes `WriteHoldOpened` and
   `WritesDrained` to them. One retry task resends every `ResendPeriod` (100 ms) the open to stores that have not
   answered it and, once `admit` was called (at most once; a second call throws), the admit to stores not yet drained.
-  `opened` completes with the union of the in-flight sets at the threshold; a later reply is still recorded, so its
-  store stops being resent to (otherwise resends would renew the hold past its limit). `release()` (best effort, on
-  every path, before `start` too) sends `ReleaseWriteHold` to every store, stops the resends and removes the session.
-  The futures are not time-bounded: the caller bounds its waits (`StoreRepairer.heldAttempt`)
+  `opened` completes with the union of the in-flight sets once all `width` stores answered, or, once `openWait` (a
+  timer from `start`) has passed, at the threshold; at `openWait` with fewer it fails (`OpenTimedOut`). A later reply
+  is still recorded, so its store stops being resent to (otherwise resends would renew the hold past its limit), and
+  if `admit` was already called and the reply names writers not yet admitted, they join the admitted set, every store
+  is sent the union and every drain is asked for again (a store's earlier drain predates them). The drain counts only
+  stores other than `drainExcluding` (the behind store a repair targets: it holds no locks); with fewer than the
+  threshold of such stores `admit` fails at once (`TooFewDrainingStores`). `release()` (best effort, on every path,
+  before `start` too; each send guarded, so it never throws) sends `ReleaseWriteHold` to every store, stops the
+  resends and the timer, and removes the session. The drain is not time-bounded: the caller bounds it
+  (`StoreRepairer.heldAttempt`)
 - Preset transaction ids: `TransactionImpl` takes an optional `presetId`; `AspenClient.newTransactionWithId(id)` and
   `newRepairTransaction(id)` (tracking off, as `newRepairTransaction()`) build a transaction committing under a
   caller-chosen id, so a write hold's exempt set can name a proof before it exists. A resent or replayed proof is the

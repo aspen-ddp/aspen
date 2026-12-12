@@ -1013,10 +1013,13 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     : Future[List[io.github.aspen_ddp.aspen.common.network.HeldVote]]
 
   /** Opens a write hold on `pointer`'s object at all of its stores (repair-process 8.4): they withhold their votes of
-   *  new writers of it, except the transactions in `exempt`, for at most `limit`. `needed` answers are a write
-   *  threshold of stores. The caller must `release()` it */
+   *  new writers of it, except the transactions in `exempt`, for at most `limit`. `opened` waits for every store
+   *  until `openWait`, then for a write threshold; the drain counts a write threshold of stores other than
+   *  `drainExcluding` (WriteHold). The caller must `release()` it */
   private[aspen] def openWriteHold(pointer: ObjectPointer, exempt: Set[TransactionId],
-                                   limit: scala.concurrent.duration.FiniteDuration): WriteHold
+                                   limit: scala.concurrent.duration.FiniteDuration,
+                                   openWait: scala.concurrent.duration.FiniteDuration,
+                                   drainExcluding: Option[StoreId]): WriteHold
 
   /** Completes after `delay`, on the timer of `backgroundTaskManager` */
   def after(delay: scala.concurrent.duration.FiniteDuration): Future[Unit]

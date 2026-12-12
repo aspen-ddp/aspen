@@ -119,8 +119,9 @@ exempt: Set[TransactionId], expiresAt)`.
   decided its vote (and so holds its locks) is unaffected; it is an in-flight writer and is admitted in step 2.
 - Cost on the hot path: one empty-map check when a Tx decides its vote.
 
-Why no deadlock: a held transaction holds no locks, so nothing waits for it. Admitted writers pass every hold, so the
-drain (4.3 step 3) waits only on transactions no hold blocks. The proof is exempt. Every hold expires.
+Why no deadlock: a held transaction holds no locks, so nothing waits for it. Admitted writers pass this hold, so the
+drain (4.3 step 3) waits only on transactions this hold does not block (another hold on an object they also write can
+still hold them; the drain wait bounds that). The proof is exempt. Every hold expires.
 
 ### 4.3 The held proof, step by step
 
@@ -131,11 +132,17 @@ reconcile deferred:
    store of O's pool (all `width`, including the behind store, so it too withholds votes until it has caught up).
    Each store opens the hold and answers with the transactions that already hold locks on O there or have been
    admitted to vote on it (its in-flight writers of O).
-2. **Admit.** Once a write threshold of stores has answered (waiting a short bound for the rest; missing stores are
-   simply not held), send `AdmitWrites(holdId, union of the answers)` to every store. A store admits those
-   transactions; any of them it has withheld meanwhile now decides its vote.
+2. **Admit.** Once every store has answered, or once a short bound (`openWait`) has passed and a write threshold has
+   (fewer fail the attempt; missing stores are simply not held), send `AdmitWrites(holdId, union of the answers)` to
+   every store. A store admits those transactions; any of them it has withheld meanwhile now decides its vote. Waiting
+   for every store when they all answer promptly matters: a writer locked only at a store whose answer came last
+   would otherwise never be admitted, and the proof would collide with it there. An open answer that still arrives
+   after the admit and names writers not yet admitted sends the union again to every store (stores merge admits), so
+   those writers are admitted too, and the drain starts over.
 3. **Drain.** Each store answers `WritesDrained(holdId)` once no admitted transaction holds a lock on O there (they
-   applied or aborted), bounded by the hold limit. Wait for a write threshold of `WritesDrained`.
+   applied or aborted), bounded by the hold limit. Wait for a write threshold of `WritesDrained` from stores **other
+   than the behind store**: it holds no locks and votes abort on the proof, so its drain says nothing about whether
+   the proof can gather its votes. If fewer than a write threshold of other stores exist, the attempt fails at once.
 4. **Read and reconcile.** Take a fresh snapshot and read O again (an ordinary full read, `readObject`), and
    reconcile from it as usual. With the writers drained this read usually reports no locks, and the object then
    completes with no proof at all. The parts to prove are whatever **this** reconcile defers, not the first one's
@@ -155,7 +162,9 @@ Failure of any step (too few answers, drain past the limit, a proof abort, a rea
 leaves the entry for the next pass via the existing deferral counting: these are the exceptional cases.
 
 The whole attempt (open, admit, drain, read, one proof commit, install) is a few round trips plus one commit, and
-must fit inside `WriteHoldLimit` (2 s). The repairer releases early on any failure. A store's hold expiring
+should fit inside `WriteHoldLimit` (2 s). The repairer releases early on any failure, and does not start the proof
+once `WriteHoldLimit` less a 500 ms margin has passed since the open (it releases and falls back instead), so writers
+are not held to the end of the limit for a proof that may not fit. A store's hold expiring
 mid-attempt only lets writers through, and the proof then collides and aborts (a failed attempt, safe).
 
 A store that did not answer the open (down, or slow) holds nothing and may have unlisted writers. If it is one the

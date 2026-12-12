@@ -100,15 +100,23 @@ object RepairPolicy:
   *
   * @param enabled   whether a lock-deferred pass escalates to a held attempt
   * @param limit     how long each store keeps the hold at most (its expiry, the fallback for a lost release)
-  * @param openWait  how long the attempt waits for a write threshold of stores to open the hold
+  * @param openWait  how long the attempt waits for every store to open the hold; past it, a write threshold of them
+  *                  suffices, and fewer fail the attempt
   * @param drainWait how long the attempt waits for the admitted in-flight writers to drain
   */
 final case class WriteHoldPolicy(enabled: Boolean, limit: scala.concurrent.duration.FiniteDuration,
                                  openWait: scala.concurrent.duration.FiniteDuration,
-                                 drainWait: scala.concurrent.duration.FiniteDuration)
+                                 drainWait: scala.concurrent.duration.FiniteDuration):
+
+  /** How long after the open an attempt may still start its proof: `limit` less `WriteHoldPolicy.ProofMargin`. Past
+    * it the attempt gives up rather than hold writers to the end of the limit for a proof that may not fit */
+  def proofDeadline: scala.concurrent.duration.FiniteDuration = limit - WriteHoldPolicy.ProofMargin
 
 object WriteHoldPolicy:
   import scala.concurrent.duration.DurationInt
+
+  /** The part of `limit` kept for the proofs and their install (StoreRepairer.heldAttempt) */
+  val ProofMargin: scala.concurrent.duration.FiniteDuration = 500.millis
 
   val Default: WriteHoldPolicy = WriteHoldPolicy(true, 2.seconds, 300.millis, 1.second)
 

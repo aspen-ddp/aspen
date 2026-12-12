@@ -20,7 +20,7 @@ import scribe.Logging
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration, NANOSECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
 /** What one store's scan found. `seen` and `unackedSeen` drive pacing: any entry at all, repaired, deferred or
@@ -655,13 +655,14 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
 
   /** The held attempt of a pass whose first reconcile (`first`) was deferred by a lock (repair-process 8.4): opens a
     * write hold on the object at its stores, exempting the proofs' preallocated ids, admits the writers the stores
-    * report in flight and waits for them to drain, then snapshots the store again, reads the object again and
-    * reconciles from that read. Whatever that reconcile still defers is proven under the hold (RepairProofs.proveHeld)
-    * and reconciled from the same read. The hold is released on every outcome, after the last install answered.
+    * report in flight and waits for them to drain at stores other than `storeId`, then snapshots the store again,
+    * reads the object again and reconciles from that read. Whatever that reconcile still defers is proven under the
+    * hold (RepairProofs.proveHeld) and reconciled from the same read, unless the attempt is already past
+    * `WriteHoldPolicy.proofDeadline`. The hold is released on every outcome, after the last install answered.
     *
     * Completes with the attempt that stands for the pass: the held read's, or `first` when the attempt failed before
-    * its reconcile (too few stores answered, the drain timed out, the read failed). A failed proof leaves the held
-    * read's reconcile. Never fails
+    * its reconcile (too few stores answered, the drain timed out, the read failed). A failed or skipped proof leaves
+    * the held read's reconcile. Never fails
     */
   private def heldAttempt(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp,
                           reconcile: (RepairSnapshot, ClientObjectState) => Future[ReconcileResult],
@@ -671,11 +672,15 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
 
     def done(a: Attempt): (Attempt, String) = (a, if a.result.complete then "completed" else s"left ${a.result}")
 
+    @volatile var openedAt = 0L
+
     val heldRead = Future.unit.flatMap: _ =>
-      val h = client.openWriteHold(ptr, ids.all, writeHold.limit)
+      openedAt = System.nanoTime()
+      val h = client.openWriteHold(ptr, ids.all, writeHold.limit, writeHold.openWait, Some(storeId))
       hold = Some(h)
       for
-        inFlight <- within(h.opened, writeHold.openWait, "open")
+        // Bounded by openWait in the hold itself
+        inFlight <- h.opened
         _ <- within(h.admit(inFlight), writeHold.drainWait, "drain")
         taken <- takeSnapshot(storeId, ptr)
         snap = taken.copy(only = None, minTimestamp = minTimestamp, awaitSettle = true)
@@ -692,7 +697,12 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       case scala.util.Success(held) =>
         Future.unit
           .flatMap: _ =>
-            RepairProofs.proveHeld(client, held.read, held.result.deferredKeys, held.result.objectLevelDeferred, ids)
+            val elapsed = FiniteDuration(System.nanoTime() - openedAt, NANOSECONDS)
+            if elapsed > writeHold.proofDeadline then
+              Future.failed(WriteHoldTimedOut("attempt (before its proof)", writeHold.proofDeadline))
+            else
+              RepairProofs.proveHeld(client, held.read, held.result.deferredKeys, held.result.objectLevelDeferred,
+                ids)
           .flatMap: proven =>
             testingOnlyOnProof(storeId, ptr, proven)
             if proven.keys.isEmpty && !proven.objectLevel then Future.successful(done(held))
@@ -701,7 +711,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
             case scala.util.control.NonFatal(err) => (held, s"failed: $err (left ${held.result})")
 
     attempt.transform: t =>
-      hold.foreach(_.release())
+      try hold.foreach(_.release())
+      catch case scala.util.control.NonFatal(err) => logger.warn(s"Releasing the write hold on ${ptr.id} failed: $err")
       t.map: (a, what) =>
         logger.info(s"Repair of object ${ptr.id} on store $storeId: held proof attempt $what")
         a

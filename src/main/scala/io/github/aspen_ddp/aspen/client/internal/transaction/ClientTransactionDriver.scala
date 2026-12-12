@@ -44,7 +44,7 @@ class ClientTransactionDriver(
   private var outcomeFromVotes: Long = SlowOp.Unset
   private var leaderOutcome: Long = SlowOp.Unset
   private var completedAt: Long = SlowOp.Unset
-  private var throttle = new SlowOpThrottle(createdNanos)
+  private var throttle: SlowOpThrottle = null // Allocated on first use: fast transactions never need it
 
   /** When `TransactionImpl.commit` was called, SlowOp.Unset if unknown */
   def commitCalledNanos: Long = synchronized { commitCalled }
@@ -53,7 +53,6 @@ class ClientTransactionDriver(
   private[transaction] def markCommitCalled(at: Long): Unit = synchronized {
     if commitCalled == SlowOp.Unset && at != SlowOp.Unset then
       commitCalled = at
-      throttle = new SlowOpThrottle(at)
   }
 
   private def startNanos: Long = if commitCalled == SlowOp.Unset then createdNanos else commitCalled
@@ -72,8 +71,10 @@ class ClientTransactionDriver(
     */
   private[internal] def slowSnapshot(now: Long): Option[String] = synchronized {
     if result.isCompleted && stopped.isCompleted then None
-    else if !throttle.due(client.slowOps, now) then None
-    else Some(renderSnapshot(now))
+    else
+      if throttle == null then throttle = new SlowOpThrottle(startNanos)
+      if !throttle.due(client.slowOps, now) then None
+      else Some(renderSnapshot(now))
   }
 
   /** The snapshot text, ignoring the throttle */

@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionHorizon, TransactionId}
-import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, ExecutorLagProbe, SlowOpPolicy}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, ExecutorLagProbe, ExecutorLagProbes, SlowOpPolicy}
 import io.github.aspen_ddp.aspen.compute.{DurableServiceExecutor, TaskExecutor}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import io.github.aspen_ddp.aspen.server.host.{BackgroundControlScheduler, ClientDeviceMetadata, ControlScheduler, DeviceControl, DeviceMetadata, HostThreading, JoinCeiling, LocalDevices, LocalStorageDeviceState, LockstepThreading, StoreRebuilds}
@@ -433,8 +433,8 @@ class Host(val client: AspenClient,
 
   def getServiceExecutor(): Future[DurableServiceExecutor] = services.getServiceExecutor()
 
-  // Lag probes by name: the control thread's, and one per store, created as stores load. Control thread only
-  private val lagProbes = scala.collection.mutable.Map[String, ExecutorLagProbe]()
+  // The probes of the control executor and of each loaded store's executor. Control thread only
+  private var lagProbes: Option[ExecutorLagProbes] = None
 
   /** Probes every second for queue lag on the control thread and on each loaded store's executor, logging delays of
     * `policy.lagReportAt` or more. Called by the programs that run a host, never by tests or the constructor. The
@@ -442,13 +442,14 @@ class Host(val client: AspenClient,
     * store executor. Idempotent. */
   def startLagProbes(policy: SlowOpPolicy): Unit = synchronized:
     if policy.enabled && lagProbeTask.isEmpty then
+      val probes = new ExecutorLagProbes((name, executor) => ExecutorLagProbe.forPolicy(name, executor, policy))
       lagProbeTask = Some(backgroundTasks.schedulePeriodic(Duration(1, SECONDS)):
         threading.controlEvents.execute: () =>
-          lagProbes.getOrElseUpdate("aspen-control",
-            ExecutorLagProbe.forPolicy("aspen-control", threading.controlEvents, policy)).probe()
+          val current = scala.collection.mutable.ArrayBuffer[(String, AnyRef, java.util.concurrent.Executor)](
+            ("aspen-control", threading, threading.controlEvents))
           deviceControl.router.forEachExecutor: (storeId, executor) =>
-            val name = s"store $storeId"
-            lagProbes.getOrElseUpdate(name, ExecutorLagProbe.forPolicy(name, executor.execute(_), policy)).probe()
+            current += ((s"store $storeId", executor, executor.execute(_)))
+          probes.tick(current.toSeq)
       )
 
   private var lagProbeTask: Option[BackgroundTaskManager.ScheduledTask] = None

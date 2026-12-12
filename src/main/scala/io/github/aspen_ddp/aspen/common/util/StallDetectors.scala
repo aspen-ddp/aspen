@@ -50,6 +50,27 @@ final class ExecutorLagProbe(name: String,
       lastReport = ranAt
       Some(s"$name queue delay ${delay / 1_000_000L}ms")
 
+/** The lag probes of a changing set of executors (a host's control thread and its loaded stores). `tick` reconciles
+  * the set with the executors now present, then probes each. An executor replaced under the same name (a store
+  * reloaded onto a new mailbox) gets a fresh probe, a departed one's probe is dropped, and an unchanged one keeps its
+  * probe so its report-gap state survives. Used by one thread.
+  *
+  * @param newProbe builds the probe for a name and executor
+  */
+final class ExecutorLagProbes(newProbe: (String, Executor) => ExecutorLagProbe):
+  private var probes = Map.empty[String, (AnyRef, ExecutorLagProbe)]
+
+  /** `current` is each executor's name, identity token (compared with `eq`) and executor */
+  def tick(current: Seq[(String, AnyRef, Executor)]): Unit =
+    probes = current.map: (name, token, executor) =>
+      name -> (probes.get(name) match
+        case Some(existing @ (t, _)) if t eq token => existing
+        case _ => (token, newProbe(name, executor)))
+    .toMap
+    probes.values.foreach((_, probe) => probe.probe())
+
+  private[util] def size: Int = probes.size
+
 object ExecutorLagProbe:
   val MinGapNanos: Long = 5_000_000_000L
 
@@ -84,7 +105,8 @@ object GcPauseListener extends Logging:
       import com.sun.management.GarbageCollectionNotificationInfo
       val bound = policy.pauseReportAt.toMillis
       ManagementFactory.getGarbageCollectorMXBeans.forEach:
-        case e: NotificationEmitter =>
+        // ZGC and Shenandoah "Cycles" beans report concurrent cycle lengths, not pauses
+        case e: NotificationEmitter if !e.asInstanceOf[java.lang.management.GarbageCollectorMXBean].getName.endsWith("Cycles") =>
           e.addNotificationListener((n, _) =>
             if n.getType == GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION then
               val info = GarbageCollectionNotificationInfo.from(n.getUserData.asInstanceOf[CompositeData])

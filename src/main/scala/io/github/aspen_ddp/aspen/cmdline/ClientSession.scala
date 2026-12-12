@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
 import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.{QuicConfig, QuicNet, TlsCredentials}
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
-import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, ExecutorLagProbe, GcPauseListener, PauseDetector, PauseMonitor}
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads, ExecutorLagProbe, GcPauseListener, PauseDetector, PauseMonitor}
 import io.github.aspen_ddp.aspen.common.util.SlowOpPolicy
 import scribe.Logging
 
@@ -174,16 +174,16 @@ object ClientSession:
 
     // Client commands only: a host passes false and starts its own (Main.run_host)
     if startStallDetectors then
-      startClientStallDetectors(GlobalOptions.current.slowOps, sched, ec)
+      startClientStallDetectors(GlobalOptions.current.slowOps, ret._1.backgroundTaskManager, ec)
 
     ret
   }
 
   /** The JVM detectors, plus a periodic probe of the client's executor that also reports its own timer's lateness.
-    * One probe per client, on the client's scheduler: a late tick or a queued probe means the client's callbacks wait.
+    * One probe per client, on the client's BackgroundTaskManager: a late tick or a queued probe means the client's callbacks wait.
     * Nothing starts when the policy is disabled. */
   private def startClientStallDetectors(policy: SlowOpPolicy,
-                                        sched: java.util.concurrent.ScheduledExecutorService,
+                                        btm: BackgroundTaskManager,
                                         ec: ExecutionContext): Unit =
     if policy.enabled then
       PauseDetector.ensureStarted(policy)
@@ -192,12 +192,12 @@ object ClientSession:
       val timer = new PauseMonitor(period, policy.lagReportAt.toNanos, "client timer")
       val probe = ExecutorLagProbe.forPolicy("client executor", ec.execute(_), policy)
       var expected = System.nanoTime() + period
-      sched.scheduleAtFixedRate(() =>
+      // On the client's BackgroundTaskManager, so client.shutdown() stops it
+      btm.schedulePeriodic(policy.sweepPeriod):
         val now = System.nanoTime()
         timer.observe(expected, now).foreach(line => scribe.warn(line))
         expected = now + period
-        probe.probe(),
-        period, period, java.util.concurrent.TimeUnit.NANOSECONDS)
+        probe.probe()
 
   /** Gives outbound messages a chance to leave the process before it exits.
    *

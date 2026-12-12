@@ -23,3 +23,23 @@ class StallDetectorsSuite extends AnyWordSpec with Matchers:
     "detectors are no-ops when disabled" in:
       PauseDetector.ensureStarted(SlowOpPolicy.Disabled)
       GcPauseListener.ensureInstalled(SlowOpPolicy.Disabled)
+
+    "lag probes follow a replaced executor, keep an unchanged one and drop a departed one" in:
+      val oldRuns, newRuns, otherRuns = new java.util.concurrent.atomic.AtomicInteger(0)
+      val oldEx, newEx, otherEx = new Object
+      def ex(n: java.util.concurrent.atomic.AtomicInteger): java.util.concurrent.Executor = _ => n.incrementAndGet()
+      val built = scala.collection.mutable.ArrayBuffer.empty[ExecutorLagProbe]
+      val ps = new ExecutorLagProbes((name, e) =>
+        val p = new ExecutorLagProbe(name, e, 1L, 1L, () => 0L)
+        built += p
+        p)
+      ps.tick(Seq(("store a", oldEx, ex(oldRuns)), ("store b", otherEx, ex(otherRuns))))
+      ps.tick(Seq(("store a", oldEx, ex(oldRuns)), ("store b", otherEx, ex(otherRuns))))
+      built.size shouldBe 2
+      oldRuns.get shouldBe 2
+      ps.tick(Seq(("store a", newEx, ex(newRuns))))
+      built.size shouldBe 3
+      newRuns.get shouldBe 1
+      oldRuns.get shouldBe 2
+      otherRuns.get shouldBe 2
+      ps.size shouldBe 1

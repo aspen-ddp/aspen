@@ -450,8 +450,10 @@
   expiry discard (`Tx.expire`) and forget all release them. `doCommit` drops its locks before applying, but calls
   `answerParkedReads` only after `issueCommits` applied the update in memory, so the answer shows it. Past
   `Frontend.ParkedReadWait` (1 s; a test seam, `parkedReadWait`; `expireParkedReads` on the store heartbeat) a parked read is answered with the
-  state as it is then; one whose named transactions still hold their locks is logged at warn with each holder's age
-  and state (`reportExpiredParkedReads`, under `slowOps`, capped per heartbeat by `SlowOpReport.lines`; format: `docs/diagnosing-slow-operations.md`). At
+  state as it is then; one whose named transactions still hold their locks and that has waited `slowOps.threshold`
+  since it first parked (a resend keeps `ParkedRead.parkedAt`; across expiries `slowParkedReads`, bounded, written on
+  expiry only) is logged once per read UUID at warn with each holder's age and state (`reportExpiredParkedReads`,
+  capped per heartbeat by a `SlowOpReport`; format: `docs/diagnosing-slow-operations.md`). At
   `Frontend.MaxParkedReads` (1024) parked a read is answered at once (a settled
   reader then backs off before re-reading, `client/internal/CLAUDE.md`). A read reaching the
   backend is never parked (an uncached object holds no locks). Fail-stop and close drop parked reads unanswered; the

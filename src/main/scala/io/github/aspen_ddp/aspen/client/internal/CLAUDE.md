@@ -7,9 +7,14 @@
   - TransactionManager - Ensures transactions complete
 - `SlowOpSweeper` (started by `BaseAspenClient` on its BackgroundTaskManager every `slowOps.sweepPeriod`, never when
   the policy is disabled) logs `SLOW TX` / `SLOW READ` lines for in-flight drivers at warn: the managers' `inFlight`
-  copies are taken under their locks and released before any driver is read. Each driver's `slowSnapshot(now)` owns a
-  `SlowOpThrottle` allocated on first check; a driver that finishes slowly logs one completion line with phase
-  timings (milestone fields set with `SlowOp.Unset` as "not reached"). Lines: `docs/diagnosing-slow-operations.md`
+  copies are taken under their locks and released before any driver is read, and a driver younger than the threshold
+  costs only its age check (no candidate, no closure). Each kind has its own `SlowOpReport` (at most `maxDetailed`
+  detailed lines per sweep, then an "and N more" summary of every slow driver not shown, at most once per 10 s). Each
+  driver's `slowSnapshot(now)` owns a `SlowOpThrottle` allocated on first check; snapshots give each store's vote or
+  last reply with how long ago it arrived (one Long stored per reply). A driver that finishes slowly logs one completion
+  line with phase timings (milestone fields set with `SlowOp.Unset` as "not reached"), admitted by the client's
+  `ReadDriverClient.slowCompletions` (`maxDetailed` per sweep; each sweep starts the next period and reports the lines
+  held back). Lines: `docs/diagnosing-slow-operations.md`
 - `GossipDispatcher` (one per client) runs the gossip listeners, one task per listener on the client's
   ExecutionContext, and drops repeats by message id. A sent message's id is recorded before the send, so its echo from
   a relay is a repeat

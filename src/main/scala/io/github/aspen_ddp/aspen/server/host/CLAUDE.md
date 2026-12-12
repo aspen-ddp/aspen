@@ -1097,8 +1097,9 @@ device (project 3's job), and a false Hung must never come from a merely busy de
   transfer and rebuild completion updates send the `StoreMoved`/`StoreOffline`/`gossipStoreOnline`
   announcements and nudges that the committed attempt's `tx.result` could not
 - `DurableFiles` (Linux-only directory durability): `server/CLAUDE.md`
-- Lag probes: `Host.startLagProbes(policy)` (called by `run_host`, never by tests or the constructor) schedules a 1 s
-  timer that posts to the control thread, which reconciles an `ExecutorLagProbes` set (control thread plus each
-  loaded store's executor, a reloaded store's new mailbox gets a fresh probe) and submits one clock-reading runnable
-  to each. A delay of `policy.lagReportAt` (100 ms) or more logs `<name> queue delay <ms>ms` at warn from the probed
+- Lag probes: `Host.startLagProbes(policy, ioExecutors)` (called by `run_host` with the network's
+  `NetworkPlugin.ioExecutors`, the QUIC event loops; never by tests or the constructor) schedules a 1 s timer that
+  posts to the control thread, which reconciles an `ExecutorLagProbes` set (control thread, each loaded store's
+  executor, a reloaded store's new mailbox gets a fresh probe, and each IO executor) and submits one clock-reading
+  runnable to each (a shut-down executor's rejection is ignored). A delay of `policy.lagReportAt` (100 ms) or more logs `<name> queue delay <ms>ms` at warn from the probed
   thread, at most once per 5 s per name. Nothing blocks the control thread

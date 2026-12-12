@@ -10,7 +10,9 @@
 - Send buffering (`QuicConfig`): one host-wide `SendBudget` (a quarter of the heap, at least 256 MiB) shared by all
   connections; a connection may queue below its floor (256 KiB) always, or below its ceiling (a quarter of that
   budget, at least 64 MiB) while the shared budget has room. `StreamDelayReport` (per connection, once a second) logs a stream whose writes waited over 500 ms, or the
-  small-message stream's over 100 ms (it carries only small messages, so any wait there is a stall).
+  small-message stream's over 100 ms (it carries only small messages, so any wait there is a stall). A stalled event
+  loop delays every stream it owns: `QuicNet.ioExecutors` hands each loop to the process's lag probes (host:
+  `Host.startLagProbes`; client: `ClientSession`), which log `quic event loop <i> queue delay <ms>ms`.
   `sendFailed` rate-limits (`LogRateLimit`, 10 s) the warn for a send that threw. The
   pre-handshake queue has its own bound (16 MiB) outside the shared budget
 - Client gossip: a client sends `ClientGossip` to all its relays, since one may have died unnoticed, on the caller's

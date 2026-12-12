@@ -358,6 +358,18 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   then votes abort naming the waiter: a waiter may wait on a holder that needs a vote another store's waiter
   withholds, and the abort ends such a cross-store cycle. A holder that never resolves (undecidable expiry tally)
   holds the waiter for as long as its locks: beyond the write threshold's margin, alarmed, no way out
+- Write holds (repair-process 8.4, transaction-requirements 8.3): a third reason to withhold a vote, beside a
+  collision wait and in-flight commits (`withholdingVote`). In `determineDisposition`, after the abort decisions
+  (frozen, muted, outcome known, no client prepare, invalid description, failed or inherited, an expired lock-order
+  wait) and before the in-flight wait, a live undecided vote (not `recovered`, no `oresolution`, not `outcomeKnown`) on
+  any object `Frontend.writeHeld` covers waits in `heldByWriteHolds`: no locks, nothing checked, no timer of its own.
+  Entering it clears `waitingOn`, `awaitingInFlightCommits`, `collisionWaitStart`, `lockOrderBlockStart` and both
+  expired flags (`collisionWaitExpired`, `lockWaitBlockExpired`), so time held never counts toward either abort timer;
+  `checkCollisionWait` never ends it. `writeHoldsEnded(oid)` (any change to a hold on the object) drops the object, and
+  with none left calls `endCollisionWait`, so the vote is decided fresh and may be held again. `completeLoad` does not
+  decide while held. Ending the vote waits (`endVoteWaits`) unregisters it (`stopAwaitingWriteHolds`). Close and
+  fail-stop drop the holds without waking held Txs. A hold only delays a vote: it never decides or changes one.
+  `locksObject(oid)` (locked and referencing the object) is what makes a Tx an in-flight writer for a hold
 - Unapplied predecessors (`Tx.unappliedPredecessor`, `Frontend.holdsUnapplied`): a single writer's next transaction
   can reach a store before the previous one applied there with no lock to wait for, when that store voted on neither
   (its votes were not needed, or arrived after the outcome: `OutcomeKnown`). A requirement whose required revision is

@@ -14,7 +14,8 @@ Six were fixed:
 * a name lookup that missed a just-created pool;
 * new pools whose stores were never created on some hosts (up to an hour's wait).
 
-Three are documented but not fixed.
+Three are documented but not fixed. Finding 7 has since been fixed on branch `hot-object-rebuilds` (one check
+left, see Finding 7).
 
 Full default mix, 32 workers, 120 s:
 
@@ -225,7 +226,7 @@ poll), so the cost of waiting out lock holders doesn't matter.
 **Tests.** A FastCommitIntegrationSuite case commits a device-state change with its Accepts dropped. It shows that an
 ordinary read returns the old state, and that the settled read waits, then returns the new state.
 
-### 7. A store that missed a hot object stays behind on it while writes continue (not fixed)
+### 7. A store that missed a hot object stays behind on it while writes continue (fixed, one check left)
 
 **Symptom.** In the final `cluster.sh all` run (after Finding 6's fix), the load itself was clean: 0 hung, failed or
 stale, exit 0. The stores, though, logged 24,797 "cannot apply the committed update" lines and 4,409 store `SLOW TX`
@@ -252,14 +253,16 @@ everything (13:52:17: 336 repaired, 0 deferred).
 no failure margin on that object for as long as the writes continue: losing one more store would block writes to it.
 That is margin loss from asynchrony alone (a transfer overlapping a pool creation).
 
-**Status.** Not fixed. Retrying within a pass won't help, because the object is almost always locked. Options for a
-design pass:
-* prove sooner (fewer deferred passes, or deferrals counted per attempt instead of per scan), at the cost of
-  collisions with the writers;
-* let a store that lacks an object entirely take a proven install;
-* rescan an entry's store sooner while its entry keeps moving.
+**Status.** Fixed on branch `hot-object-rebuilds`
+(design: `docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md`; safety:
+`docs/safety/repair-process.md` 8.4). A repair pass whose read of an object is deferred by a lock now escalates in the
+same pass to a write hold. The object's stores withhold the votes of new writers for at most 2 s and let the writers
+already in flight drain; the repair then reads again and commits its proof uncontested. The hold only delays votes,
+never changes one, and takes no locks. The end-to-end rerun of `cluster.sh all` is the remaining confirmation.
 
-Each touches the repair-process safety arguments.
+One check is left (Todo.txt item 4). The bootstrap tree sweep never proves, so holds do not reach the bootstrap
+pool's own ErrorTree and UnackedCommits nodes. The `…01:2` `RevisionMismatch` on two hot tree nodes may be that
+case; if those nodes were metadata pools' trees (tracked writes), the fix covers them.
 
 ### 8. Deleting a just-allocated object collides with its allocation finalizer (not fixed)
 

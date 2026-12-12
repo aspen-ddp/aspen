@@ -398,6 +398,11 @@ decided in `Tx.determineDisposition`, in this order:
 3. Invalid description (6.5): `VoteAbort` with `InvalidDescription` for every object.
 4. A hosted object whose earlier backend commit failed or that was poisoned (`BackendCommitFailed`), or that a
    rebuilt store's inherited votes may lock (`InheritedVoteLock`, 10.10): `VoteAbort`.
+4b. A live, undecided vote (not recovered, outcome unknown) on a hosted object under a write hold that neither admits
+   nor exempts it (`Frontend.writeHeld`, repair-process 8.4): the vote is withheld, no locks taken and nothing
+   checked, with no timer, until the hold changes (admit, release or expiry); the vote is then decided afresh. Time
+   held counts toward no collision-wait or lock-order timer. An abort for an expired lock-order wait (step 5) is
+   decided before this test.
 5. A hosted object with a commit in flight or held for its turn (`Frontend.hasPendingCommit`), or changed by a committed
    Tx waiting to apply in lock order (9.1) that would wait for this vote (`Tx.lockOrderBlocked`, `wouldWaitFor`: the
    vote changes an object the waiter changes, and its locks collide with the waiter's requirements or writes), outcome

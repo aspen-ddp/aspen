@@ -19,6 +19,20 @@
   ExecutionContext, and drops repeats by message id. A sent message's id is recorded before the send, so its echo from
   a relay is a repeat
 - Subpackages with their own guides: `transaction/` (builder, pin rule, missed-update marking), `allocation/`
+- Write-hold sessions (`WriteHoldSession`, repair-process 8.4; public face `client.WriteHold`, opened by the
+  `private[aspen]` `AspenClient.openWriteHold`): `BaseAspenClient` resolves the pool's IDA first (a pointer does not
+  carry it; a failure fails both futures), then `start`s the session on all `width` stores, needing `writeThreshold`
+  answers. Sessions are keyed by hold id in `BaseAspenClient.writeHolds`, which routes `WriteHoldOpened` and
+  `WritesDrained` to them. One retry task resends every `ResendPeriod` (100 ms) the open to stores that have not
+  answered it and, once `admit` was called (at most once; a second call throws), the admit to stores not yet drained.
+  `opened` completes with the union of the in-flight sets at the threshold; a later reply is still recorded, so its
+  store stops being resent to (otherwise resends would renew the hold past its limit). `release()` (best effort, on
+  every path, before `start` too) sends `ReleaseWriteHold` to every store, stops the resends and removes the session.
+  The futures are not time-bounded: the caller bounds its waits (`StoreRepairer.heldAttempt`)
+- Preset transaction ids: `TransactionImpl` takes an optional `presetId`; `AspenClient.newTransactionWithId(id)` and
+  `newRepairTransaction(id)` (tracking off, as `newRepairTransaction()`) build a transaction committing under a
+  caller-chosen id, so a write hold's exempt set can name a proof before it exists. A resent or replayed proof is the
+  same transaction under the same id. `private[aspen]`: server-internal, not an application need
 - `ReadManager` releases a read the moment its result completes. A response that arrives after that is dropped
   (logged at trace), except that a late `StoreNotFound` still drops the sender's cached endpoint. Stale stores found by
   a read are not repaired by the read: repair is the server's job (`server/repair`). The client keeps no object

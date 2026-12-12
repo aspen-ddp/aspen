@@ -3,7 +3,8 @@
 - `Frontend` owns small single-threaded helpers, all used only on the store's executor: `StoreAdmission` (CRL admission
   charges and the admit decision), `CrlStateRecords` (two instances: allocations and blind inserts whose CRL state may
   still hold an update; deletions wait on them), `AppliedStubs` (stub set and expiry queue), `ParkedReads` (parked
-  client reads), `ObjectCounts` (in-flight commits and deletions per object). Parked repairs, the wait queues
+  client reads), `ObjectCounts` (in-flight commits and deletions per object), `WriteHolds` (write holds per object).
+  Parked repairs, the write-hold waiters, the wait queues
   (`lockReleaseWaiters`, `inFlightCommitWaiters`, `heldCommits`, `lockOrderWaiters`, described together above
   `txCommitsInFlight`) and the expiry rounds stay in `Frontend`
 - Partial reads (`PartialRead`): the store passes its `ObjectState`, and a KeySet read of a KeyValue object is
@@ -432,6 +433,22 @@
   of them when holding ends. It runs once, through `reconcileForRepair` with
   `awaitSettle` off. Past `Frontend.RepairSettleWait` (1 s, `expireParkedRepairs` on the store heartbeat) it answers
   stale. Fail-stop and close fail it
+- Write holds (repair-process 8.4; `Frontend` "Write holds", `WriteHolds`; routed by `StoreRouter` to the store's
+  executor, an unknown store saying nothing): `receiveOpenWriteHold` opens a hold on an object (idempotent per id,
+  expiring `limitMillis` after the open, injectable `now`) and answers `WriteHoldOpened` with `inFlightWriters` (Txs
+  holding locks on it, `Tx.locksObject`). `writeHeld(oid, txid)`, asked by `Tx.determineDisposition`, is true when a
+  hold on the object neither admits the transaction nor, in any hold on it, exempts it; one emptiness test while no
+  hold is open. Held Txs wait in `writeHoldWaiters` (no locks, no timer: `server/transaction/CLAUDE.md`), woken by any
+  change to a hold on the object: `receiveAdmitWrites` (adds to the admitted set, registers a drain waiter),
+  `receiveReleaseWriteHold`, `expireWriteHolds` (store heartbeat). `WritesDrained` is sent once per admit when no Tx
+  holds locks on the object and no commit of it is pending (`hasPendingCommit`), checked at the admit, in
+  `locksReleased` and at each backend completion of the object. A release or admit for an unknown id is a no-op. A
+  released id stays in `endedWriteHolds` until its original expiry, so a resent open of it is answered but opens
+  nothing (an open resent after an expiry, or a resend racing a release to a store that never saw the open, can still
+  create one short hold, bounded by the limit). Memory only, never in the CRL. Close and fail-stop drop the holds and
+  waiters without waking the held Txs (a closed store's Txs must not decide or save votes; writers' clients retransmit
+  to the next instance). Drained is only "no lock, no pending commit here now": an admitted writer whose prepare
+  arrives after the reply locks normally, and the proof may collide (the attempt falls back)
 - Read bound (device-io-isolation design section 6): the device counts its outstanding backend reads
   (`DeviceIo.beginRead`/`endRead`, across all its stores). `Backend.readsOverBound` (default false, readable from any
   thread; FSIF and RocksDB delegate to their `DeviceIo`) is checked only where a client read enters,

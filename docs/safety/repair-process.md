@@ -399,7 +399,10 @@ repairUpdate(store, ptr, minTimestamp, entryKey, policy, deferral, allowProof):
   os   = client.read(ptr)                         -- a full read: only full reads report locks
   first = reconcile(snap, os); if os.timestamp < minTimestamp: first.stale = true
           (RepairSlotOccupied: dropOccupant, then stale)                              -- 6.5
-  passes = deferral.record(entryKey, first)
+  if allowProof && writeHold.enabled && first is lock-deferred:                       -- 8.4
+      (snap, os, first) = heldAttempt(...)        -- the held read's attempt, or the first one if the attempt
+                                                  -- failed at or before its reconcile
+  passes = deferral.record(entryKey, first)       -- once per pass
   if allowProof && passes >= policy.proofAfterDeferrals:
       proven = prove(os, first)                    -- section 8
       if proven nonEmpty: result = reconcile(snap.copy(proven = proven), os); deferral.afterProof(entryKey, result)
@@ -408,6 +411,11 @@ repairUpdate(store, ptr, minTimestamp, entryKey, policy, deferral, allowProof):
 
 `snapshotForRepair` gives `RepairSnapshot.of(state)` for a served state, `missing` for an object being deleted, and
 otherwise loads it from the backend (`SnapshotRead`). A snapshot is a fresh copy each pass.
+
+"Lock-deferred" means `deferredKeys` non-empty or `objectLevelDeferred`. The held attempt (8.4) takes its own snapshot
+and read and reconciles the whole object (`only = None`, `awaitSettle` set), so the triple recorded for the pass is
+the one its result came from, and a fallback proof at `proofAfterDeferrals` proves from that same read. The bootstrap
+sweep (`allowProof` false) never holds.
 
 ### 6.2 What the executor does at install
 
@@ -623,12 +631,13 @@ deleted. A listed occupant is logged as an error and left.
 | M12 | Leave entries while the store may still join their transaction | `RepairTarget.mayJoinTransaction` | A replay's Tx applying T after the reconcile and the entry being deleted under it |
 | M13 | Compare-and-delete on the entry's revision; every mark rewrites the entry | `deleteEntryIfUnchanged`, `MissedUpdateMarker.writeBatch` | Dropping an entry a mark rewrote after the read, older marks included |
 | M14 | Completion requires the read to be at least as new as the entry's timestamp | `repairUpdate` | Dropping an entry when the read cannot reflect the miss |
-| M15 | Proof transactions for persistently locked parts | `RepairProofs` | Waiting forever on a hot lock |
+| M15 | Proof transactions for locked parts: in the same pass under a write hold (M21), else after `proofAfterDeferrals` passes | `RepairProofs.proveHeld`, `prove` | Waiting forever on a hot lock |
 | M16 | Parking a persistently stale repair until the object settles, until a complete pass; stale passes keep the lock-deferral count | `Frontend.parkRepair`, `DeferralState.record`/`recordStale` | Retrying forever an object always busy at install, or alternating busy and locked |
 | M17 | Absence from the AllocationTree is not a deletion; only `InvalidObject.provesDeletion` drops a slice | `StoreRepairer.repairAbsent`, `repairListed` | Deleting the slice of a live object whose allocation is recorded late |
 | M18 | Ownership fence; `StoreNotHosted`; `abandoned` | `OwnershipFence`; `StoreRouter` | A departed or superseded copy consuming entries |
 | M19 | A failed backend write restores the pre-repair state (or discards a new copy) and keeps the entry | `Frontend.repairWriteComplete` | Dropping an entry when the install did not reach disk; memory left ahead of the backend |
 | M20 | Proofs run untracked and replay-safe; entry deletes run tracked except in the bootstrap pool's own trees | `AspenClient.newRepairTransaction`; `limitTracking` | Entry feedback loops |
+| M21 | Write hold: the object's stores withhold the votes of new writers (no locks taken), admit the writers in flight, report them drained; the proofs are exempt | `Frontend.writeHeld`, `WriteHolds`; `StoreRepairer.heldAttempt` (8.4) | A proof losing the lock race against a hot object's writers, so a busy object stays behind pass after pass |
 
 ---
 
@@ -658,6 +667,11 @@ objectId)` (prefix 1), `sweepDeferralKey(nodeId)` (prefix 2).
   reads the entry at; when it has moved, it drops only the `only` narrowing, since the later mark may name a miss of
   keys the last pass did not defer, and the next pass reconciles the whole object. A proof is safe at any pass, so a
   count carried over a rewrite costs nothing in correctness.
+- A lock-deferred pass first escalates to a held attempt in the same pass (8.4), and `record` runs once per pass on
+  the result that stands for it: the held reconcile's when the attempt reached it, else the first one's. A held
+  attempt that completes the object therefore forgets the entry and counts nothing; only a failed attempt (an
+  exceptional case: too few stores answered, the drain or a read timed out, the proof aborted) leaves a lock-deferred
+  pass counted toward `proofAfterDeferrals`. With holds in place the count is the fallback, not the normal path.
 
 ### 8.2 Parking (persistently stale objects)
 
@@ -675,14 +689,30 @@ object settle answers stale after `Frontend.RepairSettleWait` (1 s), checked on 
 
 ### 8.3 When a proof runs
 
-At `passes >= proofAfterDeferrals` (default 10, about 5 minutes at the 30 s floor), `prove(read, result)` runs proofs
-one at a time (parallel proofs of one object would collide), each a `replaySafe` transaction from
-`client.newRepairTransaction()` (tracking off):
+A proof runs on one of two paths:
+
+* **In the same pass, under a write hold** (8.4): the normal path. A pass whose first reconcile is lock-deferred opens
+  a hold, waits for the writers in flight to drain, reads again, and proves whatever that read's reconcile still
+  defers, with `RepairProofs.proveHeld` under preallocated ids the hold exempts.
+* **After `proofAfterDeferrals` lock-deferred passes** (default 10, about 5 minutes at the 30 s floor): the fallback,
+  reached only when held attempts failed (8.1), or holds are disabled (`WriteHoldPolicy.Disabled`, tests). Then
+  `prove(read, result)` runs proofs one at a time (parallel proofs of one object would collide).
+
+Every proof is a `replaySafe` transaction from `client.newRepairTransaction()` (tracking off; the held path uses
+`newRepairTransaction(id)`, the same with a caller-chosen id):
 
 | Deferred part | Proof | Code |
 |---------------|-------|------|
 | each deferred key (KeyValue) | an update with no operations requiring `KeyRevision(key, readRevision)`, or `DoesNotExist(key)` when the read lacked it | `RepairProofs.proveKey` |
-| object level (either type) | one transaction: `RefcountUpdate(required = rc, new = rc)` and `SharedRevisionLock(read.revision)` | `RepairProofs.proveObjectLevel` |
+| all deferred keys of a held object (KeyValue) | one update with no operations holding every key's requirement as above, under `ids.keys` | `RepairProofs.proveHeld` |
+| object level (either type) | one transaction: `RefcountUpdate(required = rc, new = rc)` and `SharedRevisionLock(read.revision)` (held path: under `ids.objectLevel`) | `RepairProofs.proveObjectLevel`, `proveHeld` |
+
+`proveHeld` runs the key proof, then the object-level proof, in sequence, never in parallel; each stands alone (the
+result holds the keys only if the key proof committed, the object level only if its proof committed). One key proof
+for all keys keeps the held attempt to at most two commits, which fits inside the hold's limit; per-key proofs in
+sequence would not, for a KeyValue object with several deferred keys. A key requirement on one key collides only with
+writers of that key, so a committed update of several proves each key exactly as separate transactions would; the
+cost is that one colliding key aborts the proof of all of them, which under a hold is the exceptional case.
 
 Each completes true only on commit; an abort or error is false. A committed proof means a write threshold of stores
 agreed with the read on that part at that moment and none held a conflicting lock (the requirements take the same
@@ -702,6 +732,112 @@ The revision lock compares the revision only, which suffices because every data 
 change moves the revision (Q8). Every requirement on a refcount-0 or missing object fails `MissingObject`
 (`RequirementsChecker.loaded`), so no proof revives a deleted object: a proof from a pre-deletion read aborts, the entry
 stays, and the next pass's read proves the deletion.
+
+### 8.4 Write holds
+
+**Why.** A store that missed an update to an object written continuously stays behind on it while the writes go on:
+each write commits with the other stores, the behind store votes abort, fails its apply and is marked again. A read
+of such an object nearly always reports a writer's lock, so every pass defers it, and a proof made after
+`proofAfterDeferrals` passes still has to win a lock race against the writers. Meanwhile the pool has no failure
+margin on the object, from asynchrony alone. A hot object is a common case, so one repair attempt of it must
+succeed: a write hold lets a lock-deferred pass prove and complete the object in that same pass, while its writes
+continue after a short pause. Design: `docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md`.
+A store rebuild inherits this: `RebuildingStore` marks a locked object in the ErrorTree (rebuild-process 5.2), and
+repair's held attempt catches the rebuilt store up on it.
+
+**At a store** (`Frontend` "Write holds", `WriteHolds`, `Tx.determineDisposition`; all on the store's executor):
+
+* `OpenWriteHold(holdId, object, exempt, limit)` opens a hold on the object (idempotent per id), expiring `limit` after
+  it opened, and is answered with `WriteHoldOpened(inFlight)`: the transactions holding locks on the object here
+  (`Frontend.inFlightWriters`, `Tx.locksObject`).
+* A transaction is **held** when some hold on an object it references here (lock-only references included) does not
+  admit it and no hold on that object exempts it (`WriteHolds.holds`; an id exempt in any hold passes every hold on
+  the object). Only a live, undecided vote is held: not a recovered Tx's, nor one whose outcome is known or resolved.
+  The decisions that come earlier in `determineDisposition` (frozen, muted, no client prepare, invalid description,
+  failed commit or inherited vote lock, an expired lock-order wait) are taken as before; the hold test comes just
+  before the in-flight-commit wait. A commit that applies is never delayed, and a Tx that already voted is unaffected
+  (a commit voter holds its locks, so it is an in-flight writer, and is admitted).
+* A held Tx withholds its vote in a wait state of its own (`Tx.heldByWriteHolds`, registered in
+  `Frontend.writeHoldWaiters`): no locks, nothing checked, and no timer. It is not a collision wait: entering it clears
+  `collisionWaitStart`, `lockOrderBlockStart` and both expired flags, so time held never counts toward the
+  collision-wait or lock-order abort, and `checkCollisionWait` never ends it. Any change to a hold on the object (an
+  admit, a release, an expiry) wakes its waiters; once none of its held objects is left the vote is decided fresh, as
+  the end of a collision wait decides it (`endCollisionWait`), and waits again if a hold still covers it. A collision
+  found then gets the ordinary collision handling.
+* `AdmitWrites(holdId, admitted)` adds to the hold's admitted set (admitted Txs pass it) and wakes its waiters. The
+  store answers `WritesDrained` once the object is drained, checked at the admit, at every lock release and at every
+  completion of a backend commit of the object. Drained means no Tx here holds locks on the object and no commit of it
+  is pending (`hasPendingCommit`).
+* A hold ends at `ReleaseWriteHold` (the normal path) or at its expiry, checked on the store heartbeat
+  (`expireWriteHolds`), so a lost release holds writes for at most the limit plus one heartbeat (about 3 s). A release
+  or admit for an unknown id is a no-op. A released id is remembered until its original expiry (`endedWriteHolds`): a
+  resent open of it is answered but opens nothing.
+* Holds are in memory only, never in the CRL; a restart drops them. Close and fail-stop drop the holds and their
+  waiters without waking the held Txs: a closed or stopped store's Txs must decide and save no votes, and the
+  writers' clients retransmit to the store's next instance, which holds nothing.
+* Cost while no hold is open: one emptiness test when a Tx decides its vote. Nothing else per transaction.
+
+**At the client** (`AspenClient.openWriteHold`, `client/internal/WriteHoldSession`): the pool's IDA is resolved first
+(a pointer does not carry it); the open goes to every one of the `w` stores, the behind store included, so it too
+withholds votes until it has caught up. `opened` completes at `t` answers with the union of their in-flight sets;
+`admit` (at most once per hold) goes to every store and completes at `t` `WritesDrained`. Requests are resent every
+100 ms to the stores that have not answered them; a reply arriving after its future completed is still recorded, so
+that store is not resent to. `release()` sends `ReleaseWriteHold` to every store, best effort, and stops the resends.
+
+**The held attempt** (`StoreRepairer.heldAttempt`, `WriteHoldPolicy`: enabled, `limit` 2 s, `openWait` 300 ms,
+`drainWait` 1 s), run when a pass's first reconcile is lock-deferred and `allowProof` is set:
+
+1. Preallocate the proofs' ids (`HeldProofIds`: one for the key proof, one for the object-level proof) and open the
+   hold with both exempt.
+2. Wait at most `openWait` for `opened`, admit the in-flight set, and wait at most `drainWait` for the drain.
+3. Take a fresh snapshot (whole object, the entry's minimum timestamp, `awaitSettle` set), read the object again (a
+   full read) and reconcile. With the writers drained this read usually reports no locks, and the object then
+   completes with no proof. The parts to prove are what this reconcile defers, not the first one.
+4. Prove what it still defers (`RepairProofs.proveHeld`, 8.3) and reconcile from the same read with
+   `snapshot.proven`. `awaitSettle` makes a busy copy at the behind store park (8.2) rather than answer stale; nothing
+   new can start there while it is held, so the park is short.
+5. Release the hold on every outcome, after the last install answered.
+
+The pass's result is the held reconcile's whenever the attempt reached it (a failed proof leaves that reconcile's
+result), and the first one's when the attempt failed before it: too few stores opened, the drain timed out, the
+snapshot or read failed. The whole attempt is a few round trips and at most two commits, inside the 2 s limit. A
+store whose hold expires mid-attempt only lets writers through; the proof then collides and aborts, a failed attempt.
+
+**It changes no outcome.** A withheld vote is allowed: Paxos lets an acceptor stay silent, and drivers and the client
+retransmit. The held Tx takes no locks, and after the hold it votes exactly as it would have, from a fresh decision
+with no timer carried across. Its writer is safe in the meantime: the client gives up only at
+`TransactionHorizon.clientGiveUp` (22 s), and recovery drivers act only past the horizon, both far above a hold's
+bound. Every transaction-recovery and requirement argument is unchanged. Exemption and admission only skip the wait:
+an exempt or admitted transaction votes like any other, and an id admitted that is not a writer of the object changes
+nothing. Exemption by id alone is enough, since ids are random UUIDs, and a resent or replayed proof is the same
+transaction under the same id.
+
+**It trusts no read.** Installing a part a read reported locked still requires a committed proof (8.3). The hold only
+makes the proof commit at once, uncontested; a lock-free read after the drain is reconciled exactly as any read is.
+
+**No deadlock.** A held Tx holds no locks, so nothing waits for it. The writers in flight when the hold opened are
+admitted everywhere, so the drain waits only for transactions no hold blocks; every writer that decides a vote at an
+answering store after the open is held, unless admitted or exempt, or recovered (a recovered Tx that relocks after
+the open is not admitted, and at worst makes the drain time out). The proofs are exempt from every hold on the
+object. Every hold expires.
+
+**Residuals**, each bounded. The first three can fail an attempt (the pass then falls back to 8.1's counting):
+
+* A store that did not answer the open (down or slow) holds nothing and may have writers no one listed. If the proof
+  needs it for its write threshold, the proof may collide. That is a peer down or slow, an exceptional case.
+* An admitted writer whose prepare reaches a store after that store answered `WritesDrained` locks there normally; the
+  proof may collide with it, and the attempt falls back.
+* Two holds on one object (two repairers, for two behind stores) coexist: a Tx waits for every hold that neither
+  admits nor exempts it, and a writer admitted by one hold may still be held by the other, so one drain may time out.
+  Two stores of one object behind at once is the exceptional case.
+* A stray hold: an open resent after its hold expired (only released ids are remembered) can recreate one short
+  hold, and a client resend racing the release can open a hold at a store that never saw the open. Each delays that
+  object's writes for at most one limit (plus a heartbeat).
+* A hot object written by tracked writers: the marks of writes that committed while the store was still behind arrive
+  `errorTimeout` after their commits, so they can rewrite or re-create the entry after the held pass reconciled it.
+  The next pass finds the store current and deletes the entry cheaply (no lock, no hold); nothing is deferred.
+* The bootstrap tree sweep (10.1) never proves and so never holds: a hot node of the bootstrap pool's own trees is not
+  reached by this mechanism (14).
 
 ---
 
@@ -771,7 +907,8 @@ store that misses one gets no entry. `StoreRepairer.sweepBootstrapTrees` heals i
 `bootstrapSweepInterval`, independent of the scan back-off; after the entry scan settles when both are due), it
 reconciles the store's copy of every node of both trees, every tier
 (`TieredKeyValueList.foreachNode`), through `repairUpdate` with no minimum timestamp, no proofs (they would collide
-with marker traffic), never narrowed to deferred keys (a later missed untracked write records nothing), keyed
+with marker traffic) and so no write holds (8.4), never narrowed to deferred keys (a later missed untracked write
+records nothing), keyed
 `sweepDeferralKey`. A node deleted under the walk, an unreadable node, or one skipped because the store stopped being
 repairable or the sweep was cancelled counts as incomplete. `SweepResult.needsAnotherPass` (anything reconciled or
 incomplete, or a walk that missed nodes) makes the next sweep come at the floor. A missed untracked write therefore
@@ -841,7 +978,7 @@ consumed. The work is three tests per deletion on a store never rebuilt.
 | E12 | Repair proofs never create entries; entry deletes create entries only one level closer to the bootstrap pool. | M20 |
 | E13 | A complete result implies a read at least as new as the entry's timestamp. | M14 |
 | E14 | Missing or failed metadata, policy or limits never stops a scan. | `RepairService.refreshPolicies`, `refreshLimits` |
-| E15 | Progress: an entry that is not marked again, whose object is readable, not locked at every attempt, and settles within `RepairSettleWait`, is removed within a bounded number of passes. | M15, M16; limits in 13 and 14 |
+| E15 | Progress: an entry that is not marked again, whose object is readable, not locked at every attempt, and settles within `RepairSettleWait`, is removed within a bounded number of passes. An object whose stores all answer, whose writers drain within the hold's waits and whose held proof commits completes in the first pass that reads it locked, however busy it is. | M15, M16, M21; limits in 13 and 14 |
 
 Assumptions: (A1) a store reports the locks of every transaction it voted commit on and has not applied, for every
 locking requirement; (A2) it reports them for the whole interval between vote and apply, across restarts (Q9);
@@ -951,7 +1088,8 @@ its read threshold stalls the scan until the deadline.
 | A malformed entry | The callback fails; logged at error each pass; the entry stays forever. |
 | An entry for a pool index beyond the IDA width | Stale every pass; stays forever. Width changes do not exist. |
 | FSIF has no free extent at install | `backend.repair` fails; the entry stays. |
-| A proof aborts every time | `prove` returns nothing; the pass's result stands; each later pass retries every deferred proof. Bounded by one object's deferred set per pass; a lock held at every attempt starves the part. |
+| A proof aborts every time | Under a hold a proof contends only with an admitted writer arriving late, a writer at a store that did not open the hold, a recovered Tx, or another repairer's proof (8.4); each aborted held proof leaves the held reconcile's result, and the pass is counted (8.1). At `proofAfterDeferrals`, `prove` returns nothing and the pass's result stands; each later pass retries. A lock held at every attempt starves the part. |
+| The repairer dies, or loses its messages, mid-hold | Each store's hold expires within its limit plus a heartbeat (about 3 s); the held writers then vote as they would have. The entry stays for the next pass. |
 | Clock skew | The age gate uses this host's HLC against the marker's; `mayJoinTransaction` uses this host's wall clock against T's start. The reconcile guards use revisions and transaction ids. |
 
 ---
@@ -971,7 +1109,11 @@ its read threshold stalls the scan until the deadline.
   (store, transaction) accumulate in metadata-pool backend space; no bound against a long outage is argued (see
   [systemic-loss-protection.md](systemic-loss-protection.md) and the cross-document capacity argument). The drain is
   sequential per store: one entry's read, install and delete at a time.
-- **Proof starvation**: a part locked at every proof attempt is never proven (12.9).
+- **Proof starvation**: a part locked at every proof attempt is never proven (12.9). With write holds this needs a
+  repeated exceptional failure of the held attempt (8.4 residuals), since the hold keeps new writers off the object.
+- **Write-hold pauses** (8.4): a held attempt pauses the object's writes for a few round trips plus at most two
+  commits, once per catch-up; a lost release or a stray hold pauses them for at most `WriteHoldPolicy.limit` (2 s)
+  plus a heartbeat.
 - **Persistently stale objects**: an object whose copy changes under every install, or never settles within
   `RepairSettleWait`, stays stale, warned every `proofAfterDeferrals` stale passes; a parked repair holds its scan up
   to the wait plus one heartbeat.
@@ -980,4 +1122,8 @@ its read threshold stalls the scan until the deadline.
 
 ## 14. Open weaknesses
 
-(none)
+- **Hot bootstrap tree nodes** (10.1, 8.4): the sweep never proves, so a node of the bootstrap pool's own ErrorTree or
+  UnackedCommits tree that is written continuously can stay behind on one bootstrap store for as long as the writes
+  last, as hot objects did before write holds. Whether this happens is open: StabilityReport.md item 7's
+  `…01:2` `RevisionMismatch` on two hot tree nodes may be such nodes, or metadata pools' tree nodes (tracked, so
+  repaired by the scan and its holds). Todo.txt item 4 keeps the check.

@@ -1,5 +1,5 @@
 ### Repair
-- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits), `RepairProofs.scala`, `RepairTarget.scala`
+- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
 - Repair reconciles exactly (`server.store.Reconcile`): it snapshots the store's copy, reads the object, then
@@ -55,7 +55,25 @@
   (`ScanDeadline`, `SweepDeadline`, 90 s), in the same scan slot. A missed untracked write is therefore healed within
   about one sweep interval plus a tick. While the bootstrap pool is unreadable, each sweep runs to its 90 s deadline,
   so a bootstrap store holds a scan slot for most of each retry interval (there are only IDA-width such stores)
-- After `RepairPolicy.proofAfterDeferrals` (10) lock-deferred passes since the last complete one, `RepairProofs` commits a no-op
+- Write holds (repair-process 8.4; design `docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md`):
+  a pass with `allowProof` (never the bootstrap sweep) whose first reconcile is lock-deferred (`deferredKeys` non-empty
+  or `objectLevelDeferred`) escalates in the same pass to `StoreRepairer.heldAttempt`, governed by the constructor's
+  `WriteHoldPolicy` (`Default`: enabled, `limit` 2 s, `openWait` 300 ms, `drainWait` 1 s). It preallocates
+  `HeldProofIds` (`keys`, `objectLevel`), opens a hold exempting both (`client.openWriteHold`), admits the in-flight set
+  and waits for the drain, takes a fresh snapshot (whole object, `awaitSettle` set), reads again and reconciles; what
+  that reconcile still defers is proven by `RepairProofs.proveHeld` (one key proof for all keys under `ids.keys`, then
+  the object-level proof under `ids.objectLevel`, in sequence; each `ReadLocks` part only if its proof committed) and
+  reconciled from the same read. The hold is released on every outcome, after the last install answered. A failure at
+  or before the held reconcile (too few opens, drain or read timeout) yields the first attempt; a failed proof yields
+  the held reconcile's result. `DeferralState.record` runs once per pass, on the attempt that stands (its snapshot,
+  read and result together, so the fallback proof uses that read). `proofAfterDeferrals` remains the fallback.
+  `testingOnlyBeforeReconcile` runs twice on a held pass (first and held read). Tests with locks that never clear
+  (`SeamTarget.lockedKeys`/`objectLocked`) are proven by the held proof in their first pass; tests that want per-pass
+  deferral pass `writeHold = WriteHoldPolicy.Disabled`. A hot object written by tracked writers may still need one more
+  cheap pass: marks of writes committed before the catch-up arrive `errorTimeout` later and can rewrite the entry after
+  the held pass; the next pass deletes it (deferred stays 0)
+- After `RepairPolicy.proofAfterDeferrals` (10) lock-deferred passes since the last complete one (the fallback: held
+  attempts failed, or holds disabled), `RepairProofs` commits a no-op
   transaction proving the read state, and reconciles from it. A deferred object level (either object type: refcount
   plus revision, a DataObject's data or a KeyValue object's min/max/left/right) is proven by one transaction,
   `proveObjectLevel`: `RefcountUpdate(rc -> rc)` beside a `SharedRevisionLock` of the read's revision. Neither

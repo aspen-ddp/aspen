@@ -617,8 +617,8 @@ not apply to it and report it.
 **R11 (votes are final).** A disposition is decided only while `Undetermined`; a recovered Tx keeps its persisted
 vote (`completeLoad` decides only when it has none).
 
-**R12 (waiting is safe).** A Tx waiting for a lock holder or for in-flight commits holds no locks and gives no vote,
-so waits form no cycle and cannot make two transactions both commit.
+**R12 (waiting is safe).** A Tx waiting for a lock holder, for in-flight commits or for a write hold holds no locks
+and gives no vote, so waits form no cycle and cannot make two transactions both commit.
 
 **R13 (no locks once the outcome is known, except a restored commit voter's until it applies).** `lock()` is skipped
 when the outcome is known (`outcomeKnown`, a restored abort, or `txStatus` resolved), with one exception: a recovered
@@ -722,9 +722,15 @@ commit per object.
    `Tx.holdsUpdateOf` rely on it); a Tx that has seen no client prepare votes abort with `NoClientPrepare` without
    checking (prefer-abort; it is called only once the wait for the client's prepare is over); an invalid description votes `InvalidDescription`; a hosted object
    that is failed (`commitFailed`) or covered by a rebuilt store's inherited votes (`Frontend.inheritedVoteLock`,
-   cross-document-review.md 2.3) votes abort, one error per such object; a hosted object with a commit in flight or held
-   (`hasPendingCommit`), or whose locks a committed transaction waiting there to apply in lock order would collide with
-   (`Tx.lockOrderBlocked`, below), while the outcome is unknown makes the Tx wait (`awaitingInFlightCommits`,
+   cross-document-review.md 2.3) votes abort, one error per such object; a vote withheld past `Tx.CollisionWait` for
+   a colliding lock-order waiter votes abort (below); a live, undecided vote (not recovered, outcome neither known nor
+   resolved) on a hosted object that a write hold covers and neither admits nor exempts it (`Frontend.writeHeld`,
+   repair-process 8.4; lock-only objects included) waits in a state of its own (`Tx.heldByWriteHolds`), with no
+   locks, nothing checked and no timer, until a hold on the object changes (`Tx.writeHoldsEnded`: admit, release or
+   expiry); entering it clears the collision-wait and lock-order timers and their expired flags, so time held never
+   counts toward either abort, and once the holds end the vote is decided fresh from the top; a hosted object with a
+   commit in flight or held (`hasPendingCommit`), or whose locks a committed transaction waiting there to apply in
+   lock order would collide with (`Tx.lockOrderBlocked`, below), while the outcome is unknown makes the Tx wait (`awaitingInFlightCommits`,
    `Frontend.awaitInFlightCommits`), with no locks and, for a commit in flight, no timer, until `commitPersisted` has
    arrived for each (from `commitTurnFree`, at a backend completion, a held commit's issue, or the end of a lock-order
    wait, `Frontend.lockOrderWaitWakeVoters`); otherwise the requirements are checked, and a collision may be waited out
@@ -786,6 +792,12 @@ transaction on its objects at that store (other stores still vote); this is trac
 device's I/O, and detect and handle hung devices", including why there is no per-commit watchdog). A vote withheld
 by a colliding committed transaction waiting in lock order is bounded instead (`Tx.CollisionWait`, then an abort
 vote): that wait ends only when a holder's transaction resolves at other stores, which may need this vote.
+
+A write-hold wait (repair-process 8.4) has no timer of its own either: every hold ends at its release or its expiry
+(`WriteHoldPolicy.limit`, 2 s, checked on the store heartbeat), and the vote is then decided as if it had just
+arrived. A hold only delays a vote, never decides or changes one, and takes no locks, so nothing waits for a held Tx.
+Close and fail-stop drop the holds without waking the held Txs (such a store decides no more votes). Admitted
+transactions (in flight when the hold opened) and exempt ones (the repair proofs) pass it.
 
 ### 8.4 `CollisionWait`: waiting out a holder the transaction is built on
 
@@ -1018,8 +1030,8 @@ different keys (both commit) or the same key (collide); `WithinRange` vs `SetMin
 ### 10.2 Partial vote arrival
 
 The driver and the client act on the votes in hand (section 7). Missing votes only postpone a decision. A store that
-withholds its vote (waiting for data, a client prepare, a collision or in-flight commits) is a missing reply; Paxos
-allows no reply and drivers retransmit. A Tx that has seen only driver prepares withholds its promise and vote until a
+withholds its vote (waiting for data, a client prepare, a collision, in-flight commits or a write hold) is a missing
+reply; Paxos allows no reply and drivers retransmit. A Tx that has seen only driver prepares withholds its promise and vote until a
 client prepare arrives, and after `Frontend.MissingDataWait` (5 s from its creation) votes abort with `NoClientPrepare`
 without checking (paxos-transactions.md, prefer-abort). An abort vote is always sound: R2 and the lock argument rest
 on checked commit votes only.

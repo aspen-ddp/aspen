@@ -91,9 +91,11 @@ private[client] final class WriteHoldSession(clientId: ClientId,
 
   def receive(m: WriteHoldOpened): Unit =
     val done = synchronized:
-      if stores.contains(m.fromStore) && !openedPromise.isCompleted then
+      if stores.contains(m.fromStore) then
+        // Recorded even after `opened` completed: a store that answered is no longer resent the open
+        val before = openReplies.size
         openReplies += m.fromStore -> m.inFlight
-        if openReplies.size >= needed then Some(openReplies.valuesIterator.flatten.toSet) else None
+        if before < needed && openReplies.size >= needed then Some(openReplies.valuesIterator.flatten.toSet) else None
       else
         None
     done.foreach(openedPromise.trySuccess)

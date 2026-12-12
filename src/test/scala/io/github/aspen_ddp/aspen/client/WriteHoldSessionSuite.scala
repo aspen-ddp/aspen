@@ -1,16 +1,19 @@
 package io.github.aspen_ddp.aspen.client
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
+import io.github.aspen_ddp.aspen.client.internal.WriteHoldSession
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import io.github.aspen_ddp.aspen.common.network.{OpenWriteHold, TxMessage, TxPrepare, TxPrepareResponse}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.network.{AdmitWrites, ClientId, ClientRequest, OpenWriteHold, WriteHoldOpened, WritesDrained, TxMessage, TxPrepare, TxPrepareResponse}
+import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
+import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.common.objects.{ObjectId, Insert, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
-import scala.concurrent.duration.{FiniteDuration, MILLISECONDS, SECONDS}
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS, SECONDS}
 
 /** Write-hold sessions (hot-object repair design, section 4): the client opens a hold at the stores of an object,
   * collects the writers in flight, admits them and releases, and a transaction can commit under an id chosen before it
@@ -175,3 +178,37 @@ class WriteHoldSessionSuite extends IntegrationTestSuite:
       _ <- within(FiniteDuration(10, SECONDS), "writer")(w)
       _ <- net.waitForTransactionsToComplete()
     yield succeed
+
+  test("a store whose open reply arrives after opened completed is not resent the open"):
+    var tick: () => Boolean = () => true
+    val timers = new BackgroundTaskManager(scala.concurrent.ExecutionContext.parasitic):
+      override def retryWithExponentialBackoff(tryNow: Boolean, initialDelay: Duration, maxDelay: Duration)
+                                              (fn: => Boolean): BackgroundTaskManager.ScheduledTask =
+        tick = () => fn
+        BackgroundTaskManager.NoTask
+    val sent = scala.collection.mutable.ListBuffer[ClientRequest]()
+    val me = ClientId(new UUID(1, 1))
+    val oid = ObjectId(new UUID(1, 2))
+    val stores = List.tabulate(3)(i => StoreId(PoolId.BootstrapPoolId, i.toByte))
+    val session = new WriteHoldSession(me, sent += _, timers, oid, Set(), limit, _ => ())
+    session.start(stores, 2)
+    def opensTo(s: StoreId) = sent.count { case r: OpenWriteHold => r.toStore == s; case _ => false }
+    tick()
+    opensTo(stores(2)) shouldBe 1
+    session.receive(WriteHoldOpened(me, stores(0), session.holdId, Set()))
+    session.receive(WriteHoldOpened(me, stores(1), session.holdId, Set()))
+    session.opened.isCompleted.shouldBe(true)
+    // The third store answers late, after opened completed
+    session.receive(WriteHoldOpened(me, stores(2), session.holdId, Set()))
+    (1 to 5).foreach(_ => tick())
+    opensTo(stores(0)) shouldBe 1
+    opensTo(stores(2)) shouldBe 1
+    // Likewise a late WritesDrained ends the admit resends
+    session.admit(Set())
+    val admitsBefore = sent.count(_.isInstanceOf[AdmitWrites])
+    admitsBefore shouldBe 3
+    stores.foreach(s => session.receive(WritesDrained(me, s, session.holdId)))
+    (1 to 5).foreach(_ => tick())
+    sent.count(_.isInstanceOf[AdmitWrites]) shouldBe admitsBefore
+    session.release()
+    Future.successful(succeed)

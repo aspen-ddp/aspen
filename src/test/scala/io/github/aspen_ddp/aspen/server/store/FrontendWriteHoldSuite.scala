@@ -74,8 +74,6 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
 
   private def revision(backend: MapBackend): Option[ObjectRevision] = backend.get(oid1).map(_.metadata.revision)
 
-  private def later(d: Duration): Long = System.nanoTime() + d.toNanos
-
   test("a writer of a held object withholds its vote and commits once the hold is released"):
     val (frontend, backend, net) = fixture()
     open(frontend)
@@ -98,7 +96,9 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
     val (frontend, _, net) = fixture()
     open(frontend)
     prepare(frontend, write(txid1))
-    frontend.transactions.values.foreach(_.checkCollisionWait(later(Duration(10, SECONDS))))
+    // Any time after the wait began: 10 s past a time taken after it
+    val heldSince = System.nanoTime()
+    frontend.transactions.values.foreach(_.checkCollisionWait(heldSince + Duration(10, SECONDS).toNanos))
     votes(net, txid1) shouldBe empty
 
     release(frontend)
@@ -156,9 +156,10 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
     // Built on txid1's write: it waits for txid1 to release its locks
     val afterTx1 = mktxd().copy(transactionId = txid2,
       requirements = List(DataUpdate(op1, ObjectRevision(txid1), DataUpdateOperation.Overwrite)))
-    val start = System.nanoTime()
     prepare(frontend, afterTx1)
     votes(net, txid2) shouldBe empty
+    // Taken after the wait began, so every check below is decided by the injected times alone
+    val start = System.nanoTime()
 
     // A hold opens; the collision wait expires, and the re-decided vote is held instead of voting abort
     open(frontend)
@@ -168,10 +169,12 @@ class FrontendWriteHoldSuite extends AnyFunSuite with Matchers:
     tx2.checkCollisionWait(start + 3 * Tx.CollisionWait.toNanos)
     votes(net, txid2) shouldBe empty
 
-    // Released while txid1 still holds its locks: the collision is waited out afresh, not voted abort at once
+    // Released while txid1 still holds its locks: the collision is waited out afresh, not voted abort at once. Taken
+    // before the release, so the fresh wait starts no earlier and this check is inside it however long a stall lasts
+    val beforeRelease = System.nanoTime()
     release(frontend)
     votes(net, txid2) shouldBe empty
-    tx2.checkCollisionWait(System.nanoTime())
+    tx2.checkCollisionWait(beforeRelease + Tx.CollisionWait.toNanos - 1)
     votes(net, txid2) shouldBe empty
     resolve(frontend, txid1, committed = true)
     votes(net, txid2) shouldBe List(TransactionDisposition.VoteCommit)

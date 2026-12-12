@@ -515,6 +515,9 @@ class TestNetwork(executionContext: ExecutionContext,
   /** Client responses to drop, as a test chooses (a client never hearing a transaction's outcome, say) */
   @volatile var dropClientResponse: ClientResponse => Boolean = _ => false
 
+  /** Client requests to drop, as a test chooses (a lost OpenWriteHold, say). The predicate also sees the dropped ones */
+  @volatile var dropClientRequest: ClientRequest => Boolean = _ => false
+
   val cliMessenger = new ClientMessenger {
 
     def sendClientRequest(msg: ClientRequest): Unit = {
@@ -527,7 +530,7 @@ class TestNetwork(executionContext: ExecutionContext,
         case r: Read => noteSilencedObjectRead(r)
         case _ => ()
       handleEvents()
-      if !crashed(hostFor(msg.toStore)) then
+      if !crashed(hostFor(msg.toStore)) && !dropClientRequest(msg) then
         hostFor(msg.toStore).receiveClientRequest(msg)
       handleEvents()
     }

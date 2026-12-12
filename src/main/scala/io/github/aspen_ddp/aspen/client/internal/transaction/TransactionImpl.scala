@@ -20,15 +20,17 @@ object TransactionImpl {
   def Factory(client: AspenClient,
               txManager: TransactionManager,
               chooseDesignatedLeader: (ObjectPointer, IDA) => Byte, // Uses peer online/offline knowledge to select designated leaders for transactions
-              transactionDriverStrategy: Option[ClientTransactionDriver.Factory]) = new TransactionImpl(client, txManager, chooseDesignatedLeader, transactionDriverStrategy)
+              transactionDriverStrategy: Option[ClientTransactionDriver.Factory],
+              presetId: Option[TransactionId] = None) = new TransactionImpl(client, txManager, chooseDesignatedLeader, transactionDriverStrategy, presetId)
 }
 
 class TransactionImpl(val client: AspenClient,
                       txManager: TransactionManager,
                       chooseDesignatedLeader: (ObjectPointer, IDA) => Byte, // Uses peer online/offline knowledge to select designated leaders for transactions
-                      transactionDriverStrategy: Option[ClientTransactionDriver.Factory]) extends Transaction with Logging {
+                      transactionDriverStrategy: Option[ClientTransactionDriver.Factory],
+                      presetId: Option[TransactionId] = None) extends Transaction with Logging {
 
-  val id: TransactionId = TransactionId(UUID.randomUUID())
+  val id: TransactionId = presetId.getOrElse(TransactionId(UUID.randomUUID()))
   private  val promise = Promise[HLCTimestamp]()
   private  val bldr = new TransactionBuilder(id, chooseDesignatedLeader, client.clientId)
   private  var commitStarted = false

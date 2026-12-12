@@ -15,7 +15,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key,
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
+import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig}
 import scribe.Logging
@@ -140,6 +140,10 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
 
   def newTransaction(): Transaction
 
+  /** A transaction that commits under `id`, which the caller chose beforehand: a write hold's exempt set names it
+    * before the transaction exists (repair-process 8.4) */
+  private[aspen] def newTransactionWithId(id: TransactionId): Transaction
+
   /** A transaction for the repair service's proofs only.
     *
     * Missed-update tracking is off: a proof's no-op commit would otherwise record misses on the very objects being
@@ -149,6 +153,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     */
   private[aspen] def newRepairTransaction(): Transaction =
     val tx = newTransaction()
+    tx.disableMissedUpdateTracking()
+    tx
+
+  /** As `newRepairTransaction()`, committing under `id` */
+  private[aspen] def newRepairTransaction(id: TransactionId): Transaction =
+    val tx = newTransactionWithId(id)
     tx.disableMissedUpdateTracking()
     tx
 
@@ -1001,6 +1011,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    *  holds */
   private[aspen] def heldVotes(stores: List[StoreId], needed: Int, stopWhen: () => Boolean)
     : Future[List[io.github.aspen_ddp.aspen.common.network.HeldVote]]
+
+  /** Opens a write hold on `pointer`'s object at all of its stores (repair-process 8.4): they withhold their votes of
+   *  new writers of it, except the transactions in `exempt`, for at most `limit`. `needed` answers are a write
+   *  threshold of stores. The caller must `release()` it */
+  private[aspen] def openWriteHold(pointer: ObjectPointer, exempt: Set[TransactionId],
+                                   limit: scala.concurrent.duration.FiniteDuration): WriteHold
 
   /** Completes after `delay`, on the timer of `backgroundTaskManager` */
   def after(delay: scala.concurrent.duration.FiniteDuration): Future[Unit]

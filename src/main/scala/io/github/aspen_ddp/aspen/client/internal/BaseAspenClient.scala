@@ -20,6 +20,7 @@ import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
+import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, uuid2byte}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, ServiceEntry}
@@ -303,6 +304,9 @@ abstract class BaseAspenClient(
 
   override def newTransaction(): Transaction =
     TransactionImpl(this, txManager, DesignatedLeader.choose(messenger, _, _), None)
+
+  override private[aspen] def newTransactionWithId(id: TransactionId): Transaction =
+    TransactionImpl(this, txManager, DesignatedLeader.choose(messenger, _, _), None, Some(id))
 
   override def getAllocator(allocatorId: ObjectAllocatorId): Future[ObjectAllocator] =
     allocatorManager.getAllocator(allocatorId)
@@ -756,6 +760,21 @@ abstract class BaseAspenClient(
     if q.result.isCompleted then allocationQueries.remove(q.queryUUID)
     q.result
 
+  private val writeHolds = new java.util.concurrent.ConcurrentHashMap[UUID, WriteHoldSession]()
+
+  override private[aspen] def openWriteHold(pointer: ObjectPointer, exempt: Set[TransactionId],
+                                            limit: FiniteDuration): WriteHold =
+    val session = new WriteHoldSession(clientId, messenger.sendClientRequest, backgroundTaskManager, pointer.id,
+      exempt, limit, id => writeHolds.remove(id))
+    writeHolds.put(session.holdId, session)
+    // The pool's IDA says which stores there are and how many answers are needed
+    given ExecutionContext = clientContext
+    resolveIda(pointer).onComplete:
+      case scala.util.Success(ida) =>
+        session.start(List.tabulate(ida.width)(i => StoreId(pointer.poolId, i.toByte)), ida.writeThreshold)
+      case scala.util.Failure(err) => session.fail(err)
+    session
+
   override def after(delay: FiniteDuration): Future[Unit] =
     val p = scala.concurrent.Promise[Unit]()
     backgroundTaskManager.schedule(delay)(p.trySuccess(()))
@@ -764,6 +783,8 @@ abstract class BaseAspenClient(
   def receiveClientResponse(msg: ClientResponse): Unit = msg match
     case m: ReadResponse => rmgr.receive(m)
     case m: CurrentAllocationsReply => Option(allocationQueries.get(m.queryUUID)).foreach(_.receive(m))
+    case m: WriteHoldOpened => Option(writeHolds.get(m.holdId)).foreach(_.receive(m))
+    case m: WritesDrained => Option(writeHolds.get(m.holdId)).foreach(_.receive(m))
     case m: TransactionCompletionResponse => rmgr.receive(m)
     case m: TransactionResolved => txManager.receive(m)
     case m: TransactionFinalized => txManager.receive(m)

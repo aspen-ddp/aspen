@@ -85,3 +85,11 @@
   runs a task it finds with the same enrollment at two looks in a row and does not run itself, since its process most
   likely died. So every task type enrolled there must allow two processes to run one task (`TaskEnrollment`). AmoebaFS
   does not use system tasks for this: they take about twice the transactions per delete, all in one cluster-wide tree
+
+## Write holds (client side)
+`AspenClient.openWriteHold(pointer, exempt, limit)` (`private[aspen]`) returns a `WriteHold` backed by
+`internal/WriteHoldSession`: it sends `OpenWriteHold` to every store of the pool's IDA (the IDA is resolved first, as
+pointers do not carry it), resends every 100 ms to stores that have not answered (opens, and the admit once asked)
+until released, and completes `opened`/`admit` at a write threshold of answers. Callers bound the futures and always
+`release()`. `newRepairTransaction(id)` / `newTransactionWithId(id)` build a transaction under a caller-chosen id (a
+hold's exempt set names it before the transaction exists).

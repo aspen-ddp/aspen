@@ -13,6 +13,8 @@
   asks its peers through `AspenClient.currentAllocations` (`client/internal/CurrentAllocationsQuery`), which resends to
   silent stores until enough answer (rebuild-process 5.3). The reply also carries `HeldVote`s: transactions whose
   commit vote may still count, and (`committed`) ones known committed and not finalized (`Frontend.heldVotes`)
+- `OpenWriteHold`/`WriteHoldOpened`, `AdmitWrites`/`WritesDrained`, `ReleaseWriteHold`: the write hold a repairer asks an
+  object's stores for (repair-process 8.4). Messages only here; handling is in the store and client
 - `TransactionVote` (client response): a store's durable vote (`TransactionDisposition`) on a transaction, sent to
   the originating client. `TransactionManager.receive(vote)` hands it to the registered driver and keeps the driver
 - `ClientGossip` is the one `Gossip` message applications send (`AspenClient.sendGossip`); the others are hosts'

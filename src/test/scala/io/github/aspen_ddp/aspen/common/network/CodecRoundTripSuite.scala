@@ -557,6 +557,29 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
         HeldVote(TransactionId(uuid(11)), HLCTimestamp(1L), Set())))
     Codec.decode(Codec.encode(original)) shouldBe original
 
+  test("OpenWriteHold round-trip"):
+    val original = OpenWriteHold(storeId(1), ClientId(uuid(2)), uuid(3), ObjectId(uuid(4)),
+      Set(TransactionId(uuid(5)), TransactionId(uuid(6))), 1500L)
+    Codec.decode(Codec.encode(original)) shouldBe original
+
+  test("WriteHoldOpened round-trip"):
+    val original = WriteHoldOpened(ClientId(uuid(1)), storeId(2), uuid(3),
+      Set(TransactionId(uuid(4)), TransactionId(uuid(5))))
+    Codec.decode(Codec.encode(original)) shouldBe original
+
+  test("AdmitWrites round-trip"):
+    val original = AdmitWrites(storeId(1), ClientId(uuid(2)), uuid(3),
+      Set(TransactionId(uuid(4)), TransactionId(uuid(5))))
+    Codec.decode(Codec.encode(original)) shouldBe original
+
+  test("WritesDrained round-trip"):
+    val original = WritesDrained(ClientId(uuid(1)), storeId(2), uuid(3))
+    Codec.decode(Codec.encode(original)) shouldBe original
+
+  test("ReleaseWriteHold round-trip"):
+    val original = ReleaseWriteHold(storeId(1), ClientId(uuid(2)), uuid(3))
+    Codec.decode(Codec.encode(original)) shouldBe original
+
   test("TransactionResolved round-trip"):
     val original = TransactionResolved(ClientId(uuid(1)), storeId(2), TransactionId(uuid(3)), committed = true)
     val decoded = Codec.decode(Codec.encode(original))

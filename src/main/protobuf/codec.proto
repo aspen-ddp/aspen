@@ -428,6 +428,42 @@ message CurrentAllocationsReply {
   repeated HeldVote held_votes = 5;
 }
 
+// Write hold: a repairer asks an object's stores to withhold votes of new writers while a proof commits
+message OpenWriteHold {
+  StoreId to_store = 1;
+  UUID from_client = 2;
+  UUID hold_id = 3;
+  UUID object_id = 4;
+  repeated UUID exempt = 5;
+  uint64 limit_millis = 6;
+}
+
+message WriteHoldOpened {
+  UUID to_client = 1;
+  StoreId from_store = 2;
+  UUID hold_id = 3;
+  repeated UUID in_flight = 4;
+}
+
+message AdmitWrites {
+  StoreId to_store = 1;
+  UUID from_client = 2;
+  UUID hold_id = 3;
+  repeated UUID admitted = 4;
+}
+
+message WritesDrained {
+  UUID to_client = 1;
+  StoreId from_store = 2;
+  UUID hold_id = 3;
+}
+
+message ReleaseWriteHold {
+  StoreId to_store = 1;
+  UUID from_client = 2;
+  UUID hold_id = 3;
+}
+
 message TransactionResolved {
   StoreId from_store = 1;
   UUID to_client = 2;
@@ -595,6 +631,11 @@ message Message {
     CurrentAllocationsReply current_allocations_reply = 37;
     TransactionVote tx_vote = 38;
     ClientGossip client_gossip = 39;
+    OpenWriteHold open_write_hold = 40;
+    WriteHoldOpened write_hold_opened = 41;
+    AdmitWrites admit_writes = 42;
+    WritesDrained writes_drained = 43;
+    ReleaseWriteHold release_write_hold = 44;
   }
   UUID to_host = 100; // Intended destination HostId. Absent when the sender did not say
 }

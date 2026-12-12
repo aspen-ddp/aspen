@@ -259,6 +259,43 @@ final case class CurrentAllocationsReply(toClient: ClientId,
   override def toString: String =
     s"CurrentAllocationsReply to $toClient from $fromStore query $queryUUID: ${allocations.size} transactions"
 
+/** Asks a store to withhold its vote on new writers of `objectId` so a repair proof can commit (repair-process 8.4).
+  * Writers in `exempt` (the proof's own transaction) and ones already holding votes are not held. The hold ends on
+  * `ReleaseWriteHold` or after `limitMillis` */
+final case class OpenWriteHold(toStore: StoreId,
+                               fromClient: ClientId,
+                               holdId: UUID,
+                               objectId: ObjectId,
+                               exempt: Set[TransactionId],
+                               limitMillis: Long) extends ClientRequest:
+  override def toString: String = s"OpenWriteHold to $toStore from $fromClient hold $holdId object $objectId"
+
+/** A store's answer to `OpenWriteHold`: the transactions on the object it has in flight (repair-process 8.4) */
+final case class WriteHoldOpened(toClient: ClientId,
+                                 fromStore: StoreId,
+                                 holdId: UUID,
+                                 inFlight: Set[TransactionId]) extends ClientResponse:
+  override def toString: String = s"WriteHoldOpened to $toClient from $fromStore hold $holdId: ${inFlight.size} in flight"
+
+/** Tells a store which held writers may now vote (repair-process 8.4) */
+final case class AdmitWrites(toStore: StoreId,
+                             fromClient: ClientId,
+                             holdId: UUID,
+                             admitted: Set[TransactionId]) extends ClientRequest:
+  override def toString: String = s"AdmitWrites to $toStore from $fromClient hold $holdId: ${admitted.size} admitted"
+
+/** A store's answer to `AdmitWrites` once the admitted writers have drained (repair-process 8.4) */
+final case class WritesDrained(toClient: ClientId,
+                               fromStore: StoreId,
+                               holdId: UUID) extends ClientResponse:
+  override def toString: String = s"WritesDrained to $toClient from $fromStore hold $holdId"
+
+/** Ends a write hold (repair-process 8.4) */
+final case class ReleaseWriteHold(toStore: StoreId,
+                                  fromClient: ClientId,
+                                  holdId: UUID) extends ClientRequest:
+  override def toString: String = s"ReleaseWriteHold to $toStore from $fromClient hold $holdId"
+
 final case class TransactionResolved(
                                       toClient: ClientId,
                                       fromStore: StoreId,

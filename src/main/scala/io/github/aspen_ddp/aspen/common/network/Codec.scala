@@ -980,6 +980,70 @@ object Codec extends Logging:
         HeldVote(TransactionId(decodeUUID(v.transactionUuid.get)), HLCTimestamp(v.startTimestamp),
           v.objectIds.map(u => ObjectId(decodeUUID(u))).toSet, v.committed))
 
+  private def encodeTxIds(s: Set[TransactionId]): Seq[codec.UUID] =
+    s.toList.map(t => encodeUUID(t.uuid))
+
+  private def decodeTxIds(s: Seq[codec.UUID]): Set[TransactionId] =
+    s.map(u => TransactionId(decodeUUID(u))).toSet
+
+  def encode(o: OpenWriteHold): codec.OpenWriteHold =
+    codec.OpenWriteHold(
+      toStore = Some(encode(o.toStore)),
+      fromClient = Some(encodeUUID(o.fromClient.uuid)),
+      holdId = Some(encodeUUID(o.holdId)),
+      objectId = Some(encodeUUID(o.objectId.uuid)),
+      exempt = encodeTxIds(o.exempt),
+      limitMillis = o.limitMillis
+    )
+
+  def decode(m: codec.OpenWriteHold): OpenWriteHold =
+    OpenWriteHold(decode(m.toStore.get), ClientId(decodeUUID(m.fromClient.get)), decodeUUID(m.holdId.get),
+      ObjectId(decodeUUID(m.objectId.get)), decodeTxIds(m.exempt), m.limitMillis)
+
+  def encode(o: WriteHoldOpened): codec.WriteHoldOpened =
+    codec.WriteHoldOpened(
+      toClient = Some(encodeUUID(o.toClient.uuid)),
+      fromStore = Some(encode(o.fromStore)),
+      holdId = Some(encodeUUID(o.holdId)),
+      inFlight = encodeTxIds(o.inFlight)
+    )
+
+  def decode(m: codec.WriteHoldOpened): WriteHoldOpened =
+    WriteHoldOpened(ClientId(decodeUUID(m.toClient.get)), decode(m.fromStore.get), decodeUUID(m.holdId.get),
+      decodeTxIds(m.inFlight))
+
+  def encode(o: AdmitWrites): codec.AdmitWrites =
+    codec.AdmitWrites(
+      toStore = Some(encode(o.toStore)),
+      fromClient = Some(encodeUUID(o.fromClient.uuid)),
+      holdId = Some(encodeUUID(o.holdId)),
+      admitted = encodeTxIds(o.admitted)
+    )
+
+  def decode(m: codec.AdmitWrites): AdmitWrites =
+    AdmitWrites(decode(m.toStore.get), ClientId(decodeUUID(m.fromClient.get)), decodeUUID(m.holdId.get),
+      decodeTxIds(m.admitted))
+
+  def encode(o: WritesDrained): codec.WritesDrained =
+    codec.WritesDrained(
+      toClient = Some(encodeUUID(o.toClient.uuid)),
+      fromStore = Some(encode(o.fromStore)),
+      holdId = Some(encodeUUID(o.holdId))
+    )
+
+  def decode(m: codec.WritesDrained): WritesDrained =
+    WritesDrained(ClientId(decodeUUID(m.toClient.get)), decode(m.fromStore.get), decodeUUID(m.holdId.get))
+
+  def encode(o: ReleaseWriteHold): codec.ReleaseWriteHold =
+    codec.ReleaseWriteHold(
+      toStore = Some(encode(o.toStore)),
+      fromClient = Some(encodeUUID(o.fromClient.uuid)),
+      holdId = Some(encodeUUID(o.holdId))
+    )
+
+  def decode(m: codec.ReleaseWriteHold): ReleaseWriteHold =
+    ReleaseWriteHold(decode(m.toStore.get), ClientId(decodeUUID(m.fromClient.get)), decodeUUID(m.holdId.get))
+
   def encode(o: TransactionCompletionResponse): codec.TransactionCompletionResponse =
     codec.TransactionCompletionResponse(
       toClient = Some(encodeUUID(o.toClient.uuid)),

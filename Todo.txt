@@ -2,18 +2,72 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Investigate: test flakes under heavy CPU load (found 2026-12-13)
+Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 
-   Nine full `sbt test` runs with 24-36 busy loops on 24 cores, and paranoid Netty leak detection, each took about
-   460 s instead of 46 s. Six of them failed two tests each; none failed in QUIC. Logs (scratch):
-   /tmp/claude-1000/s/313466306458/scratchpad/full-L1.log and full-M{1,3,4,5,8}.log
-   - StoreRepairerSuite "a hold whose proof collides is released and falls back" (3 of 9): "the held proof ran and
-     proved nothing: List() was not equal to List(ReadLocks(Set(), false))" (StoreRepairerSuite.scala:2259)
-   - RebuiltVoterLockIntegrationSuite "a rebuilt voter admits no growth of a KeyValue object its lost incarnation's
-     vote may be missing from, until repaired" (3 of 9): "T commits: false was not equal to true" (line 236)
-   - ThreadedHungDeviceSuite "a hung device stalls only its own stores" (2 of 9, "Timed out after 30 seconds: A's
-     admitted reads answered") and "a host whose device hangs on its first stat starts, heartbeats and serves its
-     other device" (1 of 9, "Timed out after 30 seconds: the client idle"). With a 10x slowdown these 30 s waits
-     may simply be too short; check before changing anything
-   - HealthProbeSuite "a blocked attempt is in flight with its age" (1 of 9): Set() did not contain element
-     "HealthProbe" (HealthProbeSuite.scala:60)
+   How to reproduce: full `sbt -J-Dio.netty.leakDetection.level=paranoid test` runs with 30 busy loops
+   (`( while :; do :; done ) &` x30) on the 24-core machine; each run takes ~460 s instead of ~46 s, and roughly
+   every other run hits one rare flake. Run 8 such runs in a loop, saving each log, and stop early once the FSIF dump
+   below appears. Make sure no other sbt JVM is running meanwhile, in this repo or any other (they share ports
+   10000-19999): runs in amoebagraph-tinkerpop and lucene-aspen were seen overlapping the last round. To dig into
+   one suite, `systemd-run --user --scope -q -p CPUQuota=10% sbt ...` throttles harder, but compile first without
+   the quota (compiling under it takes over 10 minutes). At 10% the QUIC suites fail on real-time handshake and
+   receive timers; treat those failures as artifacts of the throttle.
+
+   Fixed and committed (each held through 8+ loaded full runs since):
+   - The four flakes first found: StoreRepairerSuite held-proof collision (StoreRepairer.inheritedGrowthScan now
+     reads settled; new InheritedGrowthScanSuite), RebuiltVoterLockIntegrationSuite growth (default 20 s horizon
+     instead of 2 s, so T no longer goes TransactionOutcomeUnknown), ThreadedHungDeviceSuite x2 (ptrA allocated after
+     the gate opens; quiesce waits only for the host's pools' reads, BaseAspenClient.testingOnlyOutstandingReadPools),
+     HealthProbeSuite (HealthProbe registers with the observer before publishing inFlightStart)
+   - Also: DeviceCrlSuite SL-W18, BackgroundTaskManagerSuite, RebuildingStoreSuite (10 s -> 30 s),
+     AllocationFinalizationActionSuite (a silent 2 s pump -> 30 s), SystemTaskExecutorServiceSuite (20 s -> 60 s: a
+     cold first dispatch took 16 s at a 10% quota, with nothing stuck), HorizonIntegrationSuite's two stalled-finalizer
+     tests (TestNetwork.FinalizerFactory.stalled now names a store, and the driver factory passes it; other holders
+     use `failing`). Not reproduced; fixed on the reasoning that a load gap made store 0's driver look idle, and a
+     holder's own driver then held a finalizer stalled for good
+
+   Open:
+   - FsifIntegrationSuite awaitStoresServed "every FSIF store to be Active and served" times out after 30 s (seen in
+     2 of ~17 loaded runs). Dump: store 1 served, joined and loaded, but its device entry stayed Initializing.
+     StoreRebuilds.createNewStore's flip out of Initializing retries only collisions and unknown outcomes; any other
+     failure is only logged ("the next check of the device will try again"), and nothing in the test triggers
+     another check. A long chain of collision backoffs among the five stores' flips (one device-state key) could
+     also exceed 30 s. Still unknown which happened: the flip timeline instrumentation below records it
+   - HostDeviceDiscoverySuite: "a send that is still running when its re-check fires is re-checked again" (outbound/
+     never cleared, line ~1735) and "a normal transfer out is not re-checked once its first re-check finds it
+     outstanding" (an unexpected scheduled re-check, line ~1750), once each. Suspected: under load an extra
+     DeviceReconciler.scheduleDeviceRecheck fires (e.g. reconcileStores' `skipped` path, or one of StoreTransfers'
+     callers), and the test's ManualControlScheduler never runs it. Not reproduced: the first test passed 20/20 run
+     alone, and the suite passed 6/6 with others, both under load
+   - QuicNetLivenessSuite "keepalive datagrams are not dispatched" (once): c.net.connectionCount 0 at the end. The
+     test runs a 600 ms idle timeout (LoadProbe-scaled) with keepalives every 300 ms, so a stall a little over 300 ms
+     closes the quiet client's connection. Unconfirmed: the instrumentation records the JVM's longest stall
+   - QuicConnectionSuite "a write queued on a stream is released when closing the connection fails before Netty closes
+     the streams" (once, line 499, pendingStreamBytes 0). Not reproduced: 30/30 at a 10% quota and 30/30 with
+     MaxDirectMemorySize=96m beside QuicEndToEndSuite. No change made
+
+   Instrumentation to re-add when resuming (removed before committing; none of it may be committed):
+   - main, DeviceReconciler: a `@volatile var recheckDbg: List[String] = Nil`, and in scheduleDeviceRecheck, inside the
+     `if`, append the caller: `Thread.currentThread().getStackTrace.toList.slice(2, 7)
+     .map(e => s"${e.getFileName}:${e.getLineNumber}").mkString("<")`
+   - main, StoreRebuilds: a `@volatile var flipDbg: Vector[String]`. In createNewStore, before fflip, take
+     `val t0 = System.nanoTime()` and a `dbg(m)` that appends `s"${storeId.poolIndex}@<ms since t0>ms $m"`
+     (synchronized). Log "start"; replace the handler `StopRetrying.unlessCollision` with
+     `{ (e: Throwable) => dbg(s"attempt failed: $e"); StopRetrying.unlessCollision(e) }`; log "prepare" first in the
+     prepare closure, and `s"flip ended: $result"` first in fflip.onComplete
+   - FsifIntegrationSuite.awaitStoresServed: keep a `@volatile var last` that the condition sets each poll to the
+     entries' statuses by pool index, storeIds.map(host.containsStore), storeIds.map(joinsNewTransactions),
+     the pool's indexes in host.control.router.loaded, host.control.devices.devices.keySet and
+     host.control.rebuilds.flipDbg. Add a `.recoverWith` that, on an AssertionError either thrown or as the cause
+     (the timeout arrives wrapped in an ExecutionException), prints `FSIFDUMP <message>: $last` to stderr and writes
+     `last` to a fsif-dump-<ms>.txt file in the current session's scratch directory, then fails with the error. The
+     run loop stops once such a file exists
+   - HostDeviceDiscoverySuite: wrap the last assertion of "a send that is still running when its re-check fires is
+     re-checked again" in a withClue of the reconciler's scheduledDeviceRechecks, activeDeviceChecks,
+     deferredDeviceChecks and recheckDbg, scheduler(t.host).pending and .scheduled,
+     t.sends.isTransferringOut(t.movingStore) and CopyFixtures.phaseOf(t.deviceDir, t.movingStore). Wrap the
+     scheduledDeviceRechecks assertion of "a normal transfer out is not re-checked once its first re-check finds it
+     outstanding" in a withClue of recheckDbg and scheduler(t.host).scheduled
+   - QuicNetLivenessSuite "keepalive datagrams are not dispatched": start a daemon thread that sleeps 10 ms in a loop
+     and records the longest gap between wakeups, stop it after the eventually, and wrap the final
+     connectionCount assertion in a withClue of IdleTimeout, the longest gap, the elapsed time and keepalivesReceived

@@ -342,26 +342,36 @@ class TestNetwork(executionContext: ExecutionContext,
   object FinalizerFactory extends TransactionFinalizer.Factory {
     var client: AspenClient = null
 
-    /** Transactions whose finalizers never complete and do nothing, as one whose driver's host crashed before it
-      * finalized: no UnackedCommits entry, ErrorTree mark or TxFinalized */
-    @volatile var stalled: TransactionDescription => Boolean = _ => false
+    /** Finalizers that never complete and do nothing, by the store whose driver runs them, as one whose driver's host
+      * crashed before it finalized: no UnackedCommits entry, ErrorTree mark or TxFinalized. Checked before `failing`.
+      * By store: a driver another holder starts once the stalled one looks idle (which a loaded machine can bring
+      * about early) would otherwise hold a stalled finalizer for good; with `failing` its finalizer fails instead, and
+      * the driver starts a fresh one after its backoff */
+    @volatile var stalled: (StoreId, TransactionDescription) => Boolean = (_, _) => false
 
     /** Transactions whose finalizers fail at once, as one whose action gave up does: the driver starts a fresh one
       * after its backoff (FinalizerRunner), on driverTimers, which heartbeat runs */
     @volatile var failing: TransactionDescription => Boolean = _ => false
 
+    /** The factory of `storeId`'s drivers */
+    def forStore(storeId: StoreId): TransactionFinalizer.Factory = (txd, messenger) => create(Some(storeId), txd, messenger)
+
+    /** A driver this network's driver factory did not build names no store, so nothing stalls it */
     def create(txd: TransactionDescription, messenger: ServerMessenger): TransactionFinalizer =
-      if failing(txd) then
-        new TransactionFinalizer:
-          def complete: Future[Unit] = Future.failed(new Exception("TestNetwork: a failing finalizer"))
-          def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
-          def debugStatus: List[(String, Boolean)] = List("failing" -> false)
-          def cancel(): Unit = ()
-      else if stalled(txd) then
+      create(None, txd, messenger)
+
+    private def create(storeId: Option[StoreId], txd: TransactionDescription, messenger: ServerMessenger): TransactionFinalizer =
+      if storeId.exists(stalled(_, txd)) then
         new TransactionFinalizer:
           def complete: Future[Unit] = Promise[Unit]().future
           def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
           def debugStatus: List[(String, Boolean)] = List("stalled" -> false)
+          def cancel(): Unit = ()
+      else if failing(txd) then
+        new TransactionFinalizer:
+          def complete: Future[Unit] = Future.failed(new Exception("TestNetwork: a failing finalizer"))
+          def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
+          def debugStatus: List[(String, Boolean)] = List("failing" -> false)
           def cancel(): Unit = ()
       else
         val rfa = new RegisteredTransactionFinalizerFactory(client)
@@ -636,13 +646,14 @@ class TestNetwork(executionContext: ExecutionContext,
                  backgroundTasks: BackgroundTaskManager, txd: TransactionDescription,
                  finalizerFactory: TransactionFinalizer.Factory,
                  start: TransactionDriver.Start): TransactionDriver =
+        val finalizers = if finalizerFactory eq FinalizerFactory then FinalizerFactory.forStore(storeId) else finalizerFactory
         val designatedLeader = txd.designatedLeaderUID == storeId.poolIndex &&
           txd.primaryObject.poolId == storeId.poolId
         if !hostOptions.recoveryDrivers || (!hostOptions.leaderRetransmits && designatedLeader) then
           TransactionDriver.noErrorRecoveryFactory.create(ec, storeId, messenger, driverTimers, txd,
-            finalizerFactory, start)
+            finalizers, start)
         else
-          recovery.create(ec, storeId, messenger, driverTimers, txd, finalizerFactory, start)
+          recovery.create(ec, storeId, messenger, driverTimers, txd, finalizers, start)
 
   /** The stores any host of this network has loaded */
   private var everLoaded: Set[StoreId] = Set()

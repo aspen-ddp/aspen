@@ -2231,7 +2231,10 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     @volatile var proofs: List[ReadLocks] = Nil
     @volatile var collide: Option[KeyValueObjectPointer] = None
     val target = SeamTarget()
+    // The collision commits inside the attempt's proof deadline, so a limit no load can exhaust: the test expires the
+    // holds itself
     val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, proven) => proofs = proofs :+ proven,
+      writeHold = WriteHoldPolicy.Default.copy(limit = FiniteDuration(60, SECONDS)),
       testingOnlyBeforeReconcile = (s, ptr) =>
         collide.filter(p => s == sid(2) && p.id == ptr.id) match
           case Some(p) =>

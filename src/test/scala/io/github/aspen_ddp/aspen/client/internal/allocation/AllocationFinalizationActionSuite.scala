@@ -185,7 +185,8 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
         case _ => false
       action = new AllocationFinalizationAction(client, txdFor(ptr), ptr)
       _ = action.execute()
-      _ <- pumpUntil(!held.isEmpty, 2000)
+      // Ends once the resolution is held; the bound only stops a hang, as a loaded machine can take seconds
+      _ <- pumpUntil(!held.isEmpty, 30000)
       tx = client.newTransaction()
       _ = tx.setRefcount(ptr, before.refcount, before.refcount.setCount(0))
       deletion = tx.commit()

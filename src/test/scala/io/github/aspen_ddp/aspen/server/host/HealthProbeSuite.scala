@@ -43,6 +43,9 @@ class HealthProbeSuite extends AnyFunSuite with Matchers:
       p.armed should be(true)
       eventually(p.lastResult.exists(_.error.isEmpty))
       p.lastResult.get.duration should be(7.nanos)
+      // Stopped first, or the next attempt (5 ms later) may already be in flight
+      p.disarm()
+      eventually(!p.threadAlive)
       p.inFlightAge should be(None)
       p.hung should be(false)
 

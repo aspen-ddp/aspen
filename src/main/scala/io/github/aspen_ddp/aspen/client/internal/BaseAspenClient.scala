@@ -77,6 +77,13 @@ abstract class BaseAspenClient(
    *  waiting on */
   private[aspen] def testingOnlyOutstandingReads: Int = rmgr.outstandingReadCount
 
+  /** The pool of each read begun and not yet completed, None for a driver that does not say. A test that stops a host
+   *  waits only for the reads of the pools that host serves: the others complete without it */
+  private[aspen] def testingOnlyOutstandingReadPools: List[Option[PoolId]] =
+    rmgr.inFlight.toList.map:
+      case d: io.github.aspen_ddp.aspen.client.internal.read.BaseReadDriver => Some(d.objectPointer.poolId)
+      case _ => None
+
   private val objectRegistry = new UUIDObjectRegistry(this, radicle, Radicle.ObjectRegistryKey)
   private val namespacedRegistry = new NamespacedUUIDRegistry(this, radicle, Radicle.NamespacedRegistryKey)
 

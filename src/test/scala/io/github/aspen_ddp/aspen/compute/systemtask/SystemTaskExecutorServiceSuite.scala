@@ -50,7 +50,9 @@ class SystemTaskExecutorServiceSuite extends IntegrationTestSuite:
       statePtr <- serviceStatePtr()
       runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
       _ <- client.createSystemDurableTask(CountingSystemTask.typeUUID, CountingSystemTask.initialState(2))
-      _ <- driveUntilEmpty(statePtr, runner, Duration(20000, MILLISECONDS))
+      // Only stops a hang: claiming the service, its first reconcile, the dispatch, the task and its cleanup take
+      // under a second idle but many seconds on a loaded machine, and the wait ends once the registry is empty
+      _ <- driveUntilEmpty(statePtr, runner, Duration(60000, MILLISECONDS))
       finalScan <- SystemTaskServiceState.scan(client, statePtr)
     yield
       exec.shutdown()

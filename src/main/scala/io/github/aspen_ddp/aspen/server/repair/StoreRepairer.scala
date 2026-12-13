@@ -5,7 +5,8 @@ import io.github.aspen_ddp.aspen.common.metadata.HostId
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ReadLocks, ReadTimeout,
                                    StoragePool, Transaction, WriteHold, ObjectState as ClientObjectState}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateFinalizationAction, UnackedCommitEntry}
-import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyValueListNode, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.metadata.StoragePoolState
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer,
                                            ObjectId, ObjectPointer, ObjectRevision, ObjectType}
@@ -846,15 +847,20 @@ object StoreRepairer:
     * fails the scan, as does any failed read or mark: the caller retries rather than miss an object. An object `mark`
     * names that the allocation tree does not list is not marked (deleted, or an allocation the rebuild's pending sweep
     * covers). An ErrorTree entry recording no type is left out: repair acts on one only for a proven deletion, so a
-    * guard on its object would never end
+    * guard on its object would never end. Both trees are walked with settled reads (AspenClient.settledReader), from
+    * fresh root managers: an ordinary read can miss an entry whose commit no store has applied yet, this scan's own
+    * marks or a finalizer's from before the round, and leave its object unguarded
     */
   def inheritedGrowthScan(client: AspenClient, storeId: StoreId, mark: Set[ObjectId]): Future[Set[ObjectId]] =
     given ExecutionContext = client.clientContext
     import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.MissedUpdate
     val min = Key(Array[Byte](storeId.poolIndex))
     val max = Key(Array[Byte]((storeId.poolIndex + 1).toByte))
+    def settledTree(poolPointer: KeyValueObjectPointer, treeKey: Key): TieredKeyValueList =
+      TieredKeyValueList(client, KVObjectRootManager(client, treeKey, poolPointer, readWith = Some(client.settledReader)))
     for
       pool <- client.getStoragePool(storeId.poolId)
+      poolPointer <- client.getStoragePoolPointer(storeId.poolId)
       listed <- Future.sequence(mark.toList.map: oid =>
                   pool.allocationTree.get(Key(oid.toBytes)).map(_.map(vs => ObjectPointer(vs.value.bytes))))
       marks = listed.flatten.filter(p => p.poolId == storeId.poolId && p.objectType == ObjectType.KeyValue).map: ptr =>
@@ -863,14 +869,14 @@ object StoreRepairer:
       // foreachInRange logs and steps past a failing fn, so a decode failure is carried out of band
       found = new java.util.concurrent.ConcurrentHashMap[ObjectId, Unit]()
       undecodable = new AtomicInteger(0)
-      _ <- pool.errorTree.foreachInRange(min, max, (_, key, value) =>
+      _ <- settledTree(poolPointer, StoragePoolState.ErrorTreeKey).foreachInRange(min, max, (_, key, value) =>
              try
                val oid = decodeObjectId(key)
                if MissedUpdateFinalizationAction.decodeErrorEntry(value.value).objectType
                     .contains(ObjectType.KeyValue) then found.put(oid, ())
              catch case scala.util.control.NonFatal(_) => undecodable.incrementAndGet()
              Future.unit)
-      _ <- pool.unackedCommitsTree.foreachInRange(min, max, (_, _, value) =>
+      _ <- settledTree(poolPointer, StoragePoolState.UnackedCommitsTreeKey).foreachInRange(min, max, (_, _, value) =>
              try UnackedCommitEntry.decode(value.value.bytes).objects.foreach: ptr =>
                    if ptr.poolId == storeId.poolId && ptr.objectType == ObjectType.KeyValue then found.put(ptr.id, ())
              catch case scala.util.control.NonFatal(_) => undecodable.incrementAndGet()

@@ -109,21 +109,27 @@ class ThreadedHungDeviceSuite extends IntegrationTestSuite with ControlFixture:
         hostTasks.shutdown(Duration.Zero)
         scala.util.Success(())
 
-  /** Each test's last step. First the client idle (no read outstanding, no transaction on any host) while the host
-   *  still runs, for 10 polls in a row; then the host stopped; then the client idle again for 60 polls in a row (at
+  /** Each test's last step. First no read of the host's pools outstanding and no transaction on any host, while the
+   *  host still runs, for 10 polls in a row. Its reads of the bootstrap pool are not waited for there: it polls the
+   *  metadata every few tens of ms, so under load one is nearly always in flight, and they complete without it. Then
+   *  the host stopped; then the client idle again for 60 polls in a row (at
    *  least 300 ms, longer than a commit's missed-update marking waits, MissedUpdateFinalizationAction.errorTimeout,
    *  50 ms here, before it writes through the client): reads, and the bootstrap host's transactions, the stopped
    *  host's drivers staying as they were. The host's last client calls continue on the suite's serial context; a
    *  read or a retry still outstanding when the fixture shuts the client and the bootstrap host down would never end */
   private def quiesce(): Future[Unit] =
-    def reads: Int = client.asInstanceOf[BaseAspenClient].testingOnlyOutstandingReads
+    val c = client.asInstanceOf[BaseAspenClient]
+    val hostPools = net.poolHosts.collect { case (pool, h) if h eq host => pool }.toSet
+    def reads: Int = c.testingOnlyOutstandingReads
+    def hostPoolReads: Int = c.testingOnlyOutstandingReadPools.count(_.forall(hostPools.contains))
     def settled(what: String, polls: Int)(idle: => Boolean): Future[Unit] =
       var stable = 0
       await(what):
         stable = if idle then stable + 1 else 0
         stable >= polls
     for
-      _ <- settled("the client idle", 10)(reads == 0 && !net.hasTransactions)
+      _ <- settled("no read of the host's pools nor transaction outstanding", 10)(
+             hostPoolReads == 0 && !net.hasTransactions)
       _ <- stopHost()
       _ <- settled("the client idle once the host stopped", 60)(reads == 0 && !net.smgr.hasTransactions)
     yield ()
@@ -268,7 +274,6 @@ class ThreadedHungDeviceSuite extends IntegrationTestSuite with ControlFixture:
       poolA <- step("pool A")(pool("hung-a-rocks", r.setA, fsif = false))
       poolR <- step("pool R")(pool("hung-b-rocks", r.setB, fsif = false))
       poolF <- step("pool F")(pool("hung-b-fsif", r.setB, fsif = true))
-      ptrA <- step("allocate A")(allocate(poolA, Array[Byte](1, 1)))
       ptrR <- step("allocate R")(allocate(poolR, Array[Byte](2, 0)))
       ptrF <- step("allocate F")(allocate(poolF, Array[Byte](3, 0)))
       _ <- waitForTransactionsToComplete()
@@ -300,6 +305,9 @@ class ThreadedHungDeviceSuite extends IntegrationTestSuite with ControlFixture:
       // The gate opens: A's admitted reads are answered, the dropped ones never are, and A serves again
       _ = gate.open()
       _ <- await("A's admitted reads answered")(r.ioA.outstandingReads == 0 && answered.size >= backlog._1)
+      // Only now: an object of A's allocated before the hang could have a missed-update entry under load, and its
+      // repair would read A's backend while A hung, a read the backlog counts that no flood read accounts for
+      ptrA <- step("allocate A")(allocate(poolA, Array[Byte](1, 1)))
       readA <- client.read(ptrA)
       _ <- quiesce()
     yield

@@ -824,13 +824,17 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
         markedWhileUnreadable = List(storeId, StoreId(poolId, 1.toByte)).map(markedLost(deviceDir, _))
         _ = os.perms.set(unreadable, "rw-------")
         _ = scanNow(host)
+        // Read once the scan's CRL open is done, before the reconcile passes the pump runs turn the lost copy into a
+        // rebuild, which takes it out of lost/
+        lost = os.list(deviceDir).count(_.last.startsWith("crl.lost-"))
+        marked = List(storeId, StoreId(poolId, 1.toByte)).map(markedLost(deviceDir, _))
         _ <- pumpUntil(host, host.control.router.loaded.contains(storeId) && !os.exists(Backend.crlSaveFile(saved)))
       yield
         loadedWhileUnreadable should be(false)
         lostWhileUnreadable should be(0)
         markedWhileUnreadable should be(List(false, false))
-        os.list(deviceDir).count(_.last.startsWith("crl.lost-")) should be(1)
-        List(storeId, StoreId(poolId, 1.toByte)).map(markedLost(deviceDir, _)) should be(List(false, true))
+        lost should be(1)
+        marked should be(List(false, true))
         host.control.router.loaded.contains(storeId) should be(true)
 
   /** A factory over `inner` whose first open finds the CRL corrupt */

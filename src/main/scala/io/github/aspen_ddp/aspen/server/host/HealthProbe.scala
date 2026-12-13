@@ -86,8 +86,10 @@ final class HealthProbe(devicePath: os.Path, cfg: HealthProbe.Config, observer: 
 
   private def attempt(): Unit =
     val start = clock()
-    inFlightStart = Some(start)
+    // Registered in the observer before published here, and unpublished before the observer forgets it, so whoever
+    // sees the attempt in flight sees the observer's record of it too
     val token = observer.started(HealthProbe.Kind, None, HealthProbe.Size)
+    inFlightStart = Some(start)
     var error: Option[Throwable] = None
     var completed = false
     try
@@ -97,11 +99,10 @@ final class HealthProbe(devicePath: os.Path, cfg: HealthProbe.Config, observer: 
       catch case NonFatal(t) => error = Some(t)
       completed = true
     finally
-      observer.finished(token, completed && error.isEmpty)
-      if completed then
-        val end = clock()
-        last = Some(HealthProbe.Result(end, (end - start).nanos, error))
+      val end = clock()
       inFlightStart = None
+      if completed then last = Some(HealthProbe.Result(end, (end - start).nanos, error))
+      observer.finished(token, completed && error.isEmpty)
 
 object HealthProbe:
   val FileName = "health-probe"

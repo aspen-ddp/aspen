@@ -137,6 +137,8 @@
 - A rebuilt store's inherited-growth scan (`StoreRepairer.inheritedGrowthScan`, run by the Host for the store's first
   held-vote round, `server/store/CLAUDE.md` Inherited growth): marks the given KeyValue objects the allocation tree
   lists (missed at `HLCTimestamp.Zero`), then lists every KeyValue object with an ErrorTree or UnackedCommits entry
-  against the store. A typeless ErrorTree entry is left out (repair acts on it only for a deletion); an undecodable
+  against the store. Both trees are walked with settled reads (`client.settledReader`, fresh root managers): an
+  ordinary read can miss an entry whose commit no store has applied yet (its own marks, or a finalizer's from before
+  the round), and an object it misses is never guarded (`InheritedGrowthScanSuite`). A typeless ErrorTree entry is left out (repair acts on it only for a deletion); an undecodable
   entry fails the scan. Such a store answers stale for a guarded object's repair until a whole-object pass whose
   snapshot follows the guard (repair-process 6.2), so its entry outlives the guard

@@ -407,7 +407,7 @@ class RebuildingStoreSuite extends IntegrationTestSuite:
       _ <- net.waitForTransactionsToComplete()
       rebuild = new RebuildingStore(client, storeId, StorageDeviceId.BootstrapStorageDeviceId, dev, backends, TestDeviceIo.of(dev), CopyFixtures.existingCopy(dev, storeId),
                                     peerQueryTimeout = 100.millis)
-      outcome <- within(10.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
+      outcome <- within(30.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
     yield
       net.dropClientResponse = _ => false
       outcome.failed.get shouldBe a[RebuildingStore.PeerQueryTimedOut]
@@ -814,7 +814,7 @@ class RebuildingStoreSuite extends IntegrationTestSuite:
       outcome <- net.withObjectReadsSilenced(Set(ids.head)):
         val rebuild = new RebuildingStore(client, storeId, StorageDeviceId.BootstrapStorageDeviceId, dev, backends, TestDeviceIo.of(dev), CopyFixtures.existingCopy(dev, storeId),
                                           checkpointInterval = 5, objectReadTimeout = 200.millis)
-        within(10.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
+        within(30.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
     yield
       outcome.isFailure should be(true)
       CopyFixtures.copyPath(dev, storeId).isDefined should be(false)
@@ -833,7 +833,7 @@ class RebuildingStoreSuite extends IntegrationTestSuite:
         val rebuild = new RebuildingStore(client, storeId, StorageDeviceId.BootstrapStorageDeviceId, dev, backends, TestDeviceIo.of(dev), CopyFixtures.existingCopy(dev, storeId),
                                           checkpointInterval = 5, objectReadTimeout = 50.millis,
                                           maxConsecutiveReadTimeouts = 1)
-        within(10.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
+        within(30.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
     yield
       outcome.failed.get.getMessage should include("1 object reads in a row timed out")
       CopyFixtures.copyPath(dev, storeId).isDefined should be(false)
@@ -854,7 +854,7 @@ class RebuildingStoreSuite extends IntegrationTestSuite:
         val rebuild = new RebuildingStore(client, storeId, StorageDeviceId.BootstrapStorageDeviceId, dev, backends, TestDeviceIo.of(dev), CopyFixtures.existingCopy(dev, storeId),
                                           checkpointInterval = 5, objectReadTimeout = 50.millis,
                                           maxConsecutiveReadTimeouts = 2)
-        within(10.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
+        within(30.seconds, "the rebuild")(rebuild.complete.transform(scala.util.Success.apply))
     yield
       // Failed by retryFailures, with both objects recorded, not by the run's abort
       outcome.isFailure should be(true)
@@ -876,7 +876,7 @@ class RebuildingStoreSuite extends IntegrationTestSuite:
       outcome <- net.withObjectReadsSilenced(silenced):
         rebuildRef = new RebuildingStore(client, storeId, StorageDeviceId.BootstrapStorageDeviceId, dev, backends, TestDeviceIo.of(dev), CopyFixtures.existingCopy(dev, storeId),
                                          objectReadTimeout = 200.millis)
-        within(10.seconds, "the cancelled rebuild")(rebuildRef.complete.transform(scala.util.Success.apply))
+        within(30.seconds, "the cancelled rebuild")(rebuildRef.complete.transform(scala.util.Success.apply))
       _ = net.observeRead = _ => ()
     yield
       outcome.failed.get should be(RebuildingStore.RebuildCancelled(storeId))

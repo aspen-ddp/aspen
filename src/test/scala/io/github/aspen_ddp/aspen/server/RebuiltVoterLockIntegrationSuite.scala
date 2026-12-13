@@ -31,11 +31,6 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
   override def testIdaFor(name: String): io.github.aspen_ddp.aspen.common.ida.IDA =
     if name.contains("admits no growth") then io.github.aspen_ddp.aspen.common.ida.Replication(5, 4) else testIda
 
-  // T's stores resolve it by expiry once its client has committed it, so the growth test shortens the horizon
-  override def testHostOptionsFor(name: String): TestNetwork.HostOptions =
-    if name.contains("admits no growth") then testHostOptions.copy(transactionHorizon = Duration(2, SECONDS))
-    else testHostOptions
-
   // Retransmitting drivers, the leader's included: the leader's round waits for store 0's vote and gets it by resending
   override def testHostOptions: TestNetwork.HostOptions =
     TestNetwork.HostOptions(heartbeatPeriod = Duration(100, MILLISECONDS), recoveryDrivers = true,
@@ -102,9 +97,10 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
 
   /** Loses store 1 and serves its rebuild on a fresh host: its data as the pool held it, an acceptor start after T's.
     * Every vote on T was cast before the rebuild, so its peers' held votes are complete at once (inherited-votes
-    * gate now). Yields the rebuilt store's directory
+    * gate now). Yields the rebuilt store's directory. With `awaitLoadFloor` it first waits out the rebuilt store's load
+    * floor (MaxStartLead, real time), so it joins transactions started from then on
     */
-  private def loseAndRebuildStore1(): Future[os.Path] =
+  private def loseAndRebuildStore1(awaitLoadFloor: Boolean): Future[os.Path] =
     val rebuiltDir = os.temp.dir(deleteOnExit = true)
     val lostData = net.stores(1).m
     for
@@ -116,8 +112,12 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
         override def path: os.Path = rebuiltDir
       _ = rebuilt.m = lostData
       _ <- pump(net.moveStore(rebuilt, net.newHost(), closeFirst = false), clock = false)
-      _ <- eventually("the rebuilt store passed its load floor", clock = false)(net.loadFloorPassed(sid(1)))
+      _ <- awaitStore1LoadFloor(awaitLoadFloor)
     yield rebuiltDir
+
+  private def awaitStore1LoadFloor(await: Boolean = true): Future[Unit] =
+    if await then eventually("the rebuilt store passed its load floor", clock = false)(net.loadFloorPassed(sid(1)))
+    else Future.unit
 
   private def lockedThenConflicting(lock: (Transaction, DataObjectPointer, ObjectRevision) => Unit) =
     for
@@ -139,7 +139,7 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
                vote(1, tx.id).contains(TransactionDisposition.VoteCommit)
       _ = net.unreachableStores = Set()
       _ = withClue("T is undecided: ")(tCommit.isCompleted shouldBe false)
-      rebuiltDir <- loseAndRebuildStore1()
+      rebuiltDir <- loseAndRebuildStore1(awaitLoadFloor = true)
       _ = withClue("the rebuilt store is muted for T: ")(frontend(1).flatMap(_.acceptorSince).isDefined shouldBe true)
       // Its peers report store 0's commit vote on T: the rebuilt store's old vote may still count for T
       _ <- eventually("the rebuilt store holds T's inherited vote", clock = true):
@@ -157,7 +157,7 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
       _ = net.dropTxMessage = _ => false
       _ = net.dropClientResponse = _ => false
       tResult <- outcome(tCommit, clock = true)
-      _ = withClue("T commits: ")(tResult.isSuccess shouldBe true)
+      _ = withClue(s"T commits ($tResult): ")(tResult.isSuccess shouldBe true)
       _ = net.droppedTx = Set()
       _ <- settle(clock = true)
       // T' again: once T resolved the rebuilt store releases F, and forgets its inherited votes
@@ -226,14 +226,15 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
       _ = net.unreachableStores = Set()
       _ = withClue("store 1's copy, which the rebuild serves, lacks T: "):
             net.stores(1).m.get(kp.id).flatMap(_.kvState).exists(_.content.contains(kvKey("t"))) shouldBe false
-      rebuiltDir <- loseAndRebuildStore1()
+      // The load floor's 2 s of real time is waited out after T resolves, before U, which the rebuilt store must join
+      rebuiltDir <- loseAndRebuildStore1(awaitLoadFloor = false)
       _ <- eventually("the rebuilt store holds T's inherited vote", clock = true):
              frontend(1).flatMap(_.inheritedVoteTransactions).contains(Set(tx.id))
       // T commits, its resolution reaching the rebuilt store without its data
       _ = net.dropTxMessage = _ => false
       _ = net.dropClientResponse = _ => false
       tResult <- outcome(tCommit, clock = true)
-      _ = withClue("T commits: ")(tResult.isSuccess shouldBe true)
+      _ = withClue(s"T commits ($tResult): ")(tResult.isSuccess shouldBe true)
       _ = net.droppedTx = Set()
       _ <- settle(clock = true)
       _ <- eventually("the rebuilt store released T's inherited vote", clock = true):
@@ -241,6 +242,7 @@ class RebuiltVoterLockIntegrationSuite extends IntegrationTestSuite with org.sca
       _ = withClue("O is guarded against growth: ")(guarded(kp) shouldBe true)
       _ = withClue("the inherited-votes file stays while O is guarded: "):
             os.exists(rebuiltDir / RebuildingStore.InheritedVotesFile) shouldBe true
+      _ <- awaitStore1LoadFloor()
       // U grows O: the rebuilt store votes abort, and the other four commit it
       _ = net.dropClientResponse = recordStore1Votes
       u = growth(kp, "u")

@@ -445,7 +445,10 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       tx = client.newTransaction()
       // Store 0 leads; no store hears T's outcome; store 4 hears nothing but status requests; the finalizer never runs
       _ = net.unreachableStores = (1 until 5).map(sid).toSet
-      _ = net.FinalizerFactory.stalled = _.transactionId == tx.id
+      // Store 0's finalizer stalls; another holder's driver, should one start while store 0's looks idle, fails its
+      // finalizers until the crash and then finalizes
+      _ = net.FinalizerFactory.stalled = (store, txd) => store == sid(lost) && txd.transactionId == tx.id
+      _ = net.FinalizerFactory.failing = _.transactionId == tx.id
       _ = net.dropTxMessage = (m: TxMessage) => m.transactionId == tx.id &&
             (isOutcome(tx.id)(m) || (m.to == absent && !m.isInstanceOf[TxStatusRequest]))
       _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
@@ -461,7 +464,8 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       // writes its acceptor-since; the rebuilt store is promoted on another host
       _ <- pump(hostA.control.loader.closeStore(sid(lost), extractCrl = false), clock = false)
       // The stalled finalizer, and the lost outcome messages, died with its host. Store 4 still hears nothing of T
-      _ = net.FinalizerFactory.stalled = _ => false
+      _ = net.FinalizerFactory.stalled = (_, _) => false
+      _ = net.FinalizerFactory.failing = _ => false
       _ = net.dropTxMessage = (m: TxMessage) => m.transactionId == tx.id && m.to == absent &&
             !m.isInstanceOf[TxStatusRequest]
       _ = net.crl.deleteTransaction(sid(lost), tx.id)
@@ -498,7 +502,10 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       _ <- eventually("store 0 passed its load floor", clock = false)(net.loadFloorPassed(sid(lead)))
       tx = client.newTransaction()
       _ = net.unreachableStores = (1 until 5).map(sid).toSet
-      _ = net.FinalizerFactory.stalled = _.transactionId == tx.id
+      // Store 0's finalizer stalls; another holder's driver, should one start while store 0's looks idle, fails its
+      // finalizers until the crash and then finalizes
+      _ = net.FinalizerFactory.stalled = (store, txd) => store == sid(lead) && txd.transactionId == tx.id
+      _ = net.FinalizerFactory.failing = _.transactionId == tx.id
       _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
       result <- outcome(tx.commit(), clock = false)
       _ = net.unreachableStores = Set()
@@ -512,7 +519,8 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       _ = withClue("T is unfinalized: ")(holders(tx.id) shouldBe Set(0, 1, 2, 3, 4))
       // Store 0's host crashes: its driver and its stalled finalizer die with it
       _ <- pump(hostA.control.loader.closeStore(sid(lead), extractCrl = false), clock = false)
-      _ = net.FinalizerFactory.stalled = _ => false
+      _ = net.FinalizerFactory.stalled = (_, _) => false
+      _ = net.FinalizerFactory.failing = _ => false
       _ <- eventually("stores 1-4 finalized T and forgot it", clock = true):
              (1 until 5).forall(i => !holds(i, tx.id)) && (crlStores(tx.id) -- Set(lead)).isEmpty &&
                net.smgr.control.txStatusCache.getStatus(tx.id).exists(_.finalized)

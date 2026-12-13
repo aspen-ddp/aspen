@@ -346,8 +346,18 @@ class TestNetwork(executionContext: ExecutionContext,
       * finalized: no UnackedCommits entry, ErrorTree mark or TxFinalized */
     @volatile var stalled: TransactionDescription => Boolean = _ => false
 
+    /** Transactions whose finalizers fail at once, as one whose action gave up does: the driver starts a fresh one
+      * after its backoff (FinalizerRunner), on driverTimers, which heartbeat runs */
+    @volatile var failing: TransactionDescription => Boolean = _ => false
+
     def create(txd: TransactionDescription, messenger: ServerMessenger): TransactionFinalizer =
-      if stalled(txd) then
+      if failing(txd) then
+        new TransactionFinalizer:
+          def complete: Future[Unit] = Future.failed(new Exception("TestNetwork: a failing finalizer"))
+          def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
+          def debugStatus: List[(String, Boolean)] = List("failing" -> false)
+          def cancel(): Unit = ()
+      else if stalled(txd) then
         new TransactionFinalizer:
           def complete: Future[Unit] = Promise[Unit]().future
           def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
@@ -613,25 +623,26 @@ class TestNetwork(executionContext: ExecutionContext,
   /** The CRL of every store the bootstrap host loads */
   val crl: CrashRecoveryLog = if hostOptions.recordCrl then new RecordingCRL() else new TestCRL()
 
-  /** The timers of recovery drivers (HostOptions.recoveryDrivers), run by heartbeat */
+  /** The timers of every store-side driver, run by heartbeat: recovery drivers' retransmits
+    * (HostOptions.recoveryDrivers), and every driver's restart of a failed finalizer (FinalizerRunner), which a host's
+    * BackgroundTaskManager runs in production. The hosts here have none (NoBackgroundTaskManager)
+    */
   val driverTimers: ManualTimers = new ManualTimers
 
   private val txDriverFactory: TransactionDriver.Factory =
-    if !hostOptions.recoveryDrivers then
-      TransactionDriver.noErrorRecoveryFactory
-    else
-      val recovery = SimpleTransactionDriver.factory(Duration(10, MILLISECONDS), Duration(100, MILLISECONDS))
-      new TransactionDriver.Factory:
-        def create(ec: ExecutionContext, storeId: StoreId, messenger: ServerMessenger,
-                   backgroundTasks: BackgroundTaskManager, txd: TransactionDescription,
-                   finalizerFactory: TransactionFinalizer.Factory,
-                   start: TransactionDriver.Start): TransactionDriver =
-          if !hostOptions.leaderRetransmits && txd.designatedLeaderUID == storeId.poolIndex &&
-              txd.primaryObject.poolId == storeId.poolId then
-            TransactionDriver.noErrorRecoveryFactory.create(ec, storeId, messenger, backgroundTasks, txd,
-              finalizerFactory, start)
-          else
-            recovery.create(ec, storeId, messenger, driverTimers, txd, finalizerFactory, start)
+    val recovery = SimpleTransactionDriver.factory(Duration(10, MILLISECONDS), Duration(100, MILLISECONDS))
+    new TransactionDriver.Factory:
+      def create(ec: ExecutionContext, storeId: StoreId, messenger: ServerMessenger,
+                 backgroundTasks: BackgroundTaskManager, txd: TransactionDescription,
+                 finalizerFactory: TransactionFinalizer.Factory,
+                 start: TransactionDriver.Start): TransactionDriver =
+        val designatedLeader = txd.designatedLeaderUID == storeId.poolIndex &&
+          txd.primaryObject.poolId == storeId.poolId
+        if !hostOptions.recoveryDrivers || (!hostOptions.leaderRetransmits && designatedLeader) then
+          TransactionDriver.noErrorRecoveryFactory.create(ec, storeId, messenger, driverTimers, txd,
+            finalizerFactory, start)
+        else
+          recovery.create(ec, storeId, messenger, driverTimers, txd, finalizerFactory, start)
 
   /** The stores any host of this network has loaded */
   private var everLoaded: Set[StoreId] = Set()
@@ -1002,6 +1013,15 @@ class TestNetwork(executionContext: ExecutionContext,
   override def dropCacheForStore(storeId: StoreId): Unit = ()
 
   def hasTransactions: Boolean = allHosts.exists(_.hasTransactions)
+
+  /** Each in-flight transaction driver's state on every host (TransactionDriver.printState), each with its age; empty
+    * when none. For a test harness to report on its own, whatever the log level: e.g. in the failure of a wait for
+    * transactions to complete that timed out
+    */
+  def transactionStatus(): String =
+    val sb = new StringBuilder
+    allHosts.foreach(_.logTransactionStatus(s => sb.append(s).append('\n')))
+    sb.toString
 
   def printTransactionStatus(): Unit = {
     if hasTransactions then

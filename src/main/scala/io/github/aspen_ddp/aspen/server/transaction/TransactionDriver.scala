@@ -245,7 +245,7 @@ abstract class TransactionDriver(
 
     sb.append("\n")
     sb.append(s"***** Transaction Status: ${txd.transactionId}")
-    sb.append(s"  Store: $storeId\n")
+    sb.append(s"  Store: $storeId. Age: ${ageNanos(System.nanoTime()) / 1000000} ms\n")
     sb.append(s"  Objects: ${txd.allReferencedObjectsSet}\n")
     sb.append(s"  Resolved: $resolved. Finalized: $finalized. Result: ${learner.finalValue}\n")
     sb.append(s"  Peer Dispositions: $peerDispositions\n")

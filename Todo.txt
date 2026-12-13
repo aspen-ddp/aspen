@@ -2,44 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Investigate: a transaction in TestNetwork that never settles under index builds (seen from
-   amoebagraph-tinkerpop's tests)
-
-   Symptom
-   - In amoebagraph-tinkerpop's full `sbt test` (one forked JVM, one shared BlockingAspen TestNetwork),
-     AmoebaIndexedFeatureTest ran normally for a while. Then, part-way through the MergeEdge scenarios, every new
-     database timed out after 60 s in net.waitForTransactionsToComplete() (amoebagraph-tinkerpop
-     src/test/.../BlockingAspen.scala:83, called from newNamedDatabase). Some transaction on some host never
-     settled, and every later setup waited on it. The run was killed after 35 minutes (28 such timeouts).
-   - The same scenarios run alone (`AMOEBA_INDEXED_FEATURES=1 sbt 'testOnly *AmoebaIndexedFeatureTest'`, about 10
-     minutes) did not hit it. It seems to need the longer run, with more load on the shared network.
-
-   Leading hypothesis: the same harness gap as item 1. Since 2026-12-12 BlockingAspen drives heartbeat
-   (HostOptions.driveHeartbeat), so step 3's heartbeat half is in place: rerun the long run to see whether it still hangs
-   - TestNetwork.HorizonClientDriver sends a prepare once and never retransmits. It gives up only in checkGiveUp(),
-     which only TestNetwork.heartbeat() calls (BlockingAspen did not drive heartbeat then). Recovery drivers are off
-     (HostOptions.recoveryDrivers = false) and the leader does not retransmit (leaderRetransmits = false).
-   - Index builds (AmoebaGraph's IndexBuildTask, run as system tasks; BlockingAspen registers
-     SystemTaskExecutorService, SimpleDurableServiceExecutor and SystemTaskRunner) commit many transactions and
-     guard the catalog with SharedKeyGuard. A transaction that loses a lock race, or a message, under those guards
-     could stay in flight forever in this harness.
-   - Whether production drivers would resolve it is unknown. Check that before calling it a harness artefact.
-
-   How to troubleshoot
-   1. Find the stuck transaction. When waitForTransactionsToComplete times out, list each host's in-flight
-      transactions: id, state, the objects they lock, the votes received, and their age.
-      TestNetwork.printTransactionStatus exists but printed nothing, because Aspen's test logging was silenced in
-      that run. Raise the log level for that call, or have the timeout dump the state directly.
-   2. From that dump, decide whether the transaction holds a guard (SharedKeyGuard), is a system task's
-      transaction, or is an ordinary commit, and which message it is waiting for.
-   3. Rerun the long run with BlockingAspen driving TestNetwork.heartbeat() every second, and with recovery drivers
-      and leader retransmits on. If the hang goes away, it is the harness. Then give BlockingAspen (or TestNetwork)
-      an option that drives heartbeat, and document it.
-   4. If it still hangs, treat it as real and follow item 1's step 3 on the production path, adding guards to the
-      lock-wait case: how a store handles a prepare blocked behind a guard's shared lock past the horizon.
-   5. Once settled, turn AmoebaIndexedFeatureTest on by default in amoebagraph-tinkerpop (its Backlog.txt,
-      "Upstream: a stuck transaction in TestNetwork").
-
 Fix: deleting a just-allocated object collides with its allocation finalizer
 
    Symptom (load tool, alloc-delete op: allocate an object, then delete it at once)

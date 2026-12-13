@@ -129,3 +129,28 @@ class TestNetworkHorizonSuite extends IntegrationTestSuite with org.scalatest.Pa
     yield
       err shouldBe a[TransactionOutcomeUnknown]
       elapsed should be >= TransactionHorizon.clientGiveUp(horizon)
+
+  atest("a failed finalizer is started again after its backoff, on heartbeat, well before expiry would end it"):
+    // Its committed transaction's leader keeps its outcome, so store expiry would end it only past acceptCutoff (by
+    // deciding commit and finalizing it from another store). The leader's restart, a second after the failure, ends
+    // it well before
+    for
+      kp <- allocate()
+      _ <- waitForTransactionsToComplete()
+      tx = insertKey(kp)
+      _ = net.FinalizerFactory.failing = _.transactionId == tx.id
+      started = System.nanoTime()
+      _ <- tx.commit()
+      _ <- pumpUntil(System.nanoTime() + Duration(200, MILLISECONDS).toNanos)
+      stuck = net.hasTransactions
+      _ = net.FinalizerFactory.failing = _ => false
+      _ <- {
+        def loop(until: Long): Future[Unit] =
+          if !net.hasTransactions then Future.unit
+          else if System.nanoTime() > until then
+            Future.failed(new AssertionError(s"the finalizer did not run again:\n${net.transactionStatus()}"))
+          else Future { Thread.sleep(10); net.heartbeat() }.flatMap(_ => loop(until))
+        loop(started + net.acceptCutoff.toNanos)
+      }
+    yield
+      stuck shouldBe true

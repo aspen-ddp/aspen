@@ -23,15 +23,15 @@ trait CommandLineProgramTests extends AnyFunSuite with Matchers:
     os.write(p, "")
     p.toString
 
-  /** Parses a command whose first argument is a client config file, which exists and is empty */
+  /** Parses a command given `--config` naming a client config file, which exists and is empty */
   protected def parseClientCommand[A <: ProgramArgs[A]](program: CommandLineProgram[A], cmd: String,
                                                         args: String*): Option[A] =
     withTempDir("parse-cmd"): dir =>
       val cfg = emptyFile(dir / "aspen-client-config.yaml")
       Console.withErr(OutputStream.nullOutputStream()):
-        program.buildParser.parse(Seq(cmd, cfg) ++ args, program.emptyArgs)
+        program.buildParser.parse(Seq(cmd, "--config", cfg) ++ args, program.emptyArgs)
 
-  /** `withoutClientConfig` names the commands that take no client config file. */
+  /** `withoutClientConfig` names the commands that take no client config. */
   protected def programTests[A <: ProgramArgs[A]](program: CommandLineProgram[A],
                                                   withoutClientConfig: Set[String] = Set.empty): Unit =
 
@@ -80,13 +80,15 @@ trait CommandLineProgramTests extends AnyFunSuite with Matchers:
       val names = program.Commands.map(_.name)
       names.distinct.size shouldBe names.size
 
-    test("the client commands, and only they, take --bootstrap-host"):
+    test("the client commands, and only they, take --config and --bootstrap-host"):
       program.Commands.foreach: c =>
         val help = program.helpRequest(Seq(c.name, "--help")).get
         withClue(s"command '${c.name}':\n$help\n"):
           if withoutClientConfig.contains(c.name) then
             help should not include "--bootstrap-host"
-            help should not include "<client-config-file>"
+            // Not --system: aspen bootstrap takes one, naming the system it saves the config as
+            help should not include "--config <file>"
           else
             help should include("--bootstrap-host")
-            help should include("<client-config-file>")
+            help should include("--config <file>")
+            help should include("--system <name>")

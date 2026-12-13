@@ -62,6 +62,7 @@ case class AspenArgs(mode:String="",
                      deviceReadBound:Int=DeviceIo.Config().readBound,
                      deviceProbeInterval:Int=HealthProbe.Config().interval.toSeconds.toInt,
                      deviceHangThreshold:Int=HealthProbe.Config().hangThreshold.toSeconds.toInt,
-                     outputClientConfig:Option[os.Path]=None) extends ProgramArgs[AspenArgs]:
+                     outputClientConfig:Option[os.Path]=None,
+                     outputSystem:Option[String]=None) extends ProgramArgs[AspenArgs]:
   def withMode(mode: String): AspenArgs = copy(mode = mode)
   def withClient(client: ClientArgs): AspenArgs = copy(client = client)

@@ -272,8 +272,11 @@ will have hosts added to it later needs an address those hosts can route to — 
 IP or a DNS name — since the value given here is what they will dial.
 
 Bootstrap also writes the client config. It goes to `aspen-client-config.yaml` in the current
-directory unless `--output-client-config` names another file, as it does here.
-Every client command starts from this file. It holds the system id, the client credentials, and the
+directory unless `--output-client-config` names another file, as it does here, or `--system <name>`
+saves it as a named system. Every client command starts from this file. A command run from
+`/tmp/aspen-test` or a directory below it finds it on its own; elsewhere, pass `--config <file>` or
+set `ASPEN_CLIENT_CONFIG` (see "Selecting a system" in [Operation](docs/Operation.md)).
+It holds the system id, the client credentials, and the
 address of the bootstrap host, so it is created owner-only and should be treated as a secret.
 Clients use it to fetch the current `aspen-bootstrap-config.yaml` over HTTP from a running host.
 

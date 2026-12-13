@@ -339,7 +339,7 @@ class MainSuite extends CommandLineProgramTests:
     withTempDir("parse-group"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       Console.withErr(OutputStream.nullOutputStream()):
-        Main.buildParser.parse(Seq("create-allocation-group", cfgs) ++ args, Main.Args())
+        Main.buildParser.parse(Seq("create-allocation-group", "--config", cfgs) ++ args, Main.Args())
 
   test("create-allocation-group takes the create-pool IDA arguments"):
     val parsed = parseGroup("g", "0", "Random-Access-Reed-Solomon", "5", "3", "4", "--cell-size", "128")
@@ -369,7 +369,7 @@ class MainSuite extends CommandLineProgramTests:
       withTempDir("parse-device"): dir =>
         val cfgs = emptyFile(dir / "bootstrap.yaml")
         val id = UUID.randomUUID().toString
-        val parsed = Main.buildParser.parse(Seq(cmd, cfgs, id), Main.Args())
+        val parsed = Main.buildParser.parse(Seq(cmd, "--config", cfgs, id), Main.Args())
           .getOrElse(fail(s"$cmd did not parse"))
         parsed.deviceId shouldBe id
 
@@ -746,14 +746,14 @@ class MainSuite extends CommandLineProgramTests:
 
   test("an unparseable path argument is a usage error"):
     Console.withErr(new java.io.ByteArrayOutputStream):
-      Main.buildParser.parse(Seq("list-pools", "bad\u0000path"), Main.Args()) shouldBe None
+      Main.buildParser.parse(Seq("list-pools", "--config", "bad\u0000path"), Main.Args()) shouldBe None
 
   test("a command sets the mode its handler is dispatched on"):
     withTempDir("parse-mode"): dir =>
       val cfg = emptyFile(dir / "bootstrap.yaml")
-      Main.buildParser.parse(Seq("list-pools", cfg), Main.Args()).map(_.mode) shouldBe
+      Main.buildParser.parse(Seq("list-pools", "--config", cfg), Main.Args()).map(_.mode) shouldBe
         Some("list-pools")
-      Main.buildParser.parse(Seq("show-pool", cfg, "mypool"), Main.Args()).map(_.mode) shouldBe
+      Main.buildParser.parse(Seq("show-pool", "--config", cfg, "mypool"), Main.Args()).map(_.mode) shouldBe
         Some("show-pool")
 
   test("positional arguments bind in their declared order"):
@@ -761,7 +761,7 @@ class MainSuite extends CommandLineProgramTests:
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       val cfg = os.Path(cfgs)
       val parsed = Main.buildParser.parse(
-        Seq("create-pool", cfgs, "mypool", "Replication", "3", "2", "2", "myset", "4096"),
+        Seq("create-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset", "4096"),
         Main.Args()).getOrElse(fail("create-pool did not parse"))
 
       parsed.newPoolName shouldBe "mypool"
@@ -777,7 +777,7 @@ class MainSuite extends CommandLineProgramTests:
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       def parse(extra: String*) = Console.withErr(OutputStream.nullOutputStream()):
         Main.buildParser.parse(
-          Seq("create-pool", cfgs, "mypool", "Replication", "3", "2", "2", "myset") ++ extra, Main.Args())
+          Seq("create-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset") ++ extra, Main.Args())
 
       val rocks = parse().getOrElse(fail("create-pool did not parse"))
       Main.poolBackendConfig(rocks, Main.createIDA(rocks)) shouldBe RocksDBConfig()
@@ -798,7 +798,7 @@ class MainSuite extends CommandLineProgramTests:
   test("create-pool accepts --backend fsif"):
     withTempDir("parse-fsif-accepted"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
-      val parsed = Main.buildParser.parse(Seq("create-pool", cfgs, "mypool", "Replication", "3", "2", "2", "myset",
+      val parsed = Main.buildParser.parse(Seq("create-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset",
         "--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100"), Main.Args())
       parsed.map(_.backend) shouldBe Some("fsif")
 
@@ -807,7 +807,7 @@ class MainSuite extends CommandLineProgramTests:
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       val err = new java.io.ByteArrayOutputStream()
       val parsed = Console.withErr(err):
-        Main.buildParser.parse(Seq("create-metadata-pool", cfgs, "mypool", "Replication", "3", "2", "2", "myset",
+        Main.buildParser.parse(Seq("create-metadata-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset",
           "--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100"), Main.Args())
       parsed shouldBe None
       err.toString should include("--backend fsif is not supported for metadata pools")
@@ -872,13 +872,13 @@ class MainSuite extends CommandLineProgramTests:
     withTempDir("parse-ida"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       val parsed = Main.buildParser.parse(
-        Seq("create-pool", cfgs, "mypool", "Random-Access-Reed-Solomon", "5", "3", "4", "myset", "--cell-size", "128"),
+        Seq("create-pool", "--config", cfgs, "mypool", "Random-Access-Reed-Solomon", "5", "3", "4", "myset", "--cell-size", "128"),
         Main.Args()).getOrElse(fail("create-pool did not parse"))
       parsed.idaType shouldBe "random-access-reed-solomon"
       parsed.cellSize shouldBe 128
       Console.withErr(OutputStream.nullOutputStream()):
         Main.buildParser.parse(
-          Seq("create-pool", cfgs, "mypool", "bogus", "5", "3", "4", "myset"), Main.Args()) shouldBe None
+          Seq("create-pool", "--config", cfgs, "mypool", "bogus", "5", "3", "4", "myset"), Main.Args()) shouldBe None
 
   test("--cell-size below 8 is rejected"):
     def parse(size: String) = Console.withErr(OutputStream.nullOutputStream()):
@@ -906,6 +906,22 @@ class MainSuite extends CommandLineProgramTests:
     parse("/srv/h", " ", "10.0.0.1", "replication", "2", "2", "3") shouldBe None
     parse("/srv/h", "10.0.0.1", "replication", "2", "2", "3") shouldBe None
 
+  test("bootstrap --system saves the client config in the systems directory"):
+    def parse(args: String*) = Console.withErr(OutputStream.nullOutputStream()):
+      Main.buildParser.parse(Seq("bootstrap", "/srv/h", "node-a", "10.0.0.1", "replication", "2", "2", "3") ++ args,
+                             Main.Args())
+    val parsed = parse("--system", "prod").getOrElse(fail("bootstrap --system did not parse"))
+    parsed.outputSystem shouldBe Some("prod")
+    parse("--system", "prod", "--output-client-config", "/srv/cfg.yaml") shouldBe None
+    parse("--system", "../prod") shouldBe None
+
+    withTempDir("bootstrap-system"): dir =>
+      val env = Map("XDG_CONFIG_HOME" -> dir.toString)
+      val file = Main.bootstrapClientConfigFile(parsed, env)
+      file shouldBe dir / "aspen" / "systems" / "prod.yaml"
+      os.isDir(file / os.up) shouldBe true
+      Main.bootstrapClientConfigFile(Main.Args(), env) shouldBe os.pwd / "aspen-client-config.yaml"
+
   test("the shared port options reach a command that takes them"):
     withTempDir("parse-ports"): dir =>
       val parsed = Main.buildParser.parse(
@@ -921,26 +937,36 @@ class MainSuite extends CommandLineProgramTests:
     withTempDir("parse-bshost"): dir =>
       val cfg = emptyFile(dir / "aspen-client-config.yaml")
       val parsed = Main.buildParser.parse(
-        Seq("list-pools", cfg, "--bootstrap-host", "[fd00::5]:4800"), Main.Args()).
+        Seq("list-pools", "--config", cfg, "--bootstrap-host", "[fd00::5]:4800"), Main.Args()).
         getOrElse(fail("list-pools did not parse"))
-      parsed.client.configFile.toString shouldBe cfg
+      parsed.client.configFile shouldBe Some(os.Path(cfg))
       parsed.client.bootstrapHost shouldBe Some(BootstrapEndpoint("[fd00::5]", 4800))
 
       // The default port is the HTTP port a host is created with.
-      Main.buildParser.parse(Seq("show-pool", cfg, "mypool", "--bootstrap-host", "node-a"),
+      Main.buildParser.parse(Seq("show-pool", "--config", cfg, "mypool", "--bootstrap-host", "node-a"),
         Main.Args()).flatMap(_.client.bootstrapHost) shouldBe Some(BootstrapEndpoint("node-a", CommandSupport.DefaultHttpPort))
 
       val help = Main.helpRequest(Seq("list-pools", "--help")).get
-      help should include("<client-config-file>")
-      help should include("Client configuration file (aspen-client-config.yaml)")
+      help should include("--config <file>")
+      help should include("--system <name>")
       help should include("Host to fetch the bootstrap config from, tried before the cached hosts (default port: 4751)")
+
+  test("--config and --system together are a usage error"):
+    withTempDir("parse-config-system"): dir =>
+      val cfg = emptyFile(dir / "aspen-client-config.yaml")
+      Console.withErr(OutputStream.nullOutputStream()):
+        Main.buildParser.parse(Seq("list-pools", "--config", cfg, "--system", "prod"), Main.Args()) shouldBe None
+        Main.buildParser.parse(Seq("list-pools", "--system", "prod"), Main.Args()).
+          map(_.client.system) shouldBe Some(Some("prod"))
+        Main.buildParser.parse(Seq("list-pools", "-c", cfg), Main.Args()).
+          map(_.client.configFile) shouldBe Some(Some(os.Path(cfg)))
 
   test("--bootstrap-host with a bad port is a usage error"):
     withTempDir("parse-bshost-bad"): dir =>
       val cfg = emptyFile(dir / "aspen-client-config.yaml")
       val sink = new java.io.ByteArrayOutputStream
       val parsed = Console.withErr(sink):
-        Main.buildParser.parse(Seq("list-pools", cfg, "--bootstrap-host", "node-a:abc"), Main.Args())
+        Main.buildParser.parse(Seq("list-pools", "--config", cfg, "--bootstrap-host", "node-a:abc"), Main.Args())
       parsed shouldBe None
       sink.toString should include("port must be an integer")
 
@@ -950,7 +976,7 @@ class MainSuite extends CommandLineProgramTests:
       // scopt reports the rejection on stderr; swallowed so a passing run stays quiet.
       val sink = new java.io.ByteArrayOutputStream
       val parsed = Console.withErr(sink):
-        Main.buildParser.parse(Seq("show-device", cfg, "not-a-uuid"), Main.Args())
+        Main.buildParser.parse(Seq("show-device", "--config", cfg, "not-a-uuid"), Main.Args())
 
       parsed shouldBe None
       sink.toString should include("Storage device id must be a valid UUID")

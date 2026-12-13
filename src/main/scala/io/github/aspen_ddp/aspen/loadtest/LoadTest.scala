@@ -59,9 +59,7 @@ object LoadTest extends CommandLineProgram[LoadArgs]("aspen-load-test") with Log
 
   private def runArgs(p: ArgParser): List[OptionDef[?, LoadArgs]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
+    clientArgs(p) ::: List(
       opt[String]("pool").text("Pool to allocate the test objects in (default load-pool)").
         action((x, c) => c.copy(pool = x)),
       opt[Int]("duration").text("Seconds to run (default 60)").action((x, c) => c.copy(durationSeconds = x)),

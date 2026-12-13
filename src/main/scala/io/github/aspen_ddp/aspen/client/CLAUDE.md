@@ -4,6 +4,9 @@
   and fetch the current bootstrap yaml (bootstrap StoragePool and network endpoints) from any host via `GET /bootstrap`
   (`BootstrapFetcher`). From this the Radicle object (zeroed UUID) is loaded; it embeds pointers to the roots of all
   system metadata structures
+- CLI programs never take the client config positionally: `CommandLineProgram.clientArgs` gives every client command
+  `--config`/`--system`/`--bootstrap-host`, and `cmdline.ClientConfigLocator` falls back to `ASPEN_CLIENT_CONFIG` /
+  `ASPEN_SYSTEM`, then an upward search for `aspen-client-config.yaml`. No persistent "current system", by design
 - Transaction rules every caller must follow (pin rule, one update per object, store new pointers) are in the root
   CLAUDE.md; builder internals in `internal/transaction/CLAUDE.md`
 - Reads are untimed: they retry until they restore the object or fail fatally. `withReadTimeout(d)` returns an

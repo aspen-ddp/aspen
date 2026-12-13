@@ -212,6 +212,12 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         action((x, c) => c.copy(outputClientConfig = Some(x))).
         validate(x => if os.isDir(x) then failure(s"Is a directory: $x") else success),
 
+      opt[String]("system").valueName("<name>").
+        text(s"Save the client config as the named system <name>, which client commands select with --system " +
+             s"or ${ClientConfigLocator.SystemEnv} (written to ${ClientConfigLocator.systemsDir(sys.env)})").
+        action((x, c) => c.copy(outputSystem = Some(x))).
+        validate(x => ClientConfigLocator.validateSystemName(x)),
+
       arg[String]("<address>").
         text("IP address or DNS name other hosts use to reach this bootstrap host").
         action((x, c) => c.copy(address = x)).
@@ -296,10 +302,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def poolArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<pool-name>").text("Name of the new Pool").
         action((x, c) => c.copy(newPoolName = x)),
 
@@ -350,10 +353,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def createDeviceSetArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<name>").text("Name of the new storage device set").
         action((x, c) => c.copy(newSetName = x)),
 
@@ -367,10 +367,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def createAllocationGroupArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<name>").text("Name of the new allocation group").
         action((x, c) => c.copy(newGroupName = x)),
 
@@ -405,10 +402,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def addPoolToGroupArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<pool-name>").text("Name of the pool to add").
         action((x, c) => c.copy(poolName = x)),
 
@@ -418,10 +412,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def addGroupToGroupArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<source-group-name>").text("Name of the source (lower-level) allocation group").
         action((x, c) => c.copy(srcGroupName = x)),
 
@@ -431,10 +422,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def moveDeviceToSetArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<device-uuid>").text("UUID of the storage device to move").
         action((x, c) => c.copy(deviceId = x)).
         validate(validateUUID("Storage device id must be a valid UUID")),
@@ -445,10 +433,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def failStorageDeviceArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<device-uuid>").text("UUID of the storage device to declare failed").
         action((x, c) => c.copy(deviceId = x)).
         validate(validateUUID("Storage device id must be a valid UUID")),
@@ -456,12 +441,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def addHostArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      // add-host needs it to reach the running system, and leaves a copy of the bootstrap
-      // config it fetches in <host-directory> for the host command.
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    // add-host needs the client config to reach the running system, and leaves a copy of the
+    // bootstrap config it fetches in <host-directory> for the host command.
+    clientArgs(p) ::: List(
       // Unlike the <host-directory> of host and create-storage-device, this one is not
       // required to exist: add-host creates it. An already-initialized directory is
       // caught by the host-config check in HostManager.createHost.
@@ -477,10 +459,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def createStorageDeviceArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[os.Path]("<host-directory>").text("Host Directory").
         action((x, c) => c.copy(hostDirectory = x)).
         validate(x => if (os.exists(x)) success else failure(s"Host directory does not exist: $x")),
@@ -499,10 +478,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def transferStoreArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<store-identifier>").text("Data Store Identifier. Format is \"pool-uuid:storeNumber\"").
         action((x, c) => c.copy(storeName = x)).
         validate { x =>
@@ -530,10 +506,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def acceptRebuildLossArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<store-identifier>").text("Data Store Identifier. Format is \"pool-uuid:storeNumber\"").
         action((x, c) => c.copy(storeName = x)).
         validate { x =>
@@ -547,10 +520,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def rebalanceArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<storage-device-set-id>").text("UUID of the storage device set to rebalance").
         action((x, c) => c.copy(setId = x)).
         validate(validateUUID("Storage device set id must be a valid UUID")),
@@ -558,10 +528,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def systemRebalancePeriodArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<period>").optional().
         text("Interval between automatic rebalance sweeps, or \"disabled\". " +
              "Omit to display the current period").
@@ -573,10 +540,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def eventLogArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       opt[String]("since").valueName("<time>").
         text("Earliest entry to show, an ISO-8601 instant such as 2026-11-27T20:14:03Z").
         validate(x => parseEventTime(x).map(_ => ())).
@@ -605,10 +569,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def eventLogObserverArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<factory-uuid>").text("UUID of the EventObserverFactory type").
         action((x, c) => c.copy(observerFactory = x)).
         validate(validateUUID("Observer factory id must be a valid UUID")),
@@ -621,10 +582,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   private def migratePoolArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<pool-name-or-uuid>").text("Name or UUID of the pool to migrate").
         action((x, c) => c.copy(poolName = x)),
 
@@ -635,10 +593,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
   /** The list-* commands, which take nothing beyond the config file. */
   private def listDevicesArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<hostname>").text("Name of the host whose devices to list").
         action((x, c) => c.copy(hostName = x)),
     )
@@ -648,20 +603,14 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
    */
   private def showArgs(entityName: String)(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<name-or-uuid>").text(entityName).
         action((x, c) => c.copy(entityRef = x)),
     )
 
   private def showDeviceArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
-    List(
-      clientConfigArg(p),
-      bootstrapHostOption(p),
-
+    clientArgs(p) ::: List(
       arg[String]("<uuid>").text("Storage device UUID").
         action((x, c) => c.copy(entityRef = x)).
         validate(validateUUID("Storage device id must be a valid UUID")),
@@ -675,7 +624,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
   val Commands: List[Command[AspenArgs]] = List(
     Command("bootstrap", "Bootstrap a new Aspen system", bootstrapArgs,
       c => bootstrap(createIDA(c), c.hostDirectory, c.hostName, c.address, c.dataPort, c.httpPort, c.storeTransferPort,
-                     c.outputClientConfig.getOrElse(os.pwd / ClientConfig.configFilename))),
+                     bootstrapClientConfigFile(c))),
     Command("host", "Starts an Aspen Storage Host, logging to the terminal and <host-directory>/logs/host.log", hostArgs,
       c => run_host(c.hostDirectory, c.loadJars, c.storeThreads, deviceIoConfig(c))),
     Command("create-pool", "Creates a new storage pool", createPoolArgs,
@@ -723,7 +672,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c => systemRebalancePeriod(c.session, c.rebalancePeriod, c.rebalancePeriodUnit)),
     Command("event-log", "Displays the system event log", eventLogArgs,
       c => event_log(c.session, c.eventSince, c.eventUntil, c.eventType, c.eventLimit, c.eventTimeout)),
-    Command("event-log-observers", "Lists the system event log's observers", configOnlyArgs,
+    Command("event-log-observers", "Lists the system event log's observers", clientArgs,
       c => event_log_observers(c.session)),
     Command("event-log-add-observer", "Adds an observer to the system event log", eventLogObserverArgs,
       c => event_log_observer_change(c.session, c.observerFactory, c.observerConfigFile, add = true)),
@@ -731,13 +680,13 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c => event_log_observer_change(c.session, c.observerFactory, c.observerConfigFile, add = false)),
     Command("migrate-pool", "Migrates a storage pool to a different storage device set", migratePoolArgs,
       c => migrate_pool(c.session, c.poolName, c.deviceSetName)),
-    Command("list-pools", "Lists all storage pools", configOnlyArgs,
+    Command("list-pools", "Lists all storage pools", clientArgs,
       c => list_entries(c.session, "Storage Pools", _.listStoragePools(), _.uuid)),
-    Command("list-hosts", "Lists all hosts", configOnlyArgs,
+    Command("list-hosts", "Lists all hosts", clientArgs,
       c => list_entries(c.session, "Hosts", _.listHosts(), _.uuid)),
-    Command("list-allocation-groups", "Lists all allocation groups", configOnlyArgs,
+    Command("list-allocation-groups", "Lists all allocation groups", clientArgs,
       c => list_entries(c.session, "Allocation Groups", _.listAllocationGroups(), _.uuid)),
-    Command("list-device-sets", "Lists all storage device sets", configOnlyArgs,
+    Command("list-device-sets", "Lists all storage device sets", clientArgs,
       c => list_entries(c.session, "Device Sets", _.listStorageDeviceSets(), _.uuid)),
     Command("list-devices", "Lists all storage devices for a host", listDevicesArgs,
       c => list_devices(c.session, c.hostName)),
@@ -753,9 +702,24 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c => show_allocation_group(c.session, c.entityRef)),
   )
 
+  /** Where bootstrap writes the client config. The systems directory is created for a named
+   *  system: bootstrap requires only that the config's directory exist, and nothing else makes
+   *  that one.
+   */
+  private[cmdline] def bootstrapClientConfigFile(c: AspenArgs, env: Map[String, String] = sys.env): os.Path =
+    (c.outputClientConfig, c.outputSystem) match
+      case (Some(file), _) => file
+      case (None, Some(name)) =>
+        val file = ClientConfigLocator.systemFile(env, name)
+        os.makeDir.all(file / os.up)
+        file
+      case (None, None) => os.pwd / ClientConfig.configFilename
+
   override protected def checkArgs(c: AspenArgs): Either[String, Unit] =
     if Set(c.dataPort, c.httpPort, c.storeTransferPort).size != 3 then
       Left("data-port, http-port, and store-transfer-port must all be different")
+    else if c.outputClientConfig.isDefined && c.outputSystem.isDefined then
+      Left("--output-client-config and --system both say where to write the client config; pass only one")
     else if c.mode == "create-allocation-group" then
       validateGroupIda(c)
     else if c.mode == "create-pool" || c.mode == "create-metadata-pool" then
@@ -1019,6 +983,18 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     RunningHost(host, network, client)(() => stop())
   }
 
+  /** How client commands find the config bootstrap just wrote */
+  private def clientConfigSelectionHint(clientConfigFile: os.Path): String =
+    val systemsDir = ClientConfigLocator.systemsDir(sys.env)
+    if clientConfigFile / os.up == systemsDir && clientConfigFile.ext == "yaml" then
+      val name = clientConfigFile.baseName
+      s"Client commands use it when given --system $name, or with ${ClientConfigLocator.SystemEnv}=$name set."
+    else if clientConfigFile.last == ClientConfig.configFilename then
+      s"Client commands run from ${clientConfigFile / os.up} or below find it on their own; " +
+        s"elsewhere pass --config $clientConfigFile or set ${ClientConfigLocator.ConfigEnv}."
+    else
+      s"Client commands use it when given --config $clientConfigFile, or with ${ClientConfigLocator.ConfigEnv} set to it."
+
   def bootstrap(bootstrapIda: IDA,
                 hostDirectory: os.Path, // created if it does not already exist
                 hostName: String,
@@ -1183,6 +1159,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       ClientConfig.ClientCredentials.generate(ca),
       List(ClientConfig.BootstrapEndpoint(address, httpPort))))
     println(s"Client configuration written to $clientConfigFile")
+    println(clientConfigSelectionHint(clientConfigFile))
 
     // Print yaml representation of Radicle Pointer
     println("# Aspen Radicle Pointer Definition")
@@ -1465,7 +1442,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         println("Its stores have been marked for rebuild onto live devices; hosts reconstruct")
         println("the lost slices from the rest of each pool. The tombstone is one-way.")
         println("Watch the marks with:")
-        println(s"  show-device <client-config-file> $deviceIdStr")
+        println(s"  aspen show-device $deviceIdStr")
       case Failure(err) => reportError(err)
   }
 
@@ -1529,7 +1506,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         println(s"Storage device '$deviceIdStr' status: ${state.status}")
         onSuccess(state)
         println("Watch progress with:")
-        println(s"  show-device <client-config-file> $deviceIdStr")
+        println(s"  aspen show-device $deviceIdStr")
         println("The command is idempotent. If the status does not progress, run it again.")
       case Failure(err) => reportError(err)
   }

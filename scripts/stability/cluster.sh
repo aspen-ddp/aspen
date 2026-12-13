@@ -75,7 +75,7 @@ stop_hosts() {
 
 # Prints the store-to-device assignment of a pool, one "<index> <device>" line per store
 pool_devices() {
-  run_aspen show-pool "$client" "$1" 2> /dev/null
+  run_aspen show-pool --config "$client" "$1" 2> /dev/null
 }
 
 cmd_up() {
@@ -90,26 +90,26 @@ cmd_up() {
 
   for h in host-b host-c; do
     log "adding $h"
-    run_aspen add-host "$client" "$dir/$h" "$h" 127.0.0.1 \
+    run_aspen add-host --config "$client" "$dir/$h" "$h" 127.0.0.1 \
       --data-port ${port[$h]} --http-port $(( ${port[$h]} + 1 )) --store-transfer-port $(( ${port[$h]} + 2 )) \
       || die "add-host $h failed"
     start_host "$h"
     wait_http "$h"
     mkdir -p "$dir/$h/storage-devices/dev0"
-    run_aspen create-storage-device "$client" "$dir/$h" dev0 bootstrap || die "create-storage-device $h failed"
+    run_aspen create-storage-device --config "$client" "$dir/$h" dev0 bootstrap || die "create-storage-device $h failed"
   done
 
   local set_id
-  set_id=$(run_aspen list-device-sets "$client" | awk '$1 == "bootstrap" {print $2}')
-  [[ -n $set_id ]] || set_id=$(run_aspen list-device-sets "$client" | grep -oE '[0-9a-f-]{36}' | head -1)
+  set_id=$(run_aspen list-device-sets --config "$client" | awk '$1 == "bootstrap" {print $2}')
+  [[ -n $set_id ]] || set_id=$(run_aspen list-device-sets --config "$client" | grep -oE '[0-9a-f-]{36}' | head -1)
   log "rebalancing the bootstrap set ($set_id)"
-  run_aspen rebalance "$client" "$set_id" || die "rebalance failed"
+  run_aspen rebalance --config "$client" "$set_id" || die "rebalance failed"
 
   # The bootstrap pool's stores move one at a time, each waiting for the last to catch up on what it missed
   log "waiting for the bootstrap pool to spread over three hosts"
   local hosts_used=0
   for _ in $(seq 1 120); do
-    hosts_used=$(run_aspen show-pool "$client" aspen-bootstrap 2> /dev/null | grep -oE '\] host [0-9a-f-]+' | sort -u | wc -l)
+    hosts_used=$(run_aspen show-pool --config "$client" aspen-bootstrap 2> /dev/null | grep -oE '\] host [0-9a-f-]+' | sort -u | wc -l)
     [[ $hosts_used -ge 3 ]] && break
     sleep 5
   done
@@ -117,8 +117,8 @@ cmd_up() {
   log "bootstrap pool spread over $hosts_used hosts"
 
   log "creating load-pool (replication, width 3, read 2, write 2)"
-  run_aspen create-pool "$client" load-pool replication 3 2 2 bootstrap || die "create-pool failed"
-  run_aspen show-pool "$client" load-pool
+  run_aspen create-pool --config "$client" load-pool replication 3 2 2 bootstrap || die "create-pool failed"
+  run_aspen show-pool --config "$client" load-pool
   log "system is up"
 }
 
@@ -128,7 +128,7 @@ cmd_load() {
   while [[ -e $dir/load-$n.log ]]; do n=$((n + 1)); done
   log "load test -> $dir/load-$n.log"
   # shellcheck disable=SC2046
-  $(java_cmd) io.github.aspen_ddp.aspen.loadtest.LoadTest run "$client" "$@" 2>&1 | grep -v '^WARNING: ' \
+  $(java_cmd) io.github.aspen_ddp.aspen.loadtest.LoadTest run --config "$client" "$@" 2>&1 | grep -v '^WARNING: ' \
     | tee "$dir/load-$n.log"
   local rc=${PIPESTATUS[0]}
   log "load test exit status $rc"

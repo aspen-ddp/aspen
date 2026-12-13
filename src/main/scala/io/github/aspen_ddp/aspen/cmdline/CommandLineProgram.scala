@@ -11,7 +11,8 @@ import java.util.concurrent.TimeoutException
 import CommandSupport.DefaultHttpPort
 
 /** The options every client command takes */
-case class ClientArgs(configFile: os.Path = null,
+case class ClientArgs(configFile: Option[os.Path] = None,
+                      system: Option[String] = None,
                       bootstrapHost: Option[ClientConfig.BootstrapEndpoint] = None,
                       networkCacheDir: Option[os.Path] = None)
 
@@ -23,8 +24,15 @@ trait ProgramArgs[A <: ProgramArgs[A]]:
   def withMode(mode: String): A
   def withClient(client: ClientArgs): A
 
-  /** Fetches the bootstrap config, so only commands that reach a running system may call this */
-  def session: ClientSession = ClientSession.open(client.configFile, client.bootstrapHost)
+  /** Fetches the bootstrap config, so only commands that reach a running system may call this.
+   *  A config the user did not name on the command line is named on stderr, so that which
+   *  system a command reaches is never a surprise.
+   */
+  def session: ClientSession =
+    val located = ClientConfigLocator.locate(client)
+    if located.implicitly then
+      Console.err.println(s"Using client config ${located.file} (${located.source})")
+    ClientSession.open(located.file, client.bootstrapHost)
 
 /** One subcommand of a program.
  *
@@ -97,36 +105,39 @@ abstract class CommandLineProgram[A <: ProgramArgs[A]](val programName: String):
     case e: BootstrapFetcher.NoReachableHosts => "Error: " + e.getMessage
     case e: BootstrapFetcher.SystemIdMismatch => "Error: " + e.getMessage
 
-  /** The client config file, named identically by every command that reaches a running
-   *  system. Only aspen's bootstrap and host do not: bootstrap has no system to reach yet, and host
-   *  reads the bootstrap config from its own directory so MetadataManager can keep it up to date.
+  /** The options every command that reaches a running system takes, so all of them find their
+   *  system the same way: see ClientConfigLocator. Only aspen's bootstrap and host take none:
+   *  bootstrap has no system to reach yet, and host reads the bootstrap config from its own
+   *  directory so MetadataManager can keep it up to date.
+   *
+   *  --bootstrap-host lets the user reach a system whose cached bootstrap hosts have all moved
+   *  or gone.
    */
-  protected def clientConfigArg(p: ArgParser): OptionDef[os.Path, A] =
+  protected def clientArgs(p: ArgParser): List[OptionDef[?, A]] =
     import p.*
-    arg[os.Path]("<client-config-file>").text("Client configuration file (aspen-client-config.yaml)").
-      action((x, c) => c.withClient(c.client.copy(configFile = x))).
-      validate(x => if (os.exists(x)) success else failure(s"Config file does not exist: $x"))
+    List(
+      opt[os.Path]('c', "config").valueName("<file>").
+        text(s"Client configuration file (default: $$${ClientConfigLocator.ConfigEnv}, " +
+             s"else ${ClientConfig.configFilename} in the current directory or a parent)").
+        action((x, c) => c.withClient(c.client.copy(configFile = Some(x)))).
+        validate(x => if os.isFile(x) then success else failure(s"Config file does not exist: $x")),
 
-  /** Accompanies clientConfigArg on every command that takes it. Lets the user reach a system
-   *  whose cached bootstrap hosts have all moved or gone.
-   */
-  protected def bootstrapHostOption(p: ArgParser): OptionDef[String, A] =
-    import p.*
-    opt[String]("bootstrap-host").valueName("<host[:port]>").
-      text(s"Host to fetch the bootstrap config from, tried before the cached hosts (default port: $DefaultHttpPort)").
-      validate(x => ClientConfig.BootstrapEndpoint.parse(x, DefaultHttpPort).map(_ => ())).
-      action((x, c) => c.withClient(c.client.copy(
-        bootstrapHost = ClientConfig.BootstrapEndpoint.parse(x, DefaultHttpPort).toOption)))
+      opt[String]("system").valueName("<name>").
+        text(s"Named system whose client config to use (default: $$${ClientConfigLocator.SystemEnv})").
+        action((x, c) => c.withClient(c.client.copy(system = Some(x)))).
+        validate(x => ClientConfigLocator.validateSystemName(x)),
+
+      opt[String]("bootstrap-host").valueName("<host[:port]>").
+        text(s"Host to fetch the bootstrap config from, tried before the cached hosts (default port: $DefaultHttpPort)").
+        validate(x => ClientConfig.BootstrapEndpoint.parse(x, DefaultHttpPort).map(_ => ())).
+        action((x, c) => c.withClient(c.client.copy(
+          bootstrapHost = ClientConfig.BootstrapEndpoint.parse(x, DefaultHttpPort).toOption))))
 
   /** `text` is the option's help, which says what must not share the directory */
   protected def networkCacheDirOption(p: ArgParser, text: String): OptionDef[os.Path, A] =
     p.opt[os.Path]("network-cache-dir").valueName("<dir>").
       text(text).
       action((x, c) => c.withClient(c.client.copy(networkCacheDir = Some(x))))
-
-  /** The arguments of a command that takes nothing but what every client command takes */
-  protected def configOnlyArgs(p: ArgParser): List[OptionDef[?, A]] =
-    List(clientConfigArg(p), bootstrapHostOption(p))
 
   def buildParser: ArgParser = new scopt.OptionParser[A](programName) {
     head(programName, Version)
@@ -146,6 +157,8 @@ abstract class CommandLineProgram[A <: ProgramArgs[A]](val programName: String):
     checkConfig: c =>
       if c.mode == "" then
         failure("Invalid command")
+      else if c.client.configFile.isDefined && c.client.system.isDefined then
+        failure("--config and --system both name the client config; pass only one")
       else
         checkArgs(c)
   }

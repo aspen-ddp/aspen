@@ -72,9 +72,10 @@ to the host's on-disk copy if the Radicle cannot be read within two seconds, and
 both fail. This endpoint is unauthenticated, which is an accepted risk for now.
 
 Clients never need a hand-maintained copy of the bootstrap config. Instead, every client command
-(everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and `amoeba-disk`) takes an
-`aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
-current working directory, or to the file named by `--output-client-config <file>`. Before creating
+(everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and `amoeba-disk`) starts from
+an `aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
+current working directory, to the file named by `--output-client-config <file>`, or, given
+`--system <name>`, to the named system's file (see "Selecting a system" below). Before creating
 anything, it checks that the file's directory exists and is writable and that the file does not
 already exist. It contains:
 
@@ -97,6 +98,30 @@ config fetched from a different `aspen-system-id` is a hard error. When the fetc
 differs from the cache, the client config is rewritten if it is writable; otherwise a warning is
 printed to stderr. Long-running `amoebafs serve` and `amoeba-disk serve` processes update the cache
 whenever they refresh.
+
+### Selecting a system
+
+A client command uses the first of these that applies, so one machine can administer several
+systems:
+
+1. `--config <file>` (or `-c <file>`), or `--system <name>`. Passing both is a usage error.
+2. The `ASPEN_CLIENT_CONFIG=<file>` or `ASPEN_SYSTEM=<name>` environment variable. Setting both is
+   an error.
+3. `aspen-client-config.yaml` in the current directory, or in the nearest parent directory that
+   holds one. A file found this way must be owned by the user running the command, so that a config
+   left in a shared directory such as `/tmp` cannot redirect another user's commands.
+
+A system name refers to `$XDG_CONFIG_HOME/aspen/systems/<name>.yaml` (by default
+`~/.config/aspen/systems/<name>.yaml`). `aspen bootstrap --system <name>` writes the client config
+there, and a config obtained another way can simply be copied there. When the config was not named on
+the command line, the command prints the file it is using and why to stderr.
+
+There is deliberately no persistent "current system" setting. One that outlives the shell it was set
+in makes it too easy to run a command meant for a test system against production. The environment
+variables last only as long as the shell, and the directory search depends on where you are.
+
+The same rules apply to the client commands of applications built on Aspen, such as `amoebafs` and
+`amoeba-disk`.
 
 Bootstrapping also creates the Aspen certificate authority (CA). Each host's config file
 (`aspen-host-config.yaml`) contains that host's TLS certificate and private key, signed by the CA.
@@ -133,18 +158,19 @@ The rest of this section walks through the everyday tasks of growing a system: r
 hosts and storage devices, organizing devices into sets, and creating the pools and allocation groups
 your application stores its data in. The examples build a small system step by step. They assume the
 client config written by `bootstrap` has been copied to `~/aspen/aspen-client-config.yaml` on every
-machine you run commands from. Every client command takes it as its first argument.
+machine you run commands from, and that commands are run from `~/aspen`, where client commands find
+it on their own (see "Selecting a system" above).
 
 Most commands print the UUID of whatever they create. Names are usually more convenient, and most
 commands accept either. The `list-*` and `show-*` commands are useful for checking your work as you go:
 
 ```shell
-aspen list-hosts ~/aspen/aspen-client-config.yaml
-aspen show-host ~/aspen/aspen-client-config.yaml bootstrap-host
-aspen list-devices ~/aspen/aspen-client-config.yaml bootstrap-host
-aspen list-device-sets ~/aspen/aspen-client-config.yaml
-aspen list-pools ~/aspen/aspen-client-config.yaml
-aspen list-allocation-groups ~/aspen/aspen-client-config.yaml
+aspen list-hosts 
+aspen show-host bootstrap-host
+aspen list-devices bootstrap-host
+aspen list-device-sets 
+aspen list-pools 
+aspen list-allocation-groups 
 ```
 
 ### Running a Host
@@ -218,7 +244,7 @@ To add a machine to the system, copy the client config to it and run `add-host` 
 It registers the host in the system and sets up its host directory locally:
 
 ```shell
-aspen add-host ~/aspen/aspen-client-config.yaml /srv/aspen/host-b host-b 10.0.0.12
+aspen add-host /srv/aspen/host-b host-b 10.0.0.12
 ```
 
 The arguments are:
@@ -233,7 +259,7 @@ The host listens on three ports, which default to 4750 (data), 4751 (HTTP bootst
 example when running several hosts on one machine for testing:
 
 ```shell
-aspen add-host ~/aspen/aspen-client-config.yaml /srv/aspen/host-c host-c 10.0.0.12 \
+aspen add-host /srv/aspen/host-c host-c 10.0.0.12 \
     --data-port 5750 --http-port 5751 --store-transfer-port 5752
 ```
 
@@ -272,13 +298,13 @@ with `create-device-set <name> <level> [parent-set-name]`:
 
 ```shell
 # Two level-0 sets for devices
-aspen create-device-set ~/aspen/aspen-client-config.yaml ssd 0
-aspen create-device-set ~/aspen/aspen-client-config.yaml hdd 0
+aspen create-device-set ssd 0
+aspen create-device-set hdd 0
 
 # A level-1 set, then level-0 sets created directly inside it
-aspen create-device-set ~/aspen/aspen-client-config.yaml us-hdd 1
-aspen create-device-set ~/aspen/aspen-client-config.yaml sacramento-hdd 0 us-hdd
-aspen create-device-set ~/aspen/aspen-client-config.yaml austin-hdd 0 us-hdd
+aspen create-device-set us-hdd 1
+aspen create-device-set sacramento-hdd 0 us-hdd
+aspen create-device-set austin-hdd 0 us-hdd
 ```
 
 A parent set must have a higher level than the sets placed inside it. Create the sets before the devices
@@ -301,7 +327,7 @@ sudo mount /dev/nvme0n1 /srv/aspen/host-b/storage-devices/nvme0
 sudo chown aspen: /srv/aspen/host-b/storage-devices/nvme0
 
 # Register it as a member of the "ssd" set
-aspen create-storage-device ~/aspen/aspen-client-config.yaml /srv/aspen/host-b nvme0 ssd
+aspen create-storage-device /srv/aspen/host-b nvme0 ssd
 ```
 
 The directory must already exist and must not already belong to a device. The set must be a level-0 set.
@@ -316,8 +342,8 @@ the new devices right away, rebalance the set. The command takes the set's UUID,
 `list-device-sets` shows:
 
 ```shell
-aspen list-device-sets ~/aspen/aspen-client-config.yaml
-aspen rebalance ~/aspen/aspen-client-config.yaml 4b0c1d8e-5f8a-4d44-9a43-1f7e2c3b9d10
+aspen list-device-sets 
+aspen rebalance 4b0c1d8e-5f8a-4d44-9a43-1f7e2c3b9d10
 ```
 
 Adding devices to the `bootstrap` set lets the DataStores of the `aspen-bootstrap` pool, which holds the
@@ -369,13 +395,13 @@ The command is `create-pool <pool-name> <ida-type> <width> <read-threshold> <wri
 
 ```shell
 # Erasure coded across 16 SSDs: any 10 pieces rebuild an object, writes need 12
-aspen create-pool ~/aspen/aspen-client-config.yaml app-index reed-solomon 16 10 12 ssd
+aspen create-pool app-index reed-solomon 16 10 12 ssd
 
 # Five full copies on the HDD set: writes need 4, so a new object survives the loss of one of those
-aspen create-pool ~/aspen/aspen-client-config.yaml app-meta replication 5 3 4 hdd
+aspen create-pool app-meta replication 5 3 4 hdd
 
 # Appendable, range-readable bulk data, with a soft 100 GiB per-store size limit
-aspen create-pool ~/aspen/aspen-client-config.yaml app-bulk random-access-reed-solomon 16 10 12 hdd \
+aspen create-pool app-bulk random-access-reed-solomon 16 10 12 hdd \
     107374182400
 ```
 
@@ -412,7 +438,7 @@ content of files. It must be told how large the objects may be and how many of t
 
 ```shell
 # Objects of up to 5 MiB, at most 200,000 of them. Each DataStore uses up to about 100 GB
-aspen create-pool ~/aspen/aspen-client-config.yaml app-files random-access-reed-solomon 16 10 12 hdd \
+aspen create-pool app-files random-access-reed-solomon 16 10 12 hdd \
     --backend fsif --max-object-size 5242880 --segment-count 200000
 ```
 
@@ -435,8 +461,8 @@ Nothing further is needed to get started. As the system grows, add more metadata
 devices, since every allocation in the system writes to them:
 
 ```shell
-aspen create-metadata-pool ~/aspen/aspen-client-config.yaml app-metadata-1 replication 5 3 4 ssd
-aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-metadata-1 aspen-default-storage-pool-metadata
+aspen create-metadata-pool app-metadata-1 replication 5 3 4 ssd
+aspen add-pool-to-group app-metadata-1 aspen-default-storage-pool-metadata
 ```
 
 `create-metadata-pool` takes the same arguments as `create-pool` except for `--metadata-group`, and it does not support the
@@ -469,7 +495,7 @@ mistake. The command is `create-allocation-group <name> <level> <ida-type> <widt
 
 ```shell
 # A group for the erasure-coded index pools
-aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-index 0 reed-solomon 16 10 12
+aspen create-allocation-group app-index 0 reed-solomon 16 10 12
 ```
 
 Options:
@@ -477,7 +503,7 @@ Options:
 * `--allow-any-ida` creates a group that accepts members with any IDA. The IDA arguments are left out:
 
   ```shell
-  aspen create-allocation-group ~/aspen/aspen-client-config.yaml scratch 0 --allow-any-ida
+  aspen create-allocation-group scratch 0 --allow-any-ida
   ```
 
 * `--max-slice-size <bytes>` gives the group an object size limit. Members with no limit, or with a limit
@@ -486,9 +512,9 @@ Options:
   `--allow-any-ida`. Groups for `fsif` pools need it, as those pools always have a limit:
 
   ```shell
-  aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-files 0 random-access-reed-solomon 16 10 12 \
+  aspen create-allocation-group app-files 0 random-access-reed-solomon 16 10 12 \
       --max-slice-size 524288
-  aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-files app-files
+  aspen add-pool-to-group app-files app-files
   ```
 
 * `--metadata` creates a metadata group (see [Metadata Pools](#metadata-pools)).
@@ -510,15 +536,15 @@ yield allocator
 Add a pool to a group with `add-pool-to-group <pool-name> <group-name>`:
 
 ```shell
-aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-index app-index
+aspen add-pool-to-group app-index app-index
 ```
 
 When the group's pools start filling up, create another pool and add it. New allocations start using it
 right away and favor it while it is emptier than the others:
 
 ```shell
-aspen create-pool ~/aspen/aspen-client-config.yaml app-index-2 reed-solomon 16 10 12 ssd
-aspen add-pool-to-group ~/aspen/aspen-client-config.yaml app-index-2 app-index
+aspen create-pool app-index-2 reed-solomon 16 10 12 ssd
+aspen add-pool-to-group app-index-2 app-index
 ```
 
 Adding fails with a clear error if the pool's IDA does not match the group's or its size limit is not
@@ -526,8 +552,8 @@ compatible with the group's. Groups are nested the same way with `add-group-to-g
 The destination must have a higher level than the source:
 
 ```shell
-aspen create-allocation-group ~/aspen/aspen-client-config.yaml app-index-global 1 reed-solomon 16 10 12
-aspen add-group-to-group ~/aspen/aspen-client-config.yaml app-index app-index-global
+aspen create-allocation-group app-index-global 1 reed-solomon 16 10 12
+aspen add-group-to-group app-index app-index-global
 ```
 
 ### Moving Data Between Devices
@@ -539,16 +565,16 @@ only starts as many transfers at once as the pools involved can tolerate.
   `system-rebalance-period` displays the interval and changes it:
 
   ```shell
-  aspen system-rebalance-period ~/aspen/aspen-client-config.yaml
-  aspen system-rebalance-period ~/aspen/aspen-client-config.yaml 2 days
-  aspen system-rebalance-period ~/aspen/aspen-client-config.yaml disabled
+  aspen system-rebalance-period 
+  aspen system-rebalance-period 2 days
+  aspen system-rebalance-period disabled
   ```
 
 * **Migrating a pool** moves all of its DataStores to another device set, from HDD to SSD for example. `show-pool`
   shows the progress:
 
   ```shell
-  aspen migrate-pool ~/aspen/aspen-client-config.yaml app-meta ssd
+  aspen migrate-pool app-meta ssd
   ```
 
 * **Transferring a single DataStore** to a specific device is occasionally useful. The DataStore is named by the pool's UUID
@@ -556,7 +582,7 @@ only starts as many transfers at once as the pools involved can tolerate.
   DataStores unless `--force` is given:
 
   ```shell
-  aspen transfer-store ~/aspen/aspen-client-config.yaml <pool-uuid>:<index> <device-uuid>
+  aspen transfer-store <pool-uuid>:<index> <device-uuid>
   ```
 
 ### Moving a Drive to Another Host
@@ -565,8 +591,8 @@ Everything a storage device needs is stored on the device itself, including the 
 drive can therefore be moved to another host. For a planned move, shut the device down first:
 
 ```shell
-aspen shutdown-device ~/aspen/aspen-client-config.yaml <device-uuid>
-aspen show-device ~/aspen/aspen-client-config.yaml <device-uuid>    # Wait for the status to read Shutdown
+aspen shutdown-device <device-uuid>
+aspen show-device <device-uuid>    # Wait for the status to read Shutdown
 ```
 
 The command is refused if it would leave any pool unable to accept writes. Once the status reads Shutdown, move
@@ -583,7 +609,7 @@ Aspen does not decide on its own that a drive is dead. When a drive has failed a
 it failed:
 
 ```shell
-aspen fail-storage-device ~/aspen/aspen-client-config.yaml <device-uuid>
+aspen fail-storage-device <device-uuid>
 ```
 
 Aspen then rebuilds each of its DataStores from the rest of its pool, on other devices in the pool's device set. The set needs
@@ -597,7 +623,7 @@ does not finish until it has them all. If some have been lost for good, because 
 failed, the rebuild has to be told to finish without them:
 
 ```shell
-aspen accept-rebuild-loss ~/aspen/aspen-client-config.yaml <pool-uuid>:<index>
+aspen accept-rebuild-loss <pool-uuid>:<index>
 ```
 
 Only use this when the remaining DataStores of the pool cannot be brought back. Read the warning the command
@@ -628,10 +654,10 @@ back from anywhere. Aspen does not record any events of its own yet. To display 
 
 ```shell
 # One day of entries
-aspen event-log ~/aspen/aspen-client-config.yaml --since 2026-12-03T00:00:00Z --until 2026-12-04T00:00:00Z
+aspen event-log --since 2026-12-03T00:00:00Z --until 2026-12-04T00:00:00Z
 
 # At most 20 entries of one type
-aspen event-log ~/aspen/aspen-client-config.yaml --type <event-type-uuid> --limit 20
+aspen event-log --type <event-type-uuid> --limit 20
 ```
 
 The command gives up after 60 seconds by default, which `--timeout <seconds>` changes. The log may be unreadable for a time

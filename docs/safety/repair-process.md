@@ -698,7 +698,8 @@ A proof runs on one of two paths:
   a hold, waits for the writers in flight to drain, reads again, and proves whatever that read's reconcile still
   defers, with `RepairProofs.proveHeld` under preallocated ids the hold exempts.
 * **After `proofAfterDeferrals` lock-deferred passes** (default 10, about 5 minutes at the 30 s floor): the fallback,
-  reached only when held attempts failed (8.1), or holds are disabled (`WriteHoldPolicy.Disabled`, tests). Then
+  reached only when held attempts failed (8.1), or holds are disabled (`WriteHoldPolicy.Disabled`, tests); entry scan
+  only, the bootstrap sweep never runs it (10.1). Then
   `prove(read, result)` runs proofs one at a time (parallel proofs of one object would collide).
 
 Every proof is a `replaySafe` transaction from `client.newRepairTransaction()` (tracking off; the held path uses
@@ -794,8 +795,8 @@ still recorded, so that store is not resent to. `release()` sends `ReleaseWriteH
 failed send skips no other), and stops the resends.
 
 **The held attempt** (`StoreRepairer.heldAttempt`, `WriteHoldPolicy`: enabled, `limit` 2 s, `openWait` 300 ms,
-`drainWait` 1 s), run when a pass's first reconcile is lock-deferred (the entry scan; the bootstrap sweep only when the store is behind
-on a deferred part, 10.1):
+`drainWait` 1 s), run when a pass's first reconcile is lock-deferred (the entry scan; the bootstrap sweep only when the
+store is behind on a deferred part, 10.1):
 
 1. Preallocate the proofs' ids (`HeldProofIds`: one for the key proof, one for the object-level proof) and open the
    hold with both exempt.
@@ -804,10 +805,11 @@ on a deferred part, 10.1):
 3. Take a fresh snapshot (whole object, the entry's minimum timestamp, `awaitSettle` set), read the object again (a
    full read) and reconcile. With the writers drained this read usually reports no locks, and the object then
    completes with no proof. The parts to prove are what this reconcile defers, not the first one.
-4. Prove what it still defers (`RepairProofs.proveHeld`, 8.3) and reconcile from the same read with
-   `snapshot.proven`, unless `WriteHoldPolicy.proofDeadline` (`limit` less `ProofMargin`, 500 ms) has passed since the
-   open: the attempt then skips the proof, as a failed one, rather than hold writers to the end of the limit. `awaitSettle` makes a busy copy at the behind store park (8.2) rather than answer stale; nothing
-   new can start there while it is held, so the park is short.
+4. Prove what it still defers (`RepairProofs.proveHeld`, 8.3) and reconcile from the same read with `snapshot.proven`,
+   unless `WriteHoldPolicy.proofDeadline` (`limit` less `ProofMargin`, 500 ms) has passed since the open: the attempt
+   then skips the proof, as a failed one, rather than hold writers to the end of the limit. `awaitSettle` makes a busy
+   copy at the behind store park (8.2) rather than answer stale; nothing new can start there while it is held, so the
+   park is short.
 5. Release the hold on every outcome, after the last install answered.
 
 The pass's result is the held reconcile's whenever the attempt reached it (a failed proof leaves that reconcile's
@@ -932,22 +934,22 @@ no-op that the snapshot check would miss: it is reported and marked instead.
 Writes to the bootstrap pool's own ErrorTree and UnackedCommits nodes run untracked (`limitTracking`), so a bootstrap
 store that misses one gets no entry. `StoreRepairer.sweepBootstrapTrees` heals it: on its own schedule (4.2, every
 `bootstrapSweepInterval`, independent of the scan back-off; after the entry scan settles when both are due), it
-reconciles the store's copy of every node of both trees, every tier
-(`TieredKeyValueList.foreachNode`), through `repairUpdate` with no minimum timestamp, never narrowed to deferred keys
-(a later missed untracked write records nothing), keyed `sweepDeferralKey`. A node whose reconcile a lock defers, on a
-store whose copy differs from the read on a deferred part, gets the held attempt (8.4, `HoldWhen.Behind`): these nodes are hot whenever a bootstrap-pool object is, since every failed apply of
-a hot object re-marks it and so rewrites its node, and the hold keeps the marker writes from voting, so the proof meets
-none of them and the store catches up on the node in that sweep. The counted proof after `proofAfterDeferrals` passes
-never runs here (`mayCountProofs` false): it holds nothing and would collide with that marker traffic. A held attempt
-that fails leaves the node for the next sweep. Every bootstrap store sweeps every node, so a store whose copy already
-matches the read on the deferred parts does not hold: it is current as of the read, the lock is a writer in flight
-that it applies as any other, and a later sweep catches a miss of it. Holds on a hot node so come only from a behind
-store, as in the entry scan (two at once is two behind stores, the exceptional case of 8.4). A node deleted under the walk, an unreadable node, or one skipped because the store stopped being
-repairable or the sweep was cancelled counts as incomplete. `SweepResult.needsAnotherPass` (anything reconciled or
-incomplete, or a walk that missed nodes) makes the next sweep come at the floor. A missed untracked write therefore
-stays unhealed for at most about one sweep interval (60 s, jittered up to 75 s) plus a tick and the sweep itself,
-which bounds the window in which two bootstrap stores stale on different nodes could let a quorum read lose a
-just-written entry.
+reconciles the store's copy of every node of both trees, every tier (`TieredKeyValueList.foreachNode`), through
+`repairUpdate` with no minimum timestamp, never narrowed to deferred keys (a later missed untracked write records
+nothing), keyed `sweepDeferralKey`. A node whose reconcile a lock defers, on a store whose copy differs from the read on
+a deferred part, gets the held attempt (8.4, `HoldWhen.Behind`): these nodes are hot whenever a bootstrap-pool object
+is, since every failed apply of a hot object re-marks it and so rewrites its node, and the hold keeps the marker writes
+from voting, so the proof meets none of them and the store catches up on the node in that sweep. The counted proof after
+`proofAfterDeferrals` passes never runs here (`mayCountProofs` false): it holds nothing and would collide with that
+marker traffic. A held attempt that fails leaves the node for the next sweep. Every bootstrap store sweeps every node,
+so a store whose copy already matches the read on the deferred parts does not hold: it is current as of the read, the
+lock is a writer in flight that it applies as any other, and a later sweep catches a miss of it. Holds on a hot node so
+come only from a behind store, as in the entry scan (two at once is two behind stores, the exceptional case of 8.4). A
+node deleted under the walk, an unreadable node, or one skipped because the store stopped being repairable or the sweep
+was cancelled counts as incomplete. `SweepResult.needsAnotherPass` (anything reconciled or incomplete, or a walk that
+missed nodes) makes the next sweep come at the floor. A missed untracked write therefore stays unhealed for at most
+about one sweep interval (60 s, jittered up to 75 s) plus a tick and the sweep itself, which bounds the window in which
+two bootstrap stores stale on different nodes could let a quorum read lose a just-written entry.
 
 ### 10.2 No read-driven repair
 
@@ -1154,7 +1156,6 @@ its read threshold stalls the scan until the deadline.
 ---
 
 ## 14. Open weaknesses
-
 
 None open. The last one, hot nodes of the bootstrap pool's own trees, is closed: the sweep proves under a write hold
 (10.1).

@@ -2598,6 +2598,33 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       results.foreach(_.incomplete should be >= 1)
       nodeKeys(2, holder.id) should not contain key
 
+  test("a sweep whose held attempts fail never falls back to the counted proof"):
+    // A limit no larger than the proof margin makes every held attempt skip its proof, as a failed one
+    val target = SeamTarget()
+    @volatile var proofs = 0
+    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1,
+                                 writeHold = WriteHoldPolicy.Default.copy(limit = WriteHoldPolicy.ProofMargin))
+    val deferral = DeferralState()
+    val key = buildErrorKey(1.toByte, ObjectId(UUID.randomUUID()))
+    val n = RepairPolicy.Default.proofAfterDeferrals + 1
+    def sweeps(left: Int, results: List[SweepResult]): Future[List[SweepResult]] =
+      if left == 0 then Future.successful(results.reverse)
+      else sweep(2, repairer, deferral).flatMap(r => sweeps(left - 1, r :: results))
+    for
+      _ <- untrackedErrorTreeWrite(2, key, buildErrorValue(HLCTimestamp.now, Array[Byte](1)))
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      holder = nodes.collect { case (0, ptr) if nodeKeys(0, ptr.id).contains(key) => ptr }.head
+      _ = target.lockedKeys += holder.id -> Set(key)
+      opens = countHoldOpens()
+      results <- sweeps(n, Nil)
+    yield
+      withClue("every sweep tried a held attempt: "):
+        opens.get should be >= n
+      proofs shouldBe 0
+      results.foreach(_.incomplete should be >= 1)
+      nodeKeys(2, holder.id) should not contain key
+
   test("a sweep after a lock deferral reconciles the whole node, not only the deferred key"):
     // Sweep 1 defers the locked key; store 2 then misses an untracked write of another key of the same node. No
     // entry records that miss, so sweep 2 must reconcile the whole node. Holds are off so that sweep 1 stays deferred

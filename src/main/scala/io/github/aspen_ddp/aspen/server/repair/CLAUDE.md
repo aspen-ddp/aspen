@@ -35,13 +35,12 @@
   `TieredKeyValueList.foreachNode`) of the bootstrap pool's own errorTree and unackedCommitsTree, whose writes run
   untracked so a miss leaves no entry. Each node goes through `repairUpdate` with no minimum timestamp,
   `HoldWhen.Behind` and not `mayCountProofs`: a lock-deferred node whose copy here differs from the read on a deferred
-  part (`behindOnDeferred`; a store current on a hot node must not hold it) gets the held attempt (a hot
-  bootstrap-pool object makes its ErrorTree node hot, and the hold keeps marker writes off it), never the counted proof, which would collide with marker
-  traffic; always over the whole node (never only the keys a lock deferred: a later
-  missed untracked write records nothing), keyed `sweepDeferralKey` (prefix 2, kept by `DeferralState.retain`;
-  pruned by `retainSweep` after a complete walk). It creates and deletes no entries; an unreadable node counts as
-  incomplete. `SweepResult.needsAnotherPass` is true when anything was reconciled or left incomplete, or a walk
-  missed nodes
+  part (`behindOnDeferred`; a store current on a hot node must not hold it) gets the held attempt (a hot bootstrap-pool
+  object makes its ErrorTree node hot, and the hold keeps marker writes off it), never the counted proof, which would
+  collide with marker traffic; always over the whole node (never only the keys a lock deferred: a later missed untracked
+  write records nothing), keyed `sweepDeferralKey` (prefix 2, kept by `DeferralState.retain`; pruned by `retainSweep`
+  after a complete walk). It creates and deletes no entries; an unreadable node counts as incomplete.
+  `SweepResult.needsAnotherPass` is true when anything was reconciled or left incomplete, or a walk missed nodes
 - A scan or sweep cut off by its deadline (`ScanTimedOut`, `SweepTimedOut`) has its `ScanControl` cancelled: it starts
   no further entry or node, and skips `retain`/`retainSweep`, so the store keeps its DeferralState
   (repair-process 8.1). A timed-out scan counts as having found entries if it had seen any
@@ -60,21 +59,20 @@
   so a bootstrap store holds a scan slot for most of each retry interval (there are only IDA-width such stores)
 - Write holds (repair-process 8.4; design `docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md`):
   an entry-scan pass (`HoldWhen.LockDeferred`; the bootstrap sweep only when behind, `HoldWhen.Behind`) whose first
-  reconcile is lock-deferred (`deferredKeys` non-empty
-  or `objectLevelDeferred`) escalates in the same pass to `StoreRepairer.heldAttempt`, governed by the constructor's
-  `WriteHoldPolicy` (`Default`: enabled, `limit` 2 s, `openWait` 300 ms, `drainWait` 1 s). It preallocates
-  `HeldProofIds` (`keys`, `objectLevel`), opens a hold exempting both (`client.openWriteHold`, `drainExcluding` the
-  repaired store; `opened` waits for every store until `openWait`, then a write threshold), admits the in-flight set
-  (late open replies admit their writers too) and waits for the drain at a write threshold of the other stores, takes
-  a fresh snapshot (whole object, `awaitSettle` set), reads again and reconciles; what
-  that reconcile still defers is proven by `RepairProofs.proveHeld` (one key proof for all keys under `ids.keys`, then
-  the object-level proof under `ids.objectLevel`, in sequence; each `ReadLocks` part only if its proof committed) and
-  reconciled from the same read, unless `WriteHoldPolicy.proofDeadline` (`limit` less `ProofMargin`, 500 ms) has
-  passed since the open: then the proof is skipped, as a failed one. The hold is released on every outcome (the
-  release guarded, so the attempt never fails), after the last install answered. A failure at or before the held
+  reconcile is lock-deferred (`deferredKeys` non-empty or `objectLevelDeferred`) escalates in the same pass to
+  `StoreRepairer.heldAttempt`, governed by the constructor's `WriteHoldPolicy` (`Default`: enabled, `limit` 2 s,
+  `openWait` 300 ms, `drainWait` 1 s). It preallocates `HeldProofIds` (`keys`, `objectLevel`), opens a hold exempting
+  both (`client.openWriteHold`, `drainExcluding` the repaired store; `opened` waits for every store until `openWait`,
+  then a write threshold), admits the in-flight set (late open replies admit their writers too) and waits for the drain
+  at a write threshold of the other stores, takes a fresh snapshot (whole object, `awaitSettle` set), reads again and
+  reconciles; what that reconcile still defers is proven by `RepairProofs.proveHeld` (one key proof for all keys under
+  `ids.keys`, then the object-level proof under `ids.objectLevel`, in sequence; each `ReadLocks` part only if its proof
+  committed) and reconciled from the same read, unless `WriteHoldPolicy.proofDeadline` (`limit` less `ProofMargin`,
+  500 ms) has passed since the open: then the proof is skipped, as a failed one. The hold is released on every outcome
+  (the release guarded, so the attempt never fails), after the last install answered. A failure at or before the held
   reconcile (too few opens, drain or read timeout) yields the first attempt; a failed or skipped proof yields the held
-  reconcile's result. `DeferralState.record` runs once per pass, on the attempt that stands (its snapshot,
-  read and result together, so the fallback proof uses that read). `proofAfterDeferrals` remains the fallback.
+  reconcile's result. `DeferralState.record` runs once per pass, on the attempt that stands (its snapshot, read and
+  result together, so the fallback proof uses that read). `proofAfterDeferrals` remains the fallback.
   `testingOnlyBeforeReconcile` runs twice on a held pass (first and held read). Tests with locks that never clear
   (`SeamTarget.lockedKeys`/`objectLocked`) are proven by the held proof in their first pass; tests that want per-pass
   deferral pass `writeHold = WriteHoldPolicy.Disabled`. A hot object written by tracked writers may still need one more
@@ -95,9 +93,10 @@
   the stale count, so parking continues once started. A hot object alternating busy and locked passes so reaches a proof
   (repair-process 8.1). An ErrorTree entry's deferral key (`errorDeferralKey`) is its tree key alone, so both counts
   survive the entry's rewrite by a later mark; `DeferralState.observeEntry` drops only the next pass's narrowing to the
-  deferred keys when the entry's revision has moved. The bootstrap sweep (`mayCountProofs` false) runs no counted
-  proof, neither parks nor counts stale passes, and never narrows to deferred keys; `DeferralState.record` still counts its lock-deferred passes per
-  node (`sweepDeferralKey`), a count nothing reads, pruned by `retainSweep`
+  deferred keys when the entry's revision has moved. The bootstrap sweep (`mayCountProofs` false) runs no counted proof,
+  parks only inside a held attempt (its `awaitSettle`), counts no stale passes, and never narrows to deferred keys;
+  `DeferralState.record` still counts its lock-deferred passes per node (`sweepDeferralKey`), a count nothing reads,
+  pruned by `retainSweep`
 - The completion gate (`read.timestamp >= missedTimestamp`) is sound (repair-process 6.4): object timestamps never
   decrease, and a copied one (Reconcile, rebuild) is a read's, the max over the stores matching its revision, so a
   read that reflects the missed transaction passes it. A whole-object KeyValue pass that defers a locked key still

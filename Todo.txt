@@ -1,19 +1,8 @@
 TODO
 ====
+* Note: Remove items from this file when they are completed.
 
-1. Done (2026-12-12): a commit held past the transaction horizon never settled (amoebagraph's AcceptHold)
-
-   A TestNetwork artefact, not a production bug. The loser never waited on the winner's locks: stores vote abort on
-   it at once, but a client learns an abort only from the leader's resolution, after its Accepts
-   (ClientTransactionDriver.receive(vote)), and AcceptHold held every Accept. A store's Tx ignores Accepts once frozen,
-   at the horizon plus its expiry margin (52 s with TestNetwork's 5 s heartbeat), so Accepts released at 60 s resolved
-   nothing; store expiry and the client's give-up run only from heartbeat, which nothing drove. Reproduced in Aspen
-   alone (cutoff between 50 and 55 s; with a 1 s heartbeat between 26 and 30 s; with heartbeat driven, the loser ends
-   TransactionOutcomeUnknown at 22 s). Fixes: TestNetwork.acceptCutoff and HostOptions.driveHeartbeat
-   (TestNetworkHorizonSuite); amoebagraph's GraphTestSuite drives heartbeat, AcceptHold defaults to 40 s and refuses a
-   deadline at or past acceptCutoff; amoebagraph-tinkerpop's BlockingAspen drives heartbeat.
-
-2. Investigate: a KV object read missing a key that exists (seen from amoebagraph-tinkerpop's tests)
+Investigate: a KV object read missing a key that exists (seen from amoebagraph-tinkerpop's tests)
 
    Symptom
    - About 1 in 400 times, AmoebaGraph's db.listIndexes() throws IllegalStateException("the index catalog has no
@@ -67,7 +56,7 @@ TODO
    - Meanwhile amoebagraph-tinkerpop copes: if planning's listIndexes() fails, the step walks (a correct answer)
      and logs a warning. Writes, through the indexed-value size check, and the index services still fail on it.
 
-3. Investigate: a transaction in TestNetwork that never settles under index builds (seen from
+Investigate: a transaction in TestNetwork that never settles under index builds (seen from
    amoebagraph-tinkerpop's tests)
 
    Symptom
@@ -105,18 +94,32 @@ TODO
    5. Once settled, turn AmoebaIndexedFeatureTest on by default in amoebagraph-tinkerpop (its Backlog.txt,
       "Upstream: a stuck transaction in TestNetwork").
 
-4. Done (2026-12-12): hot objects and hot bootstrap tree nodes
+Fix: deleting a just-allocated object collides with its allocation finalizer
 
-   A store that missed a hot object stayed behind on it while writes continued (StabilityReport.md item 7). A
-   lock-deferred repair pass now escalates in the same pass to a write hold and a proof under it (design:
-   docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md; repair-process 8.4). The bootstrap tree
-   sweep does the same for the bootstrap pool's own ErrorTree and UnackedCommits nodes, which a hot bootstrap-pool
-   object makes hot (every failed apply re-marks it); it never runs the counted proof, which would collide with marker
-   traffic (design: docs/superpowers/specs/2026-12-12-bootstrap-sweep-write-hold-design.md; repair-process 10.1).
-   Optional check: a cluster run (scripts/stability/cluster.sh all) should show no bootstrap store with failed applies
-   that track the load, like ...01:2's RevisionMismatch in the 2026-12-12 run.
+   Symptom (load tool, alloc-delete op: allocate an object, then delete it at once)
+   - About 1 in 60 deletes aborts with TransactionCollision. Finalizer transactions that run after the delete
+     fail with MissingObject, logged by stores as "cannot apply the committed update ... MissingObject()". Retries
+     succeed and nothing is lost, but every collision costs a retry and every failed finalizer adds log noise.
 
-5. Investigate: the rest of the flaky QUIC "no buffer leaks were reported" (Netty ByteBuf leak), and a port flake
+   Cause
+   - AllocationFinalizationAction (client/internal/allocation/AllocationFinalizationAction.scala) records the new
+     object in the pool's AllocationTree in a transaction that also takes tx.sharedLockRevision(newObject,
+     state.revision). The lock makes the transaction replay-safe (it cannot add the entry once the object is
+     deleted, because the lock fails). But it collides with any writer of the object, including the delete that
+     follows the allocation straight away.
+
+   Suggested fixes (settle the safety argument first: repair-process 9.2 treats absence from the AllocationTree as
+   possibly a late finalizer, never as a deletion)
+   - Have the delete wait for, or run after, its object's allocation finalizer when it comes from the same client
+     (the client knows which allocations it has in flight), so the two never race.
+   - Or have the finalizer, on a collision with a refcount-0 commit of the object, stop retrying: a proven
+     deletion (InvalidObject.provesDeletion) means there is nothing to record. It already skips an object that is
+     proven deleted before it starts.
+   - Or replace the shared revision lock with a requirement that does not collide with the deleting writer but
+     still fails once the deletion has applied (for example a requirement on the refcount being non-zero, if one
+     can be made that does not take an X lock). That needs a new or changed requirement kind and its own design.
+
+Investigate: the rest of the flaky QUIC "no buffer leaks were reported" (Netty ByteBuf leak), and a port flake
 
    Found and fixed (2026-12-12)
    - Netty QUIC copies a frame with heap-backed parts (heap DataBuffer payloads) into one direct buffer when it is
@@ -149,28 +152,3 @@ TODO
      range (10000-19999, QuicNetFixture.freeUdpPort); or closeForTests returned before the datagram channels'
      close completed (each wait is bounded by 5 s), so the port was still bound when the new net probed it. Rerun
      with no other JVM running before changing anything.
-
-6. Fix: deleting a just-allocated object collides with its allocation finalizer
-
-   Symptom (load tool, alloc-delete op: allocate an object, then delete it at once)
-   - About 1 in 60 deletes aborts with TransactionCollision. Finalizer transactions that run after the delete
-     fail with MissingObject, logged by stores as "cannot apply the committed update ... MissingObject()". Retries
-     succeed and nothing is lost, but every collision costs a retry and every failed finalizer adds log noise.
-
-   Cause
-   - AllocationFinalizationAction (client/internal/allocation/AllocationFinalizationAction.scala) records the new
-     object in the pool's AllocationTree in a transaction that also takes tx.sharedLockRevision(newObject,
-     state.revision). The lock makes the transaction replay-safe (it cannot add the entry once the object is
-     deleted, because the lock fails). But it collides with any writer of the object, including the delete that
-     follows the allocation straight away.
-
-   Suggested fixes (settle the safety argument first: repair-process 9.2 treats absence from the AllocationTree as
-   possibly a late finalizer, never as a deletion)
-   - Have the delete wait for, or run after, its object's allocation finalizer when it comes from the same client
-     (the client knows which allocations it has in flight), so the two never race.
-   - Or have the finalizer, on a collision with a refcount-0 commit of the object, stop retrying: a proven
-     deletion (InvalidObject.provesDeletion) means there is nothing to record. It already skips an object that is
-     proven deleted before it starts.
-   - Or replace the shared revision lock with a requirement that does not collide with the deleting writer but
-     still fails once the deletion has applied (for example a requirement on the refcount being non-zero, if one
-     can be made that does not take an X lock). That needs a new or changed requirement kind and its own design.

@@ -98,3 +98,10 @@ class ClientConfigLocatorSuite extends AnyFunSuite with Matchers:
     Seq("prod", "test-2", "a.b").foreach(n => ClientConfigLocator.validateSystemName(n) shouldBe Right(()))
     Seq("", ".hidden", "a/b", "a\\b", "a b").foreach: n =>
       ClientConfigLocator.validateSystemName(n).isLeft shouldBe true
+
+  test("a found config must belong to the user, or under sudo to the user who ran it"):
+    ClientConfigLocator.trustedOwner("alice", "alice", Map.empty) shouldBe true
+    ClientConfigLocator.trustedOwner("mallory", "alice", Map.empty) shouldBe false
+    ClientConfigLocator.trustedOwner("alice", "root", Map("SUDO_USER" -> "alice")) shouldBe true
+    ClientConfigLocator.trustedOwner("mallory", "root", Map("SUDO_USER" -> "alice")) shouldBe false
+    ClientConfigLocator.trustedOwner("alice", "bob", Map("SUDO_USER" -> "alice")) shouldBe false

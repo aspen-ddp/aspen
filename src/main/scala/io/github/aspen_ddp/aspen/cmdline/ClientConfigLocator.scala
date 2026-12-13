@@ -7,7 +7,8 @@ import io.github.aspen_ddp.aspen.common.config.ClientConfig
  *
  *    1. `--config <file>` or `--system <name>` (the parser rejects both together)
  *    2. `ASPEN_CLIENT_CONFIG=<file>` or `ASPEN_SYSTEM=<name>` (both set is an error)
- *    3. `aspen-client-config.yaml` in the current directory or the nearest parent holding one
+ *    3. `aspen-client-config.yaml` in the current directory or the nearest parent holding one,
+ *       which must belong to the user (or, under sudo, to the user who ran sudo)
  *
  *  A system name is a file `<name>.yaml` in `systemsDir`, which `aspen bootstrap --system`
  *  writes. There is deliberately no persistent "current system": a setting that outlives the
@@ -71,7 +72,7 @@ object ClientConfigLocator:
           case (None, None) =>
             search(cwd) match
               case Some(path) =>
-                requireOwnedByUser(path)
+                requireOwnedByUser(path, env)
                 Located(path, s"found in ${path / os.up}", implicitly = true)
               case None => throw ConfigError(notFoundMessage(env))
 
@@ -93,13 +94,18 @@ object ClientConfigLocator:
 
   /** A config found by searching could have been left in a shared parent such as /tmp by
    *  another user, pointing this user's commands, and credentials, at their system. One the
-   *  user names explicitly is their own choice.
+   *  user names explicitly is their own choice. Under sudo, root accepts the invoking user's
+   *  own config, as git does for its safe.directory check, so `sudo amoeba-disk serve` works
+   *  from the directory holding it.
    */
-  private def requireOwnedByUser(path: os.Path): Unit =
+  private def requireOwnedByUser(path: os.Path, env: Map[String, String]): Unit =
     val owner = os.owner(path).getName
     val user = System.getProperty("user.name")
-    if owner != user then
+    if !trustedOwner(owner, user, env) then
       throw ConfigError(s"Found $path, but it is owned by $owner rather than $user. Pass --config to use it anyway")
+
+  private[cmdline] def trustedOwner(owner: String, user: String, env: Map[String, String]): Boolean =
+    owner == user || (user == "root" && env.get("SUDO_USER").contains(owner))
 
   private def notFoundMessage(env: Map[String, String]): String =
     val known = systemNames(env)

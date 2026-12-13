@@ -108,8 +108,9 @@ systems:
 2. The `ASPEN_CLIENT_CONFIG=<file>` or `ASPEN_SYSTEM=<name>` environment variable. Setting both is
    an error.
 3. `aspen-client-config.yaml` in the current directory, or in the nearest parent directory that
-   holds one. A file found this way must be owned by the user running the command, so that a config
-   left in a shared directory such as `/tmp` cannot redirect another user's commands.
+   holds one. A file found this way must be owned by the user running the command (under `sudo`, by
+   the user who ran `sudo`), so that a config left in a shared directory such as `/tmp` cannot
+   redirect another user's commands. `sudo` drops the environment variables by default.
 
 A system name refers to `$XDG_CONFIG_HOME/aspen/systems/<name>.yaml` (by default
 `~/.config/aspen/systems/<name>.yaml`). `aspen bootstrap --system <name>` writes the client config

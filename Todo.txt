@@ -2,27 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Watch: a KV object read missing a key that exists (seen from amoebagraph-tinkerpop's tests)
-
-   Symptom (2026-12-11): about 1 in 400 rounds, AmoebaGraph's db.listIndexes() threw IllegalStateException("the
-   index catalog has no generation; create the database again"): a client.read of the catalog KV object lacked its
-   generation key, which nothing deletes. Repro loop (amoebagraph-tinkerpop scratch suite, not committed): per round a
-   new BlockingAspen database, declare AmoebaIndexedWorld.EmptyGraphIndexes, then awaitIndex each.
-
-   Fixed 2026-12-12, a reader flaw that produces exactly this: KeyValueObjectReader.resolve declared a key deleted
-   once no revision could still reach the read threshold and no segment's writer held a lock. Replies are taken at
-   different times (a re-read comes later than the other replies), so a key rewritten between them can show a
-   different unlocked revision at every store (one store behind, two straddling a commit), and the key was dropped.
-   Absence now needs a read threshold of replies lacking the key (KeyValueObjectReaderSuite, "a key every store
-   holds, at a different revision each and unlocked, is not reported deleted").
-
-   Not proven to be the cause: before publishing the fix, the repro loop ran 1200 rounds against the pre-fix Aspen
-   (published 2026-12-12 21:13, with BlockingAspen driving heartbeat) without a failure, and an in-Aspen stress test
-   (24 writers rewriting one key under KeyRevision, readers looping, one store held behind) did not hit it either.
-   - Next: turn AmoebaIndexedFeatureTest on by default in amoebagraph-tinkerpop (its Backlog.txt, "Upstream: the
-     index catalog has no generation") and remove this item if it stays quiet. If the error recurs, dump each
-     store's reply for the generation key and look at AmoebaGraph's IndexCatalog (generation, readAll, stageWrite).
-
 Investigate: a transaction in TestNetwork that never settles under index builds (seen from
    amoebagraph-tinkerpop's tests)
 

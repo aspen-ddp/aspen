@@ -485,6 +485,24 @@ class QuicConnectionSuite extends AnyFunSuite with Matchers with BeforeAndAfterA
     fx.submit(sized(2, 200))._1 shouldBe true
     fx.srv.awaitReceived()
 
+  test("a write queued on a stream is released when closing the connection fails before Netty closes the streams"):
+    // QuicheQuicChannel.doClose sends pending packets, allocating direct buffers, before the try/finally that closes
+    // its streams (and so fails their queued writes). An OutOfMemoryError there would strand the queued frames.
+    val config = QuicConfig(initialMaxStreamDataUnidirectional = 64 * 1024)
+    val fx = fixture(config, stall = true)
+    val ch = fx.dialAndWait()
+    // A direct payload, so Netty queues the frame itself rather than a direct copy of it
+    val payload = java.nio.ByteBuffer.allocateDirect(256 * 1024)
+    val enc = QuicMessageCodec.encode(dataPrepareOf(1, DataBuffer(payload)), PooledByteBufAllocator.DEFAULT)
+    fx.conn.submit(enc) shouldBe true
+    eventually("the write to be queued")(fx.conn.drainedItems == 1)
+    fx.conn.pendingStreamBytes should be > 0L
+    onLoop(fx.loop):
+      ch.config().setAllocator(new FailingLargeDirectAllocator(0))
+      fx.conn.close()
+    eventually("onClosed")(fx.closedCalls.size == 1)
+    enc.prefix.refCnt() shouldBe 0
+
   test("no buffer leaks were reported"):
     leakWatch.leaks() shouldBe Nil
 

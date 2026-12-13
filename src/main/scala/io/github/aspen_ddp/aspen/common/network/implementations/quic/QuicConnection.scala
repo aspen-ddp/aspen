@@ -283,9 +283,16 @@ final class QuicConnection(val loop: EventLoop,
       if keepaliveTask != null then
         keepaliveTask.cancel(false)
         keepaliveTask = null
-      inFlight.clear() // Netty fails and releases these as the channel closes
+      inFlight.clear() // Netty fails and releases these as the channels close
       if channel != null then
         channel.close()
+        // Closing the QuicChannel normally closes its streams, failing and releasing their queued writes. But
+        // QuicheQuicChannel.doClose allocates direct packet buffers before it reaches that step, and an exception
+        // there (an OutOfMemoryError once direct memory is exhausted) skips it and is swallowed. Closing a stream
+        // that is already closed does nothing.
+        slots.foreach: s =>
+          if s.stream != null then
+            s.stream.close()
       try
         onClosed(this)
       catch

@@ -11,6 +11,9 @@
 - Netty releases the frame of a failed stream write, except when that copy throws (an `OutOfMemoryError` once direct
   memory is exhausted): it fails the write and leaves the frame. `QuicConnection.writeDone` releases whatever is left
   of a failed write's frame (`QuicConnectionSuite` covers it with an allocator that fails large direct buffers).
+  Likewise `QuicheQuicChannel.doClose` allocates packet buffers before it closes its streams (which fails and releases
+  their queued writes), and a throw there skips that step silently, so `QuicConnection.close` closes its own streams
+  after the channel.
 - Send buffering (`QuicConfig`): one host-wide `SendBudget` (a quarter of the heap, at least 256 MiB) shared by all
   connections; a connection may queue below its floor (256 KiB) always, or below its ceiling (a quarter of that
   budget, at least 64 MiB) while the shared budget has room. `StreamDelayReport` (per connection, once a second) logs a stream whose writes waited over 500 ms, or the

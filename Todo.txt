@@ -2,36 +2,18 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Investigate: the rest of the flaky QUIC "no buffer leaks were reported" (Netty ByteBuf leak), and a port flake
+Investigate: test flakes under heavy CPU load (found 2026-12-13)
 
-   Found and fixed (2026-12-12)
-   - Netty QUIC copies a frame with heap-backed parts (heap DataBuffer payloads) into one direct buffer when it is
-     written (QuicheQuicStreamChannel.filterMsg). That copy catches only UnsupportedOperationException. Anything else,
-     such as "OutOfMemoryError: Cannot reserve N bytes of direct buffer memory", fails the write and leaves the frame
-     unreleased. QuicConnection.writeDone assumed Netty always releases a failed write's frame. It now releases
-     whatever is left (test: QuicConnectionSuite "a write that fails while Netty copies the frame to direct memory
-     releases the frame").
-   - Reproduced by looping the QUIC package under CPU load with paranoid leak detection: about 1 run in 15 to 80
-     failed "peer restart mid-transfer recovers" (its 64 MiB frame never released) plus the leak checks. The leak
-     records end at "HeadContext will handle the message": the write never reached the stream. With
-     -XX:MaxDirectMemorySize=640m, out-of-memory write failures are common and the same three failures recur
-     without the fix. With it, six such runs had 83 failed writes and no leaks.
-
-   Still open
-   - The stability-hunt record was a different shape: a small cluster (gossip) frame, partly written, then queued
-     in a stream's PendingWriteQueue (last touch PendingWriteQueue.add) and never released. It was not reproduced.
-     Candidate, unconfirmed: QuicheQuicChannel.doClose (Netty 4.2.19) calls connectionSend, which allocates direct
-     packet buffers, before the try/finally whose closeStreams fails, and so releases, queued stream writes. An
-     OutOfMemoryError there would strand them.
-   - Whether a full sbt test really runs out of direct memory (default limit = the 4 GiB heap) is inferred, not
-     measured. The JDK direct pool also counts unreleased garbage. QUIC-only runs peaked around 1.3 GiB (sampled
-     with BufferPoolMXBean "direct"). Next step: sample the direct pool across a full sbt test, and loop full runs
-     with paranoid leak detection until the PendingWriteQueue shape recurs or 10+ runs pass.
-   - The original log is at /tmp/claude-1000/s/577661953705/scratchpad/quic-leak-run.log (scratch).
-   - Seen once under heavy CPU load while looping: QuicNetCacheSuite "a host restarted with a warm cache reaches a
-     non-bootstrap host without a lookup" failed with "BindException: QUIC data port N is already in use" when
-     restarting host D on its port after d1.net.closeForTests(). The test had run past 20 s. Two candidates:
-     another session's sbt JVM was running on the machine at the time, and JVMs collide on the shared test port
-     range (10000-19999, QuicNetFixture.freeUdpPort); or closeForTests returned before the datagram channels'
-     close completed (each wait is bounded by 5 s), so the port was still bound when the new net probed it. Rerun
-     with no other JVM running before changing anything.
+   Nine full `sbt test` runs with 24-36 busy loops on 24 cores, and paranoid Netty leak detection, each took about
+   460 s instead of 46 s. Six of them failed two tests each; none failed in QUIC. Logs (scratch):
+   /tmp/claude-1000/s/313466306458/scratchpad/full-L1.log and full-M{1,3,4,5,8}.log
+   - StoreRepairerSuite "a hold whose proof collides is released and falls back" (3 of 9): "the held proof ran and
+     proved nothing: List() was not equal to List(ReadLocks(Set(), false))" (StoreRepairerSuite.scala:2259)
+   - RebuiltVoterLockIntegrationSuite "a rebuilt voter admits no growth of a KeyValue object its lost incarnation's
+     vote may be missing from, until repaired" (3 of 9): "T commits: false was not equal to true" (line 236)
+   - ThreadedHungDeviceSuite "a hung device stalls only its own stores" (2 of 9, "Timed out after 30 seconds: A's
+     admitted reads answered") and "a host whose device hangs on its first stat starts, heartbeats and serves its
+     other device" (1 of 9, "Timed out after 30 seconds: the client idle"). With a 10x slowdown these 30 s waits
+     may simply be too short; check before changing anything
+   - HealthProbeSuite "a blocked attempt is in flight with its age" (1 of 9): Set() did not contain element
+     "HealthProbe" (HealthProbeSuite.scala:60)

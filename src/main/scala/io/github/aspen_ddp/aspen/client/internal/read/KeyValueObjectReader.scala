@@ -185,7 +185,6 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
 
     // Blind writes of a key need not commit in timestamp order, so the revision is chosen by count alone: at most one
     // reaches the threshold, which is a majority (see BaseObjectReader.getStoreStates)
-    var largest = 0
     var i = 0
     while i < slots.length do
       val s = slots(i)
@@ -203,16 +202,21 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
           // compares entry timestamps, so the read must report the move's, as the object timestamp is chosen
           return Some(Restorable(s.revision, matches.iterator.map(_.timestamp).max,
             matches.map(m => m.storeID.poolIndex -> m.data)))
-        if count > largest then largest = count
       i += 1
 
-    // If we cannot restore even though we have a threshold number of responses, we need to determine whether
-    // the item has been deleted or we need to wait for more responses. It is deleted only if no revision could
-    // still reach the threshold from the stores yet to answer, and no store holds the lock of a transaction that
-    // wrote one of its revisions (an allocation or write in progress)
-    val potential = width - storeStates.size
+    // No revision reaches the threshold. The key is absent only when a threshold of the replies lack it, the same
+    // proof a revision needs, and no store holds the lock of a transaction that wrote one of its revisions (an
+    // allocation or write in progress). Disagreeing revisions prove nothing: replies are taken at different times (a
+    // re-read of one store comes later than the others' replies), so a key rewritten twice between them can show three
+    // revisions with no lock held, by a store behind on it and two that straddle a commit. Every committed delete is
+    // applied by its write-threshold voters, at least a read threshold of stores, so a deleted key does reach it
+    var holding = 0
+    i = 0
+    while i < slots.length do
+      if slots(i) != null then holding += 1
+      i += 1
 
-    if largest + potential >= threshold || slots.exists(s => s != null && anyStoreHasLocked(s.revision, storeStates)) then
+    if storeStates.size - holding < threshold || slots.exists(s => s != null && anyStoreHasLocked(s.revision, storeStates)) then
       throw BaseObjectReader.NotRestorable(s"KVObject $key is below threshold")
     else
       None // Item deleted

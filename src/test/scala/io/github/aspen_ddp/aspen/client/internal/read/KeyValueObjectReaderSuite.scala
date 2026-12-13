@@ -455,6 +455,39 @@ class KeyValueObjectReaderSuite extends AnyFunSuite with Matchers {
     tdeletedWithLock(a0)
   }
 
+  // Replies taken at different times of a key rewritten in quick succession (each rewrite an Insert under a
+  // KeyRevision requirement): the first store answered before either rewrite, the second between them, the third
+  // after both, and each had applied what it voted, so none holds a lock. The key was never deleted: no store lacks it
+  test("a key every store holds, at a different revision each and unlocked, is not reported deleted") {
+    val r = TestReader(ida3)
+    r.ok(0, v0, Set(), a0)
+    r.ok(1, v0, Set(), a1)
+    r.ok(2, v0, Set(), a2)
+    r.result should be (None)
+    r.ok(0, v0, Set(), a2) // a re-read of the stale store
+    r.result.get match
+      case Left(_) => fail()
+      case Right(os) => os.asInstanceOf[KeyValueObjectState].contents(ka) should be (ValueState(baz, r2, t2))
+  }
+
+  test("a key is deleted only when a read threshold of the replies lack it") {
+    val r = TestReader(ida5)
+    r.ok(0, v0, Set(), b0)
+    r.ok(1, v0, Set(), a0, b1)
+    r.ok(2, v0, Set(), b2)
+    r.ok(3, v0, Set(), a1)
+    r.ok(4, v0, Set(), a2)
+    r.result should be (None) // ka: two lack it, three revisions; kb likewise
+    r.ok(3, v0, Set()) // ka lacked by 0, 2, 3; kb still by only 3 and 4
+    r.result should be (None)
+    r.ok(4, v0, Set(), b2) // kb now at r2 on 2 and 4 only, lacked by 3; ka lacked by 0, 2, 3
+    r.result should be (None)
+    r.ok(0, v0, Set(), b2)
+    r.result.get match
+      case Left(_) => fail()
+      case Right(os) => os.asInstanceOf[KeyValueObjectState].contents should be (Map(kb -> ValueState(baz, r2, t2)))
+  }
+
   // ---- Task 5: identical replies are decoded once ----------------------------------------------------------------
 
   test("identical Replication replies decode once and restore the same contents") {

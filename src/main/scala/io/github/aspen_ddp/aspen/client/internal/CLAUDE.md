@@ -60,8 +60,9 @@
   monotone in commit order (a refcount or revision-less KV update raises a stale store's timestamp; blind key writes
   commit out of timestamp order). The restored timestamp is the max over the matching stores, for the object and per
   key (a TKVL move keeps a key's revision at a new timestamp; repair compares key timestamps, transaction-requirements
-  2.6). A key is deleted only when no revision can still reach the threshold and no store holds the lock of any
-  segment's revision (repair-process 1.2, Q4)
+  2.6). A key is deleted only when a threshold of the replies lack it and no store holds the lock of any segment's
+  revision (repair-process 1.2, Q4). Revisions that merely disagree prove nothing: replies are taken at different
+  times (re-reads), so a key rewritten between them can show a different unlocked revision at every store
 - `InvalidObject.provesDeletion` counts only `ObjectNotFound`/`ObjectMismatch` replies (or a consistent majority at
   refcount 0). `StoreNotFound` and `AllocationPending` (a commit voter that has not applied the object's allocation,
   `server/store/CLAUDE.md`) prove nothing. `BaseReadDriver` does not even hand either to the object reader: it

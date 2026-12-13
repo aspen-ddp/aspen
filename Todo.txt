@@ -2,59 +2,26 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Investigate: a KV object read missing a key that exists (seen from amoebagraph-tinkerpop's tests)
+Watch: a KV object read missing a key that exists (seen from amoebagraph-tinkerpop's tests)
 
-   Symptom
-   - About 1 in 400 times, AmoebaGraph's db.listIndexes() throws IllegalStateException("the index catalog has no
-     generation; create the database again") (amoebagraph src/main/.../impl/index/IndexCatalog.scala:114). The
-     catalog is a KeyValue object (GraphDatabase.indexCatalog). It is created with a generation key, and nothing
-     ever deletes that key. So a client.read(catalog) whose contents lack the key looks like a read that restored
-     the object wrongly.
-   - It is not yet proven to be in Aspen. AmoebaGraph's catalog handling is the other suspect.
+   Symptom (2026-12-11): about 1 in 400 rounds, AmoebaGraph's db.listIndexes() threw IllegalStateException("the
+   index catalog has no generation; create the database again"): a client.read of the catalog KV object lacked its
+   generation key, which nothing deletes. Repro loop (amoebagraph-tinkerpop scratch suite, not committed): per round a
+   new BlockingAspen database, declare AmoebaIndexedWorld.EmptyGraphIndexes, then awaitIndex each.
 
-   How it was found (2026-12-11)
-   - amoebagraph-tinkerpop's AmoebaIndexedFeatureTest runs TinkerPop's Cucumber feature tests with a property
-     index declared on every (label, key). For every empty-graph scenario, AmoebaIndexedWorld declares the 24
-     indexes of AmoebaIndexedWorld.EmptyGraphIndexes, then polls listIndexes() every 50 ms
-     (BlockingAspen.awaitIndex) until each is Ready. One of about 650 such scenarios failed in setup with the error
-     above.
-   - Reproduced without Cucumber or TinkerPop by a scratch ScalaTest suite in amoebagraph-tinkerpop (not
-     committed). It failed 1 round in 400 (round 280); 400 rounds take about 4.5 minutes:
-       for round <- 1 to 400 do
-         val db = BlockingAspen.shared.newDatabase()
-         EmptyGraphIndexes.foreach((l, k, e) => Blocking.await(db.declareIndex(l, k, false, e)))
-         EmptyGraphIndexes.foreach((l, k, e) => BlockingAspen.shared.awaitIndex(db, l, k, e))
-   - A variant with 30 rounds and a thread calling listIndexes() continuously (10331 reads) did not fail. The
-     failure seems to need many catalog writes landing close together, not just many reads.
+   Fixed 2026-12-12, a reader flaw that produces exactly this: KeyValueObjectReader.resolve declared a key deleted
+   once no revision could still reach the read threshold and no segment's writer held a lock. Replies are taken at
+   different times (a re-read comes later than the other replies), so a key rewritten between them can show a
+   different unlocked revision at every store (one store behind, two straddling a commit), and the key was dropped.
+   Absence now needs a read threshold of replies lacking the key (KeyValueObjectReaderSuite, "a key every store
+   holds, at a different revision each and unlocked, is not reported deleted").
 
-   What writes the catalog meanwhile
-   - Every catalog write (IndexCatalog.stageWrite: declare, drop, and each build's completion) rewrites the
-     generation key with an Insert under a KeyRevision requirement.
-   - Index builds also guard catalog keys with tx.guardKeys (IndexCatalog.guard, Aspen's SharedKeyGuard).
-   - So 24 declares, then 24 builds finishing close together (with guards), all rewrite or guard that one key.
-
-   Leading hypothesis: KeyValueObjectReader's restoration
-   - In client/internal/read/KeyValueObjectReader.scala (resolve), a key whose replies reach no threshold revision is
-     reported deleted when no store could still add one and no store holds the lock of a transaction that wrote
-     one of its revisions. Some interleaving of the concurrent rewrites and guards may meet that condition while
-     the key still exists, for example a store holding a guard's shared lock rather than a writer's lock, or a
-     reply taken between a commit and its lock release.
-
-   How to troubleshoot
-   1. Reproduce inside Aspen without AmoebaGraph: one KV object with one key, N transactions rewriting that key
-      (Insert with a KeyRevision requirement) plus transactions guarding it with guardKeys, all committed close
-      together, while another client reads the object in a loop and asserts the key is always present. Use enough
-      rounds to beat a 1-in-400 rate (thousands, or many writers per round).
-   2. When a read loses the key, dump each store's reply for that key (revision, timestamp, locks held, and
-      whether the lock belongs to a writer or a guard) along with resolve's decision. Check which branch reported
-      the key deleted. KeyValueObjectReaderSuite is the place for a unit test built from those replies.
-   3. If Aspen's reader is right, look at AmoebaGraph instead: IndexCatalog.generation and readAll, and whether any
-      catalog write can stage contents without the generation key (e.g. a rebuilt key set that drops it).
-   4. Once fixed, rerun amoebagraph-tinkerpop's scratch loop above, then turn AmoebaIndexedFeatureTest on by
-      default (amoebagraph-tinkerpop Backlog.txt, "Upstream: the index catalog has no generation"). It runs only
-      with AMOEBA_INDEXED_FEATURES set.
-   - Meanwhile amoebagraph-tinkerpop copes: if planning's listIndexes() fails, the step walks (a correct answer)
-     and logs a warning. Writes, through the indexed-value size check, and the index services still fail on it.
+   Not proven to be the cause: before publishing the fix, the repro loop ran 1200 rounds against the pre-fix Aspen
+   (published 2026-12-12 21:13, with BlockingAspen driving heartbeat) without a failure, and an in-Aspen stress test
+   (24 writers rewriting one key under KeyRevision, readers looping, one store held behind) did not hit it either.
+   - Next: turn AmoebaIndexedFeatureTest on by default in amoebagraph-tinkerpop (its Backlog.txt, "Upstream: the
+     index catalog has no generation") and remove this item if it stays quiet. If the error recurs, dump each
+     store's reply for the generation key and look at AmoebaGraph's IndexCatalog (generation, readAll, stageWrite).
 
 Investigate: a transaction in TestNetwork that never settles under index builds (seen from
    amoebagraph-tinkerpop's tests)

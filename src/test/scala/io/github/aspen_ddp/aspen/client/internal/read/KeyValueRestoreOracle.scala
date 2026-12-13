@@ -191,10 +191,12 @@ object KeyValueRestoreOracle {
         Some(Restorable(matches.head.revision, matches.head.timestamp, matches.map(s => s.storeID.poolIndex -> s.data)))
 
       case None =>
-        val potential = width - storeStates.size
-        val largest = byRevision.valuesIterator.map(_.size).max
+        // Deliberate change (2026-12-12): the frozen rule declared the key deleted once no revision could still reach
+        // the threshold, which reported a key rewritten between replies taken at different times (three revisions,
+        // no lock held) as deleted. Absence now needs a threshold of replies lacking the key, as a revision does
+        val lacking = storeStates.size - segments.size
 
-        if largest + potential >= threshold || byRevision.keysIterator.exists(anyStoreHasLocked(_, storeStates)) then
+        if lacking < threshold || byRevision.keysIterator.exists(anyStoreHasLocked(_, storeStates)) then
           throw NotRestorable(s"KVObject $key is below threshold")
         else
           None // Item deleted

@@ -2573,10 +2573,13 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     yield
       result.needsAnotherPass shouldBe true
 
-  test("a sweep runs no proofs"):
+  test("a sweep never runs the counted proof"):
+    // With holds off (or every held attempt failing) the node stays deferred: the counted proof, which holds nothing,
+    // would collide with the marker traffic these nodes carry
     val target = SeamTarget()
     @volatile var proofs = 0
-    val repairer = StoreRepairer(client, target, testingOnlyOnProof = (_, _, _) => proofs += 1)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled,
+                                 testingOnlyOnProof = (_, _, _) => proofs += 1)
     val deferral = DeferralState()
     val key = buildErrorKey(1.toByte, ObjectId(UUID.randomUUID()))
     val n = RepairPolicy.Default.proofAfterDeferrals + 1
@@ -2597,9 +2600,9 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   test("a sweep after a lock deferral reconciles the whole node, not only the deferred key"):
     // Sweep 1 defers the locked key; store 2 then misses an untracked write of another key of the same node. No
-    // entry records that miss, so sweep 2 must reconcile the whole node
+    // entry records that miss, so sweep 2 must reconcile the whole node. Holds are off so that sweep 1 stays deferred
     val target = SeamTarget()
-    val repairer = StoreRepairer(client, target)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
     val deferral = DeferralState()
     val locked = buildErrorKey(1.toByte, ObjectId(new UUID(13, 1)))
     val later = buildErrorKey(1.toByte, ObjectId(new UUID(13, 2)))
@@ -2623,6 +2626,39 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
         missedLater shouldBe true
       nodeKeys(2, holder.id) should contain (later)
       second.reconciled should be >= 1
+
+  test("a bootstrap store behind on a hot errorTree node catches up in one sweep while a writer keeps writing"):
+    // The writer stands for marker traffic: untracked writes to the node, one after another, so the sweep's first read
+    // of it reports a lock and only a held proof can catch store 2 up while the writes go on
+    val key = buildErrorKey(1.toByte, ObjectId(new UUID(14, 0)))
+    val target = FirstReadLocked(keys = Set(key))
+    val repairer = StoreRepairer(client, target)
+    for
+      _ <- settle()
+      _ <- untrackedErrorTreeWrite(2, key, buildErrorValue(HLCTimestamp.now, Array[Byte](1)))
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      holder = nodes.collect { case (0, ptr) if nodeKeys(0, ptr.id).contains(key) => ptr }.head
+      missed = !nodeKeys(2, holder.id).contains(key)
+      _ = target.target = Some(holder.id)
+      opens = countHoldOpens()
+      writer = Writer: n =>
+                 val tx = TestTransactions.replaySafe(client.newRepairTransaction())
+                 tree.set(buildErrorKey(1.toByte, ObjectId(new UUID(14, n + 1))),
+                          buildErrorValue(HLCTimestamp.now, Array[Byte](2)))(using tx)
+                   .flatMap(_ => tx.commit()).map(_ => ())
+      result <- stoppingWriter(writer):
+                  writer.untilCommits(3).flatMap(_ => sweep(2, repairer, DeferralState()))
+      _ <- settle()
+    yield
+      withClue("store 2 missed the untracked write: "):
+        missed shouldBe true
+      opens.get should be > 0
+      writer.failures shouldBe Nil
+      writer.commits should be >= 3
+      result.incomplete shouldBe 0
+      nodeKeys(2, holder.id) should contain (key)
+      nodeCopy(2, holder.id) shouldBe nodeCopy(0, holder.id)
 
   test("sweeping a store of another pool is rejected"):
     val repairer = StoreRepairer(client, SeamTarget())

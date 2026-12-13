@@ -194,9 +194,11 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
   /** Reconciles the store's copy of every node of the bootstrap pool's own errorTree, then of its unackedCommitsTree,
     * every tier. Writes to those nodes run with missed-update tracking off (`limitTracking`: marker writes and entry
     * deletions in these trees), so a bootstrap store that misses one gets no entry: this sweep is what heals it. Each
-    * node goes through `repairUpdate` with no minimum timestamp (complete means the store's copy matches the read) and
-    * no proofs: a proof is an untracked write that would collide with the marker traffic these nodes carry, so a key
-    * locked at every attempt waits for a later sweep. No entries are created or deleted.
+    * node goes through `repairUpdate` with no minimum timestamp (complete means the store's copy matches the read). A
+    * node whose reconcile a lock defers gets the held attempt (repair-process 8.4, 10.1): the hold keeps the marker
+    * writes these nodes carry from voting, so its proof meets none of them, and a hot node is caught up in one sweep.
+    * The counted proof after `proofAfterDeferrals` passes never runs here: it holds nothing and would collide with that
+    * marker traffic, so a node whose held attempt failed waits for a later sweep. No entries are created or deleted.
     *
     * A node that cannot be read (deleted under the walk by a join or root reduction, or the pool degraded) counts as
     * incomplete, not as a failure of the sweep. Once the store stops being repairable here the remaining nodes are
@@ -222,7 +224,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
           nodes.incrementAndGet()
           val key = sweepDeferralKey(pointer.id)
           synchronized { sweepKeys += key }
-          Future.delegate(repairUpdate(storeId, pointer, HLCTimestamp.Zero, key, policy, deferral, allowProof = false))
+          Future.delegate(repairUpdate(storeId, pointer, HLCTimestamp.Zero, key, policy, deferral,
+                                                mayHold = true, mayCountProofs = false))
             .map: result =>
               if result.changed then reconciled.incrementAndGet()
               if !result.complete then incomplete.incrementAndGet()
@@ -488,7 +491,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
           Future.successful(false)
         case Some(true) =>
           logger.warn(s"Object ${ptr.id} on $storeId is live but absent from the allocation tree: repairing it")
-          repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, allowProof = true).map(_.complete)
+          repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, mayHold = true,
+                       mayCountProofs = true).map(_.complete)
         case None => Future.successful(false)
 
   /** Repairs an object of an entry that the allocation tree lists. The listing outlives a deletion until its
@@ -499,7 +503,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     */
   private def repairListed(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp, entryKey: Key,
                            policy: RepairPolicy, deferral: DeferralState): Future[Boolean] =
-    repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, allowProof = true)
+    repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, mayHold = true, mayCountProofs = true)
       .map(_.complete)
       .recoverWith:
         case e: InvalidObject if e.provesDeletion =>
@@ -571,12 +575,12 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * stale result, so `complete` says exactly whether the entry may be dropped. The result is recorded in `deferral`
     * under `entryKey`: a later pass reconciles only the keys deferred before, and once parts have been deferred by a
     * lock for `policy.proofAfterDeferrals` passes they are proven (RepairProofs) and, where proven, reconciled from
-    * the same read. Without `allowProof` (the bootstrap sweep) nothing is proven and every pass
-    * reconciles the whole object.
+    * the same read. A pass deferred by a lock first tries a held proof (`heldAttempt`) when `mayHold`. Without
+    * `mayCountProofs` (the bootstrap sweep) the counted proof never runs and every pass reconciles the whole object.
     */
   private def repairUpdate(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp, entryKey: Key,
                            policy: RepairPolicy, deferral: DeferralState,
-                           allowProof: Boolean): Future[ReconcileResult] =
+                           mayHold: Boolean, mayCountProofs: Boolean): Future[ReconcileResult] =
     val snapshot = takeSnapshot(storeId, ptr)
 
     def reconcile(snap: RepairSnapshot, os: ClientObjectState): Future[ReconcileResult] =
@@ -595,9 +599,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       // a later untracked write the store missed records nothing, so `complete` must mean the whole copy matches
       // An object stale for several passes since its last complete one has a busy copy here: the store waits for it
       // to settle
-      snap = taken.copy(only = if allowProof then deferral.deferredKeys(entryKey) else None,
+      snap = taken.copy(only = if mayCountProofs then deferral.deferredKeys(entryKey) else None,
                         minTimestamp = minTimestamp,
-                        awaitSettle = allowProof && deferral.staleCount(entryKey) >= ParkAfterStalePasses)
+                        awaitSettle = mayCountProofs && deferral.staleCount(entryKey) >= ParkAfterStalePasses)
       // A full read: only full reads report the stores' locks
       firstRead <- readObject(ptr)
       _ <- testingOnlyBeforeReconcile(storeId, ptr)
@@ -605,14 +609,14 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       // A pass deferred by a lock tries a held proof at once (repair-process 8.4): its result, from its own read,
       // replaces the first. Only a failed attempt leaves the first, and the per-pass counting below is the fallback
       attempt <-
-        if allowProof && writeHold.enabled && lockDeferred(firstResult) then
+        if mayHold && writeHold.enabled && lockDeferred(firstResult) then
           heldAttempt(storeId, ptr, minTimestamp, reconcile, Attempt(snap, firstRead, firstResult))
         else
           Future.successful(Attempt(snap, firstRead, firstResult))
       Attempt(snap, os, first) = attempt
       passes = deferral.record(entryKey, first)
       result <-
-        if !allowProof || passes < policy.proofAfterDeferrals then
+        if !mayCountProofs || passes < policy.proofAfterDeferrals then
           Future.successful(first)
         else
           logger.info(s"Repair of object ${ptr.id} on store $storeId deferred by locks for $passes passes " +
@@ -624,18 +628,18 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
               deferral.afterProof(entryKey, afterProof)
               afterProof
     yield
-      if allowProof then
+      if mayCountProofs then
         val stale = deferral.recordStale(entryKey, result)
         if stale >= policy.proofAfterDeferrals && stale % policy.proofAfterDeferrals == 0 then
           logger.warn(s"Repair of object ${ptr.id} on store $storeId has been stale for $stale passes: its " +
                       s"copy there stays busy, or changes under every install")
       if result.complete then
         // A sweep's node that was already converged is the common case
-        if allowProof || result.changed then
+        if mayCountProofs || result.changed then
           logger.info(s"Repair complete for object ${ptr.id} on store $storeId")
         else
           logger.debug(s"Sweep of node ${ptr.id} on store $storeId: unchanged")
-      else if allowProof then
+      else if mayCountProofs then
         logger.info(s"Repair of object ${ptr.id} on store $storeId left $result. Leaving the entry for the next pass")
       else
         logger.info(s"Sweep of node ${ptr.id} on store $storeId left $result. The next sweep retries it")

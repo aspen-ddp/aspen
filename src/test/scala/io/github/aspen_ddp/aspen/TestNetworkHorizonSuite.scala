@@ -1,0 +1,131 @@
+package io.github.aspen_ddp.aspen
+
+import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.common.Radicle
+import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionHorizon, TransactionId}
+
+import scala.concurrent.Future
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS, SECONDS}
+
+/** TestNetwork's horizon helpers: the cutoff past which held Accepts no longer resolve their transaction
+  * (TestNetwork.acceptCutoff), and the option that drives heartbeat (HostOptions.driveHeartbeat), so a stalled
+  * transaction ends as it would in production. A short horizon and heartbeat keep each test to seconds
+  */
+class TestNetworkHorizonSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExecution:
+
+  private val horizon: FiniteDuration = Duration(2, SECONDS)
+
+  private val drivenTest = "with driveHeartbeat, a transaction whose Accepts never arrive ends Unknown at the " +
+    "client's give-up"
+
+  override def testHostOptionsFor(name: String): TestNetwork.HostOptions =
+    val base = TestNetwork.HostOptions(heartbeatPeriod = Duration(100, MILLISECONDS), transactionHorizon = horizon)
+    if name == drivenTest then base.copy(driveHeartbeat = Some(Duration(50, MILLISECONDS))) else base
+
+  private val testKey = Key(Array[Byte](9))
+
+  /** A KeyValue object holding `contents`, linked from the radicle */
+  private def allocate(contents: Map[Key, Value] = Map()): Future[KeyValueObjectPointer] =
+    given tx: Transaction = TestTransactions.replaySafe(client.newTransaction())
+    val rk = Key(Array[Byte](0x49))
+    tx.update(radicle, None, None, List(KeyValueUpdate.DoesNotExist(rk)), List(Insert(rk, Array[Byte](1))))
+    for
+      pool <- client.getStoragePool(Radicle.poolId)
+      kp <- pool.allocator.allocateKeyValueObject(contents)
+      _ <- tx.commit()
+    yield kp
+
+  /** A transaction inserting `testKey` into `kp` under DoesNotExist */
+  private def insertKey(kp: KeyValueObjectPointer): Transaction =
+    val tx = TestTransactions.replaySafe(client.newTransaction())
+    tx.update(kp, None, None, List(KeyValueUpdate.DoesNotExist(testKey)), List(Insert(testKey, Array[Byte](1))))
+    tx
+
+  /** Holds every TxAccept of `txid` until `release` */
+  private final class Hold(txid: () => TransactionId):
+    private val lock = new Object
+    private var held = List.empty[TxMessage]
+    private var holding = true
+    net.dropTxMessage = m => lock.synchronized:
+      m match
+        case a: TxAccept if holding && a.transactionId == txid() =>
+          held = held :+ a
+          true
+        case _ => false
+
+    def release(): Int =
+      val toDeliver = lock.synchronized:
+        holding = false
+        held
+      toDeliver.foreach(net.deliverTransactionMessage)
+      toDeliver.size
+
+  /** Drains events until `deadline` (System.nanoTime) */
+  private def pumpUntil(deadline: Long): Future[Unit] =
+    if System.nanoTime() >= deadline then Future.unit
+    else Future { Thread.sleep(2); net.handleEvents() }.flatMap(_ => pumpUntil(deadline))
+
+  /** Whether every store has applied the insert of `testKey` */
+  private def applied(kp: KeyValueObjectPointer): Boolean =
+    net.stores.forall: s =>
+      net.hostFor(s.storeId).control.router.loaded.get(s.storeId)
+        .flatMap(_.frontend.objectCache.get(kp.id)).flatMap(_.kvState).exists(_.content.contains(testKey))
+
+  /** Runs one committing insert with its Accepts held, delivered `at` after the commit starts; yields whether every
+    * store applied it after a further second of events, with no heartbeat
+    */
+  private def heldInsert(at: FiniteDuration): Future[(Int, Boolean)] =
+    for
+      kp <- allocate()
+      _ <- waitForTransactionsToComplete()
+      tx = insertKey(kp)
+      hold = Hold(() => tx.id)
+      started = System.nanoTime()
+      _ <- tx.commit()
+      _ <- pumpUntil(started + at.toNanos)
+      delivered = hold.release()
+      _ <- pumpUntil(System.nanoTime() + Duration(1, SECONDS).toNanos)
+    yield
+      (delivered, applied(kp))
+
+  test("acceptCutoff is the horizon plus the stores' expiry margin"):
+    // Heartbeat 100 ms: margin = MaxStartLead 2 s + txHeartbeatTimeout 500 ms + heartbeat 100 ms
+    net.acceptCutoff shouldBe Duration(4600, MILLISECONDS)
+
+  atest("held Accepts delivered before acceptCutoff resolve their transaction"):
+    heldInsert(net.acceptCutoff - Duration(2, SECONDS)).map: (delivered, done) =>
+      delivered shouldBe net.stores.size
+      done shouldBe true
+
+  atest("held Accepts delivered past acceptCutoff are ignored, until heartbeat expires the transaction"):
+    for
+      (delivered, done) <- heldInsert(net.acceptCutoff + Duration(1, SECONDS))
+      // Expiry, which only heartbeat runs, decides the commit every store voted for
+      _ <- {
+        def loop(until: Long): Future[Unit] =
+          if !net.hasTransactions then Future.unit
+          else if System.nanoTime() > until then Future.failed(new AssertionError("expiry never concluded it"))
+          else Future { Thread.sleep(2); net.heartbeat() }.flatMap(_ => loop(until))
+        loop(System.nanoTime() + Duration(30, SECONDS).toNanos)
+      }
+    yield
+      delivered shouldBe net.stores.size
+      done shouldBe false
+
+  atest(drivenTest):
+    // The key exists, so every store votes abort, and only the leader's resolution, after its Accepts, would end the
+    // client's wait. With every Accept dropped, the driven heartbeat has the client give up
+    for
+      kp <- allocate(Map(testKey -> Value(Array[Byte](0))))
+      _ <- waitForTransactionsToComplete()
+      tx = insertKey(kp)
+      hold = Hold(() => tx.id)
+      started = System.nanoTime()
+      err <- within(Duration(15, SECONDS), "the commit")(tx.commit()).failed
+      elapsed = Duration(System.nanoTime() - started, "nanos")
+      _ = hold.release()
+    yield
+      err shouldBe a[TransactionOutcomeUnknown]
+      elapsed should be >= TransactionHorizon.clientGiveUp(horizon)

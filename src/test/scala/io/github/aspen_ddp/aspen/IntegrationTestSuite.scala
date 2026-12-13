@@ -77,6 +77,7 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
     } lastly {
 
       subFixtureTeardown()
+      net.stopDrivingHeartbeat()
       client.shutdown()
 
       net = null

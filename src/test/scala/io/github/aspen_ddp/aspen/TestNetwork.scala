@@ -133,7 +133,7 @@ object TestNetwork {
     * never send (TransactionDriver.noErrorRecoveryFactory)
     *
     * @param heartbeatPeriod the host's, from which its status cache duration follows. Nothing calls the
-    *                        heartbeat on its own: TestNetwork.heartbeat does
+    *                        heartbeat on its own: TestNetwork.heartbeat does, or driveHeartbeat
     * @param recordCrl the stores' CRL is a RecordingCRL, so restartStore recovers their transactions
     * @param recoveryDrivers drivers of transactions a store is not the designated leader of (recovery drivers) are
     *                        SimpleTransactionDrivers on TestNetwork.driverTimers
@@ -144,6 +144,13 @@ object TestNetwork {
     * @param parkedReadWait how long the stores' parked re-reads wait for the commit they name (Frontend.parkedReadWait)
     * @param transactionHorizon the hosts' (Host.transactionHorizon), and the client's too: its transactions give up
     *                           with TransactionOutcomeUnknown past it (HorizonClientDriver)
+    * @param driveHeartbeat TestNetwork.heartbeat is called this often, on the network's ExecutionContext (a lockstep
+    *                       test's own thread), until stopDrivingHeartbeat. A transaction that stalls (its Accepts
+    *                       held past acceptCutoff, say) then ends as in production: its client gives up with
+    *                       TransactionOutcomeUnknown past the horizon, and store expiry concludes it. Without it,
+    *                       nothing ends such a transaction and the test hangs. Off by default: heartbeats also start
+    *                       expiry, collision-wait timeouts and the stores' periodic work, which most tests time
+    *                       themselves (heartbeat)
     */
   final case class HostOptions(heartbeatPeriod: Duration = Duration(5, SECONDS),
                                recordCrl: Boolean = false,
@@ -159,7 +166,8 @@ object TestNetwork {
                                /** The client's slow-operation reporting. Off unless a test is about it */
                                clientSlowOps: SlowOpPolicy = SlowOpPolicy.Disabled,
                                /** The hosts' stores' slow-operation reporting (Frontend.slowOps) */
-                               hostSlowOps: SlowOpPolicy = SlowOpPolicy.Default)
+                               hostSlowOps: SlowOpPolicy = SlowOpPolicy.Default,
+                               driveHeartbeat: Option[FiniteDuration] = None)
 
   /** Opens a fresh no-op CRL for each device, creating the crl directory a real one would, so discovery does not
     * take the device's stores to have lost theirs */
@@ -361,7 +369,8 @@ class TestNetwork(executionContext: ExecutionContext,
    *  whose messages are dropped would stall a transaction, as clients here do not recover them */
   @volatile var unreachableStores: Set[StoreId] = Set()
 
-  /** Further transaction messages to drop, as a test chooses (a store missing a transaction's outcome, say) */
+  /** Further transaction messages to drop, as a test chooses (a store missing a transaction's outcome, say). A
+    * transaction's Accepts held past acceptCutoff can no longer resolve it */
   @volatile var dropTxMessage: TxMessage => Boolean = _ => false
 
   /** Transaction messages to record, sent by the client or by a store, whether or not they are then dropped */
@@ -431,7 +440,7 @@ class TestNetwork(executionContext: ExecutionContext,
     case _ => false
 
   /** Delivers `msg` to its store as the client messenger does, bypassing the drop rules and the recording: a message
-    * re-delivered late, as a network replay does
+    * re-delivered late, as a network replay does. A TxAccept delivered past acceptCutoff is ignored
     */
   def deliverTransactionMessage(msg: TxMessage): Unit =
     handleEvents()
@@ -693,6 +702,16 @@ class TestNetwork(executionContext: ExecutionContext,
   def restartStore(backend: MapBackend): Future[Unit] = smgr.loadStore(storageDeviceId, backend, storeMaxSliceSize, Some(ida))
 
   private var lastHeartbeat: Long = System.nanoTime()
+
+  /** How long after a transaction starts its stores stop answering Accepts: the horizon plus the stores' expiry
+    * margin (Frontend.expiryMargin), past which a Tx is frozen (Frontend.pastExpiry). An Accept delivered later (one a
+    * test held through dropTxMessage) is ignored, so the transaction resolves only through store expiry, and its
+    * client, if still waiting, completes only at its give-up: both run only from heartbeat (HostOptions.driveHeartbeat).
+    * 52 s with the default 5 s heartbeat and 20 s horizon
+    */
+  def acceptCutoff: FiniteDuration =
+    hostOptions.transactionHorizon + hostFor(storeId0).control.router.loaded(storeId0).expiryMargin
+
 
   /** One step of the time a lockstep host does not keep itself: the heartbeat of its stores but those of `except`,
     * once a heartbeat period has passed since the last, then the recovery drivers' due timers. Then drains events
@@ -1018,4 +1037,23 @@ class TestNetwork(executionContext: ExecutionContext,
 
     p.future
   }
+
+  /** Runs heartbeat every HostOptions.driveHeartbeat, one call at a time, until stopDrivingHeartbeat. Last in the
+    * class, so no call can see a field not yet initialised */
+  private val heartbeatDriver: Option[java.util.concurrent.ScheduledExecutorService] =
+    hostOptions.driveHeartbeat.map: period =>
+      val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor: r =>
+        val t = new Thread(r, "test-network-heartbeat")
+        t.setDaemon(true)
+        t
+      val queued = new java.util.concurrent.atomic.AtomicBoolean(false)
+      timer.scheduleWithFixedDelay(() =>
+        if queued.compareAndSet(false, true) then
+          executionContext.execute: () =>
+            try heartbeat() finally queued.set(false)
+      , period.toMillis, period.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+      timer
+
+  /** Stops HostOptions.driveHeartbeat's calls; a call already queued on the ExecutionContext may still run */
+  def stopDrivingHeartbeat(): Unit = heartbeatDriver.foreach(_.shutdownNow())
 }

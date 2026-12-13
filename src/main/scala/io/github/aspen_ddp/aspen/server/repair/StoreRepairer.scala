@@ -11,7 +11,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValu
                                            ObjectId, ObjectPointer, ObjectRevision, ObjectType}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.server.store.{Frontend, ReconcileResult, RepairSnapshot}
+import io.github.aspen_ddp.aspen.server.store.{Frontend, KeyVersion, ReconcileResult, RepairSnapshot}
 import io.github.aspen_ddp.aspen.server.store.backend.RepairSlotOccupied
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -195,7 +195,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * every tier. Writes to those nodes run with missed-update tracking off (`limitTracking`: marker writes and entry
     * deletions in these trees), so a bootstrap store that misses one gets no entry: this sweep is what heals it. Each
     * node goes through `repairUpdate` with no minimum timestamp (complete means the store's copy matches the read). A
-    * node whose reconcile a lock defers gets the held attempt (repair-process 8.4, 10.1): the hold keeps the marker
+    * node whose reconcile a lock defers, on a store whose copy differs from the read on the deferred part
+    * (`HoldWhen.Behind`), gets the held attempt (repair-process 8.4, 10.1): the hold keeps the marker
     * writes these nodes carry from voting, so its proof meets none of them, and a hot node is caught up in one sweep.
     * The counted proof after `proofAfterDeferrals` passes never runs here: it holds nothing and would collide with that
     * marker traffic, so a node whose held attempt failed waits for a later sweep. No entries are created or deleted.
@@ -225,7 +226,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
           val key = sweepDeferralKey(pointer.id)
           synchronized { sweepKeys += key }
           Future.delegate(repairUpdate(storeId, pointer, HLCTimestamp.Zero, key, policy, deferral,
-                                                mayHold = true, mayCountProofs = false))
+                                                hold = HoldWhen.Behind, mayCountProofs = false))
             .map: result =>
               if result.changed then reconciled.incrementAndGet()
               if !result.complete then incomplete.incrementAndGet()
@@ -491,7 +492,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
           Future.successful(false)
         case Some(true) =>
           logger.warn(s"Object ${ptr.id} on $storeId is live but absent from the allocation tree: repairing it")
-          repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, mayHold = true,
+          repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, hold = HoldWhen.LockDeferred,
                        mayCountProofs = true).map(_.complete)
         case None => Future.successful(false)
 
@@ -503,7 +504,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     */
   private def repairListed(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp, entryKey: Key,
                            policy: RepairPolicy, deferral: DeferralState): Future[Boolean] =
-    repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, mayHold = true, mayCountProofs = true)
+    repairUpdate(storeId, ptr, minTimestamp, entryKey, policy, deferral, hold = HoldWhen.LockDeferred,
+                 mayCountProofs = true)
       .map(_.complete)
       .recoverWith:
         case e: InvalidObject if e.provesDeletion =>
@@ -575,12 +577,13 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * stale result, so `complete` says exactly whether the entry may be dropped. The result is recorded in `deferral`
     * under `entryKey`: a later pass reconciles only the keys deferred before, and once parts have been deferred by a
     * lock for `policy.proofAfterDeferrals` passes they are proven (RepairProofs) and, where proven, reconciled from
-    * the same read. A pass deferred by a lock first tries a held proof (`heldAttempt`) when `mayHold`. Without
-    * `mayCountProofs` (the bootstrap sweep) the counted proof never runs and every pass reconciles the whole object.
+    * the same read. A pass deferred by a lock first tries a held proof (`heldAttempt`) as `hold` says (HoldWhen).
+    * Without `mayCountProofs` (the bootstrap sweep) the counted proof never runs and every pass reconciles the whole
+    * object.
     */
   private def repairUpdate(storeId: StoreId, ptr: ObjectPointer, minTimestamp: HLCTimestamp, entryKey: Key,
                            policy: RepairPolicy, deferral: DeferralState,
-                           mayHold: Boolean, mayCountProofs: Boolean): Future[ReconcileResult] =
+                           hold: HoldWhen, mayCountProofs: Boolean): Future[ReconcileResult] =
     val snapshot = takeSnapshot(storeId, ptr)
 
     def reconcile(snap: RepairSnapshot, os: ClientObjectState): Future[ReconcileResult] =
@@ -609,7 +612,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       // A pass deferred by a lock tries a held proof at once (repair-process 8.4): its result, from its own read,
       // replaces the first. Only a failed attempt leaves the first, and the per-pass counting below is the fallback
       attempt <-
-        if mayHold && writeHold.enabled && lockDeferred(firstResult) then
+        if writeHold.enabled && lockDeferred(firstResult) &&
+           (hold == HoldWhen.LockDeferred || behindOnDeferred(snap, firstRead, firstResult)) then
           heldAttempt(storeId, ptr, minTimestamp, reconcile, Attempt(snap, firstRead, firstResult))
         else
           Future.successful(Attempt(snap, firstRead, firstResult))
@@ -787,6 +791,31 @@ object StoreRepairer:
 
   /** One reconcile of a pass: the snapshot and read it used, and its result */
   private final case class Attempt(snap: RepairSnapshot, read: ClientObjectState, result: ReconcileResult)
+
+  /** When a lock-deferred pass escalates to a held attempt (repair-process 8.4) */
+  private[repair] enum HoldWhen:
+    /** Whenever the first reconcile is lock-deferred: the entry scan, whose objects have an entry saying the store may
+      * be behind */
+    case LockDeferred
+    /** Only when the store's copy also differs from the read on a deferred part (`behindOnDeferred`): the bootstrap
+      * sweep, which visits every node on every bootstrap store, so a store already current on a hot node must not hold
+      * its writers */
+    case Behind
+
+  /** Whether the store's copy, as `snap` recorded it before `read`, differs from the read on a part `result` deferred:
+    * a deferred key whose version (revision and entry timestamp, as Reconcile compares them) differs, or, with the
+    * object level deferred, the revision or refcount (every write of the object level moves one of them, Q8), or no
+    * copy at all. A copy that matches the read on every deferred part is current as of the read: the lock is a writer
+    * in flight, which the store applies as any other, and a later sweep catches a miss of it.
+    */
+  private[repair] def behindOnDeferred(snap: RepairSnapshot, read: ClientObjectState, result: ReconcileResult): Boolean =
+    snap.isMissing ||
+    (result.objectLevelDeferred && (snap.revision != read.revision || snap.refcount != read.refcount)) ||
+    (read match
+      case kv: KeyValueObjectState =>
+        result.deferredKeys.exists: key =>
+          snap.keyVersions.get(key) != kv.contents.get(key).map(vs => KeyVersion(vs.revision, vs.timestamp))
+      case _ => false)
 
   /** A wait of a held attempt (StoreRepairer.heldAttempt) that did not complete within its WriteHoldPolicy bound */
   private final case class WriteHoldTimedOut(what: String, limit: FiniteDuration)

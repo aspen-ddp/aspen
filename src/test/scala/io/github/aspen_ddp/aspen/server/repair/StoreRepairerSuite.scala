@@ -2660,6 +2660,29 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       nodeKeys(2, holder.id) should contain (key)
       nodeCopy(2, holder.id) shouldBe nodeCopy(0, holder.id)
 
+  test("a sweep of a node the store already holds as read opens no write hold, even when the read reports a lock"):
+    // Every bootstrap store sweeps every node: one that is current on a hot node must not hold its writers
+    val id = ObjectId(new UUID(15, 0))
+    val key = buildErrorKey(0.toByte, id)
+    val target = FirstReadLocked(keys = Set(key))
+    val repairer = StoreRepairer(client, target)
+    for
+      _ <- settle()
+      _ <- seedErrorEntry(id, Array[Byte](1))
+      _ <- settle()
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      holder = nodes.collect { case (0, ptr) if nodeKeys(0, ptr.id).contains(key) => ptr }.head
+      converged = nodeCopy(2, holder.id) == nodeCopy(0, holder.id)
+      _ = target.target = Some(holder.id)
+      opens = countHoldOpens()
+      result <- sweep(2, repairer, DeferralState())
+    yield
+      withClue("store 2 holds the node as the other stores do: "):
+        converged shouldBe true
+      opens.get shouldBe 0
+      result.incomplete should be >= 1
+
   test("sweeping a store of another pool is rejected"):
     val repairer = StoreRepairer(client, SeamTarget())
     recoverToSucceededIf[IllegalArgumentException]:

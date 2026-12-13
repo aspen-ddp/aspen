@@ -38,6 +38,9 @@ what a stability run shows.
 - `heldAttempt` is unchanged: it already reads the whole object (`only = None`), uses the caller's minimum timestamp
   (`HLCTimestamp.Zero` for the sweep) and sets `awaitSettle`.
 - A failed held attempt leaves the node for the next sweep, as a deferred node is left today.
+- Added after the final review: the sweep holds only when the store's copy differs from the read on a deferred part
+  (`HoldWhen.Behind`). Every bootstrap store sweeps every node, and a lock-deferred read alone says nothing about the
+  store being behind; without this, every store current on a hot node would hold it every sweep.
 - The proofs are untracked repair transactions, so they write no marks. A held marker batch waits at most one hold
   (`WriteHoldPolicy.limit`, 2 s) and retries as any writer does.
 

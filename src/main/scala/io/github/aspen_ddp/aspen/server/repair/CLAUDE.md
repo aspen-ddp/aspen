@@ -33,9 +33,10 @@
   `newRepairTransaction` is for repair proofs only
 - `StoreRepairer.sweepBootstrapTrees` reconciles one bootstrap store's copy of every node (all tiers,
   `TieredKeyValueList.foreachNode`) of the bootstrap pool's own errorTree and unackedCommitsTree, whose writes run
-  untracked so a miss leaves no entry. Each node goes through `repairUpdate` with no minimum timestamp, `mayHold` but
-  not `mayCountProofs`: a lock-deferred node gets the held attempt (a hot bootstrap-pool object makes its ErrorTree
-  node hot, and the hold keeps marker writes off it), never the counted proof, which would collide with marker
+  untracked so a miss leaves no entry. Each node goes through `repairUpdate` with no minimum timestamp,
+  `HoldWhen.Behind` and not `mayCountProofs`: a lock-deferred node whose copy here differs from the read on a deferred
+  part (`behindOnDeferred`; a store current on a hot node must not hold it) gets the held attempt (a hot
+  bootstrap-pool object makes its ErrorTree node hot, and the hold keeps marker writes off it), never the counted proof, which would collide with marker
   traffic; always over the whole node (never only the keys a lock deferred: a later
   missed untracked write records nothing), keyed `sweepDeferralKey` (prefix 2, kept by `DeferralState.retain`;
   pruned by `retainSweep` after a complete walk). It creates and deletes no entries; an unreadable node counts as
@@ -58,7 +59,8 @@
   about one sweep interval plus a tick. While the bootstrap pool is unreadable, each sweep runs to its 90 s deadline,
   so a bootstrap store holds a scan slot for most of each retry interval (there are only IDA-width such stores)
 - Write holds (repair-process 8.4; design `docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md`):
-  a pass with `mayHold` (the entry scan and the bootstrap sweep) whose first reconcile is lock-deferred (`deferredKeys` non-empty
+  an entry-scan pass (`HoldWhen.LockDeferred`; the bootstrap sweep only when behind, `HoldWhen.Behind`) whose first
+  reconcile is lock-deferred (`deferredKeys` non-empty
   or `objectLevelDeferred`) escalates in the same pass to `StoreRepairer.heldAttempt`, governed by the constructor's
   `WriteHoldPolicy` (`Default`: enabled, `limit` 2 s, `openWait` 300 ms, `drainWait` 1 s). It preallocates
   `HeldProofIds` (`keys`, `objectLevel`), opens a hold exempting both (`client.openWriteHold`, `drainExcluding` the

@@ -391,7 +391,7 @@ orders first. A key already gone makes `deleteIfPresent` false and the callback 
 ### 6.1 Steps
 
 ```
-repairUpdate(store, ptr, minTimestamp, entryKey, policy, deferral, mayHold, mayCountProofs):
+repairUpdate(store, ptr, minTimestamp, entryKey, policy, deferral, hold, mayCountProofs):
   snap = target.snapshot(store, ptr)              -- Frontend.snapshotForRepair, on the executor
   snap = snap.copy(only = deferral.deferredKeys(entryKey)            (only with mayCountProofs),
                    minTimestamp = minTimestamp,
@@ -399,7 +399,8 @@ repairUpdate(store, ptr, minTimestamp, entryKey, policy, deferral, mayHold, mayC
   os   = client.read(ptr)                         -- a full read: only full reads report locks
   first = reconcile(snap, os); if os.timestamp < minTimestamp: first.stale = true
           (RepairSlotOccupied: dropOccupant, then stale)                              -- 6.5
-  if mayHold && writeHold.enabled && first is lock-deferred:                          -- 8.4
+  if writeHold.enabled && first is lock-deferred                                      -- 8.4
+     && (hold == LockDeferred || the copy differs from os on a deferred part):
       (snap, os, first) = heldAttempt(...)        -- the held read's attempt, or the first one if the attempt
                                                   -- failed at or before its reconcile
   passes = deferral.record(entryKey, first)       -- once per pass
@@ -415,7 +416,9 @@ otherwise loads it from the backend (`SnapshotRead`). A snapshot is a fresh copy
 "Lock-deferred" means `deferredKeys` non-empty or `objectLevelDeferred`. The held attempt (8.4) takes its own snapshot
 and read and reconciles the whole object (`only = None`, `awaitSettle` set), so the triple recorded for the pass is
 the one its result came from, and a fallback proof at `proofAfterDeferrals` proves from that same read. The entry
-scan passes both flags; the bootstrap sweep passes `mayHold` only (10.1): it holds, but never runs the counted proof.
+scan holds on any lock-deferred pass (`HoldWhen.LockDeferred`) and counts proofs; the bootstrap sweep (10.1) holds
+only when the store's copy differs from the read on a deferred part (`HoldWhen.Behind`, `behindOnDeferred`) and never
+runs the counted proof.
 
 ### 6.2 What the executor does at install
 
@@ -791,7 +794,8 @@ still recorded, so that store is not resent to. `release()` sends `ReleaseWriteH
 failed send skips no other), and stops the resends.
 
 **The held attempt** (`StoreRepairer.heldAttempt`, `WriteHoldPolicy`: enabled, `limit` 2 s, `openWait` 300 ms,
-`drainWait` 1 s), run when a pass's first reconcile is lock-deferred and `mayHold` is set (the entry scan and the bootstrap sweep, 10.1):
+`drainWait` 1 s), run when a pass's first reconcile is lock-deferred (the entry scan; the bootstrap sweep only when the store is behind
+on a deferred part, 10.1):
 
 1. Preallocate the proofs' ids (`HeldProofIds`: one for the key proof, one for the object-level proof) and open the
    hold with both exempt.
@@ -858,8 +862,8 @@ that. The proofs are exempt from every hold on the object. Every hold expires.
 * A hot object written by tracked writers: the marks of writes that committed while the store was still behind arrive
   `errorTimeout` after their commits, so they can rewrite or re-create the entry after the held pass reconciled it.
   The next pass finds the store current and deletes the entry cheaply (no lock, no hold); nothing is deferred.
-* The bootstrap tree sweep (10.1) runs the held attempt too, with minimum timestamp `HLCTimestamp.Zero`, but never the
-  counted proof: a node whose held attempt fails waits for the next sweep, about one `bootstrapSweepInterval`. A marker
+* The bootstrap tree sweep (10.1) runs the held attempt too, with minimum timestamp `HLCTimestamp.Zero`, only on a
+  store whose copy differs from the read on a deferred part, and never the counted proof: a node whose held attempt fails waits for the next sweep, about one `bootstrapSweepInterval`. A marker
   batch held by such a hold waits at most one limit, then votes as any writer does.
 
 ---
@@ -930,12 +934,15 @@ store that misses one gets no entry. `StoreRepairer.sweepBootstrapTrees` heals i
 `bootstrapSweepInterval`, independent of the scan back-off; after the entry scan settles when both are due), it
 reconciles the store's copy of every node of both trees, every tier
 (`TieredKeyValueList.foreachNode`), through `repairUpdate` with no minimum timestamp, never narrowed to deferred keys
-(a later missed untracked write records nothing), keyed `sweepDeferralKey`. A node whose reconcile a lock defers gets
-the held attempt (8.4, `mayHold`): these nodes are hot whenever a bootstrap-pool object is, since every failed apply of
+(a later missed untracked write records nothing), keyed `sweepDeferralKey`. A node whose reconcile a lock defers, on a
+store whose copy differs from the read on a deferred part, gets the held attempt (8.4, `HoldWhen.Behind`): these nodes are hot whenever a bootstrap-pool object is, since every failed apply of
 a hot object re-marks it and so rewrites its node, and the hold keeps the marker writes from voting, so the proof meets
 none of them and the store catches up on the node in that sweep. The counted proof after `proofAfterDeferrals` passes
 never runs here (`mayCountProofs` false): it holds nothing and would collide with that marker traffic. A held attempt
-that fails leaves the node for the next sweep. A node deleted under the walk, an unreadable node, or one skipped because the store stopped being
+that fails leaves the node for the next sweep. Every bootstrap store sweeps every node, so a store whose copy already
+matches the read on the deferred parts does not hold: it is current as of the read, the lock is a writer in flight
+that it applies as any other, and a later sweep catches a miss of it. Holds on a hot node so come only from a behind
+store, as in the entry scan (two at once is two behind stores, the exceptional case of 8.4). A node deleted under the walk, an unreadable node, or one skipped because the store stopped being
 repairable or the sweep was cancelled counts as incomplete. `SweepResult.needsAnotherPass` (anything reconciled or
 incomplete, or a walk that missed nodes) makes the next sweep come at the floor. A missed untracked write therefore
 stays unhealed for at most about one sweep interval (60 s, jittered up to 75 s) plus a tick and the sweep itself,

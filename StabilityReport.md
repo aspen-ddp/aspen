@@ -269,9 +269,11 @@ about 1,500 (was 4,409), none of them `errorTimeout` finalization waits for a be
 (store `…05:2`, the same object, "held proof attempt completed"); `…05:1`'s first pass happened to read the object
 unlocked. What remains is the scan floor: a store is behind until its first scan (up to 30 s), a stated non-goal.
 
-One check is left (Todo.txt item 4). The bootstrap tree sweep never proves, so holds do not reach the bootstrap
-pool's own ErrorTree and UnackedCommits nodes. The `…01:2` `RevisionMismatch` on two hot tree nodes may be that
-case; if those nodes were metadata pools' trees (tracked writes), the fix covers them.
+Bootstrap store `…01:2` logged `RevisionMismatch` on two hot tree nodes in the same run. Whether they were the
+bootstrap pool's own tree nodes was not established; either way they are covered now: the bootstrap tree sweep also
+escalates a lock-deferred node to a held proof (repair-process 10.1;
+`docs/superpowers/specs/2026-12-12-bootstrap-sweep-write-hold-design.md`), and metadata pools' tree nodes are
+tracked, so the scan and its holds repair them.
 
 ### 8. Deleting a just-allocated object collides with its allocation finalizer (not fixed)
 

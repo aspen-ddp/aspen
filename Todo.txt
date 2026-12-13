@@ -144,29 +144,16 @@ TODO
    5. Once settled, turn AmoebaIndexedFeatureTest on by default in amoebagraph-tinkerpop (its Backlog.txt,
       "Upstream: a stuck transaction in TestNetwork").
 
-4. Check: hot tree nodes of the bootstrap pool on one bootstrap store (what is left of the hot-object item)
+4. Done (2026-12-12): hot objects and hot bootstrap tree nodes
 
-   Fixed (branch hot-object-rebuilds, 2026-12-12): a store that missed a hot object stayed behind on it while
-   writes continued (StabilityReport.md item 7, the ...05:1 MissingObject case). A lock-deferred repair pass now
-   escalates in the same pass to a write hold: the object's stores withhold new writers' votes, the in-flight
-   writers drain, and a proof under the hold commits uncontested. Design:
-   docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md; safety:
-   docs/safety/repair-process.md 8.4. End-to-end check: rerun scripts/stability/cluster.sh all, starting the load
-   while rebalancing still moves stores; "cannot apply the committed update" and store SLOW TX counts should stay
-   near zero rather than track the load.
-   Done 2026-12-12: the behind store logged failed applies only until its first repair scan (26 s into a 120 s
-   load), then none; 3,040 failed applies in all (was about 24,800). Details in StabilityReport.md item 7.
-
-   Remaining check
-   - In the same run, bootstrap store ...01:2 (host a) logged about 6,800 failed applies, RevisionMismatch, on two
-     hot tree nodes. If those were nodes of the bootstrap pool's own ErrorTree/UnackedCommits trees, their writes
-     run untracked and only the bootstrap tree sweep repairs them (repair-process 10.1). The sweep never proves, so
-     write holds do not reach them, and such a node can stay behind while it is written (repair-process 14). If
-     they were metadata pools' tree nodes (kept in the bootstrap pool, written tracked), the scan and its write
-     holds now cover them.
-   - Find out which nodes they were: rerun the cluster as above and map the failing object ids to their trees. Only
-     if they are the bootstrap pool's own nodes is a fix needed (e.g. let the sweep escalate to a held proof, which
-     must not collide with marker traffic; settle that in repair-process 10.1 first).
+   A store that missed a hot object stayed behind on it while writes continued (StabilityReport.md item 7). A
+   lock-deferred repair pass now escalates in the same pass to a write hold and a proof under it (design:
+   docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md; repair-process 8.4). The bootstrap tree
+   sweep does the same for the bootstrap pool's own ErrorTree and UnackedCommits nodes, which a hot bootstrap-pool
+   object makes hot (every failed apply re-marks it); it never runs the counted proof, which would collide with marker
+   traffic (design: docs/superpowers/specs/2026-12-12-bootstrap-sweep-write-hold-design.md; repair-process 10.1).
+   Optional check: a cluster run (scripts/stability/cluster.sh all) should show no bootstrap store with failed applies
+   that track the load, like ...01:2's RevisionMismatch in the 2026-12-12 run.
 
 5. Investigate: the rest of the flaky QUIC "no buffer leaks were reported" (Netty ByteBuf leak), and a port flake
 

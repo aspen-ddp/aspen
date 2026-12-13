@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.network.{TxMessage, TxResolved}
+import io.github.aspen_ddp.aspen.common.network.{TxMessage, TxPrepare, TxResolved}
 import io.github.aspen_ddp.aspen.common.transaction.{ExclusiveRevisionLock, SharedRevisionLock, TransactionDescription, TransactionId}
 
 import java.util.UUID
@@ -161,6 +161,45 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       after shouldBe Some(ptr.toArray.toList)
       audit.replaySafeWith(reason).flatMap(_.description.requirements) should contain (
         SharedRevisionLock(ptr, state.revision))
+
+  // An object deleted straight after its allocation meets the action's SharedRevisionLock on it. The stores' votes on
+  // the deletion wait for the lock's release instead of colliding with it (Tx.awaitableHolders), so the deletion
+  // commits without an abort and a retry. Here the stores keep the lock until the test delivers its resolution
+  atest("a deletion that meets the action's shared lock waits for it, then commits"):
+    @volatile var target: Option[TransactionId] = None
+    val held = new java.util.concurrent.ConcurrentLinkedQueue[TxMessage]()
+    def pumpUntil(done: => Boolean, millis: Long): Future[Unit] =
+      val until = System.nanoTime() + millis * 1000000
+      def loop(): Future[Unit] =
+        if done || System.nanoTime() > until then Future.unit
+        else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => loop())
+      loop()
+    for
+      ptr <- allocate()
+      _ <- removeEntry(ptr)
+      before <- client.read(ptr)
+      _ = net.dropTxMessage = (m: TxMessage) => m match
+        case p: TxPrepare if p.txd.requirements.contains(SharedRevisionLock(ptr, before.revision)) =>
+          target = Some(p.transactionId); false
+        case r: TxResolved if target.contains(r.transactionId) => held.add(r); true
+        case _ => false
+      action = new AllocationFinalizationAction(client, txdFor(ptr), ptr)
+      _ = action.execute()
+      _ <- pumpUntil(!held.isEmpty, 2000)
+      tx = client.newTransaction()
+      _ = tx.setRefcount(ptr, before.refcount, before.refcount.setCount(0))
+      deletion = tx.commit()
+      _ <- pumpUntil(deletion.isCompleted, 100)
+      waited = !deletion.isCompleted
+      _ = net.dropTxMessage = _ => false
+      _ = held.forEach(m => net.deliverTransactionMessage(m))
+      outcome <- deletion.map(_ => None).recover { case e => Some(e) }
+      _ <- action.complete
+      _ <- waitForTransactionsToComplete()
+    yield
+      held should not be empty
+      waited shouldBe true
+      outcome shouldBe None
 
   // What makes a replay of the action's transaction harmless: once the object is deleted its revision lock fails, on
   // every backend (MapBackend keeps the zero-refcount state; the stores check it as missing)

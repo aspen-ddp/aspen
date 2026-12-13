@@ -58,7 +58,9 @@
   a writer that collides with held shared locks makes new shared lockers collide meanwhile, so it gets in on its
   retry. `RequirementsChecker.check` opens it only for a transaction blocked by nothing but shared holders at this
   store; the shared collision is raised after the requirement's own checks, so another failure (a stale revision)
-  is what gets reported, and such a writer opens no window (transaction-requirements 4). Two scopes, the same 250 ms
+  is what gets reported, and such a writer opens no window (transaction-requirements 4). A writer blocked only by
+  `SharedRevisionLock` holders waits for them (`Tx.awaitableHolders`, up to `Tx.CollisionWait`) instead of voting
+  abort, behind its window (transaction-requirements 8.4); one blocked by guards votes abort and retries. Two scopes, the same 250 ms
   (`SharedCollision.scope`): a collision with S, or a whole-object request's collision with G, opens the object window,
   which refuses new S lockers and guards; a key-level request's collision with G opens the window of every guarded
   key it names, at once, so a writer of several guarded keys is not starved
@@ -136,7 +138,8 @@
   answering `ObjectNotFound`: the miss predates it
 - A prepare that reaches a store after its transaction was finalized is not applied there: the store relies on
   missed-update repair. A collision is an ordinary abort vote, even with an already-completed transaction, except
-  one with a lock holder the transaction is built on (it requires the revision the holder writes): the store then
+  one with a lock holder the transaction is built on (it requires the revision the holder writes), or only with
+  `SharedRevisionLock` holders of the object (it gets in once they release, whatever their outcome): the store then
   withholds its vote until the holder releases its locks, or for `Tx.CollisionWait` (500 ms, checked at heartbeat),
   so a single writer's next transaction need not abort while a store is behind on the previous one's outcome. A
   `RevisionMismatch` on the revision of a transaction the store holds but has not applied waits the same way, and a

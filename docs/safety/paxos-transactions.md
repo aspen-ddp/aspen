@@ -72,7 +72,7 @@ votes on one object" argument rely on.
 | Driver retransmit | first send after 100 ms for the designated leader's first driver, after a random delay below 200 ms for every other (its constructor starts a new round); then every 3 s (`maxDelay`); backoff on a new round doubles up to 3 s, random delay below it | `SimpleTransactionDriver`, `cmdline/Main` |
 | Client retransmit | 1 s | `cmdline/ClientSession`, `SimpleAspenClient` |
 | Prefer-abort wait | 5 s from the Tx's creation | `Frontend.MissingDataWait` |
-| Collision wait | 500 ms, checked at the store heartbeat: a wait for a lock holder built on, or for a colliding commit waiting in lock order | `Tx.CollisionWait` |
+| Collision wait | 500 ms, checked at the store heartbeat: a wait for a lock holder built on or a `SharedRevisionLock` holder, or for a colliding commit waiting in lock order | `Tx.CollisionWait` |
 | UnackedCommits lookup stall warning | 5 s | `Frontend.UnackedLookupTimeout` |
 | Prepare-response cache (no driver yet) | 10 s, 1000 transactions | `Store.prepareResponseCache` |
 | Acceptor-since margin | 10 s | `server/rebuild/RebuildingStore.AcceptorSinceMargin` |
@@ -412,7 +412,8 @@ decided in `Tx.determineDisposition`, in this order:
    the Tx votes abort with a `TransactionCollision` naming the waiter, which ends any cycle of such waits across
    stores.
 6. Otherwise `RequirementsChecker.check`. If every failure is a collision with a lock holder this transaction builds on
-   (`Tx.awaitableHolders`: it requires the revision the holder writes, and the holder still holds its locks), the vote
+   or a `SharedRevisionLock` holder of the object (`Tx.awaitableHolders`: it requires the revision the holder writes,
+   or the holder only shares the object's lock; either way the holder still holds its locks), the vote
    is withheld for up to `Tx.CollisionWait`. Otherwise `VoteCommit` (no errors) or `VoteAbort`. Growing KeyValue
    updates are checked against `Frontend.maxKVSliceSize`, and on a rebuilt store that guards an object against
    inherited growth (`Frontend.inheritedGrowthLock`) a growing update of it votes abort (`InheritedGrowthLock`), never

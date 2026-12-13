@@ -2,31 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Fix: deleting a just-allocated object collides with its allocation finalizer
-
-   Symptom (load tool, alloc-delete op: allocate an object, then delete it at once)
-   - About 1 in 60 deletes aborts with TransactionCollision. Finalizer transactions that run after the delete
-     fail with MissingObject, logged by stores as "cannot apply the committed update ... MissingObject()". Retries
-     succeed and nothing is lost, but every collision costs a retry and every failed finalizer adds log noise.
-
-   Cause
-   - AllocationFinalizationAction (client/internal/allocation/AllocationFinalizationAction.scala) records the new
-     object in the pool's AllocationTree in a transaction that also takes tx.sharedLockRevision(newObject,
-     state.revision). The lock makes the transaction replay-safe (it cannot add the entry once the object is
-     deleted, because the lock fails). But it collides with any writer of the object, including the delete that
-     follows the allocation straight away.
-
-   Suggested fixes (settle the safety argument first: repair-process 9.2 treats absence from the AllocationTree as
-   possibly a late finalizer, never as a deletion)
-   - Have the delete wait for, or run after, its object's allocation finalizer when it comes from the same client
-     (the client knows which allocations it has in flight), so the two never race.
-   - Or have the finalizer, on a collision with a refcount-0 commit of the object, stop retrying: a proven
-     deletion (InvalidObject.provesDeletion) means there is nothing to record. It already skips an object that is
-     proven deleted before it starts.
-   - Or replace the shared revision lock with a requirement that does not collide with the deleting writer but
-     still fails once the deletion has applied (for example a requirement on the refcount being non-zero, if one
-     can be made that does not take an X lock). That needs a new or changed requirement kind and its own design.
-
 Investigate: the rest of the flaky QUIC "no buffer leaks were reported" (Netty ByteBuf leak), and a port flake
 
    Found and fixed (2026-12-12)

@@ -413,8 +413,10 @@ Additional rules:
   otherwise reports that error. After the requirement loop the window opens on every such object only if the
   transaction's only errors are those shared collisions and it has no non-object error (`onlySharedBlocked`). While it
   is open, new shared requests collide with their own transaction id: the waiting writer is not tracked, and a
-  self-id never looks like a completed holder to the driver. Residual: a writer that opens the window and then aborts
-  for reasons at other stores, or never retries, still makes shared lockers collide for up to 250 ms.
+  self-id never looks like a completed holder to the driver. A writer blocked by S holders alone does not vote abort:
+  it waits for them (8.4), and the window keeps new shared lockers out meanwhile, so it gets in once they release.
+  Residual: a writer that opens the window and then aborts for reasons at other stores still makes shared lockers
+  collide for up to 250 ms.
 * **Two window scopes** (`SharedCollision.scope`, the same 250 ms). A blocked request records each collision with a
   shared holder with its scope, and the windows open under the same `onlySharedBlocked` rule:
   * *Object scope* (`exclusiveWaitUntil`): a request's collision with S, or a whole-object request's collision with G
@@ -799,11 +801,12 @@ arrived. A hold only delays a vote, never decides or changes one, and takes no l
 Close and fail-stop drop the holds without waking the held Txs (such a store decides no more votes). Admitted
 transactions (in flight when the hold opened) and exempt ones (the repair proofs) pass it.
 
-### 8.4 `CollisionWait`: waiting out a holder the transaction is built on
+### 8.4 `CollisionWait`: waiting out a holder the transaction is built on, or a shared locker
 
 A transaction whose check fails only with collisions against holders it is **built on** (`Tx.buildsOn`: one of its
 `DataUpdate`, `VersionBump`, `ExclusiveRevisionLock`, `SharedRevisionLock` or KV `requiredRevision` requirements on that
-object requires the revision the holder writes; a key requirement such as `KeyRevision` is never built on) and that
+object requires the revision the holder writes; a key requirement such as `KeyRevision` is never built on), or against
+**`SharedRevisionLock` holders** of the object (`Tx.sharedLocker`), and that
 still hold locks here (`Frontend.holdsLocks`: a Tx in `transactions` holding locks, a commit held for its turn
 included; one finalized while held has left `transactions`, but the objects it changes stay pending in `heldCommits`, so
 a vote on them waits for its commit first) does not vote (`Tx.awaitableHolders`). It
@@ -813,8 +816,17 @@ in flight and waits for it to persist) or after `Tx.CollisionWait` (500 ms), che
 (`Store.heartbeat` -> `Tx.checkCollisionWait`), so a wait lasts up to about 1.5 s. On expiry the check runs once more
 and a remaining collision is an ordinary abort vote; a Tx whose wait expired never waits again (`collisionWaitExpired`).
 Recovered Txs, and any non-object error, never wait. A collision raised by the exclusive preference window names the Tx
-itself, which holds no locks, so it is never waited out. A collision with a holder the transaction does not build on is
-an immediate abort vote. `objectErrors` keeps one error per object, so a later error for an object masks an earlier one;
+itself, which holds no locks, so it is never waited out. A collision with any other holder is an immediate abort vote.
+
+A shared locker is waited out because its collision says the writer would get in once it releases, whatever its
+outcome: the S collision is raised only after the requirement's own checks pass (section 4), an S holder holds no other
+lock on the object (2.5), and a shared locker never changes the object. The writer's check also opened the preference
+window, which refuses new shared lockers meanwhile; a re-check that meets another S holder (one admitted before the
+window, or after it expired) opens the window again and waits for that one, within the same `CollisionWait`. The wait
+spares the writer an abort and a retry: notably, an object deleted straight after its allocation meets its
+`AllocationFinalizationAction`'s lock. Safety is that of every wait (no vote, no locks); a waiting writer that the
+other stores commit applies here as a non-voter, after which the shared locker's lock-only apply fails its re-check
+and is reported (8.5). `objectErrors` keeps one error per object, so a later error for an object masks an earlier one;
 the re-check after the wait only costs time.
 
 ### 8.5 A commit voter that cannot apply: fail-stop, poison
@@ -1023,7 +1035,8 @@ built on the first, waits). With `2t > w` at most one can gather `t` commit vote
 votes exceed `w - t`, or expires. A store that voted abort for the winner (it saw the loser first) still applies the
 winner, ignoring the loser's lock, and the loser then fails its revision check there. Safe by R1, R2, R4.
 
-Variants: exclusive vs shared (S holders block the writer, which opens the preference window); two key-level writers on
+Variants: exclusive vs shared (S holders block the writer, which opens the preference window and waits for them,
+8.4); two key-level writers on
 different keys (both commit) or the same key (collide); `WithinRange` vs `SetMin` (collide through R);
 `FullContentLock` vs a value writer (collide through C or K); `DoesNotExist(k)` vs `Insert(k)` (collide through N).
 

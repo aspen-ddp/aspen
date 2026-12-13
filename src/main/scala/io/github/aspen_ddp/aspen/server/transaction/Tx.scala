@@ -17,7 +17,7 @@ import scala.concurrent.duration._
 
 
 object Tx {
-  /** How long a transaction waits for a lock holder it is built on (`Tx.awaitableHolders`), or for a colliding
+  /** How long a transaction waits for a lock holder it is built on or a shared locker (`Tx.awaitableHolders`), or for a colliding
     * committed transaction waiting in lock order (`Tx.lockOrderBlocked`), before voting abort. Checked at the store's
     * heartbeat, so a wait that times out lasts up to one heartbeat (1 s) longer
     */
@@ -789,10 +789,19 @@ class Tx( trs: TransactionRecoveryState,
         endCollisionWait()
 
   /** The lock holders this transaction may wait for instead of voting abort: every failed requirement is a collision
-    * with a holder that this transaction is built on, one whose revision of the object it requires, and each holder
-    * still holds its locks here. That is a single writer's next transaction on an object arriving before this store
-    * learned the outcome of the previous one: the holder's commit, which the writer has already seen, makes the
-    * requirement pass. A collision with any other transaction is a real conflict and votes abort at once.
+    * with a holder that still holds its locks here and is either
+    *  - one this transaction is built on, one whose revision of the object it requires. That is a single writer's next
+    *    transaction on an object arriving before this store learned the outcome of the previous one: the holder's
+    *    commit, which the writer has already seen, makes the requirement pass; or
+    *  - a SharedRevisionLock holder of the object. Its collision is raised only once the requirement's own checks
+    *    pass (RequirementsChecker), and a shared locker holds no other lock on the object (DescriptionValidator), so
+    *    this writer gets in once the holder releases, whatever its outcome: a shared locker never changes the object.
+    *    Waiting spares the writer an abort and a retry. A just-allocated object deleted at once meets its allocation
+    *    finalizer's lock this way (AllocationFinalizationAction). A shared lock is held only until its transaction
+    *    resolves, and the exclusive preference window, which the colliding check opened, keeps new shared lockers out
+    *    meanwhile. Each re-check that collides again opens it again and waits for the holder it names, all within one
+    *    `Tx.CollisionWait`
+    * A collision with any other transaction is a real conflict and votes abort at once.
     *
     * Waiting gives no vote, which Paxos allows, and holds no locks, so waits cannot form a cycle. The wait ends when
     * the holders release their locks (Frontend.locksReleased), or after `Tx.CollisionWait`.
@@ -803,7 +812,8 @@ class Tx( trs: TransactionRecoveryState,
       None
     else
       val holders = objectErrors.toList.map:
-        case (oid, TransactionCollision(holder)) if buildsOn(oid, holder) && frontend.holdsLocks(holder) => Some(holder)
+        case (oid, TransactionCollision(holder))
+          if (buildsOn(oid, holder) || sharedLocker(oid, holder)) && frontend.holdsLocks(holder) => Some(holder)
         case (oid, RevisionMismatch()) => unappliedPredecessor(oid)
         case _ => None
       if holders.forall(_.isDefined) then Some(holders.flatten.toSet) else None
@@ -844,6 +854,10 @@ class Tx( trs: TransactionRecoveryState,
 
   /** This Tx has not yet released its objects (releaseObjects): it has neither applied its commit here nor concluded */
   def holdsObjects: Boolean = !objectsReleased
+
+  /** Whether `holder` holds a SharedRevisionLock on `oid` here: then it holds no other lock on it */
+  private def sharedLocker(oid: ObjectId, holder: TransactionId): Boolean =
+    holder != transactionId && objects.get(oid).exists(_.sharedLocks.contains(holder))
 
   /** Whether one of this transaction's requirements on `oid` requires the revision that `holder` writes */
   private def buildsOn(oid: ObjectId, holder: TransactionId): Boolean =

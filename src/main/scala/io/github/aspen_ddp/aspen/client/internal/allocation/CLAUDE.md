@@ -11,4 +11,6 @@
   orphan. It skips the entry only when the read proves the deletion (`InvalidObject.provesDeletion`). Any other read
   failure is retried. Read straight after resolution, the object's commit voters answer `AllocationPending` until they
   apply it (transaction-requirements 9.4); the read waits for that (`client/internal/CLAUDE.md`). Residual: an
-  object already below writeThreshold live copies reads as deleted and gets no entry
+  object already below writeThreshold live copies reads as deleted and gets no entry. A deletion straight after the
+  allocation meets the lock; the stores' votes on it wait for the lock's release rather than colliding
+  (`Tx.awaitableHolders`), so the deletion does not abort

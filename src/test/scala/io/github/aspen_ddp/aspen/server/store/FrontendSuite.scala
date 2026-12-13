@@ -2629,22 +2629,78 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     prepare(frontend, net, lockTxd(txid3, List(overwrite(op1)))).disposition shouldBe TransactionDisposition.VoteCommit
   }
 
-  test("a SharedRevisionLock holder blocks an overwrite until it resolves") {
+  test("a SharedRevisionLock holder blocks an overwrite until it resolves, which the overwrite waits for") {
     val (frontend, backend, net) = lockFixture()
 
     val a = lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0), overwrite(op1)))
     prepare(frontend, net, a).disposition shouldBe TransactionDisposition.VoteCommit
 
-    val b = prepare(frontend, net, lockTxd(txid2, List(overwrite(fencePtr))))
-    b.disposition shouldBe TransactionDisposition.VoteAbort
-    b.collisions shouldBe List(txid1)
+    sendPrepare(frontend, lockTxd(txid2, List(overwrite(fencePtr))), proposalId = None)
+    prepareResponses(net, txid2) shouldBe empty
 
     resolve(frontend, net, txid1, committed = true)
     backend.get(oid1).get.metadata.revision shouldBe ObjectRevision(txid1)
     backend.get(fenceOid).get.metadata.revision shouldBe rev0
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
 
-    prepare(frontend, net, lockTxd(txid3, List(overwrite(fencePtr)))).disposition shouldBe
+  test("a writer waiting for a SharedRevisionLock holder votes commit when the holder aborts") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
       TransactionDisposition.VoteCommit
+    sendPrepare(frontend, lockTxd(txid2, List(overwrite(fencePtr))), proposalId = None)
+    prepareResponses(net, txid2) shouldBe empty
+
+    resolve(frontend, net, txid1, committed = false)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  // An allocation's finalizer records the new object under a SharedRevisionLock on it, so a deletion straight after
+  // the allocation meets that lock (AllocationFinalizationAction)
+  test("a deletion blocked by a SharedRevisionLock holder waits for it, then votes commit") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
+      TransactionDisposition.VoteCommit
+    sendPrepare(frontend, lockTxd(txid2, List(RefcountUpdate(fencePtr, ObjectRefcount(1, 1), ObjectRefcount(2, 0)))))
+    prepareResponses(net, txid2) shouldBe empty
+
+    resolve(frontend, net, txid1, committed = true)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  test("a writer that fails on more than a SharedRevisionLock holder votes abort at once") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
+      TransactionDisposition.VoteCommit
+    val stale = DataUpdate(fencePtr, ObjectRevision(txid3), DataUpdateOperation.Overwrite)
+    sendPrepare(frontend, lockTxd(txid2, List(stale)))
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
+  }
+
+  test("a wait for a SharedRevisionLock holder ends with an abort vote after CollisionWait") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0))))
+    sendPrepare(frontend, lockTxd(txid2, List(overwrite(fencePtr))), proposalId = None)
+    val tx2 = frontend.transactions(txid2)
+    val start = System.nanoTime()
+
+    tx2.checkCollisionWait(start)
+    prepareResponses(net, txid2) shouldBe empty
+
+    tx2.checkCollisionWait(start + Tx.CollisionWait.toNanos)
+    val r = prepareResponses(net, txid2)
+    r.map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
+    r.head.collisions shouldBe List(txid1)
+  }
+
+  test("a shared locker refused by a waiting writer's preference window votes abort at once") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0))))
+    sendPrepare(frontend, lockTxd(txid2, List(overwrite(fencePtr))), proposalId = None)
+    prepareResponses(net, txid2) shouldBe empty
+
+    prepare(frontend, net, lockTxd(txid3, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
+      TransactionDisposition.VoteAbort
   }
 
   test("two SharedRevisionLock holders both vote commit") {
@@ -3007,9 +3063,9 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     // txid1 only locks the fence (an amoeba-disk block commit's SharedRevisionLock, say)
     prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
       TransactionDisposition.VoteCommit
-    // txid2 bumps the fence at the same revision (a takeover): it collides here but the other stores commit it
-    prepare(frontend, net, lockTxd(txid2, List(overwrite(fencePtr)))).disposition shouldBe
-      TransactionDisposition.VoteAbort
+    // txid2 bumps the fence at the same revision (a takeover): it waits for txid1 here, but the other stores commit it
+    sendPrepare(frontend, lockTxd(txid2, List(overwrite(fencePtr))), proposalId = None)
+    prepareResponses(net, txid2) shouldBe empty
     commitErrors(frontend, net, txid2) shouldBe Nil
     backend.get(fenceOid).get.metadata.revision shouldBe ObjectRevision(txid2)
 
@@ -3595,9 +3651,9 @@ class FrontendSuite extends AnyFunSuite with Matchers {
 
     prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
       TransactionDisposition.VoteCommit
-    // Collides here, but is committed by the other stores' votes. Its backend commit fails
-    prepare(frontend, net, lockTxd(txid2, List(overwrite(fencePtr)))).disposition shouldBe
-      TransactionDisposition.VoteAbort
+    // Waits for txid1 here, but is committed by the other stores' votes. Its backend commit fails
+    sendPrepare(frontend, lockTxd(txid2, List(overwrite(fencePtr))), proposalId = None)
+    prepareResponses(net, txid2) shouldBe empty
     resolve(frontend, net, txid2, committed = true)
 
     prepare(frontend, net, lockTxd(txid3, List(overwrite(fencePtr)))).disposition shouldBe
@@ -3621,7 +3677,9 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     prepare(frontend, net, lockTxd(txid1, List(SharedRevisionLock(fencePtr, rev0)))).disposition shouldBe
       TransactionDisposition.VoteCommit
     val delete = RefcountUpdate(fencePtr, ObjectRefcount(1, 1), ObjectRefcount(2, 0))
-    prepare(frontend, net, lockTxd(txid2, List(delete))).disposition shouldBe TransactionDisposition.VoteAbort
+    // The deletion waits for the shared locker, and commits elsewhere: it applies here as a non-voter
+    sendPrepare(frontend, lockTxd(txid2, List(delete)))
+    prepareResponses(net, txid2) shouldBe empty
     resolve(frontend, net, txid2, committed = true)
 
     prepare(frontend, net, lockTxd(txid3, List(overwrite(fencePtr)))).disposition shouldBe

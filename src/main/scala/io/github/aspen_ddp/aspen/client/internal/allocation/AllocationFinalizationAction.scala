@@ -39,7 +39,9 @@ class AllocationFinalizationAction(val client: AspenClient,
     * replay-safe: once the object is deleted its revision lock fails, so a replay or a later run never leaves an
     * orphan entry (transaction-requirements 9.4). The lock is shared: it fails on a deleted or changed object
     * just as an exclusive one does, and two runs of the action (a leader's and a recovery driver's finalizer) do not
-    * collide on it. It still collides with a concurrent write of the object, whose writer retries.
+    * collide on it. A concurrent writer of the object, such as a deletion straight after the allocation, waits at each
+    * store for the lock's release rather than colliding with it (Tx.awaitableHolders); this action's transaction
+    * still collides with a writer that voted first, and the retry finds the object changed or proven deleted.
     */
   // A failure fails the action, and the driver starts the finalizer again (FinalizerRunner.start)
   def execute(): Unit = client.retryStrategy.retryUntilSuccessful {

@@ -147,7 +147,7 @@ Bootstrap a single-host system. The pool uses 3-way replication, with read and w
 ./aspen host /tmp/aspen-test/bootstrap-host
 ```
 
-Next, mount a file system with the [AmoebaFS demo](https://github.com/aspen-ddp/amoebafs#nfs-server-demo)
+Next, mount a file system with [AmoebaFS](https://github.com/aspen-ddp/amoebafs#nfs-server-demo)
 or create a virtual disk with the
 [amoeba-disk guide](https://github.com/aspen-ddp/amoeba-disk/blob/main/docs/amoeba-disk-tcmu-setup.md).
 The [Operation guide](docs/Operation.md) covers adding hosts, devices and pools, and explains why the

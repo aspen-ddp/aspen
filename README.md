@@ -117,12 +117,12 @@ must first describe the basics of how it works.
 
 At it's core, Aspen is an object storage system that runs on top of the JVM. All operations
 are carried out through transactions that can update multiple objects simultaneously. They are
-atomic, consistent and durable, and serializable with respect to the object states they declare as
+atomic, consistent, durable, and serializable with respect to the object states they declare as
 requirements; see [docs/ACID.md](docs/ACID.md) for where that falls short of full ACID isolation.
 
 Object data is stored in logical DataStores that support pluggable backend implementations,
-such as RocksDB and a flat file of fixed-size segments. DataStores are not fixed in place and may be migrated 
-between physical hosts and storage devices while the system is running. 
+such as RocksDB and a flat file of fixed-size segments. DataStores are not fixed in place and may be 
+migrated between physical hosts and storage devices while the system is running. 
 
 StoragePools aggregate a collection of DataStores and define the replication or 
 erasure-coding strategy that is used for objects allocated within the pool. 

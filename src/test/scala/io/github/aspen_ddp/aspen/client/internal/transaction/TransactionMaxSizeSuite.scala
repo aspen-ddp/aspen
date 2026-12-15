@@ -1,13 +1,13 @@
 package io.github.aspen_ddp.aspen.client.internal.transaction
 
-import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, DataObjectState, ObjectSizeLimitExceeded, RangedWrite, RangedWriteState}
+import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, DataObjectState, ObjectSizeLimitExceeded, RangedWrite, TransactionSizeLimitExceeded, RangedWriteState}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.network.ClientId
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, KeyValueOperation, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, SetLeft, SetMin}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RequirementError, SliceSizeExceeded, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RequirementError, SliceSizeExceeded, TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.server.store.{KVObjectState, ObjectState, RequirementsChecker, RequirementsTesting}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -198,5 +198,34 @@ class TransactionMaxSizeSuite extends AnyFunSuite with Matchers {
       val err = intercept[ObjectSizeLimitExceeded](buildKV(b, ida, None))
       err.objectPointer should be (kp)
       err.maxObjectSize should be (ida.maxKVSliceSize(ida.minSliceSizeFor(SizeLimits.MaxObjectBytes)))
+  }
+
+  private def fourDataPointers: List[DataObjectPointer] =
+    (10 until 14).toList.map(i => DataObjectPointer(ObjectId(new UUID(0, i)), pool, Array[Byte]()))
+
+  private def overwriteAll(ptrs: List[DataObjectPointer]): TransactionBuilder =
+    val b = mkBuilder()
+    val data = DataBuffer(new Array[Byte](SizeLimits.MaxObjectBytes))
+    ptrs.foreach(b.overwrite(_, rev1, data))
+    b
+
+  test("four 8 MiB objects on a replicated pool exceed the per-store cap") {
+    val ida = Replication(3, 2)
+    val bldr = overwriteAll(fourDataPointers)
+    var built: Option[TransactionDescription] = None
+    bldr.onBuilt = Some(b => built = Some(b.description))
+    val err = intercept[TransactionSizeLimitExceeded](build(bldr, ida, None))
+    err.maxBytes should be (SizeLimits.MaxStoreTransactionBytes)
+    err.storeId.poolId should be (pool)
+    err.bytes should be (SizeLimits.storeTransactionBytes(built.get.serialize().size.toLong,
+      Iterator.fill(4)(SizeLimits.MaxObjectBytes.toLong)))
+  }
+
+  test("the same four objects build on an erasure-coded pool, where no store exceeds the cap") {
+    build(overwriteAll(fourDataPointers), ReedSolomon(5, 3, 4), None)
+  }
+
+  test("three 8 MiB objects build on a replicated pool") {
+    build(overwriteAll(fourDataPointers.take(3)), Replication(3, 2), None)
   }
 }

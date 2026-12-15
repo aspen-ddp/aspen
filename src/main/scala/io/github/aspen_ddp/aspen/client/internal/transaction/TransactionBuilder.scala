@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.client.internal.transaction
 
 import io.github.aspen_ddp.aspen.client.internal.allocation.{AllocationFinalizationAction, DeletionFinalizationAction}
-import io.github.aspen_ddp.aspen.client.{BlindKeyValueWrite, UnprovenCarriedRevision, RefcountSerialNotAdvanced, UnpinnedTransaction, AppendNotSupported, AppendPosition, ConflictingRequirements, MultipleDataUpdatesToObject, MultipleRefcountUpdatesToObject, ObjectSizeLimitExceeded, RangeWriteBeyondEnd, RangeWriteNotSupported, RangedWrite, RangedWriteState}
+import io.github.aspen_ddp.aspen.client.{BlindKeyValueWrite, UnprovenCarriedRevision, RefcountSerialNotAdvanced, UnpinnedTransaction, AppendNotSupported, AppendPosition, ConflictingRequirements, MultipleDataUpdatesToObject, MultipleRefcountUpdatesToObject, ObjectSizeLimitExceeded, RangeWriteBeyondEnd, RangeWriteNotSupported, RangedWrite, RangedWriteState, TransactionSizeLimitExceeded}
 import io.github.aspen_ddp.aspen.common.network.ClientId
 import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -253,8 +253,24 @@ class TransactionBuilder(
       addUpdate(kvu.pointer, KeyValueOperation.encode(kvu.operations, poolIDAMap(kvu.pointer.poolId)))
     }
 
+    checkStoreTransactionSizes(txd, updates)
+
     (txd, updates, startTimestamp)
   }
+
+  /** Throws TransactionSizeLimitExceeded for the store with the most bytes over `MaxStoreTransactionBytes` (lowest
+    * StoreId on a tie), counting what the store would receive exactly as StoreAdmission does
+    */
+  private def checkStoreTransactionSizes(txd: TransactionDescription, updates: Map[StoreId, TransactionData]): Unit =
+    val txdSize = txd.serialize().size.toLong
+    val over = updates.iterator
+      .map((storeId, td) =>
+        storeId -> SizeLimits.storeTransactionBytes(txdSize, td.localUpdates.iterator.map(_.data.size.toLong)))
+      .filter(_._2 > SizeLimits.MaxStoreTransactionBytes)
+      .toList
+    if over.nonEmpty then
+      val (storeId, bytes) = over.minBy((id, b) => (-b, id.poolId.uuid, id.poolIndex))
+      throw TransactionSizeLimitExceeded(storeId, bytes, SizeLimits.MaxStoreTransactionBytes)
 
   def allReferencedPoolIds: Set[PoolId] = synchronized {
     val objectPointers = requirements.flatMap {

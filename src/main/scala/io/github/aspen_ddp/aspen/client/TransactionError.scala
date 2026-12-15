@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.client
 import io.github.aspen_ddp.aspen.AspenError
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ObjectRefcount}
+import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
 sealed abstract class TransactionError extends AspenError
@@ -33,6 +34,13 @@ final case class RangeWriteBeyondEnd(objectPointer:ObjectPointer, currentLength:
   * effective slice limit (`StoragePool.maxSliceSize`), since that is what the stores enforce for key-value objects.
   */
 final case class ObjectSizeLimitExceeded(objectPointer:ObjectPointer, newLength: Long, maxObjectSize: Long) extends TransactionCreationError
+
+/** The transaction would give `storeId` more than `maxBytes` (`SizeLimits.MaxStoreTransactionBytes`) to log: `bytes` is
+  * what `SizeLimits.storeTransactionBytes` counts for its serialized description and object data. Stores refuse such
+  * a transaction, so the builder rejects it. When several stores exceed it, the one with the most bytes is reported
+  * (lowest StoreId on a tie)
+  */
+final case class TransactionSizeLimitExceeded(storeId: StoreId, bytes: Long, maxBytes: Long) extends TransactionCreationError
 
 /** Thrown when a transaction has no pin (see `Pins`: an update at a required revision, a version bump, a key update
   * that requires the key's revision while writing that key, or a refcount change) and was not marked with

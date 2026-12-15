@@ -13,6 +13,11 @@
   `maxSliceSize`. `StoragePool.maxObjectSize`/`ObjectAllocator.maxObjectSize` are always `Some`, never above the
   cap; `TransactionBuilder` throws `ObjectSizeLimitExceeded` past it, and for a new KV object checks its initial
   content against the cap-derived KV slice limit (later KV growth is checked by the stores)
+- Per-store transaction size: no store may be given more than 32 MiB (`SizeLimits.MaxStoreTransactionBytes`) by one
+  transaction, counted exactly as the stores do (`SizeLimits.storeTransactionBytes`: serialized description plus each
+  update's data and fixed overhead). `buildTransaction` throws `TransactionSizeLimitExceeded(storeId, bytes, maxBytes)`
+  for the worst store. Replication puts every object whole on every store, so four 8 MiB objects exceed it there but
+  not on an erasure-coded pool; split such work across transactions
 - Reads are untimed: they retry until they restore the object or fail fatally. `withReadTimeout(d)` returns an
   `ObjectReader` (`internal/ClientObjectReader`, `Limit.Each`) whose every read method fails with `ReadTimeout` after
   `d` and stops retrying. `ReadTimeout` is not an `InvalidObject` (it proves nothing about existence) and `readOptional` does not

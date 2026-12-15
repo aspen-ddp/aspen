@@ -277,67 +277,26 @@ contention. Thus it is well suited to concurrent updates.
   node do conflict, even if the keys differ. Use it for trees that have a single writer or are rarely updated.
 
 ### Object Size Limits
-Every object is capped at **8 MiB** (`common.SizeLimits.MaxObjectBytes`), whatever the pool. Pools, allocation
-groups and storage backends can lower that by capping the size of the slice any one DataStore holds for an object
-(`maxSliceSize`). **Applications should code against `maxObjectSize`**, the largest object, in bytes, that fits
-under both. It is exposed by `StoragePool` and `ObjectAllocator`. Its type is `Option[Int]`, but every pool and
-every group allocator always reports `Some`: a pool with no declared limit reports the 8 MiB cap. A pool's
-`maxObjectSize` already reflects its backend's limit: it is derived from the pool's effective slice limit, the
-smaller of the pool's and the backend's `maxSliceSize`, clamped to the slice that holds exactly 8 MiB under the
-pool's IDA (which is also what `StoragePool.maxSliceSize` reports). For an allocation group it is derived the same
-way from the group's own fixed `maxSliceSize` and IDA, at most 8 MiB, and is 8 MiB for a group with neither; every
-pool below the group accepts objects of that size.
+* **8 MiB per object.** No object may be larger, in any pool.
+* **32 MiB per store per transaction.** What one transaction gives any single DataStore to log, its description plus
+  the object data that store receives, may not exceed 32 MiB. Replicated pools send every store the whole object, so
+  four 8 MiB objects in one replicated pool already exceed it. Erasure-coded pools send each store about `1/k` of each
+  object (`k` the read threshold), so they carry several times as much.
+* **Pools and allocation groups may set lower limits.** A pool's backend may hold less, as an FSIF pool does when its
+  segments are sized for small objects. An allocation group picks one of its members for each allocation, so it may
+  declare a lower limit in order to include such pools: it promises only what every member can hold. Key-value
+  objects have a lower limit than data objects, because each slice keeps room for updates its store hasn't seen yet.
 
-`maxObjectSize` is derived from the effective `maxSliceSize` by the pool's IDA, and is exact to the byte:
-* Replication: `maxSliceSize` (every slice is a full copy)
-* ReedSolomon with read-threshold `k`: `k * maxSliceSize - 1`
-* RandomAccessReedSolomon: `(maxSliceSize / cellSize) * (k * cellSize) - 8`, the 8 being the length trailer
+Code against `maxObjectSize`, reported by the `StoragePool` or `ObjectAllocator` you allocate from, never against a
+hard-coded 8 MiB. The client rejects a transaction over a limit while building it, with `ObjectSizeLimitExceeded` or
+`TransactionSizeLimitExceeded`. Split larger writes across transactions, or spread them over objects in different
+pools.
 
-Results are capped at what an `Int` can address. A `maxSliceSize` below `ida.minSliceSize` (1, or `cellSize`
-for RandomAccessReedSolomon) admits no objects and is rejected.
-
-The limit is enforced twice. The client throws `ObjectSizeLimitExceeded` while building a transaction that
-would overwrite, append to, range-write or allocate a data object larger than `maxObjectSize`, or allocate a
-key-value object whose initial content would give a slice larger than the key-value limit described below (measured
-exactly as the stores measure it). Independently, each store votes to abort with `SliceSizeExceeded` if a slice
-would exceed its limit. The client's check is the exact inverse of the store's computation, so a transaction
-that passes it is never aborted for size alone. Updates that do not grow a slice that is already over the limit,
-such as shrinking or deleting the object, always pass the store's check. Later updates to key-value objects are
-checked only by the stores, since the client does not know the object's current content.
-
-Key-value objects have a lower limit than data objects. Transactions updating different keys of an object may commit on
-different sets of stores, so room is left in the slice for updates that a store hasn't seen yet. Their slices may only grow
-to about `writeThreshold / width` of the effective `maxSliceSize`, which is 2/3 of it for a `Replication(3, 2)` pool.
-
-A whole transaction is capped too: what it gives any one DataStore to log, its serialized description plus the data
-of every object it updates on that store, may not exceed **32 MiB** (`common.SizeLimits.MaxStoreTransactionBytes`).
-The client checks this while building the transaction and throws `TransactionSizeLimitExceeded`, naming the store
-with the most bytes; stores refuse such a transaction as well. Every production CRL is sized to hold a transaction of
-this size, so a transaction that builds is never dropped for size. How much of the cap an object uses depends on the
-pool's IDA:
-* Replication sends the whole object to every store, so four 8 MiB objects in one replicated pool already exceed it.
-* ReedSolomon and RandomAccessReedSolomon send each store a slice of about `1/k` of the object (`k` the read
-  threshold), so one transaction can carry several times as much object data.
-
-Split larger writes across transactions, or spread them over objects in different pools.
-
-The 8 MiB object cap and the 32 MiB per-store transaction cap are set by the current implementation (chiefly how
-the Crash Recovery Log stores a transaction) and could be raised in future releases. They are not limits of
-Aspen's design, so applications should read `maxObjectSize` rather than hard-code 8 MiB.
-
-How to set limits:
-* **Pool**: `createNewStoragePool(..., maxSliceSize, ...)`, or `--max-slice-size <bytes>` on `create-pool`.
-* **Allocation group**: `createAllocationGroup(name, level, maxSliceSize)`, or `--max-slice-size <bytes>` on
-  `create-allocation-group`.
-* **Store**: each store's `aspen-store-config.yaml` holds `pool-max-slice-size` (copied from the pool) and
-  `backend.max-slice-size` (the backend's own limit, from the pool's `RocksDBConfig`). For `fsif` pools, the backend's
-  limit is the segment size, which `create-pool` derives from `--max-object-size`. The store enforces the
-  smaller of the two and never consults network state or the transaction for it.
-
-Pool and group limits are fixed at creation and cannot be changed. A group's limit is either explicit or
-absent. A group's limit is a floor that every member meets: a limited group accepts members with no limit
-or with a limit at least as large as its own, and an unlimited group accepts only unlimited members.
-Otherwise joining fails with `MemberLimitIncompatible` before any state changes.
+Both caps come from the current implementation, not from Aspen's design. Every device's Crash Recovery Log must hold
+a transaction of the per-store cap within half of one of its files, so that cap sets the minimum size of every CRL,
+and the object cap leaves room for several objects within it. They may be raised in future releases.
+[Object Size Limits](Architecture.md#object-size-limits) in the Architecture document covers how each IDA turns a
+slice limit into an object limit, how limits are set, and how they are enforced.
 
 ### Allocation Group IDA Policy
 
@@ -355,7 +314,7 @@ no IDA and accepts any member.
 
 A TKVL tier's `maxNodeSize` may never exceed what its allocator can store, and violating this fails loudly
 with `NodeSizeExceedsAllocatorLimit` naming the tier, requested size and limit. For a tier allocating from a
-pool, the limit is the pool's key-value limit (see [Object Size Limits](#object-size-limits)) or its `maxObjectSize`,
+pool, the limit is the pool's key-value limit (see [Object Size Limits](Architecture.md#object-size-limits)) or its `maxObjectSize`,
 whichever is smaller. Key-value objects replicate their keys in every slice and IDA-slice only the values, so the limit
 does not increase with `k`. For a `DataObjectTKVL`, the limit is the pool's `maxObjectSize`.
 Tiers allocating from a group are checked against the group's current `maxObjectSize`, and again, in full,

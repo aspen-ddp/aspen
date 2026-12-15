@@ -493,12 +493,8 @@ The metadata entries for StoragePools contain the following items:
 * Roots of the Allocation, Error, and Unacknowledged Commits Trees
 * Backend configuration for the pool's DataStores
 
-The maximum slice size is the most any one DataStore will hold for a single object. The pool's backend
-configuration may carry its own limit, and the smaller of the two is the pool's effective limit. How much object
-data that allows depends on the IDA (see "Object Size Limits" in the [Usage Guide](UsageGuide.md)). Each store
-enforces the effective limit from its own config file, voting to abort any transaction that would grow a slice
-beyond it. Updates that do not grow a slice that is already over the limit, such as shrinking or deleting the
-object, always pass.
+The maximum slice size is the most any one DataStore will hold for a single object (see
+[Object Size Limits](#object-size-limits)).
 
 There are a few other items as well but those are the key elements. The array of StoreEnties requires 
 a bit more explanation. The StoreEntry is a tuple of (StorageDeviceId, HostId). The StorageDeviceId 
@@ -524,6 +520,42 @@ complications like missed transactions that add, delta, and change the size of o
 This skews the values between stores so an average is the best we can do. Another complication is 
 that not all backends can report an accurate number. RocksDB, for example, doesn’t immediately clean 
 up deleted data so it may report much higher usage than necessary.
+
+##### Object Size Limits
+Two global caps (`common.SizeLimits`) bound every transaction: no object may exceed **8 MiB**, and no transaction may
+give any one DataStore more than **32 MiB** to log, counting its serialized description and the object data that
+store receives. Both come from the Crash Recovery Log, which keeps one store's part of a transaction in a single log
+entry of at most half a CRL file, so the per-store cap sets the minimum size of every CRL (see
+[Implementation](#implementation)). They could be raised in future releases; they are not limits of the design.
+
+Below the 8 MiB cap, limits are expressed per slice. `maxSliceSize` is the most any one DataStore holds for one
+object. A pool may declare one at creation (`createNewStoragePool`, or `--max-slice-size` on `create-pool`), and its
+backend may impose its own, such as an FSIF pool's segment size. Each store enforces the smaller of the two, read from
+its own config file. An allocation group may declare one too (`createAllocationGroup`, or `--max-slice-size` on
+`create-allocation-group`). A group's limit is a floor its members must meet: a pool or group may join only if it has
+no limit or one at least as large, so an allocation sized for the group fits whichever member is chosen. An
+unlimited group accepts only unlimited members. All of these limits are fixed at creation.
+
+Pools and allocators report the largest object they accept as `maxObjectSize`. It is exact to the byte, at most
+8 MiB, and derived from the slice limit by the IDA (`k` is the read threshold):
+* Replication: `maxSliceSize`, since every slice is a full copy
+* ReedSolomon: `k * maxSliceSize - 1`
+* RandomAccessReedSolomon: `(maxSliceSize / cellSize) * (k * cellSize) - 8`, the 8 being the length trailer
+
+Key-value objects have a lower limit. Updates to different keys of one object may commit on different sets of
+stores, so each slice keeps room for updates its store hasn't seen yet: it may grow to only about
+`writeThreshold / width` of `maxSliceSize`, 2/3 of it for a `Replication(3, 2)` pool.
+
+How much of the per-store cap an object uses also depends on the IDA. Replication sends every store the whole
+object, so four 8 MiB objects in one replicated pool already exceed 32 MiB. Erasure-coded pools send each store
+about `1/k` of each object.
+
+The limits are enforced twice. While building a transaction, the client throws `ObjectSizeLimitExceeded` or
+`TransactionSizeLimitExceeded`; its checks are the exact inverse of the stores', so a transaction that builds is
+never aborted for size. Later updates to key-value objects are the exception, since the client doesn't know their
+current content. Stores check independently: they vote to abort with `SliceSizeExceeded` when a slice would grow past
+its limit, and drop a prepare over the transaction cap. An update that doesn't grow a slice that is already over the
+limit, such as shrinking or deleting the object, always passes.
 
 ##### Metadata Pools
 Every pool has an allocation tree, an error tree and an unacknowledged commits tree, and these grow along with the
@@ -587,9 +619,8 @@ AllocationGroups exist to spread object allocations across a group of StoragePoo
 AllocationGroups. Similar to StorageDeviceSets, AllocationGroups use the same Leveling strategy to 
 form groups of groups for allocation purposes.
 
-An AllocationGroup may carry a maximum slice size, fixed at creation. The group's limit is a floor: a pool or
-group may only join if it has no limit or one at least as large as the group's, so every allocation from the
-group fits whichever member is chosen. An unlimited group accepts only unlimited members.
+An AllocationGroup may carry a maximum slice size, fixed at creation, that every member must meet (see
+[Object Size Limits](#object-size-limits)).
 
 An AllocationGroup also has an IDA policy, fixed at creation. Under the default `ExactMatch` policy the group is
 created with an IDA and every member pool or group must have an IDA equal to it (same type and every parameter);
@@ -752,17 +783,10 @@ resume the transactions from where they left off.
 The CRL limits how much in-flight transaction state a device admits. When that limit is reached and 
 disk space allows, the CRL grows by adding a whole file, up to a configured cap and only while the 
 device keeps a configured fraction of its space free, which raises the limit. A CRL never shrinks. 
-A single transaction is bounded too, by two global caps: no object may exceed 8 MiB 
-(`SizeLimits.MaxObjectBytes`), and no transaction may give any one store more than 32 MiB to log, 
-counting its description and the object data that store receives (`SizeLimits.MaxStoreTransactionBytes`). 
-The client rejects a transaction over either cap while building it (`ObjectSizeLimitExceeded`, 
-`TransactionSizeLimitExceeded`), and every CRL file is at least 64 MiB + 16 KiB, so half of one holds 
-a transaction of the per-store cap. Replicated pools send each store the whole object; erasure-coded 
-pools send about 1/k of it, so they carry more object data per transaction. Stores still drop, unsaved, 
-a prepare over the cap or over their CRL's bound, as a backstop for clients that bypass the builder.
-Both caps come from the current implementation, chiefly the CRL's rule that one store's transaction fits in
-one log entry of at most half a file, and could be raised in the future. They are not limits of the
-system's design.
+A single transaction is bounded too: no store may be given more than 32 MiB of it to log, and every CRL 
+file is at least 64 MiB + 16 KiB, so half of one holds a transaction of that size (see 
+[Object Size Limits](#object-size-limits)). Stores drop, unsaved, a prepare over the cap or over their 
+CRL's bound, as a backstop for clients that bypass the transaction builder.
 
 Each StorageDevice has its own CRL, stored on the device itself and shared by the DataStores it hosts. 
 A device's in-flight transaction state therefore travels with the drive, so a drive can be pulled out of 

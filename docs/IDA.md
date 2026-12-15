@@ -132,8 +132,8 @@ on appends or ranged writes must allocate its objects from Replication or Random
 groups normally accept only members with exactly the group's IDA, which keeps an application's objects in pools with
 the capabilities it expects (see "Allocation Group IDA Policy" in the [Usage Guide](UsageGuide.md)).
 
-Pool limits on object size are also derived from the IDA. See "Object Size Limits" in the
-[Usage Guide](UsageGuide.md).
+Pool limits on object size are also derived from the IDA. See
+[Object Size Limits](Architecture.md#object-size-limits) in the Architecture document.
 
 ## A Primer on Forward Error Correction
 

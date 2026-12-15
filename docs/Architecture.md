@@ -760,6 +760,9 @@ The client rejects a transaction over either cap while building it (`ObjectSizeL
 a transaction of the per-store cap. Replicated pools send each store the whole object; erasure-coded 
 pools send about 1/k of it, so they carry more object data per transaction. Stores still drop, unsaved, 
 a prepare over the cap or over their CRL's bound, as a backstop for clients that bypass the builder.
+Both caps come from the current implementation, chiefly the CRL's rule that one store's transaction fits in
+one log entry of at most half a file, and could be raised in the future. They are not limits of the
+system's design.
 
 Each StorageDevice has its own CRL, stored on the device itself and shared by the DataStores it hosts. 
 A device's in-flight transaction state therefore travels with the drive, so a drive can be pulled out of 

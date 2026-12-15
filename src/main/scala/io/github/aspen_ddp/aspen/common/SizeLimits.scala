@@ -2,7 +2,10 @@ package io.github.aspen_ddp.aspen.common
 
 import io.github.aspen_ddp.aspen.common.ida.IDA
 
-/** Global hard caps on object and transaction sizes. Every layer that sizes or checks them uses these values */
+/** Global hard caps on object and transaction sizes. Every layer that sizes or checks them uses these values.
+  * Both caps come from the current implementation (chiefly the CRL, whose stream floor `CrlSizingDefaults.MinStreamBytes`
+  * is derived from `MaxStoreTransactionBytes`), not from the system's design, and could be raised in the future
+  */
 object SizeLimits:
   /** The largest object any pool may hold: 8 MiB */
   val MaxObjectBytes: Int = 8 << 20

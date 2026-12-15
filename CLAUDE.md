@@ -43,8 +43,9 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
   are dispersed across its stores
 - **AllocationGroups**: allocate from member pools and child groups. `maxSliceSize` is the source of truth for
   object-size limits below the global 8 MiB cap (`common.SizeLimits.MaxObjectBytes`), which every pool and group
-  also enforces. Ordinary pools keep their ErrorTree/AllocationTree/UnackedCommits trees in metadata pools;
-  metadata pools in the bootstrap pool; pool state objects always in the bootstrap pool (details:
+  also enforces (the 8 MiB and 32 MiB per-store transaction caps come from the current implementation, mainly the
+  CRL, and could be raised; they are not design limits). Ordinary pools keep their ErrorTree/AllocationTree/
+  UnackedCommits trees in metadata pools; metadata pools in the bootstrap pool; pool state objects always in the bootstrap pool (details:
   `common/metadata/CLAUDE.md`)
 - **Read threshold** is `IDA.consistentRestoreThreshold`, never `restoreThreshold`: the number of stores that must
   agree on an object's revision to know which copy is current. It is a majority for every IDA, and

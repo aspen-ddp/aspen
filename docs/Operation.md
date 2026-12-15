@@ -425,7 +425,8 @@ Options:
 
 Whatever the limits, no object may exceed 8 MiB, and no transaction may send more than 32 MiB to a single DataStore.
 Clients reject transactions over either cap when building them (see "Object Size Limits" in the
-[Usage Guide](UsageGuide.md)).
+[Usage Guide](UsageGuide.md)). Both caps come from the current implementation and could be raised in the future;
+they are not limits of the system's design.
 
 A pool works best when its set has at least as many devices, on as many different hosts, as its width.
 If there are fewer, some devices hold more than one of the pool's DataStores, so losing one device

@@ -321,6 +321,10 @@ pool's IDA:
 
 Split larger writes across transactions, or spread them over objects in different pools.
 
+The 8 MiB object cap and the 32 MiB per-store transaction cap are set by the current implementation (chiefly how
+the Crash Recovery Log stores a transaction) and could be raised in future releases. They are not limits of
+Aspen's design, so applications should read `maxObjectSize` rather than hard-code 8 MiB.
+
 How to set limits:
 * **Pool**: `createNewStoragePool(..., maxSliceSize, ...)`, or `--max-slice-size <bytes>` on `create-pool`.
 * **Allocation group**: `createAllocationGroup(name, level, maxSliceSize)`, or `--max-slice-size <bytes>` on

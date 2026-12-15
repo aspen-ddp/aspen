@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.server.store
 
-import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.{DataBuffer, SizeLimits}
 import io.github.aspen_ddp.aspen.common.network.TxPrepare
 import io.github.aspen_ddp.aspen.common.objects.ObjectId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -90,7 +90,7 @@ final class StoreAdmission(storeId: StoreId,
       case None if admission.full(tier) => PrepareAdmission.Full
       case None =>
         val stxd = m.txd.serialize()
-        val bytes = CrlAdmission.TxOverheadBytes + stxd.size + dataBytes(m.objectUpdates)
+        val bytes = SizeLimits.storeTransactionBytes(stxd.size, m.objectUpdates.iterator.map(_.data.size.toLong))
         if bytes > crl.maxTransactionBytes then
           oversized(txid, bytes)
         else if admission.tryAdmit(bytes, tier) then

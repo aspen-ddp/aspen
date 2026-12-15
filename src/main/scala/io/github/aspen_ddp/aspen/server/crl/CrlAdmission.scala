@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.server.crl
 
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.metadata.fixed_ids
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -166,25 +167,23 @@ object CrlAdmission:
   /** A store's retained charge at one moment. Compared by identity, never by value: each retain or release replaces it */
   final class Retained private[CrlAdmission] (val bytes: Long)
 
-  /** SimpleCRL's static record of a saved transaction (LogContent.staticDataSize): TxId 33, txd location 14,
-    * disposition 1, Paxos state 11, object-update count 4. Rewritten with each save; the latest is the live one
-    */
-  val TxOverheadBytes: Long = 63
+  /** See `SizeLimits.TxOverheadBytes` */
+  val TxOverheadBytes: Long = SizeLimits.TxOverheadBytes
 
   /** SimpleCRL's record of an applied stub (Stub.StaticSize): its TxId 33 and start timestamp 8. Charged without
     * a check, so stubs are never dropped or held back, but count toward the evacuation budget new prepares are
     * admitted against */
   val AppliedStubBytes: Long = 41
 
-  /** Per object update in that record: object UUID 16 + data location 14 */
-  val ObjectUpdateOverheadBytes: Long = 30
+  /** See `SizeLimits.ObjectUpdateOverheadBytes` */
+  val ObjectUpdateOverheadBytes: Long = SizeLimits.ObjectUpdateOverheadBytes
 
   /** What an object update's data costs the CRL */
-  def objectUpdateBytes(dataSize: Long): Long = dataSize + ObjectUpdateOverheadBytes
+  def objectUpdateBytes(dataSize: Long): Long = SizeLimits.objectUpdateBytes(dataSize)
 
   /** What a transaction state the CRL holds is counted for: its record, description and object data */
   def recoveredBytes(trs: TransactionRecoveryState): Long =
-    TxOverheadBytes + trs.serializedTxd.size + trs.objectUpdates.iterator.map(ou => objectUpdateBytes(ou.data.size)).sum
+    SizeLimits.storeTransactionBytes(trs.serializedTxd.size, trs.objectUpdates.iterator.map(_.data.size.toLong))
 
   /** What a store's state in the CRL is counted for: its transaction states and its applied stubs */
   def recoveredBytes(state: StoreRecoveryState): Long =

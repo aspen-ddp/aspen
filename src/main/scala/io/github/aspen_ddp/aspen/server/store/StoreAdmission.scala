@@ -58,7 +58,9 @@ final class StoreAdmission(storeId: StoreId,
     * host-wide, so a transaction merely started on another store is not known here.
     *
     * Oversized: the transaction's counted bytes, with data already counted for an admitted one, would exceed
-    * `crl.maxTransactionBytes`, so saving it would kill the CRL (crash-recovery-log 10.20). Nothing is charged. Data
+    * `maxTransactionBytes`: the device CRL's `crl.maxTransactionBytes` (saving more would kill the CRL,
+    * crash-recovery-log 10.20) or the system-wide `SizeLimits.MaxStoreTransactionBytes`, whichever is smaller.
+    * Clients reject such a transaction at build time (`TransactionSizeLimitExceeded`). Nothing is charged. Data
     * arriving after a data-less prepare is dropped the same way, leaving the store as one that never received it: a commit elsewhere
     * reaches it through missed-update repair, and the data-less admission is released by the usual paths
     */
@@ -77,7 +79,7 @@ final class StoreAdmission(storeId: StoreId,
         val bytes = dataBytes(added)
         if added.isEmpty then
           PrepareAdmission.Admitted
-        else if a.bytes + bytes > crl.maxTransactionBytes then
+        else if a.bytes + bytes > maxTransactionBytes then
           oversized(txid, a.bytes + bytes)
         else if admission.tryAdmit(bytes, tier) then
           countData(a, added, bytes)
@@ -91,7 +93,7 @@ final class StoreAdmission(storeId: StoreId,
       case None =>
         val stxd = m.txd.serialize()
         val bytes = SizeLimits.storeTransactionBytes(stxd.size, m.objectUpdates.iterator.map(_.data.size.toLong))
-        if bytes > crl.maxTransactionBytes then
+        if bytes > maxTransactionBytes then
           oversized(txid, bytes)
         else if admission.tryAdmit(bytes, tier) then
           admitted(txid) = new Admitted(bytes, m.objectUpdates.iterator.map(_.objectId).toSet, Some(stxd))
@@ -99,11 +101,15 @@ final class StoreAdmission(storeId: StoreId,
         else
           PrepareAdmission.Full
 
+  /** The most CRL bytes one transaction may hold here: the device CRL's bound, at most the per-store cap */
+  private def maxTransactionBytes: Long = crl.maxTransactionBytes.min(SizeLimits.MaxStoreTransactionBytes)
+
   private def oversized(txid: TransactionId, bytes: Long): PrepareAdmission =
     oversizedLog.admit().foreach: held =>
-      logger.warn(s"Store $storeId drops transaction $txid: its $bytes CRL bytes here exceed the device CRL's " +
-                  s"${crl.maxTransactionBytes} per transaction, so it can never commit with this store. Its " +
-                  s"client writes too much to one store in one transaction${LogRateLimit.heldText(held)}")
+      logger.warn(s"Store $storeId drops transaction $txid: its $bytes CRL bytes here exceed the " +
+                  s"$maxTransactionBytes one transaction may hold (the lesser of the device CRL's bound and the " +
+                  s"per-store cap), so it can never commit with this store. Its client writes too much to one store " +
+                  s"in one transaction${LogRateLimit.heldText(held)}")
     PrepareAdmission.Oversized
 
   /** The CRL bytes CrlAdmission counts for the object data of `updates` */

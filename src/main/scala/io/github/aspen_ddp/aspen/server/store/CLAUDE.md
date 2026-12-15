@@ -77,7 +77,8 @@
   later apply would fail its re-check. A commit vote whose update grows its object (`SliceGrowth.grows`, from
   `KVObjectState.growth`: bytes apart from the count varint, and entries) reserves the growth with its locks
   (`ObjectState.sliceReservations`; `Tx.lock` -> `RequirementsChecker.sliceGrowth` -> `RequirementsLocker.lock`,
-  dropped by `unlock`, only when the store has a slice limit). `RequirementsChecker.checkKVSliceSize`, at vote and at
+  dropped by `unlock`, only when the store has a slice limit: every Host-loaded store has one, as the global object
+  cap bounds it; only unit tests run without). `RequirementsChecker.checkKVSliceSize`, at vote and at
   the apply re-check, fails a growing update unless the current slice plus every other transaction's positive growth
   plus its own fits, the count varint taken at the summed count. The limit is the KeyValue limit
   `Frontend.maxKVSliceSize` = `IDA.maxKVSliceSize(maxSliceSize)`, `floor(t * (maxSliceSize - 4) / w)` (allocations
@@ -87,7 +88,13 @@
   `poolIDA` (tests) it is `maxSliceSize`. So a commit voter's apply never fails on size; a committed non-voter that
   no longer fits is skipped and reported. A non-growing update always passes. A repair install that grows a slice
   holding reservations is measured the same way, against `maxKVSliceSize` (`Frontend.repairFitsReservations`), and if
-  it does not fit, writes nothing and answers stale (repair-process M6a). The apply-time check stays: FSIF's slice limit is its segment payload, so an oversized slice would fail the backend commit
+  it does not fit, writes nothing and answers stale (repair-process M6a). The apply-time check stays: FSIF's slice
+  limit is its segment payload, so an oversized slice would fail the backend commit. Every store has a limit (the
+  global object cap bounds it), so the check runs on every growing KeyValue update: it reads
+  `KVObjectState.encodedSize`, cached and dropped by every setter of the slice fields (`min`, `max`, `left`,
+  `right`, `content`; `ValueState` is immutable) and refilled by `encode()`, so it costs O(1), not a walk of the
+  entries. `KVObjectStateSuite` pins the cache to a fresh walk. `sliceGrowth`'s decode in `Tx.lock` costs the
+  update's own size
 - Apply is order-independent for what the builder lets through (transaction-requirements 9.3): every key Insert
   carries a check on its key (or a required revision or content lock; refuseBlindWrites, below) and is
   last-writer-wins on (transaction timestamp, revision) (`KVObjectState.insertWins`; `growth` and `encodedSizeAfter` use the same
@@ -352,10 +359,14 @@
   tier ceiling, late data past it, A1), never for `Admitted` or `Oversized`. `CrlAdmission`'s limit is an `AtomicLong`
   raised only upward (`raiseLimit`, from the CRL thread after a growth commit); `limitBytes`, `ceiling`, `tryAdmit`,
   `full` and `tryChargeLoaded` read the current value, so the retransmitted prepare meets the raised lane
-- Oversized prepares (safety crash-recovery-log 10.20) are a backstop: clients reject a transaction over the per-store cap (32 MiB) at build time and every production CRL is sized to accept that (`CrlSizingDefaults.MinStreamBytes`), so it is unreachable for a well-sized CRL: `Frontend.admitPrepare` returns `PrepareAdmission`
-  (`Admitted`, `Full`, `Oversized`) and `Store.receiveTransactionMessage` drops both non-admitted kinds the same way: no reply, no vote, no CRL write.
+- Oversized prepares (safety crash-recovery-log 10.20) are a backstop: clients reject a transaction over the
+  per-store cap (`SizeLimits.MaxStoreTransactionBytes`, 32 MiB) at build time (`TransactionSizeLimitExceeded`), and
+  every production CRL is sized to accept that (`CrlSizingDefaults.MinStreamBytes`), so only a client that bypasses
+  the builder reaches it. `Frontend.admitPrepare` returns `PrepareAdmission` (`Admitted`, `Full`, `Oversized`) and
+  `Store.receiveTransactionMessage` drops both non-admitted kinds the same way: no reply, no vote, no CRL write.
   `Oversized`: the transaction's counted bytes (for an admitted one, its bytes plus the uncounted data the prepare
-  brings) exceed `crl.maxTransactionBytes`. Nothing is charged; data arriving after a data-less prepare is dropped
+  brings) exceed `min(crl.maxTransactionBytes, SizeLimits.MaxStoreTransactionBytes)` (`StoreAdmission`), so the cap
+  holds at every store whatever its CRL takes. Nothing is charged; data arriving after a data-less prepare is dropped
   likewise, leaving the store as one that never received it (a commit elsewhere reaches it through missed-update
   repair; the data-less admission is released by the usual paths). Warned once per `OversizedLogPeriod` (10 s) per
   store, naming the transaction and its bytes. Checked after `Full`, so a full lane never serializes

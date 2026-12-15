@@ -26,7 +26,8 @@ import scala.util.{Failure, Success, Try}
 
 /** Frontend.admitPrepare's answer. Store.receiveTransactionMessage drops a prepare that is not Admitted without a
   * reply: Full while the device's CRL is past the store's lane, Oversized when the transaction's CRL bytes on this
-  * store exceed CrashRecoveryLog.maxTransactionBytes, which no later prepare of it can fix (crash-recovery-log 10.20)
+  * store exceed the lesser of CrashRecoveryLog.maxTransactionBytes and SizeLimits.MaxStoreTransactionBytes, which no
+  * later prepare of it can fix (crash-recovery-log 10.20)
   */
 enum PrepareAdmission:
   case Admitted, Full, Oversized

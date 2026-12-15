@@ -6,7 +6,7 @@ import io.github.aspen_ddp.aspen.server.host.JoinCeiling
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import io.github.aspen_ddp.aspen.common.ida.{AppendDelta, Replication, XorRegion}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.network.{ClientId, ClientResponse, HeldVote, ReadResponse, TransactionVote, TxAccept, TxAcceptResponse, TxCommitted, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxPrepareResponse, TxResolved, TxStatusRequest, TxStatusResponse}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, FullObject, Insert, Key, KeySet, KeyValueOperation, KeyValueObjectPointer, Metadata, MetadataOnly, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, ReadError, Value}
 import io.github.aspen_ddp.aspen.common.paxos.ProposalId
@@ -6905,6 +6905,27 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     store.receiveTransactionMessage(withData)
     admission.admittedBytes shouldBe afterFirst
     crl.savedStates.foreach(_.objectUpdates shouldBe empty)
+  }
+
+  test("oversizedPastStoreCap: a CRL taking more still drops a prepare over the 32 MiB per-store cap") {
+    val admission = new CrlAdmission(Long.MaxValue)
+    val crl = new TestCrl:
+      override def maxTransactionBytes: Long = 1L << 30
+    val (store, _, _) = admissionStore(admission, crl)
+    def withData(txid: TransactionId, extra: Long): TxPrepare =
+      val m = dataPrepare(ledTxd(txid, List(overwrite(op1))))
+      val dataLen = SizeLimits.MaxStoreTransactionBytes - admissionBytes(m.copy(objectUpdates = Nil)) -
+        CrlAdmission.ObjectUpdateOverheadBytes + extra
+      m.copy(objectUpdates = m.objectUpdates.map(ou => ObjectUpdate(ou.objectId, DataBuffer(new Array[Byte](dataLen.toInt)))))
+
+    val atCap = withData(txid1, 0)
+    admissionBytes(atCap) shouldBe SizeLimits.MaxStoreTransactionBytes
+    store.frontend.admitPrepare(atCap) shouldBe PrepareAdmission.Admitted
+
+    val over = withData(txid2, 1)
+    admissionBytes(over) shouldBe SizeLimits.MaxStoreTransactionBytes + 1
+    store.frontend.admitPrepare(over) shouldBe PrepareAdmission.Oversized
+    admission.admittedBytes shouldBe SizeLimits.MaxStoreTransactionBytes
   }
 
   test("fullLaneStillFull: a small new prepare at the ceiling is Full, not Oversized") {

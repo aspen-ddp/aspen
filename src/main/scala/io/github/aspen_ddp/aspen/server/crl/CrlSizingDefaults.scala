@@ -2,6 +2,7 @@ package io.github.aspen_ddp.aspen.server.crl
 
 import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.server.StorageDeviceConfig
+import io.github.aspen_ddp.aspen.server.crl.simple.SimpleCRL
 import scribe.Logging
 
 /** The sizing a device's CRL is created with, and the bounds on its growth. */
@@ -18,11 +19,14 @@ object CrlSizingDefaults extends Logging:
 
   /** A stream is capacity / 2048 by default, so the default growth cap of 20 streams is about 1% of the device */
   val CapacityDivisor = 2048L
-  /** The smallest stream a production CRL accepts: one whose half, less SimpleCRL.EntryOverheadReserve (8192), holds a
-   *  transaction of the per-store cap (SizeLimits.MaxStoreTransactionBytes). 64 MiB + 16 KiB. A CRL smaller than this
-   *  could be handed a transaction its client already accepted. Tests lower it through DeviceFactory */
-  val MinStreamBytes: Long = 2 * (SizeLimits.MaxStoreTransactionBytes + 8192)
   val StreamAlignment = 4096L
+  /** The smallest stream a production CRL accepts: one whose half, less SimpleCRL.EntryOverheadReserve, holds a
+   *  transaction of the per-store cap (SizeLimits.MaxStoreTransactionBytes), rounded up to StreamAlignment. 64 MiB +
+   *  16 KiB. A CRL smaller than this could be handed a transaction its client already accepted. Tests lower it
+   *  through DeviceFactory */
+  val MinStreamBytes: Long =
+    val unaligned = 2 * (SizeLimits.MaxStoreTransactionBytes + SimpleCRL.EntryOverheadReserve)
+    (unaligned + StreamAlignment - 1) / StreamAlignment * StreamAlignment
 
   private def defaultStreamBytes(capacityBytes: Long, minStreamBytes: Long): Long =
     math.max(minStreamBytes, capacityBytes / CapacityDivisor / StreamAlignment * StreamAlignment)

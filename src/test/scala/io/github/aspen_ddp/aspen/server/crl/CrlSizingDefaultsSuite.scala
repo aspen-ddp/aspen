@@ -1,5 +1,7 @@
 package io.github.aspen_ddp.aspen.server.crl
 
+import io.github.aspen_ddp.aspen.common.SizeLimits
+import io.github.aspen_ddp.aspen.server.crl.simple.SimpleCRL
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
 import io.github.aspen_ddp.aspen.server.StorageDeviceConfig
 import org.scalatest.funsuite.AnyFunSuite
@@ -17,6 +19,8 @@ class CrlSizingDefaultsSuite extends AnyFunSuite with Matchers:
 
   test("the floor is 64 MiB + 16 KiB"):
     CrlSizingDefaults.MinStreamBytes shouldBe 67125248L
+    CrlSizingDefaults.MinStreamBytes % CrlSizingDefaults.StreamAlignment shouldBe 0
+    SimpleCRL.maxTransactionBytesFor(CrlSizingDefaults.MinStreamBytes) shouldBe SizeLimits.MaxStoreTransactionBytes
 
   test("a small device takes the floor"):
     CrlSizingDefaults.resolve(base, 1L << 30).streamBytes shouldBe CrlSizingDefaults.MinStreamBytes

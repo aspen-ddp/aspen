@@ -7,9 +7,10 @@ import io.github.aspen_ddp.aspen.server.StorageDeviceConfig
 trait CrashRecoveryLogFactory {
   /** Opens the CRL of the device at `devicePath`, recovering its existing files. Throws if they cannot be
    *  recovered (CrlCorrupt when the media returned other than what was written), with CrlLocked if another writer, in
-   *  this process or another, has them open, and with CrlSizingMismatch if its files do not match the sizing the CRL
-   *  recorded when it was created, with CrlBelowMinimum if the CRL's streams are smaller than the minimum, and with CrlConfigInvalid if a CRL it
-   *  would create cannot be sized by `config`.
+   *  this process or another, has them open, with CrlSizingMismatch if its files do not match the sizing the CRL
+   *  recorded when it was created, with CrlBelowMinimum if the CRL's streams are smaller than the minimum (recreating
+   *  it discards its transaction state, so the device's stores must then be rebuilt), and with CrlConfigInvalid if a
+   *  CRL it would create cannot be sized by `config`.
    *
    *  @param holdsStores the device holds stores. Stores exist only on a device whose CRL has been opened, so its CRL
    *                     must exist then: one with no files holding entries (none ever created, or all removed) throws
@@ -64,7 +65,9 @@ class CrlConfigInvalid(crlDir: os.Path, cause: IllegalArgumentException)
 
 /** Thrown by openCRL when an existing CRL's recorded stream size is below the minimum (CrlSizingDefaults.MinStreamBytes):
  *  it could not hold a transaction of the per-store cap. Nothing in the CRL directory is written. It is a refusal,
- *  never a lost CRL: the device is left unloaded until an operator recreates the CRL at the minimum size or more */
+ *  never a lost CRL: the device is left unloaded until an operator recreates the CRL at the minimum size or more.
+ *  Recreating it discards the transaction state it holds, so the device's stores must then be rebuilt */
 class CrlBelowMinimum(crlDir: os.Path, streamBytes: Long, minStreamBytes: Long)
   extends Exception(s"The CRL in $crlDir has streams of $streamBytes bytes, below the minimum of $minStreamBytes. " +
-                    s"It cannot hold a transaction of the per-store size cap: the CRL must be recreated")
+                    s"It cannot hold a transaction of the per-store size cap: the CRL must be recreated, which " +
+                    s"discards its transaction state, so the device's stores must then be rebuilt")

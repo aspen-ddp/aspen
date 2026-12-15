@@ -68,10 +68,11 @@
   only that device
 - Sizing keys in the device config are all optional (`CrlSizingDefaults.resolve`, from the capacity of the file
   system holding the device): `crl-num-streams` 4 (also the minimum; fewer is refused), `crl-max-file-size-mb`
-  capacity / 2048 rounded down to 4 KiB, at least `MinStreamBytes` (64 MiB + 16 KiB = 2 × (`SizeLimits.MaxStoreTransactionBytes` + 8192), so
+  capacity / 2048 rounded down to 4 KiB, at least `MinStreamBytes` (64 MiB + 16 KiB: 2 ×
+  (`SizeLimits.MaxStoreTransactionBytes` + `SimpleCRL.EntryOverheadReserve`), rounded up to 4 KiB, so
   `maxTransactionBytes` is the 32 MiB per-store cap; an explicit value below it, so under 65 MiB, is refused),
-  `crl-max-streams` 20 (at most 1024: a `StreamLocation`
-  holds the stream number in 2 bytes), `crl-min-free-percent` 5 (the last two are growth bounds, read at each open).
+  `crl-max-streams` 20 (at most 1024: a `StreamLocation` holds the stream number in 2 bytes), `crl-min-free-percent`
+  5 (the last two are growth bounds, read at each open).
   The stream size is fixed when the device's CRL is created; the stream count only grows. Both are recorded durably
   in `crl/sizing` (`SimpleCRL.SizingFile`, with the ring) before any stream file, with the CRL's random id
   (`Sizing.crlId`). An existing CRL always opens with its recorded sizing, whatever the config asks (a warning is
@@ -175,13 +176,17 @@
   checked, reload swaps, loaded state checked by `tryChargeLoaded`, no save after a release)
 - Floor on existing CRLs: `DeviceFactory` refuses to open one whose recorded stream size is below `minStreamBytes`
   (`CrlBelowMinimum`, read from the sizing file by `refuseBelowMinimum` before anything else; a Refused open in
-  `DeviceCrlDisk`, never Lost; the CRL must be recreated). `minStreamBytes` defaults to `CrlSizingDefaults.MinStreamBytes`;
+  `DeviceCrlDisk`, never Lost). The operator must recreate the CRL, which discards the transaction state it holds,
+  so the device's stores must then be rebuilt. `minStreamBytes` defaults to `CrlSizingDefaults.MinStreamBytes`;
   only test fixtures lower it (1 MiB), through `DeviceFactory(minStreamBytes = ...)`
-- `maxTransactionBytes` (SimpleCRL, `maxTransactionBytesFor(S)`: `T = S/2 − EntryOverheadReserve`, 8 KiB; trait default unlimited): the most bytes,
-  as `CrlAdmission` counts them, one store's transaction may hold. `Frontend.admitPrepare` drops a prepare past it
-  unsaved, with no reply (`PrepareAdmission.Oversized`, `server/store/CLAUDE.md`), so every entry stays within
-  `maxEntryBytes` (W1) and none trips `writeHead`'s `require`, which would kill the CRL (safety 6, Oversized, and
-  10.20). Clients reject any transaction over the per-store cap at build time, and the floor makes every production CRL accept that cap, so this is a backstop. Such a transaction can never commit on the store; the client sees `TransactionOutcomeUnknown`
+- `maxTransactionBytes` (SimpleCRL, `maxTransactionBytesFor(S)`: `T = S/2 − EntryOverheadReserve`, 8 KiB; trait
+  default unlimited): the most bytes, as `CrlAdmission` counts them, one store's transaction may hold.
+  `Frontend.admitPrepare` drops a prepare past it, or past the per-store cap if that is smaller, unsaved, with no
+  reply (`PrepareAdmission.Oversized`, `server/store/CLAUDE.md`), so every entry stays within `maxEntryBytes` (W1)
+  and none trips `writeHead`'s `require`, which would kill the CRL (safety 6, Oversized, and 10.20). Clients reject
+  any transaction over the per-store cap at build time (`TransactionSizeLimitExceeded`), and the floor makes every
+  production CRL accept that cap, so this is a backstop that only a client bypassing the builder reaches. Such a
+  transaction can never commit on the store; that client sees `TransactionOutcomeUnknown`
 - Deletions are final across every unwritten entry, the one in flight included (W1b): a save of an id any of them
   deletes is skipped, and its handler runs once the deletion is durable. It creates no live record
   (`LogEntry.deletesFinally`, `SimpleCRL.skippedAfterFinalDeletion`): `readStoreState` would report it live

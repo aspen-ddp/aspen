@@ -941,8 +941,9 @@ class DeviceDiscovery(ctx: DeviceControl) extends Logging:
             if !reportedDirs.contains(devicePath) then
               reportedDirs += devicePath
               logger.error(s"Refusing to load storage device $devicePath: its CRL streams are smaller than the " +
-                           s"minimum. Its stores are not declared lost. Recreate the CRL at the minimum size or " +
-                           s"more, then the next scan loads it: $t")
+                           s"minimum. Its stores are not declared lost. Recreating the CRL at the minimum size or " +
+                           s"more discards the transaction state it holds, so every store on the device must then " +
+                           s"be rebuilt; the next scan loads it: $t")
           case _: CrlConfigInvalid =>
             // The directory holds no CRL yet and the config cannot size one. Nothing was created, so the next scan
             // after the config is fixed opens it

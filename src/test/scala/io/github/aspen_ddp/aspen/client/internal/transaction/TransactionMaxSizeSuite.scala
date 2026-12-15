@@ -217,6 +217,8 @@ class TransactionMaxSizeSuite extends AnyFunSuite with Matchers {
     val err = intercept[TransactionSizeLimitExceeded](build(bldr, ida, None))
     err.maxBytes should be (SizeLimits.MaxStoreTransactionBytes)
     err.storeId.poolId should be (pool)
+    // Every store of the replicated pool counts the same bytes: the tie goes to the lowest index
+    err.storeId.poolIndex should be (0)
     err.bytes should be (SizeLimits.storeTransactionBytes(built.get.serialize().size.toLong,
       Iterator.fill(4)(SizeLimits.MaxObjectBytes.toLong)))
   }
@@ -227,5 +229,29 @@ class TransactionMaxSizeSuite extends AnyFunSuite with Matchers {
 
   test("three 8 MiB objects build on a replicated pool") {
     build(overwriteAll(fourDataPointers.take(3)), Replication(3, 2), None)
+  }
+
+  test("a description over the cap with no data updates is rejected: every receiving store logs it") {
+    // Requirements only (version bumps carry no data), made large by 64 KiB of store-locating content per pointer
+    val ptrs = (0 until 520).toList.map: i =>
+      DataObjectPointer(ObjectId(new UUID(1, i)), pool, new Array[Byte](64 * 1024))
+    val bldr = mkBuilder()
+    ptrs.foreach(bldr.bumpVersion(_, rev1))
+    var built: Option[TransactionDescription] = None
+    bldr.onBuilt = Some(b => built = Some(b.description))
+    val err = intercept[TransactionSizeLimitExceeded](build(bldr, Replication(3, 2), None))
+    err.maxBytes should be (SizeLimits.MaxStoreTransactionBytes)
+    err.storeId should be (StoreId(pool, 0))
+    err.bytes should be (SizeLimits.storeTransactionBytes(built.get.serialize().size.toLong, Iterator.empty))
+    err.bytes should be > SizeLimits.MaxStoreTransactionBytes
+  }
+
+  test("a description just under the cap with no data updates builds") {
+    val ptrs = (0 until 3).toList.map: i =>
+      DataObjectPointer(ObjectId(new UUID(1, i)), pool, new Array[Byte](64 * 1024))
+    val bldr = mkBuilder()
+    ptrs.foreach(bldr.bumpVersion(_, rev1))
+    val (_, updates, _) = build(bldr, Replication(3, 2), None)
+    updates.values.forall(_.localUpdates.isEmpty) should be (true)
   }
 }

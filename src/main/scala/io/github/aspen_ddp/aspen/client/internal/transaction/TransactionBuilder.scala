@@ -259,13 +259,16 @@ class TransactionBuilder(
   }
 
   /** Throws TransactionSizeLimitExceeded for the store with the most bytes over `MaxStoreTransactionBytes` (lowest
-    * StoreId on a tie), counting what the store would receive exactly as StoreAdmission does
+    * StoreId on a tie), counting what the store would receive exactly as StoreAdmission does. Every store of every
+    * referenced object receives the description, so a store with no object data still counts its record and the
+    * description
     */
   private def checkStoreTransactionSizes(txd: TransactionDescription, updates: Map[StoreId, TransactionData]): Unit =
     val txdSize = txd.serialize().size.toLong
-    val over = updates.iterator
-      .map((storeId, td) =>
-        storeId -> SizeLimits.storeTransactionBytes(txdSize, td.localUpdates.iterator.map(_.data.size.toLong)))
+    val over = (txd.allDataStores ++ updates.keySet).iterator
+      .map: storeId =>
+        val dataSizes = updates.get(storeId).iterator.flatMap(_.localUpdates.iterator.map(_.data.size.toLong))
+        storeId -> SizeLimits.storeTransactionBytes(txdSize, dataSizes)
       .filter(_._2 > SizeLimits.MaxStoreTransactionBytes)
       .toList
     if over.nonEmpty then

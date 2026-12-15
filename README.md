@@ -80,13 +80,43 @@ The same goes for things composition makes very hard:
 4. **Movable data stores.** The stores holding a pool's data are logical. They migrate between
    machines, drives and data centers while the system runs.
 
-Some things follow directly from these ideas:
+## New answers to old problems
 
-* **Put data where it belongs.** Keep the top tiers of a B-tree on NVMe in one rack and its leaves on
-  geo-dispersed spinning disks. Keep `/regions/sacramento` physically in Sacramento. When the office
-  moves, rename the folder to `/regions/dallas` and migrate its stores to Texas, with no downtime.
-* **Grow without re-architecting.** Start on one machine, grow to a rack, then to several sites. The
-  pointers you stored on day one still work.
+Nearly every distributed data system decides where data lives by hashing or range-partitioning a key.
+That choice shapes everything built on top: the key picks the shard, a node owns the shard, and the
+only data structure is the partitioned map. Many problems in distributed systems are hard *because*
+of that choice, and the workarounds become part of the application.
+
+Aspen doesn't make that choice. An object lives wherever its pool's stores are, and its pointer says
+where that is. That opens up approaches that are impractical, or impossible, when data is sharded:
+
+* **Build the data structure the problem needs.** A sharded store gives you a map, so everything
+  gets encoded into keys. With Aspen you build B-trees, linked lists, logs or trees of immutable
+  blocks, joined by pointers just as they would be in memory. A pointer leads straight to its object,
+  with no hash ring or lookup service in between.
+* **Treat placement as a design decision.** Keep related data together, or split one structure
+  apart. The top tiers of a B-tree can sit on NVMe in one rack while its leaves are erasure-coded
+  across spinning disks in several sites. `/regions/sacramento` can live physically in Sacramento.
+  When the office moves, rename the folder to `/regions/dallas` and migrate its stores to Texas, with
+  no downtime.
+* **Make growth an operational choice.** In a hash-partitioned system, the partitioning scheme
+  decides what moves when nodes are added, and applications often design their keys around it. In
+  Aspen, data moves as whole stores, and the application never notices: its pointers stay valid
+  wherever a store goes. Aspen keeps the stores in a device set evenly loaded, and operators choose
+  which devices belong to which sets. That lets them isolate workloads and decide how much data moves
+  as a deployment grows from one machine to several sites. These are run-time decisions for each
+  deployment, not problems every application must solve in its design.
+* **Separate compute from data.** In a sharded system, the node that owns a shard serves it. Aspen
+  objects can be read and updated from any host, so work can move freely. A
+  [lucene-aspen](https://github.com/aspen-ddp/lucene-aspen) index writer moves to another host
+  without copying the index, and readers on any number of hosts read it in place.
+* **Transact without shard boundaries.** Sharded systems make transactions within one shard cheap and
+  treat transactions across shards as an expensive exception, so the shard layout leaks into the
+  application's design. Aspen has no such boundary: a transaction involves the stores holding the
+  objects it touches, wherever they are.
+
+## It takes care of itself
+
 * **Self-healing.** Missed updates are repaired automatically. Lost stores are rebuilt while the
   system runs. Hosts can be killed at any moment without losing committed data, because there is no
   clean shutdown path to depend on.

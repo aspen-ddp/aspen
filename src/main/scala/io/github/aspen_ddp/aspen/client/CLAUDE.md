@@ -9,6 +9,10 @@
   `ASPEN_SYSTEM`, then an upward search for `aspen-client-config.yaml`. No persistent "current system", by design
 - Transaction rules every caller must follow (pin rule, one update per object, store new pointers) are in the root
   CLAUDE.md; builder internals in `internal/transaction/CLAUDE.md`
+- Object size: every object is capped at 8 MiB (`common.SizeLimits.MaxObjectBytes`), on top of any pool or group
+  `maxSliceSize`. `StoragePool.maxObjectSize`/`ObjectAllocator.maxObjectSize` are always `Some`, never above the
+  cap; `TransactionBuilder` throws `ObjectSizeLimitExceeded` past it, and for a new KV object checks its initial
+  content against the cap-derived KV slice limit (later KV growth is checked by the stores)
 - Reads are untimed: they retry until they restore the object or fail fatally. `withReadTimeout(d)` returns an
   `ObjectReader` (`internal/ClientObjectReader`, `Limit.Each`) whose every read method fails with `ReadTimeout` after
   `d` and stops retrying. `ReadTimeout` is not an `InvalidObject` (it proves nothing about existence) and `readOptional` does not

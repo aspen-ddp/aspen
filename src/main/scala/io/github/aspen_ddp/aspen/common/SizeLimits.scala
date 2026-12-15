@@ -1,9 +1,19 @@
 package io.github.aspen_ddp.aspen.common
 
+import io.github.aspen_ddp.aspen.common.ida.IDA
+
 /** Global hard caps on object and transaction sizes. Every layer that sizes or checks them uses these values */
 object SizeLimits:
   /** The largest object any pool may hold: 8 MiB */
   val MaxObjectBytes: Int = 8 << 20
+
+  /** The slice limit that holds exactly `MaxObjectBytes` under `ida`, or `declared` when that is smaller. Stores
+    * (`StoreConfig.effectiveMaxSliceSize`) and pools (`StoragePoolState.effectiveMaxSliceSize`) both compute their
+    * limit with this, so they always agree
+    */
+  def clampSliceSize(ida: IDA, declared: Option[Int]): Int =
+    val capSlice = ida.minSliceSizeFor(MaxObjectBytes).toInt
+    declared.fold(capSlice)(math.min(_, capSlice))
 
   /** The most CRL bytes, as `storeTransactionBytes` counts them, one store's transaction may hold: 32 MiB */
   val MaxStoreTransactionBytes: Long = 32L << 20

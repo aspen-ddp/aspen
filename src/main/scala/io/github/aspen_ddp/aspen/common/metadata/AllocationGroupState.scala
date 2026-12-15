@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.common.metadata
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.codec
-import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.{DataBuffer, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.metadata.management.UpdateAllocationGroupUsageTask
@@ -106,7 +106,7 @@ object AllocationGroupState:
         None
       else
         checkMemberMetadata(ps.poolId.uuid, ps.isMetadataPool, ags)
-        checkMemberLimit(ps.poolId.uuid, ps.effectiveMaxSliceSize, ags)
+        checkMemberLimit(ps.poolId.uuid, ps.declaredMaxSliceSize, ags)
         checkMemberIda(ps.poolId.uuid, Some(ps.ida), ags)
 
         val nps = ps.copy(allocationGroups = parentId.uuid :: ps.allocationGroups)
@@ -339,11 +339,14 @@ final case class AllocationGroupState(
       val sz = if m.uuid == uuid then newMaxSize else m.maximumSize
       acc + sz
   
-  /** Largest object, in bytes, that can be allocated through this group, or `None` for no limit. Derived from
-    * `maxSliceSize` and the group's IDA: every pool below the group accepts an object of this size.
+  /** Largest object, in bytes, that can be allocated through this group: `SizeLimits.MaxObjectBytes` when the group
+    * has no slice limit or no IDA, else the limit converted through the group's IDA, never above that cap. Every
+    * pool below the group accepts an object of this size.
     */
   def maxObjectSize: Option[Int] =
-    for
-      limit <- maxSliceSize
-      i <- ida
-    yield i.maxObjectSize(limit)
+    val derived =
+      for
+        limit <- maxSliceSize
+        i <- ida
+      yield i.maxObjectSize(limit)
+    Some(derived.fold(SizeLimits.MaxObjectBytes)(math.min(_, SizeLimits.MaxObjectBytes)))

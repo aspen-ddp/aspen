@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.FullContentLock
 import io.github.aspen_ddp.aspen.common.transaction.*
-import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.{AppendableIDA, IDA, RangeEdit}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.server.store.KVObjectState
@@ -197,7 +197,7 @@ class TransactionBuilder(
       * limit, the largest length the pool's IDA can represent
       */
     def checkObjectSize(pointer: ObjectPointer, newLength: Long): Unit =
-      val idaLimit: Long = poolIDAMap(pointer.poolId).maxObjectSize(Long.MaxValue)
+      val idaLimit: Long = math.min(poolIDAMap(pointer.poolId).maxObjectSize(Long.MaxValue), SizeLimits.MaxObjectBytes)
       val limit: Long = poolMaxObjectSizeMap.get(pointer.poolId).flatten match
         case Some(max) => math.min(max.toLong, idaLimit)
         case None => idaLimit
@@ -243,12 +243,13 @@ class TransactionBuilder(
     keyValueUpdates.valuesIterator.foreach { kvu =>
       if allocatingObjects.contains(kvu.pointer) then
         // Only the initial content of a new object is known here. Later updates are checked by the stores
-        poolMaxSliceSizeMap.get(kvu.pointer.poolId).flatten.foreach: maxSlice =>
-          val limit = poolIDAMap(kvu.pointer.poolId).maxKVSliceSize(maxSlice)
-          val sliceSize = KVObjectState.allocationSliceSize(poolIDAMap(kvu.pointer.poolId), kvu.operations)
-          // Same rule as the stores' RequirementsChecker.checkKVSliceSize, against the empty state of a new object
-          if sliceSize > limit && sliceSize > KVObjectState.EmptyEncodedSize then
-            throw ObjectSizeLimitExceeded(kvu.pointer, sliceSize, limit)
+        val ida = poolIDAMap(kvu.pointer.poolId)
+        val maxSlice = SizeLimits.clampSliceSize(ida, poolMaxSliceSizeMap.get(kvu.pointer.poolId).flatten)
+        val limit = ida.maxKVSliceSize(maxSlice)
+        val sliceSize = KVObjectState.allocationSliceSize(ida, kvu.operations)
+        // Same rule as the stores' RequirementsChecker.checkKVSliceSize, against the empty state of a new object
+        if sliceSize > limit && sliceSize > KVObjectState.EmptyEncodedSize then
+          throw ObjectSizeLimitExceeded(kvu.pointer, sliceSize, limit)
       addUpdate(kvu.pointer, KeyValueOperation.encode(kvu.operations, poolIDAMap(kvu.pointer.poolId)))
     }
 

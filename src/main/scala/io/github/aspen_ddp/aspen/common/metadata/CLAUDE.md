@@ -20,9 +20,11 @@ on changes: administration means writing desired state here, not sending message
 - `stores(i)` is a `StoreEntry(hostId, storageDeviceId)`: the pool's record of where store `i` lives. A transfer
   leaves it naming the source until the transfer completes, and the completing transaction rewrites it. Rebuild
   device selection derives the failed device from it, so select before repointing
-- `maxSliceSize` (declared) and `backendConfig.maxSliceSize` are both fixed at creation. Stores enforce
-  `effectiveMaxSliceSize`, the smaller of the two; most code should use `maxObjectSize`, that limit converted
-  through the IDA
+- `maxSliceSize` (declared) and `backendConfig.maxSliceSize` are both fixed at creation. `declaredMaxSliceSize` is the
+  smaller of the two (what group membership compares). Stores enforce `effectiveMaxSliceSize`: that, clamped by
+  `SizeLimits.clampSliceSize` so no object exceeds the global 8 MiB cap (`SizeLimits.MaxObjectBytes`); always
+  `Some`, and `StoreConfig.effectiveMaxSliceSize` uses the same function. Most code should use `maxObjectSize`, that
+  limit converted through the IDA and capped at `MaxObjectBytes`
 - `isMetadataPool` is fixed at creation. `allocationGroups` lists the groups the pool belongs to (kept in step with
   the groups' member lists by `AllocationGroupState.addPool`/`removePool`)
 - `storageDeviceSet` is the set its stores are placed in; `migration` (`InProgress`, then `Complete`, which persists
@@ -43,7 +45,8 @@ on changes: administration means writing desired state here, not sending message
 - An optional `maxSliceSize`, fixed at creation and allowed only with `ExactMatch`, is a floor: members must have no
   limit or one at least as large, and an unlimited group accepts only unlimited members
   (`MemberLimitIncompatible`). `maxSliceSize` is the source of truth for pools and groups; every `maxObjectSize` is
-  derived from it and the IDA
+  derived from it and the IDA and never exceeds `MaxObjectBytes` (a group with no limit or IDA reports exactly
+  that). The cap is not part of the declared group limit, so it does not affect membership
 - `isMetadataGroup` is fixed at creation. A pool or child group may join a group only when its flag equals the
   group's (`MetadataMembershipMismatch`)
 - All membership checks throw before any state changes

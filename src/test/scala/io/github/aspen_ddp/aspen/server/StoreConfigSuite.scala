@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.server
 
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -150,6 +151,20 @@ ida:
     val boot = fixed_ids.BootstrapPoolId
     StoreConfig.forPool(StoreId(boot, 0), pool(boot, meta = true)).admissionTier shouldBe AdmissionTier.Bootstrap
 
+  test("effectiveMaxSliceSize matches StoragePoolState's for every combination of limits"):
+    import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolState}
+    import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
+    for
+      i <- List(ida, ReedSolomon(5, 3, 4), RandomAccessReedSolomon(5, 3, 4, 8))
+      declared <- List(None, Some(4096), Some(1 << 30))
+      backend <- List(None, Some(2048), Some(1 << 30))
+    do
+      val pool = StoragePoolState(PoolId(UUID.randomUUID()), "p", i, declared, Array.empty, RocksDBConfig(backend),
+        StorageDeviceSetId(UUID.randomUUID()))
+      val cfg = StoreConfig.forPool(StoreId(pool.poolId, 0), pool)
+      cfg.effectiveMaxSliceSize should be (pool.effectiveMaxSliceSize)
+      cfg.effectiveMaxSliceSize should not be None
+
   test("an unknown admission tier is a FormatError"):
     val f = os.temp(prefix = "aspen-store-tier", suffix = ".yaml")
     try
@@ -167,12 +182,13 @@ ida:
     finally
       os.remove(f)
 
-  test("effectiveMaxSliceSize is the smaller, the only one, or None"):
+  test("effectiveMaxSliceSize is the smaller, the only one, or the global cap slice"):
     StoreConfig(storeId0, StoreConfig.RocksDB(Some(2048)), Some(4096), ida).effectiveMaxSliceSize should be(Some(2048))
     StoreConfig(storeId0, StoreConfig.RocksDB(Some(8192)), Some(4096), ida).effectiveMaxSliceSize should be(Some(4096))
     StoreConfig(storeId0, StoreConfig.RocksDB(None), Some(4096), ida).effectiveMaxSliceSize should be(Some(4096))
     StoreConfig(storeId0, StoreConfig.RocksDB(Some(2048)), None, ida).effectiveMaxSliceSize should be(Some(2048))
-    StoreConfig(storeId0, StoreConfig.RocksDB(None), None, ida).effectiveMaxSliceSize should be(None)
+    StoreConfig(storeId0, StoreConfig.RocksDB(None), None, ida).effectiveMaxSliceSize should be(
+      Some(ida.minSliceSizeFor(SizeLimits.MaxObjectBytes).toInt))
 
   test("zero or negative slice limits are reported as a FormatError"):
     def load(backendLimit: String, poolLimit: String): StoreConfig =

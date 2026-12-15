@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.aspen
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, RegisteredTypeFactory}
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer}
@@ -38,10 +39,12 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
   def testBackendMaxSliceSize: Option[Int] = None
 
   /** Every store's effective slice size limit (what Host derives from the store config file). Defaults to the
-    * smaller of the pool and backend limits, as Host computes it; override only to model misconfigured stores.
+    * smaller of the pool and backend limits clamped to the global object cap, as Host computes it; override only to
+    * model misconfigured stores.
     */
   def testStoreMaxSliceSize: Option[Long] =
-    (testPoolMaxSliceSize.toList ++ testBackendMaxSliceSize.toList).minOption.map(_.toLong)
+    Some(SizeLimits.clampSliceSize(testIda,
+      (testPoolMaxSliceSize.toList ++ testBackendMaxSliceSize.toList).minOption).toLong)
 
   /** Override to run the TestNetwork's bootstrap host on another threading than lockstep (ThreadedHostSuite). */
   def testThreading: ExecutionContext => HostThreading = new LockstepThreading(_)

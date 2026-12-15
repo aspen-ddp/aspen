@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.{AppendPosition, ConflictingRequirements
 import io.github.aspen_ddp.aspen.common.ida.{AppendDelta, RandomAccessReedSolomon, IDA, RangeEdit, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.network.ClientId
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId, ObjectRefcount, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -160,7 +160,7 @@ class TransactionRangedWriteSuite extends AnyFunSuite with Matchers {
     bldr.rangedWrites(fullState(), List(RangedWrite(Int.MaxValue - ars.rowBytes, bytes("a"))), true)
     val err = intercept[ObjectSizeLimitExceeded]:
       build(bldr, ars)
-    err.maxObjectSize should be (ars.maxObjectSize(Long.MaxValue))
+    err.maxObjectSize should be (SizeLimits.MaxObjectBytes.toLong)
   }
 
   test("the requirement is DataUpdate(ptr, state.revision, WriteRange)") {

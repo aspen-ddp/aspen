@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, Root, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.Radicle
+import io.github.aspen_ddp.aspen.common.{Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.metadata.management.UpdateAllocationGroupUsageTask
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, ReedSolomon, Replication}
@@ -602,7 +602,8 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
       members, Nil, maxSliceSize = limit, idaPolicy = IDAPolicy.ExactMatch, ida = Some(ida))
     ags(Some(1000)).maxObjectSize should be(Some(ida.maxObjectSize(1000)))
     ags(Some(1000)).maxObjectSize should be(Some(9999))
-    ags(None).maxObjectSize should be(None)
+    ags(None).maxObjectSize should be(Some(SizeLimits.MaxObjectBytes))
+    ags(Some(Int.MaxValue / 2)).maxObjectSize should be(Some(SizeLimits.MaxObjectBytes))
 
   test("StoragePoolState.effectiveMaxSliceSize is the smaller of the pool and backend limits"):
     def ps(pool: Option[Int], backend: Option[Int]) =
@@ -612,9 +613,10 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
     ps(Some(1000), Some(2000)).effectiveMaxSliceSize should be(Some(1000))
     ps(None, Some(1000)).effectiveMaxSliceSize should be(Some(1000))
     ps(Some(1000), None).effectiveMaxSliceSize should be(Some(1000))
-    ps(None, None).effectiveMaxSliceSize should be(None)
+    ps(None, None).declaredMaxSliceSize should be(None)
+    ps(None, None).effectiveMaxSliceSize should be(Some(ReedSolomon(5, 3, 4).minSliceSizeFor(SizeLimits.MaxObjectBytes).toInt))
     ps(Some(2000), Some(1000)).maxObjectSize should be(Some(ReedSolomon(5, 3, 4).maxObjectSize(1000)))
-    ps(None, None).maxObjectSize should be(None)
+    ps(None, None).maxObjectSize should be(Some(SizeLimits.MaxObjectBytes))
 
   atest("addPool applies the membership rule to the pool's effective limit"):
     given ExecutionContext = executionContext

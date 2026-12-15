@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.common.network.implementations.quic
 import io.netty.util.ResourceLeakDetector
 import io.github.aspen_ddp.aspen.client.{AspenClient, GossipListener, Transaction}
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Main}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.network.NetworkPlugin
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key}
@@ -80,7 +80,7 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     val tmp = os.temp.dir(prefix = "aspen-quic-e2e")
     try
       val (dataPort, httpPort, storeTransferPort) = freePorts()
-      // All three bootstrap stores share one device, whose CRL must take the largest object tested (32 MiB) on each:
+      // All three bootstrap stores share one device, whose CRL must take the largest object tested (8 MiB) on each:
       // 128 MiB streams bound one store's transaction at 64 MiB less 8 KiB and admit 120 MiB in all (crash-recovery-log
       // 6.1). The capacity default may be the 64 MiB floor, whose 32 MiB bound drops the object as Oversized
       Console.withOut(new java.io.ByteArrayOutputStream):
@@ -189,8 +189,8 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
   test("end-to-end transaction over QUIC"):
     roundTrip(1024 * 1024)()
 
-  test("end-to-end over QUIC with a 32 MiB object"):
-    roundTrip(32 * 1024 * 1024)()
+  test("end-to-end over QUIC with an 8 MiB object, the largest Aspen allows"):
+    roundTrip(SizeLimits.MaxObjectBytes)()
 
   // Each store then returns empty data, which must reach the client as data: as no data, below the restore threshold,
   // these reads would be retried until the object grew

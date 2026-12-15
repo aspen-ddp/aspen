@@ -87,9 +87,9 @@ object Bootstrap:
       AllocationGroupId.DefaultMetadataGroupName,
       List(AllocationGroupState.Member(AllocationGroupState.MemberType.Pool, PoolId.InitialMetadataPoolId.uuid, 0, 0)),
       Nil,
-      metadataPoolState.effectiveMaxSliceSize,
-      if metadataPoolState.effectiveMaxSliceSize.isDefined then IDAPolicy.ExactMatch else IDAPolicy.AllowAll,
-      metadataPoolState.effectiveMaxSliceSize.map(_ => ida),
+      metadataPoolState.declaredMaxSliceSize,
+      if metadataPoolState.declaredMaxSliceSize.isDefined then IDAPolicy.ExactMatch else IDAPolicy.AllowAll,
+      metadataPoolState.declaredMaxSliceSize.map(_ => ida),
       isMetadataGroup = true)
 
     val bootstrapConfig = BootstrapConfig.generateBootstrapConfig(

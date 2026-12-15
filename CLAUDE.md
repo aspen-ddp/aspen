@@ -42,7 +42,8 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
 - **StoragePools**: identified by UUID, a fixed IDA, and exactly IDA-width DataStores. Objects allocated in the pool
   are dispersed across its stores
 - **AllocationGroups**: allocate from member pools and child groups. `maxSliceSize` is the source of truth for
-  object-size limits. Ordinary pools keep their ErrorTree/AllocationTree/UnackedCommits trees in metadata pools;
+  object-size limits below the global 8 MiB cap (`common.SizeLimits.MaxObjectBytes`), which every pool and group
+  also enforces. Ordinary pools keep their ErrorTree/AllocationTree/UnackedCommits trees in metadata pools;
   metadata pools in the bootstrap pool; pool state objects always in the bootstrap pool (details:
   `common/metadata/CLAUDE.md`)
 - **Read threshold** is `IDA.consistentRestoreThreshold`, never `restoreThreshold`: the number of stores that must

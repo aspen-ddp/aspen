@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.client.internal.transaction
 
 import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, DataObjectState, ObjectSizeLimitExceeded, RangedWrite, RangedWriteState}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.network.ClientId
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, KeyValueOperation, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, SetLeft, SetMin}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -147,17 +147,56 @@ class TransactionMaxSizeSuite extends AnyFunSuite with Matchers {
     intercept[AppendNotSupported](build(b, rs, Some(max)))
   }
 
-  test("a pool without a limit still enforces the IDA's own bound") {
+  test("a pool without a limit still builds ordinary overwrites") {
     val ars = RandomAccessReedSolomon(5, 3, 4, 8)
-    val ceiling = ars.maxObjectSize(Long.MaxValue)
-    ceiling should be (Int.MaxValue - ars.rowBytes)
+    val b = mkBuilder()
+    b.overwrite(dp, rev1, DataBuffer(new Array[Byte](100)))
+    build(b, ars, None)
+  }
 
-    val b1 = mkBuilder()
-    b1.rangedWrites(state(ars, 10), List(RangedWrite(ceiling, new Array[Byte](1))), true)
-    expectExceeded(dp, ceiling, ceiling + 1L)(build(b1, ars, None))
+  test("with no pool limit, an 8 MiB overwrite builds; one more byte throws at the global cap") {
+    val cap = SizeLimits.MaxObjectBytes
+    idas.foreach: ida =>
+      val b1 = mkBuilder()
+      b1.overwrite(dp, rev1, DataBuffer(new Array[Byte](cap)))
+      build(b1, ida, None)
 
-    val b2 = mkBuilder()
-    b2.overwrite(dp, rev1, DataBuffer(new Array[Byte](100)))
-    build(b2, ars, None)
+      val b2 = mkBuilder()
+      b2.overwrite(dp, rev1, DataBuffer(new Array[Byte](cap + 1)))
+      expectExceeded(dp, cap, cap + 1L)(build(b2, ida, None))
+  }
+
+  test("with no pool limit, an append reaching 8 MiB builds; one more byte throws at the global cap") {
+    val cap = SizeLimits.MaxObjectBytes
+    appendable.foreach: ida =>
+      val b1 = mkBuilder()
+      b1.append(AppendPosition(dp, rev1, cap - 10), DataBuffer(new Array[Byte](10)))
+      build(b1, ida, None)
+
+      val b2 = mkBuilder()
+      b2.append(AppendPosition(dp, rev1, cap - 10), DataBuffer(new Array[Byte](11)))
+      expectExceeded(dp, cap, cap + 1L)(build(b2, ida, None))
+  }
+
+  test("with no pool limit, a ranged write ending at 8 MiB builds; one byte over throws at the global cap") {
+    val cap = SizeLimits.MaxObjectBytes
+    appendable.foreach: ida =>
+      val b1 = mkBuilder()
+      b1.rangedWrites(state(ida, 10), List(RangedWrite(cap - 4, new Array[Byte](4))), true)
+      build(b1, ida, None)
+
+      val b2 = mkBuilder()
+      b2.rangedWrites(state(ida, 10), List(RangedWrite(cap - 3, new Array[Byte](4))), true)
+      expectExceeded(dp, cap, cap + 1L)(build(b2, ida, None))
+  }
+
+  test("a KV allocation past the cap-derived slice throws with no pool limit") {
+    idas.foreach: ida =>
+      val b = mkBuilder()
+      b.addAllocatingObject(kp)
+      b.update(kp, None, None, Nil, List(Insert(Key(Array[Byte](1)), new Array[Byte](SizeLimits.MaxObjectBytes))))
+      val err = intercept[ObjectSizeLimitExceeded](buildKV(b, ida, None))
+      err.objectPointer should be (kp)
+      err.maxObjectSize should be (ida.maxKVSliceSize(ida.minSliceSizeFor(SizeLimits.MaxObjectBytes)))
   }
 }

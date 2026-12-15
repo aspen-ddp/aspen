@@ -2,6 +2,7 @@ package io.github.aspen_ddp.aspen.common.metadata
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 import io.github.aspen_ddp.aspen.codec
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.network.Codec
 import io.github.aspen_ddp.aspen.common.objects.Key
@@ -66,18 +67,25 @@ final case class StoragePoolState(
 
   def encode(): Array[Byte] = Codec.encode(this).toByteArray
 
-  /** The slice limit every store of this pool actually enforces: the smaller of the pool's declared `maxSliceSize`
-    * and the backend's (`backendConfig.maxSliceSize`), or whichever one is set, or `None` when neither is. Both are
-    * fixed at pool creation, so this never changes. Stores compute the same value from their config file
+  /** The smaller of the pool's declared `maxSliceSize` and the backend's (`backendConfig.maxSliceSize`), or
+    * whichever one is set, or `None` when neither is. This is what allocation group membership compares; it does
+    * not include the global object cap.
+    */
+  def declaredMaxSliceSize: Option[Int] = (maxSliceSize.toList ++ backendConfig.maxSliceSize.toList).minOption
+
+  /** The slice limit every store of this pool actually enforces: `declaredMaxSliceSize`, clamped so no object
+    * exceeds the global cap (`SizeLimits.MaxObjectBytes`). Always `Some`. Both inputs are fixed at pool creation,
+    * so this never changes. Stores compute the same value from their config file
     * (`StoreConfig.effectiveMaxSliceSize`). Most code should use `maxObjectSize` instead.
     */
-  def effectiveMaxSliceSize: Option[Int] = (maxSliceSize.toList ++ backendConfig.maxSliceSize.toList).minOption
+  def effectiveMaxSliceSize: Option[Int] = Some(SizeLimits.clampSliceSize(ida, declaredMaxSliceSize))
 
   /** Largest object, in bytes, this pool accepts: `effectiveMaxSliceSize` converted through `ida.maxObjectSize`, so
     * an object of exactly this size encodes to slices no larger than any store of the pool accepts, and one byte
-    * more would not. `None` when neither the pool nor its backend has a slice limit.
+    * more would not. Never more than `SizeLimits.MaxObjectBytes`.
     */
-  def maxObjectSize: Option[Int] = effectiveMaxSliceSize.map(ida.maxObjectSize(_))
+  def maxObjectSize: Option[Int] =
+    effectiveMaxSliceSize.map(s => math.min(ida.maxObjectSize(s), SizeLimits.MaxObjectBytes))
 
   /** Every field, with `stores` as a Seq so it compares by content */
   private def contentFields = (poolId, name, ida, maxSliceSize, stores.toSeq, backendConfig, storageDeviceSet,

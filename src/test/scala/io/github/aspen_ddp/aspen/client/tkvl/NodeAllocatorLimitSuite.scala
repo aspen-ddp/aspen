@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, ObjectAllocator, ObjectAllocatorId, ObjectReader, PoolObjectAllocatorId, Transaction}
 import io.github.aspen_ddp.aspen.common.metadata.AllocationGroupState
-import io.github.aspen_ddp.aspen.common.Radicle
+import io.github.aspen_ddp.aspen.common.{Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
@@ -217,8 +217,14 @@ class NodeAllocatorLimitSuite extends IntegrationTestSuite with NodeFillBehaviou
 
 
 class NodeAllocatorUnlimitedSuite extends IntegrationTestSuite:
-  atest("an unlimited allocator accepts any node size"):
-    new NodeAllocator(client, List((PoolObjectAllocatorId(Radicle.poolId), Int.MaxValue))).validate().map(_ => succeed)
+  atest("a pool with no declared limit still limits nodes to what the global object cap allows"):
+    val limit = NodeAllocator.nodeSizeLimit(testIda, Some(SizeLimits.clampSliceSize(testIda, None))).get
+    for
+      _ <- new NodeAllocator(client, List((PoolObjectAllocatorId(Radicle.poolId), limit))).validate()
+      err <- new NodeAllocator(client, List((PoolObjectAllocatorId(Radicle.poolId), limit + 1))).validate()
+        .map(_ => None).recover { case e: NodeSizeExceedsAllocatorLimit => Some(e) }
+    yield
+      err should be (Some(NodeSizeExceedsAllocatorLimit(0, limit + 1, limit)))
 
 
 /** Kind-aware node size limits. ReedSolomon(5, 3, 4) gives an object limit about three times the slice limit, so

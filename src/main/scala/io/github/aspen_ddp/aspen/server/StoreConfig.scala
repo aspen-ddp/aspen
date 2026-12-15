@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.server
 
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.metadata.StoragePoolState
@@ -42,14 +43,11 @@ case class StoreConfig(storeId: StoreId,
                        ida: IDA,
                        admissionTier: AdmissionTier = AdmissionTier.Data):
 
-  /** The limit the store enforces: the smaller of the pool limit and the backend limit when both are present, the
-    * only one present otherwise, or None when the store is unlimited.
+  /** The limit the store enforces: the smaller of the pool limit and the backend limit (whichever are present),
+    * clamped to the global object cap. Always `Some`; the same value as `StoragePoolState.effectiveMaxSliceSize`
     */
   def effectiveMaxSliceSize: Option[Int] =
-    (poolMaxSliceSize, backend.maxSliceSize) match
-      case (Some(p), Some(b)) => Some(math.min(p, b))
-      case (p, None) => p
-      case (None, b) => b
+    Some(SizeLimits.clampSliceSize(ida, (poolMaxSliceSize.toList ++ backend.maxSliceSize.toList).minOption))
 
   def yamlConfig: String =
     val backendAttrs = backend match

@@ -352,7 +352,7 @@
   tier ceiling, late data past it, A1), never for `Admitted` or `Oversized`. `CrlAdmission`'s limit is an `AtomicLong`
   raised only upward (`raiseLimit`, from the CRL thread after a growth commit); `limitBytes`, `ceiling`, `tryAdmit`,
   `full` and `tryChargeLoaded` read the current value, so the retransmitted prepare meets the raised lane
-- Oversized prepares (safety crash-recovery-log 10.20): `Frontend.admitPrepare` returns `PrepareAdmission`
+- Oversized prepares (safety crash-recovery-log 10.20) are a backstop: clients reject a transaction over the per-store cap (32 MiB) at build time and every production CRL is sized to accept that (`CrlSizingDefaults.MinStreamBytes`), so it is unreachable for a well-sized CRL: `Frontend.admitPrepare` returns `PrepareAdmission`
   (`Admitted`, `Full`, `Oversized`) and `Store.receiveTransactionMessage` drops both non-admitted kinds the same way: no reply, no vote, no CRL write.
   `Oversized`: the transaction's counted bytes (for an admitted one, its bytes plus the uncounted data the prepare
   brings) exceed `crl.maxTransactionBytes`. Nothing is charged; data arriving after a data-less prepare is dropped

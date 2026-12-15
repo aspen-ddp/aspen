@@ -22,7 +22,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
 import io.github.aspen_ddp.aspen.server.{TestDeviceIo, DeviceMarkers, DurableFiles, GossipRetransmitter, Host, StorageDeviceConfig,
   StorageDeviceManager, StoreConfig}
-import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory, CrlAdmission, CrlCorrupt,
+import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory, CrlAdmission, CrlSizingDefaults, CrlCorrupt,
   StoreRecoveryState, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.crl.simple.{Recovery, SimpleCRL}
 import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.{AdoptOutcome, RebuildOutcome, ShutdownOutcome,
@@ -129,9 +129,10 @@ private class RecordedCrl(val devicePath: os.Path, val inner: CrashRecoveryLog, 
 
 /** Opens real SimpleCRLs and records each one it opened. */
 private class RecordingCrlFactory(completions: ExecutionContext, gate: Option[CountDownLatch] = None,
-                                  readHold: Option[Future[Unit]] = None)
+                                  readHold: Option[Future[Unit]] = None,
+                                  minStreamBytes: Long = 1L << 20)
   extends CrashRecoveryLogFactory:
-  private val inner = SimpleCRL.DeviceFactory()
+  private val inner = SimpleCRL.DeviceFactory(minStreamBytes = minStreamBytes)
   private var crls: List[RecordedCrl] = Nil
 
   def openCRL(devicePath: os.Path, config: StorageDeviceConfig, holdsStores: Boolean): CrashRecoveryLog =
@@ -208,8 +209,9 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     super.subFixtureTeardown()
 
   private def newFactory(gate: Option[CountDownLatch] = None,
-                         readHold: Option[Future[Unit]] = None): RecordingCrlFactory =
-    val f = new RecordingCrlFactory(executionContext, gate, readHold)
+                         readHold: Option[Future[Unit]] = None,
+                         minStreamBytes: Long = 1L << 20): RecordingCrlFactory =
+    val f = new RecordingCrlFactory(executionContext, gate, readHold, minStreamBytes)
     factories += f
     f
 
@@ -2896,6 +2898,27 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
         saved = os.read(crlDir / SimpleCRL.SizingFile)
         os.remove(crlDir / SimpleCRL.SizingFile),
       crlDir => os.write(crlDir / SimpleCRL.SizingFile, saved))
+
+  atest("a device CRL below the minimum stream size is refused, never lost"):
+    val hostRoot = newHostDir()
+    val deviceDir = writeSmallCrlDevice(hostRoot, "dev0", deviceA)
+    val storeDir = writeStoreDir(deviceDir)
+    createCrl(deviceDir)
+    val crlDir = CrashRecoveryLog.deviceCrlDir(deviceDir)
+    def contents = os.list(crlDir).map(f => f.last -> os.read.bytes(f).toSeq).toMap
+    val before = contents
+    val factory = newFactory(minStreamBytes = CrlSizingDefaults.MinStreamBytes)
+    val host = newCrlHost(hostRoot, factory)
+
+    host.control.devices.devices.contains(deviceA) should be(false)
+    for _ <- 1 to DeviceDiscovery.CrlOpenAttempts do
+      discoverNow(host, scan = true)
+      host.control.devices.devices.contains(deviceA) should be(false)
+    Future.successful:
+      markedLost(deviceDir) should be(false)
+      os.list(deviceDir).exists(_.last.startsWith("crl.lost-")) should be(false)
+      factory.opened should be(Nil)
+      contents should be(before)
 
   /** Removes the CRL's sizing file and gives the device `invalid` as its config: the open must be refused for the
    *  missing sizing file (CrlSizingMismatch), not the config, so the CRL is never declared lost. Restoring the

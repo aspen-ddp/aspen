@@ -8,7 +8,8 @@ trait CrashRecoveryLogFactory {
   /** Opens the CRL of the device at `devicePath`, recovering its existing files. Throws if they cannot be
    *  recovered (CrlCorrupt when the media returned other than what was written), with CrlLocked if another writer, in
    *  this process or another, has them open, and with CrlSizingMismatch if its files do not match the sizing the CRL
-   *  recorded when it was created, and with CrlConfigInvalid if a CRL it would create cannot be sized by `config`.
+   *  recorded when it was created, with CrlBelowMinimum if the CRL's streams are smaller than the minimum, and with CrlConfigInvalid if a CRL it
+   *  would create cannot be sized by `config`.
    *
    *  @param holdsStores the device holds stores. Stores exist only on a device whose CRL has been opened, so its CRL
    *                     must exist then: one with no files holding entries (none ever created, or all removed) throws
@@ -60,3 +61,10 @@ class CrlSizingMismatch(crlDir: os.Path, reason: String)
  *  An existing CRL never throws it: it opens with the sizing it recorded whatever the config says */
 class CrlConfigInvalid(crlDir: os.Path, cause: IllegalArgumentException)
   extends Exception(s"The device config cannot size a new CRL in $crlDir: ${cause.getMessage}", cause)
+
+/** Thrown by openCRL when an existing CRL's recorded stream size is below the minimum (CrlSizingDefaults.MinStreamBytes):
+ *  it could not hold a transaction of the per-store cap. Nothing in the CRL directory is written. It is a refusal,
+ *  never a lost CRL: the device is left unloaded until an operator recreates the CRL at the minimum size or more */
+class CrlBelowMinimum(crlDir: os.Path, streamBytes: Long, minStreamBytes: Long)
+  extends Exception(s"The CRL in $crlDir has streams of $streamBytes bytes, below the minimum of $minStreamBytes. " +
+                    s"It cannot hold a transaction of the per-store size cap: the CRL must be recreated")

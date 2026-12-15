@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.server.crl.simple
 
 import io.github.aspen_ddp.aspen.{FileBasedTests, LogCapture}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -12,7 +12,7 @@ import io.github.aspen_ddp.aspen.server.crl.simple.{Recovery, StreamId, StreamLo
 import io.github.aspen_ddp.aspen.server.FilePreallocationSuite
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
 import io.github.aspen_ddp.aspen.server.{DurableFiles, FilePreallocation, StorageDeviceConfig}
-import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrlAdmission, CrlClosed, CrlConfigInvalid, CrlCorrupt, CrlFailed, CrlLocked, CrlMissing, CrlSizingDefaults, CrlSizingMismatch, StoreRecoveryState,
+import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrlAdmission, CrlBelowMinimum, CrlClosed, CrlConfigInvalid, CrlCorrupt, CrlFailed, CrlLocked, CrlMissing, CrlSizingDefaults, CrlSizingMismatch, StoreRecoveryState,
   TransactionRecoveryState}
 
 import java.nio.ByteBuffer
@@ -901,14 +901,29 @@ class SimpleCRLSuite extends FileBasedTests {
   test("A device CRL with stream files and no sizing file is a sizing mismatch whatever the config, never a config refusal") {
     val device = tdir / "device"
     os.makeDir(device)
-    SimpleCRL.DeviceFactory().openCRL(device, deviceConfig(), holdsStores = false).shutdown()
+    SimpleCRL.DeviceFactory(minStreamBytes = 1L << 20).openCRL(device, deviceConfig(), holdsStores = false).shutdown()
     val crlDir = CrashRecoveryLog.deviceCrlDir(device)
     os.remove(crlDir / SimpleCRL.SizingFile)
     val files = os.list(crlDir).map(f => f.last -> os.read.bytes(f).toSeq).toMap
     for invalid <- List(deviceConfig(_.copy(crlNumStreams = Some(3))), deviceConfig(_.copy(crlMaxStreams = Some(2))))
     do
-      assertThrows[CrlSizingMismatch](SimpleCRL.DeviceFactory().openCRL(device, invalid, holdsStores = true))
+      assertThrows[CrlSizingMismatch](SimpleCRL.DeviceFactory(minStreamBytes = 1L << 20).openCRL(device, invalid, holdsStores = true))
       assert(os.list(crlDir).map(f => f.last -> os.read.bytes(f).toSeq).toMap == files)
+  }
+
+  test("A CRL at the floor holds exactly one full-cap transaction") {
+    SimpleCRL.maxTransactionBytesFor(CrlSizingDefaults.MinStreamBytes).shouldBe(SizeLimits.MaxStoreTransactionBytes)
+  }
+
+  test("An existing device CRL below the floor is refused at open, and left untouched") {
+    val device = tdir / "device"
+    os.makeDir(device)
+    SimpleCRL.DeviceFactory(minStreamBytes = 1L << 20).openCRL(device, deviceConfig(), holdsStores = false).shutdown()
+    val crlDir = CrashRecoveryLog.deviceCrlDir(device)
+    def contents = os.list(crlDir).map(f => f.last -> os.read.bytes(f).toSeq).toMap
+    val before = contents
+    assertThrows[CrlBelowMinimum](SimpleCRL.DeviceFactory().openCRL(device, deviceConfig(), holdsStores = true))
+    assert(contents == before)
   }
 
   test("A new device CRL the config cannot size is a config refusal, and nothing is created in its directory") {
@@ -916,9 +931,9 @@ class SimpleCRLSuite extends FileBasedTests {
     os.makeDir(device)
     for invalid <- List(deviceConfig(_.copy(crlNumStreams = Some(3))), deviceConfig(_.copy(crlMaxStreams = Some(1025))))
     do
-      assertThrows[CrlConfigInvalid](SimpleCRL.DeviceFactory().openCRL(device, invalid, holdsStores = false))
+      assertThrows[CrlConfigInvalid](SimpleCRL.DeviceFactory(minStreamBytes = 1L << 20).openCRL(device, invalid, holdsStores = false))
       assert(os.list(CrashRecoveryLog.deviceCrlDir(device)).isEmpty)
-    SimpleCRL.DeviceFactory().openCRL(device, deviceConfig(), holdsStores = false).shutdown()
+    SimpleCRL.DeviceFactory(minStreamBytes = 1L << 20).openCRL(device, deviceConfig(), holdsStores = false).shutdown()
     assert(os.exists(CrashRecoveryLog.deviceCrlDir(device) / SimpleCRL.SizingFile))
   }
 

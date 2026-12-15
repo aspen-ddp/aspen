@@ -15,8 +15,11 @@ class CrlSizingDefaultsSuite extends AnyFunSuite with Matchers:
   test("a 1 TiB device resolves to 4 streams of 512 MiB, capped at 20, 5 percent free"):
     CrlSizingDefaults.resolve(base, 1L << 40) should be(CrlSizing(4, 512L << 20, 20, 5))
 
-  test("a small device takes the 64 MiB floor"):
-    CrlSizingDefaults.resolve(base, 10L << 30).streamBytes should be(64L << 20)
+  test("the floor is 64 MiB + 16 KiB"):
+    CrlSizingDefaults.MinStreamBytes shouldBe 67125248L
+
+  test("a small device takes the floor"):
+    CrlSizingDefaults.resolve(base, 1L << 30).streamBytes shouldBe CrlSizingDefaults.MinStreamBytes
 
   test("the default stream size is a 4 KiB multiple no larger than capacity / 2048"):
     val capacity = (1L << 40) + 12345
@@ -25,7 +28,15 @@ class CrlSizingDefaultsSuite extends AnyFunSuite with Matchers:
     bytes should be <= (capacity / 2048)
 
   test("an explicit file size is honored whatever the capacity"):
-    CrlSizingDefaults.resolve(base.copy(crlFileSizeMb = Some(2)), 1L << 40).streamBytes should be(2L << 20)
+    CrlSizingDefaults.resolve(base.copy(crlFileSizeMb = Some(65)), 1L << 40).streamBytes shouldBe (65L << 20)
+
+  test("an explicit file size below the floor is refused"):
+    an[IllegalArgumentException] should be thrownBy
+      CrlSizingDefaults.resolve(base.copy(crlFileSizeMb = Some(64)), 1L << 40)
+
+  test("a lowered floor admits 1 MiB"):
+    CrlSizingDefaults.resolve(base.copy(crlFileSizeMb = Some(1)), 1L << 40, minStreamBytes = 1L << 20)
+      .streamBytes shouldBe (1L << 20)
 
   test("fewer than 4 streams is refused"):
     val e = the[IllegalArgumentException] thrownBy

@@ -1003,7 +1003,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                 httpPort: Int,
                 storeTransferPort: Int,
                 clientConfigFile: os.Path,
-                // The bootstrap device's crl-max-file-size-mb; None takes the capacity default (CrlSizingDefaults).
+                // The bootstrap device's crl-max-file-size-mb; None takes the capacity default (CrlSizingDefaults). A value
+                // below CrlSizingDefaults.MinStreamBytes (65 MiB at least) is refused.
                 // One store transaction holds at most half a stream (CrashRecoveryLog.maxTransactionBytes)
                 crlFileSizeMb: Option[Int] = None): Int = {
 

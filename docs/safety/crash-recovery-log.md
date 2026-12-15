@@ -65,7 +65,7 @@ store; an applied stub is a `TransactionId` with its transaction's start `HLCTim
 | `shutdown()` | Blocks until the CRL's thread and writer have stopped and its files are closed. Handlers already handed to the completion thread run first; every Future not answered by then, and every later one, fails with `CrlClosed` (5.10). Idempotent. |
 | `admissionLimitBytes` | The device's admission limit (section 6): `(n − 2) · S/2 − S/16 − H · (n − 1)` in SimpleCRL, for `n` streams of `S` bytes (`H = 118`, `SimpleCRL.admissionLimitFor`). |
 | `maxAdmissionLimitBytes` | The most admission limit the CRL can reach under any device config: `(m − 2) · S/2 − S/16 − H · (m − 1)` in SimpleCRL for `m` the larger of the ring size and `CrlSizingDefaults.MaxMaxStreams` (1024), whatever `crl-max-streams` this open allows. A loaded state is judged never to fit against it (A3), so no config edit can declare a state lost. |
-| `maxTransactionBytes` | The most bytes, as admission counts them, one store's transaction may hold: `S/2 − 8192` in SimpleCRL. A prepare past it is dropped unsaved (section 6, Oversized). |
+| `maxTransactionBytes` | The most bytes, as admission counts them, one store's transaction may hold: `S/2 − 8192` in SimpleCRL, which production sizes to at least the 32 MiB per-store cap (stream floor 64 MiB + 16 KiB, `CrlBelowMinimum` below it). A prepare past it is dropped unsaved (section 6, Oversized), a backstop behind the client's build-time check. |
 | `requestGrowth()` | Asks for more room; cheap, idempotent, from any thread. SimpleCRL adds one stream if its growth policy allows (5.11). |
 | `onAdmissionLimitRaised(f)` | Registers `f`, called on the CRL thread with the new `admissionLimitBytes` after each committed growth. |
 | `openCRL(devicePath, config, holdsStores)` | Recover and open. Throws `CrlLocked`, `CrlSizingMismatch`, `CrlConfigInvalid` (no CRL yet, and the config cannot size one), `CrlMissing` (`holdsStores`, and no stream files), `CrlCorrupt`, `BrokenEntryChain`, or whatever reading the files threw. |
@@ -400,7 +400,7 @@ Paxos state or requirements. It is never recovered as a transaction: the Fronten
   `LocalDevices.closingCrls` until it returns, so the device is not loaded again over open files.
 - **Sizing.** The device yaml's CRL keys are optional (`StorageDeviceConfig`, `CrlSizingDefaults.resolve`, from the
   capacity of the file system holding the device): `crl-num-streams` 4 (also the minimum), `crl-max-file-size-mb`
-  capacity / 2048 rounded down to 4 KiB, at least 64 MiB, `crl-max-streams` 20 (at most 1024) and
+  capacity / 2048 rounded down to 4 KiB, at least 64 MiB + 16 KiB (an explicit value below that is refused, and an existing CRL below it is refused at open with `CrlBelowMinimum`, never declared lost), `crl-max-streams` 20 (at most 1024) and
   `crl-min-free-percent` 5. The first two size only a new CRL; an existing one keeps the sizing in `crl/sizing` and
   logs a warning if the config asks another stream size or more streams than the ring has. The last two bound
   growth (5.11) and are read at each open (`CrlSizingDefaults.resolveExisting`): a `crl-max-streams` outside 4 to
@@ -816,7 +816,7 @@ cannot discharge. W1-W6 and S1 are SimpleCRL's, A1-A4 the Frontend's and the sto
   object data and static record (`63 + 30 per update` + data). Otherwise the prepare is dropped silently
   (`Store.receiveTransactionMessage`) and the client retransmits. The check is against the total before the
   admission, so one admission may cross the ceiling by its own size, at most `T`.
-- **Oversized.** A prepare that would make its transaction's counted bytes on the store exceed `T`
+- **Oversized.** Now a backstop: clients reject any transaction over the 32 MiB per-store cap at build time, and the stream floor (64 MiB + 16 KiB) makes `T` at least that cap in every production CRL. A prepare that would make its transaction's counted bytes on the store exceed `T`
   (`crl.maxTransactionBytes`), with data already counted for an admitted one, is dropped the same way and charges
   nothing (`PrepareAdmission.Oversized`): no reply, no vote, no CRL write, and a warning, rate-limited
   (`Frontend.OversizedLogPeriod`, passed to `StoreAdmission`), naming the transaction and its bytes. The check is
@@ -1143,7 +1143,7 @@ This is the only layout implemented (`CrashRecoveryLog.deviceCrlDir(devicePath) 
 - **Flushes couple the workloads.** On a journaling file system an `O_DSYNC` write forces a journal commit and a
   device cache flush, which also drains the store's own pending writes, and the other way round. A busy backend
   raises CRL latency, which is on the critical path of every vote.
-- **Wear.** On flash the ring (4 streams of capacity / 2048, at least 64 MiB each, by default) is rewritten
+- **Wear.** On flash the ring (4 streams of capacity / 2048, at least 64 MiB + 16 KiB each, by default) is rewritten
   continuously.
 - **Rotating disks are hit hardest.** Each CRL commit is a synchronous write with a rotational delay and, because the
   CRL files are far from the backend's, a seek on the vote's critical path. Group commit hides some of it.

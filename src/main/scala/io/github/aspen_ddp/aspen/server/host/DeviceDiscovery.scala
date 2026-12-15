@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, Stora
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.AdoptOutcome
 import io.github.aspen_ddp.aspen.server.{Host, StorageDeviceConfig, StorageDeviceManager}
-import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrlAdmission, CrlConfigInvalid, CrlSizingMismatch}
+import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrlAdmission, CrlBelowMinimum, CrlConfigInvalid, CrlSizingMismatch}
 import io.github.aspen_ddp.aspen.server.store.backend.fsif.{FsifDeviceJournal, JournalLocked, JournalSizingMismatch}
 import scribe.Logging
 
@@ -937,6 +937,12 @@ class DeviceDiscovery(ctx: DeviceControl) extends Logging:
                            s"created with, or holds stray .crl.tmp files. Its stores are not declared lost. Restore " +
                            s"the CRL directory's stream files and sizing file (removing any stray .crl.tmp), then " +
                            s"the next scan loads it: $t")
+          case _: CrlBelowMinimum =>
+            if !reportedDirs.contains(devicePath) then
+              reportedDirs += devicePath
+              logger.error(s"Refusing to load storage device $devicePath: its CRL streams are smaller than the " +
+                           s"minimum. Its stores are not declared lost. Recreate the CRL at the minimum size or " +
+                           s"more, then the next scan loads it: $t")
           case _: CrlConfigInvalid =>
             // The directory holds no CRL yet and the config cannot size one. Nothing was created, so the next scan
             // after the config is fixed opens it

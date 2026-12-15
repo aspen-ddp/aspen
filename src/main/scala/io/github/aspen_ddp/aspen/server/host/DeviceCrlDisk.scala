@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.server.host
 
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.server.{DurableFiles, FileStat, StorageDeviceConfig, StoreConfig}
-import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrashRecoveryLogFactory, CrlConfigInvalid, CrlCorrupt,
+import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrashRecoveryLogFactory, CrlBelowMinimum, CrlConfigInvalid, CrlCorrupt,
   CrlLocked, CrlMissing, CrlSizingMismatch}
 import io.github.aspen_ddp.aspen.server.store.backend.Backend
 import scribe.Logging
@@ -12,7 +12,7 @@ import scala.util.control.NonFatal
 
 /** How a device CRL open that failed (CrlOpenResult.Failed) counts towards DeviceDiscovery.CrlOpenAttempts */
 enum CrlOpenFailure:
-  /** CrlLocked, CrlSizingMismatch or CrlConfigInvalid: refused, never lost. The count is reset */
+  /** CrlLocked, CrlSizingMismatch, CrlBelowMinimum or CrlConfigInvalid: refused, never lost. The count is reset */
   case Refused
   /** A transient open failure (DeviceDiscovery.isTransient) on a device holding stores, not declared lost: a device
    *  scan counts it */
@@ -59,7 +59,7 @@ object DeviceCrlDisk extends Logging:
    *  Never lost: a CRL another writer holds open (CrlLocked), one whose files do not match the sizing it recorded or
    *  hold a `.crl.tmp` that is no unfinished creation (CrlSizingMismatch: a hand edit or damage, never by itself
    *  proof that the state is gone), and a CRL directory holding no CRL yet whose device config cannot size one
-   *  (CrlConfigInvalid). Each is Failed, Refused. A device without stores simply gets its CRL created.
+   *  (CrlConfigInvalid), or recorded streams below the minimum (CrlBelowMinimum). Each is Failed, Refused. A device without stores simply gets its CRL created.
    *
    *  Moves go through `syncDirectory` and `rename`, CopyMoves' seams. */
   def open(devicePath: os.Path,
@@ -84,7 +84,7 @@ object DeviceCrlDisk extends Logging:
       else
         try CrlOpenResult.Opened(factory.openCRL(devicePath, cfg, holdsStores = storeDirs.nonEmpty))
         catch
-          case t @ (_: CrlLocked | _: CrlSizingMismatch | _: CrlConfigInvalid) =>
+          case t @ (_: CrlLocked | _: CrlSizingMismatch | _: CrlBelowMinimum | _: CrlConfigInvalid) =>
             CrlOpenResult.Failed(t, CrlOpenFailure.Refused, Nil)
           case t: Throwable if storeDirs.isEmpty =>
             CrlOpenResult.Failed(t, CrlOpenFailure.Undecided, Nil)

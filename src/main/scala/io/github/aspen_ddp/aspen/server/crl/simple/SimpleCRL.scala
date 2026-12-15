@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import io.github.aspen_ddp.aspen.server.{DurableFiles, FilePreallocation, FileStat, StorageDeviceConfig}
 import io.github.aspen_ddp.aspen.server.store.backend.BackendTiming
-import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrashRecoveryLogFactory, CrlAdmission, CrlConfigInvalid,
+import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrashRecoveryLogFactory, CrlAdmission, CrlBelowMinimum, CrlConfigInvalid,
   CrlClosed, CrlFailed, CrlLocked, CrlMissing, CrlSizingDefaults, CrlSizingMismatch, StoreRecoveryState, TransactionRecoveryState}
 import scribe.Logging
 
@@ -39,6 +39,9 @@ object SimpleCRL extends Logging:
   /** `H`, an entry's fixed bytes: its static header and trailing stream UUID (crash-recovery-log 6.1) */
   val EntryFixedBytes: Long = LogEntry.StaticEntryHeaderSize + 16
 
+  /** Half a stream, less EntryOverheadReserve for the headers of the entry that holds it */
+  def maxTransactionBytesFor(streamBytes: Long): Long = streamBytes / 2 - EntryOverheadReserve
+
   /** `(n − 2) · S/2 − S/16 − H · (n − 1)` for `n` streams of `S` bytes (crash-recovery-log 6.1, "The limit"). Charging
     * the fixed bytes of the `n − 1` evacuation entries a head may wait behind keeps the room left for unoffset stubs
     * at `S/16 + 8192` whatever the ring size, so no stream size and ring size the config accepts can break Lemma B */
@@ -56,7 +59,8 @@ object SimpleCRL extends Logging:
   /** Opens each device's SimpleCRL in `CrashRecoveryLog.deviceCrlDir`, creating the directory if absent. A new CRL is
    *  sized by the device's config (CrlConfigInvalid if the config cannot size it); an existing one keeps the sizing it
    *  recorded (SizingFile). `onThreadDeath` is called if a CRL thread dies: that device's transactions stop. */
-  case class DeviceFactory(onThreadDeath: Throwable => Unit = _ => ()) extends CrashRecoveryLogFactory:
+  case class DeviceFactory(onThreadDeath: Throwable => Unit = _ => (),
+                           minStreamBytes: Long = CrlSizingDefaults.MinStreamBytes) extends CrashRecoveryLogFactory:
     def openCRL(devicePath: os.Path, config: StorageDeviceConfig, holdsStores: Boolean): CrashRecoveryLog =
       val dir = CrashRecoveryLog.deviceCrlDir(devicePath)
       os.makeDir.all(dir)
@@ -66,9 +70,10 @@ object SimpleCRL extends Logging:
       // must not hide that
       val sizing =
         if FileStat.exists(dir / SizingFile) || streamFiles(dir).nonEmpty then
-          CrlSizingDefaults.resolveExisting(config, capacity)
+          refuseBelowMinimum(dir)
+          CrlSizingDefaults.resolveExisting(config, capacity, minStreamBytes)
         else
-          try CrlSizingDefaults.resolve(config, capacity)
+          try CrlSizingDefaults.resolve(config, capacity, minStreamBytes)
           catch case e: IllegalArgumentException => throw CrlConfigInvalid(dir, e)
       // Free space is read at each growth attempt, from the file system holding the CRL
       val growth = GrowthPolicy(sizing.maxStreams, sizing.minFreePercent,
@@ -76,9 +81,16 @@ object SimpleCRL extends Logging:
       SimpleCRL(dir, sizing.numStreams, sizing.streamBytes, onThreadDeath,
         mustExist = holdsStores, growth = growth).crl
 
+    /** A missing or unreadable sizing file is left to SimpleCRL.apply, which reports CrlSizingMismatch */
+    private def refuseBelowMinimum(dir: os.Path): Unit =
+      val file = dir / SizingFile
+      if FileStat.exists(file) then
+        Sizing.decode(os.read(file)).filter(_.maxSizeInBytes < minStreamBytes).foreach: recorded =>
+          throw CrlBelowMinimum(dir, recorded.maxSizeInBytes, minStreamBytes)
+
     def createCRL(devicePath: os.Path, config: StorageDeviceConfig, dir: os.Path): Unit =
       val sizing =
-        try CrlSizingDefaults.resolve(config, devicePath.toIO.getTotalSpace)
+        try CrlSizingDefaults.resolve(config, devicePath.toIO.getTotalSpace, minStreamBytes)
         catch case e: IllegalArgumentException => throw CrlConfigInvalid(dir, e)
       SimpleCRL.create(dir, sizing.numStreams, sizing.streamBytes)
 
@@ -186,7 +198,7 @@ class SimpleCRL private (streamsDir: os.Path,
   /** Half a stream, less EntryOverheadReserve for the headers of the entry that holds it, so one transaction's entry
     * always fits in a stream. A larger one would kill the CRL at writeHead's require (crash-recovery-log 10.20)
     */
-  override def maxTransactionBytes: Long = maxSizeInBytes / 2 - EntryOverheadReserve
+  override def maxTransactionBytes: Long = maxTransactionBytesFor(maxSizeInBytes)
 
   private val ioQueue = new LinkedBlockingQueue[ActionRequest]()
 

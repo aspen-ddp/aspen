@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.client.tkvl
 import java.nio.ByteBuffer
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectAllocatorId, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.allocation.{GroupObjectAllocator, PoolObjectAllocator}
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer}
 
@@ -51,7 +52,15 @@ object NodeAllocator:
     case p: PoolObjectAllocator => nodeSizeLimit(p.pool.ida, p.pool.maxSliceSize, kind)
     case g: GroupObjectAllocator =>
       val state = g.state
-      state.ida.flatMap(ida => nodeSizeLimit(ida, state.maxSliceSize, kind))
+      state.ida match
+        case Some(ida) => nodeSizeLimit(ida, Some(SizeLimits.clampSliceSize(ida, state.maxSliceSize)), kind)
+        // An AllowAll group's members may have any IDA. Any IDA's object limit is within the global cap, so that
+        // bounds DataObject nodes. A KeyValue node is measured in per-store slice bytes, whose limit depends on the
+        // member's IDA (RS slices are about 1/k of the object); no bound holds for every IDA, so the stores' veto
+        // on KeyValue growth is the only check
+        case None => kind match
+          case TreeKind.DataObjects => Some(SizeLimits.MaxObjectBytes)
+          case TreeKind.KeyValueObjects => None
     case a => a.maxObjectSize
 
   /** `preferred`, or the limit when that is smaller. For code choosing its own default node size for a pool; a

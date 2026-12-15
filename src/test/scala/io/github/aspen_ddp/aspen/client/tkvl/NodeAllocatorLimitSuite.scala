@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, ObjectAllocator, ObjectAllocatorId, ObjectReader, PoolObjectAllocatorId, Transaction}
-import io.github.aspen_ddp.aspen.common.metadata.AllocationGroupState
+import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, IDAPolicy}
 import io.github.aspen_ddp.aspen.common.{Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision, Value}
@@ -225,6 +225,16 @@ class NodeAllocatorUnlimitedSuite extends IntegrationTestSuite:
         .map(_ => None).recover { case e: NodeSizeExceedsAllocatorLimit => Some(e) }
     yield
       err should be (Some(NodeSizeExceedsAllocatorLimit(0, limit + 1, limit)))
+
+  atest("an unlimited group with an IDA rejects a node size above the cap-derived KeyValue limit"):
+    val kvLimit = NodeAllocator.nodeSizeLimit(testIda, Some(SizeLimits.clampSliceSize(testIda, None))).get
+    for
+      groupId <- client.createAllocationGroup("unlimited-group", 0, None, IDAPolicy.ExactMatch, Some(testIda))
+      ok <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), kvLimit))).validate()
+      err <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), kvLimit + 1))).validate()
+        .map(_ => None).recover { case e: NodeSizeExceedsAllocatorLimit => Some(e) }
+    yield
+      err should be (Some(NodeSizeExceedsAllocatorLimit(0, kvLimit + 1, kvLimit)))
 
 
 /** Kind-aware node size limits. ReedSolomon(5, 3, 4) gives an object limit about three times the slice limit, so

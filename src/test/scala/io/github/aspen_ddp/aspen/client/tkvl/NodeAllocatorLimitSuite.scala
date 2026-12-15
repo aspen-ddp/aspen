@@ -230,11 +230,23 @@ class NodeAllocatorUnlimitedSuite extends IntegrationTestSuite:
     val kvLimit = NodeAllocator.nodeSizeLimit(testIda, Some(SizeLimits.clampSliceSize(testIda, None))).get
     for
       groupId <- client.createAllocationGroup("unlimited-group", 0, None, IDAPolicy.ExactMatch, Some(testIda))
-      ok <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), kvLimit))).validate()
+      _ <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), kvLimit))).validate()
       err <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), kvLimit + 1))).validate()
         .map(_ => None).recover { case e: NodeSizeExceedsAllocatorLimit => Some(e) }
     yield
       err should be (Some(NodeSizeExceedsAllocatorLimit(0, kvLimit + 1, kvLimit)))
+
+  atest("an AllowAll group bounds DataObject nodes by the global object cap and leaves KeyValue nodes to the stores"):
+    val cap = SizeLimits.MaxObjectBytes
+    for
+      groupId <- client.createAllocationGroup("allow-all-group", 0, None, IDAPolicy.AllowAll, None)
+      _ <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), cap))).validate(TreeKind.DataObjects)
+      err <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), cap + 1))).validate(TreeKind.DataObjects)
+        .map(_ => None).recover { case e: NodeSizeExceedsAllocatorLimit => Some(e) }
+      // No bound holds for KeyValue nodes across every member IDA: any size validates
+      _ <- new NodeAllocator(client, List((GroupObjectAllocatorId(groupId), Int.MaxValue))).validate()
+    yield
+      err should be (Some(NodeSizeExceedsAllocatorLimit(0, cap + 1, cap)))
 
 
 /** Kind-aware node size limits. ReedSolomon(5, 3, 4) gives an object limit about three times the slice limit, so

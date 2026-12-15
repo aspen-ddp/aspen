@@ -38,13 +38,18 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
   /** Override to give the bootstrap pool's backend a maxSliceSize (RocksDBConfig.maxSliceSize). */
   def testBackendMaxSliceSize: Option[Int] = None
 
-  /** Every store's effective slice size limit (what Host derives from the store config file). Defaults to the
-    * smaller of the pool and backend limits clamped to the global object cap, as Host computes it; override only to
-    * model misconfigured stores.
+  /** Override to give every store an explicit effective slice size limit, to model misconfigured stores. None (the
+    * default) derives it as Host does: see testStoreMaxSliceSizeFor
     */
-  def testStoreMaxSliceSize: Option[Long] =
-    Some(SizeLimits.clampSliceSize(testIda,
-      (testPoolMaxSliceSize.toList ++ testBackendMaxSliceSize.toList).minOption).toLong)
+  def testStoreMaxSliceSize: Option[Long] = None
+
+  /** Every store's effective slice size limit (what Host derives from the store config file) in the test named
+    * `name`: testStoreMaxSliceSize when set, else the smaller of the pool and backend limits clamped to the global
+    * object cap under that test's IDA (testIdaFor), as Host computes it
+    */
+  def testStoreMaxSliceSizeFor(name: String): Option[Long] =
+    testStoreMaxSliceSize.orElse(Some(SizeLimits.clampSliceSize(testIdaFor(name),
+      (testPoolMaxSliceSize.toList ++ testBackendMaxSliceSize.toList).minOption).toLong))
 
   /** Override to run the TestNetwork's bootstrap host on another threading than lockstep (ThreadedHostSuite). */
   def testThreading: ExecutionContext => HostThreading = new LockstepThreading(_)
@@ -67,7 +72,7 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
 
   override def withFixture(test: NoArgAsyncTest): FutureOutcome = {
     net = new TestNetwork(executionContext, userTypeFactories, testIdaFor(test.name), testPoolMaxSliceSize,
-      testStoreMaxSliceSize, testBackendMaxSliceSize, testThreading, testHostOptionsFor(test.name))
+      testStoreMaxSliceSizeFor(test.name), testBackendMaxSliceSize, testThreading, testHostOptionsFor(test.name))
     client = net.client
     testName = test.name
     radicle = net.radicle

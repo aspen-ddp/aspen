@@ -618,7 +618,7 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
     ps(Some(2000), Some(1000)).maxObjectSize should be(Some(ReedSolomon(5, 3, 4).maxObjectSize(1000)))
     ps(None, None).maxObjectSize should be(Some(SizeLimits.MaxObjectBytes))
 
-  atest("addPool applies the membership rule to the pool's effective limit"):
+  atest("addPool applies the membership rule to the pool's declared limit"):
     given ExecutionContext = executionContext
     for
       executor <- setup()
@@ -626,7 +626,7 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
       poolId <- client.createNewStoragePool("backend-limited-member", limitIda, Some(2000),
         RocksDBConfig(Some(1000)), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
       _ <- waitForTransactionsToComplete()
-      groupId <- createGroup("effective-limit-group", level = 0, Some(1500))
+      groupId <- createGroup("declared-limit-group", level = 0, Some(1500))
       _ <- waitForTransactionsToComplete()
       result <- AllocationGroupState.addPool(client, poolId, groupId, Some(executor))
         .map(_ => None).recover { case e => Some(e) }

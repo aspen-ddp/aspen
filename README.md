@@ -105,6 +105,7 @@ all share one Aspen system:
 | [AmoebaGraph](https://github.com/aspen-ddp/amoebagraph) | A transactional graph database library |
 | [amoebagraph-tinkerpop](https://github.com/aspen-ddp/amoebagraph-tinkerpop) | An Apache TinkerPop provider: run Gremlin over AmoebaGraph, embedded or through Gremlin Server |
 | [lucene-aspen](https://github.com/aspen-ddp/lucene-aspen) | Apache Lucene indexes stored in Aspen instead of on local disk, with writers that can move between hosts |
+| [lucene-aspen-opensearch](https://github.com/aspen-ddp/lucene-aspen-opensearch) | An OpenSearch plugin that stores each shard once in Aspen, replicated or erasure coded, as an alternative to OpenSearch's full copy per replica. Replicas, failover and relocation copy no data, nodes need no RAID or disk headroom, and acknowledged writes survive the loss of every OpenSearch node |
 
 Design sketches for [Apache Iceberg](docs/potential_integrations/iceberg.md),
 [JuiceFS](docs/potential_integrations/juicefs.md), [Apache Pekko](docs/potential_integrations/pekko.md),

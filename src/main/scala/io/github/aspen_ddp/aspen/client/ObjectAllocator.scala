@@ -12,7 +12,9 @@ trait ObjectAllocator:
 
   val allocatorId: ObjectAllocatorId
 
-  /** Largest object, in bytes, that this allocator can place, or `None` for no limit. For a pool allocator it is
+  /** Largest object, in bytes, that this allocator can place. Pool and group allocators always return `Some`, at most
+    * `SizeLimits.MaxObjectBytes` (8 MiB); `None` is left for other allocators with no limit of their own, which the
+    * global cap still bounds. For a pool allocator it is
     * the pool's `maxObjectSize` (its effective `maxSliceSize`, which includes the backend's limit, converted through
     * the pool's IDA). For an allocation group it is the group's `maxObjectSize`, derived the same way from the
     * group's fixed `maxSliceSize` and IDA; every pool below the group accepts objects of that size.

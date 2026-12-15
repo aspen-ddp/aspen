@@ -423,8 +423,9 @@ Options:
   [Metadata Pools](#metadata-pools).
 * `--backend`, `--max-object-size` and `--segment-count` select and size the backend. See [FSIF Pools](#fsif-pools).
 
-Whatever the limits, no DataStore should hold more than 10 MiB of any one object. Transactions that send too much
-data to a single DataStore are dropped and can never commit.
+Whatever the limits, no object may exceed 8 MiB, and no transaction may send more than 32 MiB to a single DataStore.
+Clients reject transactions over either cap when building them (see "Object Size Limits" in the
+[Usage Guide](UsageGuide.md)).
 
 A pool works best when its set has at least as many devices, on as many different hosts, as its width.
 If there are fewer, some devices hold more than one of the pool's DataStores, so losing one device

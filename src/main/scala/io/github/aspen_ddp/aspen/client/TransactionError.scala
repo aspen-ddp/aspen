@@ -26,8 +26,9 @@ final case class RangeWriteNotSupported(objectPointer:ObjectPointer, ida: IDA) e
 final case class RangeWriteBeyondEnd(objectPointer:ObjectPointer, currentLength: Int, offset: Int) extends TransactionCreationError
 
 /** Used if an overwrite, append, ranged write or allocation's initial content would make an object larger than
-  * the pool's derived `maxObjectSize` (its `maxSliceSize` converted through the pool's IDA), or larger than the
-  * largest length the pool's IDA can represent when the pool has no limit. `maxObjectSize` is the limit that applied.
+  * the pool's derived `maxObjectSize` (its `maxSliceSize` converted through the pool's IDA), which never exceeds the
+  * global cap `SizeLimits.MaxObjectBytes` (8 MiB) or the largest length the pool's IDA can represent; a pool with no
+  * declared limit is held to the cap. `maxObjectSize` is the limit that applied.
   *
   * For the initial content of a key-value object allocation the check is made on slices instead: `newLength` is
   * the slice each store would hold (`KVObjectState.allocationSliceSize`) and `maxObjectSize` is the pool's
@@ -35,10 +36,12 @@ final case class RangeWriteBeyondEnd(objectPointer:ObjectPointer, currentLength:
   */
 final case class ObjectSizeLimitExceeded(objectPointer:ObjectPointer, newLength: Long, maxObjectSize: Long) extends TransactionCreationError
 
-/** The transaction would give `storeId` more than `maxBytes` (`SizeLimits.MaxStoreTransactionBytes`) to log: `bytes` is
-  * what `SizeLimits.storeTransactionBytes` counts for its serialized description and object data. Stores refuse such
-  * a transaction, so the builder rejects it. When several stores exceed it, the one with the most bytes is reported
-  * (lowest StoreId on a tie)
+/** The transaction would give `storeId` more than `maxBytes` (`SizeLimits.MaxStoreTransactionBytes`, 32 MiB) to log:
+  * `bytes` is what `SizeLimits.storeTransactionBytes` counts for its serialized description and object data. Every
+  * store of every referenced object receives the description, so a store with no object data counts too. Stores
+  * refuse such a transaction (`StoreAdmission`, Oversized), so the builder rejects it. When several stores exceed it,
+  * the one with the most bytes is reported (lowest StoreId on a tie). Replicated pools send every store each whole
+  * object; erasure-coded pools send about 1/k of it
   */
 final case class TransactionSizeLimitExceeded(storeId: StoreId, bytes: Long, maxBytes: Long) extends TransactionCreationError
 

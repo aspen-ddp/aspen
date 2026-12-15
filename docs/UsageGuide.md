@@ -277,15 +277,16 @@ contention. Thus it is well suited to concurrent updates.
   node do conflict, even if the keys differ. Use it for trees that have a single writer or are rarely updated.
 
 ### Object Size Limits
-Pools, allocation groups and storage backends can cap the size of the slice any one DataStore holds for
-an object (`maxSliceSize`). **Applications should code against `maxObjectSize`**, the largest object, in
-bytes, that fits under that cap. It is exposed by `StoragePool` and `ObjectAllocator` and is `None` when
-there is no limit. A pool's `maxObjectSize` already reflects its backend's limit: it is derived from the pool's
-effective slice limit, the smaller of the pool's and the backend's `maxSliceSize` (which is also what
-`StoragePool.maxSliceSize` reports). For an allocation group it is the smallest value among the pools reachable
-through the group, recursing into child groups. The client computes it from its cached group states, which are
-refreshed in the background, so a pool added anywhere below a group is reflected within that refresh interval
-(20 seconds by default).
+Every object is capped at **8 MiB** (`common.SizeLimits.MaxObjectBytes`), whatever the pool. Pools, allocation
+groups and storage backends can lower that by capping the size of the slice any one DataStore holds for an object
+(`maxSliceSize`). **Applications should code against `maxObjectSize`**, the largest object, in bytes, that fits
+under both. It is exposed by `StoragePool` and `ObjectAllocator`. Its type is `Option[Int]`, but every pool and
+every group allocator always reports `Some`: a pool with no declared limit reports the 8 MiB cap. A pool's
+`maxObjectSize` already reflects its backend's limit: it is derived from the pool's effective slice limit, the
+smaller of the pool's and the backend's `maxSliceSize`, clamped to the slice that holds exactly 8 MiB under the
+pool's IDA (which is also what `StoragePool.maxSliceSize` reports). For an allocation group it is derived the same
+way from the group's own fixed `maxSliceSize` and IDA, at most 8 MiB, and is 8 MiB for a group with neither; every
+pool below the group accepts objects of that size.
 
 `maxObjectSize` is derived from the effective `maxSliceSize` by the pool's IDA, and is exact to the byte:
 * Replication: `maxSliceSize` (every slice is a full copy)
@@ -308,9 +309,17 @@ Key-value objects have a lower limit than data objects. Transactions updating di
 different sets of stores, so room is left in the slice for updates that a store hasn't seen yet. Their slices may only grow
 to about `writeThreshold / width` of the effective `maxSliceSize`, which is 2/3 of it for a `Replication(3, 2)` pool.
 
-Regardless of these limits, and even if there are none, keep each object's slice at or below **10 MiB**. Stores silently
-drop a transaction that is too large for their log. It can never commit, and the client sees it fail with
-`TransactionOutcomeUnknown` each time it is tried.
+A whole transaction is capped too: what it gives any one DataStore to log, its serialized description plus the data
+of every object it updates on that store, may not exceed **32 MiB** (`common.SizeLimits.MaxStoreTransactionBytes`).
+The client checks this while building the transaction and throws `TransactionSizeLimitExceeded`, naming the store
+with the most bytes; stores refuse such a transaction as well. Every production CRL is sized to hold a transaction of
+this size, so a transaction that builds is never dropped for size. How much of the cap an object uses depends on the
+pool's IDA:
+* Replication sends the whole object to every store, so four 8 MiB objects in one replicated pool already exceed it.
+* ReedSolomon and RandomAccessReedSolomon send each store a slice of about `1/k` of the object (`k` the read
+  threshold), so one transaction can carry several times as much object data.
+
+Split larger writes across transactions, or spread them over objects in different pools.
 
 How to set limits:
 * **Pool**: `createNewStoragePool(..., maxSliceSize, ...)`, or `--max-slice-size <bytes>` on `create-pool`.

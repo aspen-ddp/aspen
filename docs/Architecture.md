@@ -752,10 +752,14 @@ resume the transactions from where they left off.
 The CRL limits how much in-flight transaction state a device admits. When that limit is reached and 
 disk space allows, the CRL grows by adding a whole file, up to a configured cap and only while the 
 device keeps a configured fraction of its space free, which raises the limit. A CRL never shrinks. 
-A single transaction is bounded too: one whose CRL bytes on any one store exceed about half a CRL 
-file is silently dropped, exactly as a prepare is dropped when the CRL is full, so it can never 
-commit and its client eventually sees an unknown outcome. Applications should not write objects whose 
-slice on any one store exceeds 10 MiB.
+A single transaction is bounded too, by two global caps: no object may exceed 8 MiB 
+(`SizeLimits.MaxObjectBytes`), and no transaction may give any one store more than 32 MiB to log, 
+counting its description and the object data that store receives (`SizeLimits.MaxStoreTransactionBytes`). 
+The client rejects a transaction over either cap while building it (`ObjectSizeLimitExceeded`, 
+`TransactionSizeLimitExceeded`), and every CRL file is at least 64 MiB + 16 KiB, so half of one holds 
+a transaction of the per-store cap. Replicated pools send each store the whole object; erasure-coded 
+pools send about 1/k of it, so they carry more object data per transaction. Stores still drop, unsaved, 
+a prepare over the cap or over their CRL's bound, as a backstop for clients that bypass the builder.
 
 Each StorageDevice has its own CRL, stored on the device itself and shared by the DataStores it hosts. 
 A device's in-flight transaction state therefore travels with the drive, so a drive can be pulled out of 

@@ -193,8 +193,8 @@ class TransactionBuilder(
       }
     }
 
-    /** Throws ObjectSizeLimitExceeded if `newLength` exceeds the pool's maxObjectSize or, for a pool without a
-      * limit, the largest length the pool's IDA can represent
+    /** Throws ObjectSizeLimitExceeded if `newLength` exceeds the pool's maxObjectSize, the largest length the
+      * pool's IDA can represent, or the global cap (SizeLimits.MaxObjectBytes), whichever is smallest
       */
     def checkObjectSize(pointer: ObjectPointer, newLength: Long): Unit =
       val idaLimit: Long = math.min(poolIDAMap(pointer.poolId).maxObjectSize(Long.MaxValue), SizeLimits.MaxObjectBytes)

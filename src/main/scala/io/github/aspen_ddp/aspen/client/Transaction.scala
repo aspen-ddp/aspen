@@ -34,7 +34,8 @@ trait Transaction {
     * overlap (touching is fine), or `state` lacks the current bytes under a write. Building the transaction fails
     * with RangeWriteNotSupported if the pool's IDA does not support ranged writes (classic ReedSolomon),
     * RangeWriteBeyondEnd for a gap without `zeroFill`, and ObjectSizeLimitExceeded if the result would exceed the
-    * pool's derived maxObjectSize (which never exceeds the IDA's length limit).
+    * pool's derived maxObjectSize (which never exceeds the IDA's length limit or the 8 MiB global cap,
+    * `SizeLimits.MaxObjectBytes`).
     *
     * The caller's arrays (`RangedWrite.data` and any state pieces) are held by reference until the transaction
     * commits and must not be modified.

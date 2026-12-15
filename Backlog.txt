@@ -283,11 +283,8 @@ Transfers do not check the destination's CRL room (from the CRL growth work, 202
   device whose CRL cannot take the state, which needs the source's CRL bytes for the store and the destination's
   limits in the device's published state.
 
-Nothing ties a pool's maxSliceSize to the CRL's per-transaction bound (from the CRL growth work, 2026-11-17):
-- A prepare whose bytes on a store exceed that store's CRL `maxTransactionBytes` (half a CRL stream less 8 KiB) is
-  dropped silently (docs/safety/crash-recovery-log.md 10.20). A client write above it is therefore never refused up
-  front: it retransmits until the horizon and ends `TransactionOutcomeUnknown` (client/internal/CLAUDE.md), and a
-  retry fails the same way.
-- Fix: bound a pool's `maxSliceSize` (and the number of objects one transaction may write per store) by the
-  smallest `maxTransactionBytes` among the devices its stores may land on, publish it, and have
-  `TransactionBuilder` fail such a transaction at build time.
+MissedUpdateMarker batches are bounded by entry count, not bytes (from the size caps work, 2026-12-14):
+- `MissedUpdateMarker` batches up to `DefaultMaxEntriesPerBatch` (256) entries per transaction, whatever their
+  size. A batch whose chunks exceed the 32 MiB per-store cap (`SizeLimits.MaxStoreTransactionBytes`) fails with
+  `TransactionSizeLimitExceeded` on every retry (previously it was dropped as Oversized by the stores).
+- Fix: halve the batch on `TransactionSizeLimitExceeded`, down to one chunk.

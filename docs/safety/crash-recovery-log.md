@@ -68,7 +68,7 @@ store; an applied stub is a `TransactionId` with its transaction's start `HLCTim
 | `maxTransactionBytes` | The most bytes, as admission counts them, one store's transaction may hold: `S/2 − 8192` in SimpleCRL, which production sizes to at least the 32 MiB per-store cap (stream floor 64 MiB + 16 KiB, `CrlBelowMinimum` below it). A prepare past it is dropped unsaved (section 6, Oversized), a backstop behind the client's build-time check. |
 | `requestGrowth()` | Asks for more room; cheap, idempotent, from any thread. SimpleCRL adds one stream if its growth policy allows (5.11). |
 | `onAdmissionLimitRaised(f)` | Registers `f`, called on the CRL thread with the new `admissionLimitBytes` after each committed growth. |
-| `openCRL(devicePath, config, holdsStores)` | Recover and open. Throws `CrlLocked`, `CrlSizingMismatch`, `CrlConfigInvalid` (no CRL yet, and the config cannot size one), `CrlMissing` (`holdsStores`, and no stream files), `CrlCorrupt`, `BrokenEntryChain`, or whatever reading the files threw. |
+| `openCRL(devicePath, config, holdsStores)` | Recover and open. Throws `CrlLocked`, `CrlSizingMismatch`, `CrlBelowMinimum` (recorded stream size below the floor; refused, never lost: recreating the CRL discards its state, so the device's stores must be rebuilt), `CrlConfigInvalid` (no CRL yet, and the config cannot size one), `CrlMissing` (`holdsStores`, and no stream files), `CrlCorrupt`, `BrokenEntryChain`, or whatever reading the files threw. |
 
 The trait's defaults (read through `getFullRecoveryState`, `dropStore` as read-then-delete, `whenDurable` at once,
 no failure, no per-transaction bound, no growth) are for CRLs that keep nothing on disk, such as test CRLs.
@@ -400,7 +400,9 @@ Paxos state or requirements. It is never recovered as a transaction: the Fronten
   `LocalDevices.closingCrls` until it returns, so the device is not loaded again over open files.
 - **Sizing.** The device yaml's CRL keys are optional (`StorageDeviceConfig`, `CrlSizingDefaults.resolve`, from the
   capacity of the file system holding the device): `crl-num-streams` 4 (also the minimum), `crl-max-file-size-mb`
-  capacity / 2048 rounded down to 4 KiB, at least 64 MiB + 16 KiB (an explicit value below that is refused, and an existing CRL below it is refused at open with `CrlBelowMinimum`, never declared lost), `crl-max-streams` 20 (at most 1024) and
+  capacity / 2048 rounded down to 4 KiB, at least 64 MiB + 16 KiB (an explicit value below that is refused, and an
+  existing CRL below it is refused at open with `CrlBelowMinimum`, never declared lost; recreating it discards its
+  state, so the device's stores must be rebuilt), `crl-max-streams` 20 (at most 1024) and
   `crl-min-free-percent` 5. The first two size only a new CRL; an existing one keeps the sizing in `crl/sizing` and
   logs a warning if the config asks another stream size or more streams than the ring has. The last two bound
   growth (5.11) and are read at each open (`CrlSizingDefaults.resolveExisting`): a `crl-max-streams` outside 4 to
@@ -816,18 +818,19 @@ cannot discharge. W1-W6 and S1 are SimpleCRL's, A1-A4 the Frontend's and the sto
   object data and static record (`63 + 30 per update` + data). Otherwise the prepare is dropped silently
   (`Store.receiveTransactionMessage`) and the client retransmits. The check is against the total before the
   admission, so one admission may cross the ceiling by its own size, at most `T`.
-- **Oversized.** Now a backstop: clients reject any transaction over the 32 MiB per-store cap at build time, and the stream floor (64 MiB + 16 KiB) makes `T` at least that cap in every production CRL. A prepare that would make its transaction's counted bytes on the store exceed `T`
-  (`crl.maxTransactionBytes`), with data already counted for an admitted one, is dropped the same way and charges
-  nothing (`PrepareAdmission.Oversized`): no reply, no vote, no CRL write, and a warning, rate-limited
-  (`Frontend.OversizedLogPeriod`, passed to `StoreAdmission`), naming the transaction and its bytes. The check is
-  one comparison on the prepare path. The bound keeps a lone record's entry within `S/2` (W1), which Lemma B needs, and
-  keeps any record from outgrowing a stream, which would fail the CRL at `writeHead`'s `require` on every retransmit. A
-  transaction
-  oversized on every store can never commit; its client sees `TransactionOutcomeUnknown` once retransmits stop
-  (`client/internal/CLAUDE.md`). Data arriving after a data-less prepare that would cross `T` is dropped the same way,
-  leaving the store as one that never received it: a commit elsewhere reaches it through missed-update repair, and
-  the data-less admission is released by the usual paths. Nothing ties a pool's `maxSliceSize` to `T` yet
-  (Backlog.txt).
+- **Oversized.** A backstop: clients reject any transaction over the 32 MiB per-store cap at build time
+  (`TransactionSizeLimitExceeded`), and the stream floor (64 MiB + 16 KiB) makes `T` at least that cap in every
+  production CRL. A prepare that would make its transaction's counted bytes on the store exceed
+  `min(T, SizeLimits.MaxStoreTransactionBytes)` (`T` = `crl.maxTransactionBytes`), with data already counted for an
+  admitted one, is dropped the same way and charges nothing (`PrepareAdmission.Oversized`): no reply, no vote, no
+  CRL write, and a warning, rate-limited (`Frontend.OversizedLogPeriod`, passed to `StoreAdmission`), naming the
+  transaction and its bytes. The check is one comparison on the prepare path. The bound keeps a lone record's entry
+  within `S/2` (W1), which Lemma B needs, and keeps any record from outgrowing a stream, which would fail the CRL at
+  `writeHead`'s `require` on every retransmit. A transaction oversized on every store can never commit; its client
+  sees `TransactionOutcomeUnknown` once retransmits stop (`client/internal/CLAUDE.md`). Data arriving after a
+  data-less prepare that would cross the bound is dropped the same way, leaving the store as one that never received
+  it: a commit elsewhere reaches it through missed-update repair, and the data-less admission is released by the
+  usual paths. Only a client that bypasses the builder's check reaches this.
 - **Late data** of an admitted transaction is charged by `admitPrepare` only while the total is below the store's
   tier ceiling (`tryAdmit`), as a new transaction is, and the prepare is dropped as `Full` otherwise (A1). A
   data-less prepare of an admitted transaction charges nothing and is handled.
@@ -1315,8 +1318,9 @@ the stream that was active, and holds no entry or only entries written after the
 
 **10.20 A transaction too large for one entry.** A prepare whose transaction would hold more than `maxTransactionBytes`
 on the store is dropped before anything is charged or saved (section 6, Oversized), so it cannot fail the CRL; a
-client retransmit is dropped again. It never commits on that store. An entry larger than a stream is still refused
-at `writeHead`'s `require`, which only a bug can reach.
+client retransmit is dropped again. It never commits on that store. No client using `TransactionBuilder` reaches
+this: the builder rejects a transaction over the 32 MiB per-store cap, which every production CRL's `T` holds. An
+entry larger than a stream is still refused at `writeHead`'s `require`, which only a bug can reach.
 
 ---
 
@@ -1332,8 +1336,9 @@ at `writeHead`'s `require`, which only a bug can reach.
   devices").
 - `CrlLock` does not fence two hosts mounting shared storage (systemic-loss-protection.md).
 - Rot in the newest acknowledged entry is indistinguishable from a torn write (10.3).
-- A transaction whose CRL bytes on a store exceed `maxTransactionBytes` (about half a stream) is dropped silently and
-  can never commit there; its client sees only an unknown outcome (10.20).
+- A transaction whose CRL bytes on a store exceed the per-store cap or `maxTransactionBytes` is dropped unsaved and
+  can never commit there; its client sees only an unknown outcome (10.20). The builder rejects such transactions up
+  front, so only a client that bypasses it is affected.
 - A loaded state above `limit + T` but within `L_max + T` waits offline for growth (A3), even past this open's
   `crl-max-streams`, until an operator raises that cap. If growth is refused for good (the file system's free-space
   floor, `crl-min-free-percent`), it stays offline, warned once a minute, until space is freed or an operator acts; it

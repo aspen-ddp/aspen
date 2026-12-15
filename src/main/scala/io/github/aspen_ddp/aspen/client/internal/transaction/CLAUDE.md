@@ -98,7 +98,8 @@
 - A marker write that gives up (a `TransactionCreationError` or `NodeSizeExceeded`) fails every entry of its batch, and so the
   `MissedUpdateFinalizationAction`s waiting on them; their drivers re-run the finalizers, which mark again
   (`server/transaction/CLAUDE.md`, finalization failure path). No entry is dropped
-- At the end of `buildTransaction`, `checkStoreTransactionSizes` serializes the txd once and counts, per store, the
-  txd plus that store's `localUpdates` data with `SizeLimits.storeTransactionBytes` (the stores' own admission
-  formula); a store over `MaxStoreTransactionBytes` throws `TransactionSizeLimitExceeded` (most bytes, ties by
+- At the end of `buildTransaction`, `checkStoreTransactionSizes` serializes the txd once and counts, for every store
+  that receives the txd (`txd.allDataStores`: each store of each referenced object, data or not), the txd plus that
+  store's `localUpdates` data with `SizeLimits.storeTransactionBytes` (the stores' own admission formula, which they
+  hold to the same cap); a store over `MaxStoreTransactionBytes` throws `TransactionSizeLimitExceeded` (most bytes, ties by
   StoreId, so the error is stable)

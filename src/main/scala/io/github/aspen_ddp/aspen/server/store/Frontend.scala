@@ -137,7 +137,8 @@ class Frontend(val storeId: StoreId,
                val net: Messenger,
                val crl: CrashRecoveryLog,
                val statusCache: TransactionStatusCache,
-               /** The store's effective slice size limit, enforced by its transactions. None means unlimited. */
+               /** The store's effective slice size limit, enforced by its transactions. Host always sets it (the global
+                 * object cap bounds it); None, unlimited, only in tests */
                val maxSliceSize: Option[Long] = None,
                val missingDataWait: Duration = Frontend.MissingDataWait,
                /** The admission of the store's device's CRL: see admitPrepare */

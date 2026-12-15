@@ -10,7 +10,8 @@ storage-device-id: 00000000-0000-0000-0000-000000000000
 aspen-system-id: 00000000-0000-0000-0000-000000000000
 # Optional CRL sizing (CrlSizingDefaults). Each key left out takes its default, derived from the device's capacity:
 # crl-num-streams: 4           # Files in the device's CRL (<device>/crl). Default and minimum 4
-# crl-max-file-size-mb: 512    # Size of each. Default capacity / 2048 (4 KiB multiple), at least 64 MiB
+# crl-max-file-size-mb: 512    # Size of each. Default capacity / 2048 (4 KiB multiple), at least 64 MiB + 16 KiB
+#                              # (CrlSizingDefaults.MinStreamBytes); an explicit value must be at least 65
 # crl-max-streams: 20          # Most streams the CRL may grow to
 # crl-min-free-percent: 5      # Free space the CRL leaves on the device when growing
 # Optional FSIF device journal sizing (<device>/fsif-journal). Applies only when the journal is created:

@@ -80,7 +80,8 @@ object Bootstrap:
       allocationGroups = List(AllocationGroupId.DefaultMetadataGroupId.uuid),
       isMetadataPool = true)
 
-    // The group's limit is checked against its members' effective limits, so it uses the pool's effective one
+    // Group membership compares declared limits (AllocationGroupState.addPool), so the group takes the pool's
+    // declared limit; both are held to the global object cap all the same
     val metadataGroupState = AllocationGroupState(
       AllocationGroupId.DefaultMetadataGroupId,
       0,

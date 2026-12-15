@@ -15,7 +15,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, GcPauseListener, PauseDetector, atomicWrite}
-import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
+import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import io.github.aspen_ddp.aspen.server.crl.simple.SimpleCRL
 import io.github.aspen_ddp.aspen.server.store.Bootstrap
@@ -2153,8 +2153,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     lines += s"Pool: ${s.name}"
     lines += s"  UUID:         ${s.poolId.uuid}"
     lines += s"  IDA:          ${s.ida}"
-    lines += s"  Max Slice Sz: ${s.maxSliceSize.map(_.toString).getOrElse("unbounded")}"
-    lines += s"  Max Obj Size: ${s.maxObjectSize.map(_.toString).getOrElse("unbounded")}"
+    lines += s"  Max Slice Sz: ${s.maxSliceSize.map(_.toString).getOrElse("none declared")}"
+    lines += s"  Max Obj Size: ${s.maxObjectSize.getOrElse(SizeLimits.MaxObjectBytes)}"
     lines += s"  Meta Pool:    ${if s.isMetadataPool then "yes" else "no"}"
     lines += s"  Device Set:   $set (${s.storageDeviceSet.uuid})"
     s.migration.foreach: m =>
@@ -2212,8 +2212,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     lines += s"  IDA: ${s.ida.map(_.toString).getOrElse("any")}"
     lines += s"  Metadata group: ${if s.isMetadataGroup then "yes" else "no"}"
     lines += s"  Usage: ${formatBytes(s.currentUsage)} / ${formatBytes(s.maximumSize)}"
-    lines += s"  Max Slice Size:  ${s.maxSliceSize.map(_.toString).getOrElse("unbounded")}"
-    lines += s"  Max Object Size: ${s.maxObjectSize.map(_.toString).getOrElse("unbounded")}"
+    lines += s"  Max Slice Size:  ${s.maxSliceSize.map(_.toString).getOrElse("none declared")}"
+    lines += s"  Max Object Size: ${s.maxObjectSize.getOrElse(SizeLimits.MaxObjectBytes)}"
     if s.members.isEmpty then
       lines += "  Members: none"
     else

@@ -33,7 +33,8 @@ class Store(val storageDeviceId: StorageDeviceId,
             val finalizerFactory: TransactionFinalizer.Factory,
             val txDriverFactory: TransactionDriver.Factory,
             val txHeartbeatTimeout: Duration,
-            /** The store's effective slice size limit (StoreConfig.effectiveMaxSliceSize). None means unlimited. */
+            /** The store's effective slice size limit (StoreConfig.effectiveMaxSliceSize), which Host always sets:
+              * the global object cap bounds it. None, unlimited, only in unit tests */
             val maxSliceSize: Option[Long],
             /** The admission of the store's device's CRL, shared by the device's stores */
             val admission: CrlAdmission = CrlAdmission.Unlimited,

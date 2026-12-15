@@ -504,7 +504,8 @@ class Host(val client: AspenClient,
 
   def logTransactionStatus(log: String => Unit): Unit = deviceControl.router.logTransactionStatus(log)
 
-  /** @param maxSliceSize the store's effective slice size limit, from its StoreConfig. None means unlimited.
+  /** @param maxSliceSize the store's effective slice size limit, from its StoreConfig: always set, bounded by the
+    *   global object cap. None (unlimited) only in tests
     * @param poolIDA the IDA of the store's pool, from its StoreConfig (Frontend.poolIDA). None: unchecked, tests only
     * @param admissionTier the store's CRL admission lane, from its StoreConfig (Frontend.admissionTier)
     */

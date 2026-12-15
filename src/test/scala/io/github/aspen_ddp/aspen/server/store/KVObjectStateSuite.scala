@@ -107,4 +107,57 @@ class KVObjectStateSuite extends AnyFunSuite with Matchers {
     val kv = new KVObjectState(None, None, None, None, existing, Map())
     kv.growth(ops, txRev, ts) shouldBe SliceGrowth(1, 0)
   }
+
+  test("encodedSize always equals a fresh walk of the state, through every kind of change") {
+    def vs(n: Int, len: Int) =
+      new ValueState(Value(Array.fill[Byte](len)(n.toByte)), ObjectRevision(TransactionId(new UUID(0, n))),
+        HLCTimestamp(n))
+    def fresh(kv: KVObjectState): Int =
+      KVObjectState.encodedSize(kv.min, kv.max, kv.left, kv.right, kv.content)
+    def check(kv: KVObjectState): Unit =
+      kv.encodedSize shouldBe fresh(kv)
+      kv.encodedSize shouldBe kv.encode().size
+      kv.encodedSize shouldBe fresh(kv)
+
+    // Empty
+    val kv = new KVObjectState(None, None, None, None, Map(), Map())
+    check(kv)
+    kv.encodedSize shouldBe KVObjectState.EmptyEncodedSize
+
+    // Small: one entry and each bound
+    kv.content += Key(Array[Byte](1)) -> vs(1, 3)
+    check(kv)
+    kv.min = Some(Key(Array[Byte](0)))
+    check(kv)
+    kv.max = Some(Key(Array.fill[Byte](200)(9)))
+    check(kv)
+    kv.left = Some(Value(Array.fill[Byte](130)(2)))
+    check(kv)
+    kv.right = Some(Value(Array[Byte]()))
+    check(kv)
+
+    // Large: past the one-byte count varint (128 entries) and with values past one-byte length varints
+    (0 until 300).foreach(i => kv.putEntry(Key(BigInt(i + 1000).toByteArray), vs(i, i * 7), None))
+    check(kv)
+    kv.content.size shouldBe 301
+
+    // After deletes, back below the one-byte count varint, and of bounds
+    kv.removeKeys(kv.content.keys.take(250).toList)
+    check(kv)
+    kv.removeKey(kv.content.keys.head)
+    check(kv)
+    kv.min = None
+    kv.left = None
+    check(kv)
+
+    // Replacing an entry with a larger value
+    val k = kv.content.keys.head
+    kv.content += k -> vs(5, 5000)
+    check(kv)
+
+    // A decoded state and a fully populated constructed one
+    check(KVObjectState(kv.encode()))
+    check(new KVObjectState(Some(Key(Array[Byte](1))), Some(Key(Array[Byte](2))), Some(Value(Array[Byte](3))),
+      Some(Value(Array[Byte](4))), Map(Key(Array[Byte](5)) -> vs(6, 6)), Map()))
+  }
 }

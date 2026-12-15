@@ -11,11 +11,11 @@ import io.github.aspen_ddp.aspen.common.util.Varint
 import scala.language.implicitConversions
 
 class KVObjectState(
-  var min: Option[Key] = None,
-  var max: Option[Key] = None,
-  var left: Option[Value] = None,
-  var right: Option[Value] = None,
-  var content: Map[Key, ValueState] = Map(),
+  initialMin: Option[Key] = None,
+  initialMax: Option[Key] = None,
+  initialLeft: Option[Value] = None,
+  initialRight: Option[Value] = None,
+  initialContent: Map[Key, ValueState] = Map(),
   /** Exclusive locks on absent keys: DoesNotExist and MayExist requirements, and Inserts or Deletes of the key */
   var absentKeyLocks: Map[Key, TransactionId] = Map(),
   var contentLocked: Option[TransactionId] = None,
@@ -30,6 +30,42 @@ class KVObjectState(
     */
   var keyLocks: Map[Key, TransactionId] = Map()
 ) {
+
+  // The slice fields. Each setter drops the cached encodedSize, so the cache always equals a fresh walk of them.
+  // Entries are immutable ValueStates (vals) and Map is immutable, so every change to them goes through a setter
+  private var _min = initialMin
+  private var _max = initialMax
+  private var _left = initialLeft
+  private var _right = initialRight
+  private var _content = initialContent
+
+  /** encodedSize, or -1 until computed after the last change */
+  private var cachedEncodedSize: Int = -1
+
+  def min: Option[Key] = _min
+  def min_=(v: Option[Key]): Unit =
+    _min = v
+    cachedEncodedSize = -1
+
+  def max: Option[Key] = _max
+  def max_=(v: Option[Key]): Unit =
+    _max = v
+    cachedEncodedSize = -1
+
+  def left: Option[Value] = _left
+  def left_=(v: Option[Value]): Unit =
+    _left = v
+    cachedEncodedSize = -1
+
+  def right: Option[Value] = _right
+  def right_=(v: Option[Value]): Unit =
+    _right = v
+    cachedEncodedSize = -1
+
+  def content: Map[Key, ValueState] = _content
+  def content_=(v: Map[Key, ValueState]): Unit =
+    _content = v
+    cachedEncodedSize = -1
 
   /** SharedKeyGuard holders (lock class G) by key, the key present or absent. Kept apart from `content` and
     * `keyLocks`, so an applied Delete or Insert of a guarded key leaves its holders in place; they go only when each
@@ -92,12 +128,19 @@ class KVObjectState(
       case Some(t) => keyLocks += key -> t
       case None => keyLocks -= key
 
-  def encode(): DataBuffer = {
-    KVObjectState.encode(min, max, left, right, content)
-  }
+  def encode(): DataBuffer =
+    val db = KVObjectState.encode(min, max, left, right, content)
+    cachedEncodedSize = db.size
+    db
 
-  /** Size in bytes of encode(): the serialized slice this store holds for the object. Lock state is not counted */
-  def encodedSize: Int = KVObjectState.encodedSize(min, max, left, right, content)
+  /** Size in bytes of encode(): the serialized slice this store holds for the object. Lock state is not counted.
+    * Cached: computed once after a change (or taken from encode(), which every applied change is followed by), so
+    * the per-vote slice check (RequirementsChecker.checkKVSliceSize) costs O(1), not a walk of every entry
+    */
+  def encodedSize: Int =
+    if cachedEncodedSize < 0 then
+      cachedEncodedSize = KVObjectState.encodedSize(min, max, left, right, content)
+    cachedEncodedSize
 
   /** encodedSize of the state that applying ops by the transaction writing `revision` at `timestamp` (as
     * RequirementsApplyer does) would produce. This state is not modified. They decide only which Inserts win

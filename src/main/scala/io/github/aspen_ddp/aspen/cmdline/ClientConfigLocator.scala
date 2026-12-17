@@ -95,7 +95,7 @@ object ClientConfigLocator:
   /** A config found by searching could have been left in a shared parent such as /tmp by
    *  another user, pointing this user's commands, and credentials, at their system. One the
    *  user names explicitly is their own choice. Under sudo, root accepts the invoking user's
-   *  own config, as git does for its safe.directory check, so `sudo amoeba-disk serve` works
+   *  own config, as git does for its safe.directory check, so `sudo amoebadisk serve` works
    *  from the directory holding it.
    */
   private def requireOwnedByUser(path: os.Path, env: Map[String, String]): Unit =

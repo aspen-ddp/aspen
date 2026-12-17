@@ -51,7 +51,7 @@ architecture (native VFS, separate server owning the FoundationDB connection).
 
 ### Option C: no code (baseline only)
 
-Run stock SQLite on an ordinary file system on an amoeba-disk block device. It works today and is the latency and
+Run stock SQLite on an ordinary file system on an amoebadisk block device. It works today and is the latency and
 correctness baseline, but allows one writer host and hides Aspen's transactions from SQLite. Do not run SQLite on
 AmoebaFS: SQLite's documentation warns that NFS locking is unreliable.
 
@@ -127,7 +127,7 @@ page number, using Scaffeine on the JVM side.
 
 ## Suggested phases
 
-1. Baseline: stock SQLite on amoeba-disk; record commit latency and read throughput
+1. Baseline: stock SQLite on amoebadisk; record commit latency and read throughput
 2. Sidecar (Option B), one page per object, batch atomic writes, validate-at-end reads, no cache. Run SQLite's own
    test suite (or a relevant subset) against the VFS for correctness
 3. Page cache with changed-page lists

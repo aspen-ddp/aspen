@@ -7,9 +7,9 @@
 #   results-dir    where captures go; each run gets <results-dir>/<build-label>/<section>/
 #   build-label    "before" or "after" (any label works; analyze.py compares "before" with "after")
 #   section        smoke.fio section: randrw-verify or seqwrite
-#   fio-directory  the mounted amoeba-disk (default /mnt/vd1)
+#   fio-directory  the mounted amoebadisk (default /mnt/vd1)
 #
-# smoke.fio comes from a checkout of the amoebadisk repository: AMOEBA_DISK_REPO, by default beside this repository.
+# smoke.fio comes from a checkout of the amoebadisk repository: AMOEBADISK_REPO, by default beside this repository.
 # The meta file records the host's --store-threads setting ("default" when it has none), which analyze.py reports.
 # Use one label per setting, such as after-2t and after-4t.
 # Run it as your own user, not under sudo: fio runs through sudo, and jcmd runs as the host JVM's owner.
@@ -33,11 +33,11 @@ case $section in
 esac
 
 [[ $EUID -ne 0 ]] || die "run as your own user; fio is run through sudo"
-[[ -d $fio_dir ]] || die "no directory $fio_dir; is the amoeba-disk mounted?"
+[[ -d $fio_dir ]] || die "no directory $fio_dir; is the amoebadisk mounted?"
 
 here="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fio_file="${AMOEBA_DISK_REPO:-$here/../../../amoebadisk}/scripts/amoeba-disk-e2e/smoke.fio"
-[[ -f $fio_file ]] || die "missing $fio_file; set AMOEBA_DISK_REPO to a checkout of the amoebadisk repository"
+fio_file="${AMOEBADISK_REPO:-$here/../../../amoebadisk}/scripts/amoebadisk-e2e/smoke.fio"
+[[ -f $fio_file ]] || die "missing $fio_file; set AMOEBADISK_REPO to a checkout of the amoebadisk repository"
 
 #--- The host JVM ------------------------------------------------------------------------
 

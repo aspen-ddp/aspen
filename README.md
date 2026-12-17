@@ -180,7 +180,7 @@ Bootstrap a single-host system. The pool uses 3-way replication, with read and w
 
 Next, mount a file system with [AmoebaFS](https://github.com/aspen-ddp/amoebafs#nfs-server-demo)
 or create a virtual disk with the
-[amoebadisk guide](https://github.com/aspen-ddp/amoebadisk/blob/main/docs/amoeba-disk-tcmu-setup.md).
+[amoebadisk guide](https://github.com/aspen-ddp/amoebadisk/blob/main/docs/amoebadisk-tcmu-setup.md).
 The [Operation guide](docs/Operation.md) covers adding hosts, devices and pools, and explains why the
 client config should be treated as a secret.
 

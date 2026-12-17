@@ -23,7 +23,7 @@ import io.github.aspen_ddp.aspen.server.store.backend.fsif.{FsifBackend, FsifLay
 
 /** A runnable benchmark, not a suite (docs/host-threading-measurement.md, "FSIF device journal"). S FSIF stores on one
   * ThreadedDeviceIo sharing its FSIF device journal (production default sizing, created by FsifJournalDisk.ensure as a
-  * device's first FSIF store create does), driven like the amoeba-disk randrw job through a 16-wide pool: each op is a
+  * device's first FSIF store create does), driven like the amoebadisk randrw job through a 16-wide pool: each op is a
   * 50/50 mix of a "write" (a ranged write committed on every store) and a "read" (a read on `readStores` stores),
   * `depth` ops outstanding. `dir` must be on the file system being measured (not tmpfs).
   *

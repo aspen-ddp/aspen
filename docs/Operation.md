@@ -72,7 +72,7 @@ to the host's on-disk copy if the Radicle cannot be read within two seconds, and
 both fail. This endpoint is unauthenticated, which is an accepted risk for now.
 
 Clients never need a hand-maintained copy of the bootstrap config. Instead, every client command
-(everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and `amoeba-disk`) starts from
+(everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and `amoebadisk`) starts from
 an `aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
 current working directory, to the file named by `--output-client-config <file>`, or, given
 `--system <name>`, to the named system's file (see "Selecting a system" below). Before creating
@@ -96,7 +96,7 @@ puts one more host at the front of the list, which is useful when every cached h
 host answers, the command fails with "No cached hosts could be reached" and lists each attempt. A
 config fetched from a different `aspen-system-id` is a hard error. When the fetched set of hosts
 differs from the cache, the client config is rewritten if it is writable; otherwise a warning is
-printed to stderr. Long-running `amoebafs serve` and `amoeba-disk serve` processes update the cache
+printed to stderr. Long-running `amoebafs serve` and `amoebadisk serve` processes update the cache
 whenever they refresh.
 
 ### Selecting a system
@@ -122,7 +122,7 @@ in makes it too easy to run a command meant for a test system against production
 variables last only as long as the shell, and the directory search depends on where you are.
 
 The same rules apply to the client commands of applications built on Aspen, such as `amoebafs` and
-`amoeba-disk`.
+`amoebadisk`.
 
 Bootstrapping also creates the Aspen certificate authority (CA). Each host's config file
 (`aspen-host-config.yaml`) contains that host's TLS certificate and private key, signed by the CA.

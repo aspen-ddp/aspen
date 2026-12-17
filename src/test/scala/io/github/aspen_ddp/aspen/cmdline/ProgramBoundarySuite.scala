@@ -6,7 +6,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.util.matching.Regex
 
 /** Keeps the command line toolkit in `cmdline` usable by programs outside this repository, such as `amoebafs` and
-  * `amoeba-disk`: it may use neither the server nor the `aspen` program that shares its package. Comments are skipped.
+  * `amoebadisk`: it may use neither the server nor the `aspen` program that shares its package. Comments are skipped.
   */
 class ProgramBoundarySuite extends AnyFunSuite with Matchers:
   private val root = os.pwd / "src" / "main" / "scala" / "io" / "github" / "aspen_ddp" / "aspen"

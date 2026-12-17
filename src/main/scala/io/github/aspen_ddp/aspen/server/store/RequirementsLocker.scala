@@ -32,7 +32,7 @@ object RequirementsLocker extends Logging {
     }
 
   /** Takes a single-holder lock slot. For a live commit vote the preceding check guarantees no other holder, and
-    * single-writer guarantees such as the amoeba-disk fence depend on that, so finding one on the exclusive lock is
+    * single-writer guarantees such as the amoebadisk fence depend on that, so finding one on the exclusive lock is
     * logged as an error. A recovered commit vote takes its locks without a check, and two recovered votes may share a
     * slot (transaction-requirements.md, recovered transactions re-acquiring locks). Either way the other holder is kept
     * in `ObjectState.displacedLocks` and gets the slot back when this transaction releases it (`give`), so the slot

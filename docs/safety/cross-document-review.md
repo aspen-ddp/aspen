@@ -391,7 +391,7 @@ The premises other subsystems take from this:
   cannot decide otherwise ends by expiry (`ExpiryTally.decideUnknown`), and one whose tally is undecidable holds the
   waiter as long as its own locks (transaction-requirements.md section 12).
 * A vote is withheld only for a waiter that would wait for it: one changing none of the waiter's objects (lock-only
-  there, such as a repair proof or an amoeba-disk fence lock) decides at once (transaction-requirements.md 8.3). That
+  there, such as a repair proof or an amoebadisk fence lock) decides at once (transaction-requirements.md 8.3). That
   also guards a restored commit voter: once the store stops `holding`, it is issued, held for its turn
   (`hasPendingCommit` withholds every new vote on its objects and unsettles them for repair) or waits in lock order
   (`lockOrderBlocked`), so no new transaction, repair proofs included, commits over it at this store, and its relocked

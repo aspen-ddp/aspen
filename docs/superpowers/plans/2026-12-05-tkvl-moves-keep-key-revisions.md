@@ -224,6 +224,6 @@ Paths below are relative to `src/main/scala/io/github/aspen_ddp/aspen/` (main, `
 
 - [ ] **Step 1:** Update the documents as listed, stating the rule as the spec does.
 - [ ] **Step 2:** `sbt test` (100 s hang timeout) — all PASS; rerun any failure to check for flakiness before acting.
-- [ ] **Step 3:** `sbt publishLocal`, then `sbt test` in `../amoebafs` and `../amoeba-disk` — PASS; run the
+- [ ] **Step 3:** `sbt publishLocal`, then `sbt test` in `../amoebafs` and `../amoebadisk` — PASS; run the
   janusgraph-aspen lock tests (`AspenLockKeyColumnValueStoreTest`, `GraphTreeCommitTest`) — PASS.
 - [ ] **Step 4: Commit** `Docs: moves keep key revisions; Todo item done` (and the FINDINGS commit in janusgraph).

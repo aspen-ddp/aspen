@@ -173,7 +173,7 @@ What it does not touch:
 
 - size arithmetic, the CRL (it records transactions' update data, not slices), rebuild and repair (they copy slices as opaque bytes
   or go through `KVObjectState`), backends (opaque bytes), the wire codec (the slice travels as a `DataBuffer`);
-- amoebafs and amoeba-disk, which see none of these types.
+- amoebafs and amoebadisk, which see none of these types.
 
 Persisted data is not migrated: backward compatibility is not required, so existing stores are rebuilt or recreated.
 
@@ -184,7 +184,7 @@ Risks:
    - a round-trip property test over random nodes, every IDA and partial reads;
    - a decoder that rejects a value section whose length disagrees with the index sum (`ObjectEncodingError`).
 2. **Every existing store becomes unreadable.** Accepted (no compatibility requirement). Development clusters and the
-   amoebafs/amoeba-disk test fixtures are recreated, which their test suites already do.
+   amoebafs/amoebadisk test fixtures are recreated, which their test suites already do.
 3. **Index sections differ across stores.** Lagging stores, unrepaired keys, or hash-collision order would make them
    differ. Then the shared path does not apply, and the client must fall back to today's per-reply decode and merge,
    which stays as the general path. The equivalence suite must cover replies whose index sections differ.
@@ -243,7 +243,7 @@ The branch is `kv-split-layout`, from main after step 2. Each phase ends with a 
   - `restoreObject` restores values by position.
   - Extend the oracle with the new encoder, and the equivalence suite with replies whose index sections differ.
 - **Phase 3: confirmation.**
-  - Run the full `sbt test`, then `publishLocal`, then the amoebafs and amoeba-disk suites.
+  - Run the full `sbt test`, then `publishLocal`, then the amoebafs and amoebadisk suites.
   - Run KVGetBenchmark rep/rs/rars for single caller and conc, pinned, back-to-back with main.
   - Run the janusgraph `AspenFixedLengthKCVSTest`.
   - Add a Findings section with before and after.

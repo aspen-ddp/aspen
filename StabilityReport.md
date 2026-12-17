@@ -306,7 +306,7 @@ tolerating a missing object), and the safety arguments behind them belong in the
 
 * `sbt test` on the final code: 5,080 tests. Two of three runs passed; the other failed only the QUIC leak checks
   (Finding 9). Earlier states of the branch passed three runs in a row.
-* `sbt publishLocal`, then the amoebafs suite (427 tests) and the amoeba-disk suite (592 tests): all pass.
+* `sbt publishLocal`, then the amoebafs suite (427 tests) and the amoebadisk suite (592 tests): all pass.
 * Cluster: the 120 s default-mix runs above, and `cluster.sh all` end to end. The first final run hung at setup (Finding 6). After that fix it ran clean:
   exit 0; 0 hung, failed or stale; overwrite 441/s (p99 42 ms), read-data 735/s (p99 26 ms), snapshot 148/s (p99
   116 ms). Throughput was lower than the table above because of Finding 7's stale stores.

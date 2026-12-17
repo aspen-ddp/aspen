@@ -27,7 +27,7 @@ and "What matches means" sections are the requirements for Tasks 1 and 2).
 - Public API in package `io.github.aspen_ddp.aspen.client` (applications use it; never `private[aspen_ddp]`).
 - Scala 3 quiet syntax; indented if/then/else.
 - Tests deterministic and fast; no flaky tests. Full runs: `timeout 100 sbt test`.
-- After Task 3: `sbt publishLocal` here, then `sbt test` in `../amoebafs` and `../amoeba-disk`.
+- After Task 3: `sbt publishLocal` here, then `sbt test` in `../amoebafs` and `../amoebadisk`.
 - Commit directly on `main`. End each commit message with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
 ## Not tested here
@@ -219,6 +219,6 @@ Loop (spec "Loop", plus its pass-barrier paragraph):
 
 - [ ] **Step 6: Full test run** — `timeout 100 sbt test`: all PASS.
 
-- [ ] **Step 7: Applications** — `sbt publishLocal`; then `sbt test` in `../amoebafs` and in `../amoeba-disk`: all PASS.
+- [ ] **Step 7: Applications** — `sbt publishLocal`; then `sbt test` in `../amoebafs` and in `../amoebadisk`: all PASS.
 
 - [ ] **Step 8: Commit** — `git commit -m "Snapshot reads: AspenClient.readSnapshot"`.

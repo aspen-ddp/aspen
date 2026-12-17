@@ -30,7 +30,7 @@ so test fixtures never run them.
   fast as possible).
 - Every report line carries the transaction ID or read UUID.
 - Full test run: `sbt test` with a 100 s hang timeout. After any public `client`/`common`/`cmdline`/test-fixture
-  change: `sbt publishLocal`, then `sbt test` in `../amoebafs` and `../amoeba-disk`.
+  change: `sbt publishLocal`, then `sbt test` in `../amoebafs` and `../amoebadisk`.
 - Commit directly on main. Quiet-mode Scala 3 syntax.
 
 ## Review Focus
@@ -562,7 +562,7 @@ is an anomaly that can repeat per operation.
 - [ ] **Step 2: Update the module guides listed above** (one or two lines each). Point `server/CLAUDE.md`'s
   diagnostics paragraph to the new doc.
 - [ ] **Step 3: Run** `sbt test` (100 s timeout). Expected: pass.
-- [ ] **Step 4: Run** `sbt publishLocal`, then `sbt test` in `../amoebafs` and `../amoeba-disk`. Expected: both pass.
+- [ ] **Step 4: Run** `sbt publishLocal`, then `sbt test` in `../amoebafs` and `../amoebadisk`. Expected: both pass.
   Fix any break caused by the new trailing params or the demoted logging.
 - [ ] **Step 5: Commit.** `git commit -m "Docs: diagnosing slow operations; module guides"`
 

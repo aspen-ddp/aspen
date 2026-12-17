@@ -448,7 +448,7 @@ Task 6 session (`4eeeb696`, small shape, full-node restore); final get-full = Af
 | rars get-full, pinned | 891.64 us | 272.10 us | -69% |
 | rep get-full, unpinned (janusgraph's configuration) | 2.28 ms | 153.02 / 168.42 us (two runs) | -93% |
 
-Confirmation (Part 5), `8ec81900`: full `sbt test` 4752 tests passed; amoebafs (427 tests) and amoeba-disk (592 tests)
+Confirmation (Part 5), `8ec81900`: full `sbt test` 4752 tests passed; amoebafs (427 tests) and amoebadisk (592 tests)
 pass against the freshly published jar. janusgraph `AspenFixedLengthKCVSTest` (30 tests, 2 skipped, 0 failures): 453.8 s
 (7 min 45 s with Maven start-up) against ~22 minutes per store-level class in `janusgraph-aspen/FINDINGS.md`, about 2.9x
 faster. The baseline was not re-run on the pre-change commit (it would take ~22 minutes more); the comparison is against

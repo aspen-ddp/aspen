@@ -25,7 +25,7 @@ guaranteed to accept.
 
 - Changing the CRL's design or its "one transaction fits in half a stream" rule. The 64 MiB minimum will be
   revisited separately; this change only makes the CRL's floor follow from the cap.
-- Chunking support for applications. AmoebaFS, amoeba-disk and lucene-aspen-opensearch adapt themselves.
+- Chunking support for applications. AmoebaFS, amoebadisk and lucene-aspen-opensearch adapt themselves.
 - Compatibility with persisted data (not required).
 
 ## Anti-goals
@@ -96,7 +96,7 @@ minimum later leaves the caps unchanged.
 - Root `CLAUDE.md`: the AllocationGroups/`maxSliceSize` line changes (an invariant changes, so the root file is
   updated). Module guides: `client/CLAUDE.md`, `client/internal/transaction/CLAUDE.md`, `common/metadata/CLAUDE.md`,
   `server/crl/CLAUDE.md`, `server/store/CLAUDE.md` (Oversized is now a backstop).
-- After the change: `sbt publishLocal`, then `sbt test` in AmoebaFS and amoeba-disk.
+- After the change: `sbt publishLocal`, then `sbt test` in AmoebaFS and amoebadisk.
 
 ## Left to the builder
 

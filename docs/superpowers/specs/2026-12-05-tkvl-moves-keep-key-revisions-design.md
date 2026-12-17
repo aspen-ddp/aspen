@@ -46,7 +46,7 @@ the write of its current value" becomes an invariant callers can rely on.
    optionally carries a revision; the store gives the entry that revision and checks it is proven elsewhere in the
    transaction. Last-writer-wins and repair keep ordering entries by transaction timestamp exactly as now, and
    `appliedBy` tells a carried entry from a written one by its timestamp. No application reads entry timestamps
-   (checked: Aspen client/compute, AmoebaFS, amoeba-disk, janusgraph-aspen), so the only visible change is the one
+   (checked: Aspen client/compute, AmoebaFS, amoebadisk, janusgraph-aspen), so the only visible change is the one
    wanted.
 2. Carry revision and timestamp, making a move fully invisible. Rejected: a moved entry could then be older than
    writes its new object already applied, which last-writer-wins and repair would have to reason about, and
@@ -148,7 +148,7 @@ revision":
 - `ObjectAllocator.allocateKeyValueObject` / `stageKeyValueObjectAllocation` take the carried revisions (a parallel
   map, or a `Map[Key, (Value, Option[ObjectRevision])]` overload: builder's choice). All API changes are additive:
   `Insert(key, value)`, `allocateKeyValueObject` and `stageKeyValueObjectAllocation` keep their signatures and
-  meaning (AmoebaFS and amoeba-disk call them).
+  meaning (AmoebaFS and amoebadisk call them).
 
 `allocateChain` and `createInitialNode` write new content: no carry. `SplitFinalizationAction` writes new upper-tier
 entries: no carry. Root reduction and tail removal move no entries.
@@ -171,7 +171,7 @@ Carrying is always on for KV trees; there is no option to turn it off.
 - Integration: a revision recorded before a split, a multi-split, a join and a `splitTree` still passes
   `prepareRequireRevisions`, `requireAtRevision`, `AtRevision` and `deletesAtRevision` afterwards; a real write of the
   key in between still fails them.
-- The existing suites, AmoebaFS and amoeba-disk (`sbt publishLocal`, then `sbt test` in both, per CLAUDE.md), and
+- The existing suites, AmoebaFS and amoebadisk (`sbt publishLocal`, then `sbt test` in both, per CLAUDE.md), and
   the janusgraph-aspen lock tests.
 
 ## Documents to update

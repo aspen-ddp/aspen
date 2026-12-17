@@ -55,7 +55,7 @@ these reports are the tool for that hunt.
   `TransactionManager` (`transactions`) already keep. No new registration on the fast path, no thread per operation.
 - Logging is scribe 3.19. The message argument must stay lazy so disabled trace lines cost nothing. The builder
   verifies scribe's laziness rather than assuming it, and wraps call sites only if needed.
-- `cmdline`'s toolkit (`CommandLineProgram`, `ClientSession`) is shared with AmoebaFS and amoeba-disk and may not use
+- `cmdline`'s toolkit (`CommandLineProgram`, `ClientSession`) is shared with AmoebaFS and amoebadisk and may not use
   `server`. Configuration added there must work for those programs. After public API changes: `sbt publishLocal`, then
   `sbt test` in both applications.
 - Crash-only: no shutdown hooks or flush-on-exit logic.
@@ -207,7 +207,7 @@ executor and only reads a timestamp and, rarely, logs, so it does not break sing
 ## Decided
 
 - Default slow threshold 1 s for all operation kinds, for the near term.
-- AmoebaFS and amoeba-disk output may change: their programs default to info, and slow-op reports and detectors are
+- AmoebaFS and amoebadisk output may change: their programs default to info, and slow-op reports and detectors are
   on in their clients by default.
 
 ## Calls made (builder's, open to correction)

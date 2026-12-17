@@ -73,8 +73,8 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
 - **Hosts** (`server.Host`): a thin shell over `DeviceControl` (device management on one control thread) and
   `StoreRouter` (stores on their own executors)
 - **Applications** live in their own repositories and use Aspen as a library, through `sbt publishLocal`: AmoebaFS
-  (https://github.com/aspen-ddp/amoebafs, a file system served over NFS) and amoeba-disk
-  (https://github.com/aspen-ddp/amoeba-disk, block devices served via TCMU). Normally checked out beside this one
+  (https://github.com/aspen-ddp/amoebafs, a file system served over NFS) and amoebadisk
+  (https://github.com/aspen-ddp/amoebadisk, block devices served via TCMU). Normally checked out beside this one
 
 ## Cross-cutting invariants
 - **Pin rule**: every client transaction must contain a pin, a write that invalidates its own requirement once
@@ -121,7 +121,7 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
 - `cmdline` is a work-in-progress; treat its interfaces as unstable. Its toolkit (`CommandLineProgram`, `ClientSession`)
   is also used by the applications' programs, so it may use neither `server` nor the `aspen` program;
   `ProgramBoundarySuite` enforces this
-- AmoebaFS and amoeba-disk use the public API of `client`, `common`, `compute` and `cmdline`, and the test fixtures
+- AmoebaFS and amoebadisk use the public API of `client`, `common`, `compute` and `cmdline`, and the test fixtures
   (`IntegrationTestSuite`, `TestNetwork`, `LaggingStores`, `LogCapture`, `PinAudit`, `CommandLineProgramTests`). After
   changing any of these, run `sbt publishLocal` here and `sbt test` in both
 - They are ordinary users with no special access: what they need from Aspen is made public, never `private[aspen_ddp]`

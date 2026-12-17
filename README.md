@@ -131,7 +131,7 @@ all share one Aspen system:
 | Project | What it is |
 |---|---|
 | [AmoebaFS](https://github.com/aspen-ddp/amoebafs) | A distributed file system served over NFSv4.1 |
-| [amoeba-disk](https://github.com/aspen-ddp/amoeba-disk) | Replicated or erasure-coded virtual block devices, exported over iSCSI |
+| [amoebadisk](https://github.com/aspen-ddp/amoebadisk) | Replicated or erasure-coded virtual block devices, exported over iSCSI |
 | [AmoebaGraph](https://github.com/aspen-ddp/amoebagraph) | A transactional graph database library |
 | [amoebagraph-tinkerpop](https://github.com/aspen-ddp/amoebagraph-tinkerpop) | An Apache TinkerPop provider: run Gremlin over AmoebaGraph, embedded or through Gremlin Server |
 | [lucene-aspen](https://github.com/aspen-ddp/lucene-aspen) | Apache Lucene indexes stored in Aspen instead of on local disk, with writers that can move between hosts |
@@ -180,7 +180,7 @@ Bootstrap a single-host system. The pool uses 3-way replication, with read and w
 
 Next, mount a file system with [AmoebaFS](https://github.com/aspen-ddp/amoebafs#nfs-server-demo)
 or create a virtual disk with the
-[amoeba-disk guide](https://github.com/aspen-ddp/amoeba-disk/blob/main/docs/amoeba-disk-tcmu-setup.md).
+[amoebadisk guide](https://github.com/aspen-ddp/amoebadisk/blob/main/docs/amoeba-disk-tcmu-setup.md).
 The [Operation guide](docs/Operation.md) covers adding hosts, devices and pools, and explains why the
 client config should be treated as a secret.
 

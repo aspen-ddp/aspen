@@ -136,7 +136,7 @@ answer. In a quiet system the passes agree.
 - Tests must be deterministic (`LockstepThreading`) and fast; no flaky tests.
 - Update `client/CLAUDE.md` (API) and `client/internal/CLAUDE.md` (mechanism and soundness argument); not the root
   CLAUDE.md.
-- After changing `client`, `sbt publishLocal` and run the AmoebaFS and amoeba-disk test suites (public API added).
+- After changing `client`, `sbt publishLocal` and run the AmoebaFS and amoebadisk test suites (public API added).
 
 ## Tests the builder should cover
 

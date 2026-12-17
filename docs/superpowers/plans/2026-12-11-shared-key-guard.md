@@ -392,4 +392,4 @@ the window rules, the builder's folding rules and the soundness argument this pl
   own, three times, to tell a flake from a bug. Flakes must be fixed too.
 - [ ] **Step 4: Commit** "SharedKeyGuard: safety documents and ACID.md".
 - [ ] **Step 5: Publish.** `sbt publishLocal`. Expected: success. Then, per CLAUDE.md, run `sbt test` in
-  `../amoebafs` and `../amoeba-disk` if they are checked out, since `client`/`common` changed. Report the results.
+  `../amoebafs` and `../amoebadisk` if they are checked out, since `client`/`common` changed. Report the results.

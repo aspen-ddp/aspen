@@ -136,7 +136,7 @@
   (`Tx.doCommit` releases and applies in one executor step), T committed means `writeThreshold` voters per object,
   and the stores that neither applied T nor held its lock number at most `width - writeThreshold`, below the read
   threshold. Cost is on the settled reader only; used by the system event log reader (`common/eventlog/DESIGN.md` 6.1)
-  and by a new amoeba-disk owner (`DESIGN.md` section 4 in the amoeba-disk repository), among others
+  and by a new amoeba-disk owner (`DESIGN.md` section 4 in the amoebadisk repository), among others
 - Snapshot reads (`AspenClient.readSnapshot`, `read/SnapshotReader`; design
   `docs/superpowers/specs/2026-12-08-snapshot-read-design.md`): pass 1 reads every object with an ordinary reader.
   Each later pass starts only once every read of the one before completed, and covers every object: a DataObject

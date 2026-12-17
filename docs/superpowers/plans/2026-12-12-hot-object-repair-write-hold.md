@@ -226,5 +226,5 @@ Package root below is `src/main/scala/io/github/aspen_ddp/aspen/` (written `aspe
 ### Task 8: Verification
 
 - [ ] **Step 1: Full test suite.** `sbt test`: everything passes. Rerun any failure alone to tell a flake from a regression; a flake is a bug to fix, not to retry past.
-- [ ] **Step 2: Downstream.** `AspenClient` changed, so run `sbt publishLocal` here, then `sbt test` in `../amoebafs` and `../amoeba-disk`: both pass.
+- [ ] **Step 2: Downstream.** `AspenClient` changed, so run `sbt publishLocal` here, then `sbt test` in `../amoebafs` and `../amoebadisk`: both pass.
 - [ ] **Step 3: Stability run.** Run `scripts/stability/cluster.sh all`, starting the load while rebalancing still moves stores. Expect "cannot apply the committed update" and store `SLOW TX` counts near zero, not tracking the load, and "held proof attempt completed" log lines. Record the numbers in `StabilityReport.md` item 7 and commit.

@@ -312,7 +312,7 @@ Expected: wall time well under the ~22 min per class in `FINDINGS.md`. Record it
 
 - [ ] **Step 3: Applications**
 
-Since `client` changed, run `sbt test` in `../amoebafs` and `../amoeba-disk` against the published jar.
+Since `client` changed, run `sbt test` in `../amoebafs` and `../amoebadisk` against the published jar.
 Expected: PASS
 
 - [ ] **Step 4: Findings and Todo**

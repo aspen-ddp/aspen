@@ -2,6 +2,33 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
+Bug: TKVL root reduction from tier 2 straight to tier 0 never settles (found 2026-12-17 in amoebas3)
+
+   A TKVL tree grown to tier 2 and then emptied by deletes leaves a finalization action retrying forever, so the
+   network never settles. The root is reduced from tier 2 straight to tier 0 by a join finalization action; another
+   finalization action, still working against the tier-2/tier-1 structure, then retries without end (finalization
+   actions finish only when they read a root with no node, and retry every other failure).
+
+   How to reproduce: amoebas3's src/test/scala/io/github/aspen_ddp/amoebas3/tree/EntryRootManagerSuite.scala, the
+   ignored test "Aspen reproduction: KVObjectRootManager joins after deleting a tier-2 tree". It uses only Aspen:
+   - KVObjectRootManager.createNewTree under a fresh key, ByteArrayKeyOrdering, NodeAllocator with 512-byte nodes
+   - insert keys "key-00000".."key-01999" (values "value-NNNNN"), 50 keys per transaction, one transaction after another
+   - waitForTransactionsToComplete(); the root is now tier >= 2
+   - delete the same keys, 50 per transaction
+   - waitForTransactionsToComplete() never returns (the test bounds it at 120 s); expected: root at tier 0
+   The tier-1 case (60 keys inserted, 55 deleted, joins back to tier 0) works. The ignored "deletes join it back down"
+   in the same suite is the same scenario through amoebas3's EntryRootManager. Un-ignore both once this is fixed.
+
+Bug: SteppedDurableTask starts its first step from its constructor (found 2026-12-17 in amoebas3)
+
+   compute/SteppedDurableTask.scala calls doNextStep() in the constructor body. doNextStep reads the task object and
+   runs steps(step) in the read's onComplete, which can happen on another thread before a subclass's constructor has
+   assigned `steps` (or any field a step uses). A step then sees null, the callback throws, the promise is never
+   completed, and the task hangs until something re-runs it. Exposed: any subclass with a non-lazy `steps` or
+   step-used fields, including Aspen's own client/internal/allocation/FsifReleaseIndicesTask (`val steps`).
+   amoebas3's BucketDeletionTask works around it with a lazy val. Fix options: start the first step from a separate
+   start() the factory/executor calls after construction, or defer doNextStep() to the execution context.
+
 Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 
    How to reproduce: full `sbt -J-Dio.netty.leakDetection.level=paranoid test` runs with 30 busy loops

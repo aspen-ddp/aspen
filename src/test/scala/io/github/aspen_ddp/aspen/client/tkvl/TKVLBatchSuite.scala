@@ -14,6 +14,7 @@ import org.scalatest.Assertion
 
 import scala.collection.immutable.TreeMap
 import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
 import scala.util.Random
 
 /** Helpers for the batch update (`prepareUpdates`) suites */
@@ -32,6 +33,14 @@ abstract class TKVLBatchSuiteSupport extends TreeKindSuiteBase:
 
   /** Tier-0 nodes left empty, other than the head of the tier, which is never removed */
   protected def emptyNodes(nodes: List[ListNode]): List[ListNode] = nodes.drop(1).filter(_.entries.isEmpty)
+
+  /** The nodes below the top tier that no entry of the tier above names, from `allTiers` */
+  protected def unindexed(tiers: List[List[ListNode]]): List[ListNode] =
+    tiers.sliding(2).toList.flatMap:
+      case List(upper, lower) =>
+        val named = upper.flatMap(_.entries.map((_, v) => ObjectPointer(v.bytes).id)).toSet
+        lower.filterNot(n => named.contains(n.pointer.id))
+      case _ => Nil
 
 /** Batch updates whose outcome depends on node sizes, and so on the pool's IDA: splits, joins and removals, run against
   * both tree kinds once per IDA (see the subclasses below)
@@ -92,6 +101,27 @@ abstract class TKVLBatchSuiteBase extends TKVLBatchSuiteSupport:
         assert(nodesAfter.size < nodesBefore.size)
         assert(emptyNodes(nodesAfter).isEmpty)
         assert(entries == expectedEntries(all.filterNot(middle.contains)))
+
+    // Each batch of the ascending inserts splits the last tier-0 node into several, whose split finalization actions
+    // insert into one upper-tier node in parallel and so can leave it over the node size; the deletes then run join,
+    // tail-removal and root-reduction actions concurrently, all the way down
+    atest(s"$kind: batches growing a tree past tier 2 index every node, and deleting every key reduces it to tier 0"):
+      val all = keys(1 to 500)
+      def inBatches(update: (List[Key], Transaction) => Future[Unit]): Future[Unit] =
+        all.grouped(50).foldLeft(Future.unit)((prev, group) => prev.flatMap(_ => inTransaction(update(group, _))))
+      for
+        (tree, rm) <- newTree(kind)
+        _ <- inBatches((ks, tx) => tree.prepareUpdates(inserts(ks), Nil)(using tx))
+        _ <- within(30.seconds, "finalization of the inserts")(waitForTransactionsToComplete())
+        grown <- allTiers(kind, rm)
+        _ <- inBatches((ks, tx) => tree.prepareUpdates(Nil, ks)(using tx))
+        _ <- within(30.seconds, "finalization of the deletes")(waitForTransactionsToComplete())
+        emptied <- allTiers(kind, rm)
+      yield
+        assert(grown.size > 2)
+        assert(unindexed(grown).isEmpty)
+        assert(emptied.map(_.size) == List(1))
+        assert(emptied.head.head.entries.isEmpty)
 
   for kind <- TreeKind.values do
     atest(s"$kind: random batches match a TreeMap model"):

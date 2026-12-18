@@ -309,6 +309,55 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     Iterator.from(0).scanLeft(Map[Key, ValueState]())((c, i) => c + (key(prefix, i) -> entry(value(valueLength))))
       .takeWhile(c => KVObjectState.encodedSizeIDA(ida, Some(minimum), max, None, right, c) <= limit).toList.last
 
+  /** A head node over `limit` that no split into two can bring within it, as concurrent inserts of disjoint keys can
+    * leave a node: each checks only its own insert against the node it read (an upper tier, whose split finalization
+    * actions run in parallel, routinely). Pairs total just under two nodes, so each half also carries an overhead.
+    */
+  private def overfilledTier(ida: IDA, limit: Int): Tier =
+    val tier = new Tier(ida, limit)
+    val content = filled(ida, 2 * limit - 4, Key.AbsoluteMinimum, None, None, 0, 40)
+    tier.nodes = Vector(tier.nodes(0).copy(content = content))
+    assert(tier.sizeOf(tier.nodes(0)) > limit)
+    intercept[NodeSizeExceeded](planSplit(tier.shapeOf(tier.nodes(0)),
+      content.map((k, vs) => k -> KeyValueObjectState.ValueState(vs.value, vs.revision, vs.timestamp)), limit))
+    tier
+
+  for (idaName, ida) <- idas do
+    test(s"an insert into a node over the limit that no split into two can hold splits it into more ($idaName)"):
+      val tier = overfilledTier(ida, 512)
+      val before = tier.entries.map(_._1)
+      tier.insert(key(0, 200), value(40))
+      tier.checkInvariants("overfilled insert")
+      assert(tier.nodes.size > 2)
+      assert(tier.entries.map(_._1) == before :+ key(0, 200))
+
+    test(s"a rename in a node over the limit that no split into two can hold splits it into more ($idaName)"):
+      val tier = overfilledTier(ida, 512)
+      val before = tier.entries.map(_._1)
+      tier.rename(key(0, 1), key(0, 200, 1))
+      tier.checkInvariants("overfilled rename")
+      assert(tier.nodes.size > 2)
+      assert(tier.entries.map(_._1) == before.filterNot(_ == key(0, 1)) :+ key(0, 200, 1))
+
+    test(s"relinking a predecessor over the limit that no split into two can hold splits it into more ($idaName)"):
+      val tier = overfilledTier(ida, 512)
+      val head = tier.nodes(0)
+      val emptyPtr = tier.newPointer()
+      val rightPtr = tier.newPointer()
+      val emptyMin = key(5)
+      val rightMin = key(6)
+      tier.nodes = Vector(
+        head.copy(max = Some(emptyMin), right = linkTo(emptyMin, emptyPtr)),
+        Stored(emptyPtr, emptyMin, Some(rightMin), linkTo(rightMin, rightPtr), Map()),
+        Stored(rightPtr, rightMin, None, None, Map(rightMin -> entry(value(1)))))
+      val before = tier.entries.map(_._1)
+      tier.removeEmptyNodes()
+      assert(tier.stuck.isEmpty)
+      tier.checkInvariants("overfilled relink")
+      assert(!tier.nodes.exists(_.pointer == emptyPtr))
+      assert(tier.nodes.last.pointer == rightPtr)
+      assert(tier.entries.map(_._1) == before)
+
   test("an emptied node whose join is declined is removed, with its predecessor pointing at the right neighbor"):
     // The emptied node's minimum is much longer than the right node's, so absorbing the right node would make it larger
     val ida = Replication(3, 2)
@@ -744,6 +793,9 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
       case InPlace(reqs, ops) => ("InPlace", reqs, ops.map(op))
       case Split(reqs, min, content, tail, ops) =>
         ("Split", reqs, min, content.map((k, e) => k -> (e.value.bytes.toList, e.carried)), tail.map(_.bytes.toList), ops.map(op))
+      case SplitMany(reqs, newNodes, tail, ops) =>
+        ("SplitMany", reqs, newNodes.map(n => (n.minimum, n.content.map((k, e) => k -> (e.value.bytes.toList, e.carried)))),
+          tail.map(_.bytes.toList), ops.map(op))
       case other => other
 
   for seed <- 1 to 5 do
@@ -765,8 +817,6 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
           (single, batched) match
             case (scala.util.Success(p), scala.util.Success(Change(b))) => assert(describe(p) == describe(b), s"step $step")
             case (scala.util.Failure(e1), scala.util.Failure(e2)) => assert(e1.getClass == e2.getClass, s"step $step")
-            // A node no single split can hold is split into more by a batch
-            case (scala.util.Failure(_: NodeSizeExceeded), scala.util.Success(Change(_: SplitMany))) =>
             case other => fail(s"step $step: $other")
           compared += 1
 

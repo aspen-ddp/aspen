@@ -2,23 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Bug: TKVL root reduction from tier 2 straight to tier 0 never settles (found 2026-12-17 in amoebas3)
-
-   A TKVL tree grown to tier 2 and then emptied by deletes leaves a finalization action retrying forever, so the
-   network never settles. The root is reduced from tier 2 straight to tier 0 by a join finalization action; another
-   finalization action, still working against the tier-2/tier-1 structure, then retries without end (finalization
-   actions finish only when they read a root with no node, and retry every other failure).
-
-   How to reproduce: amoebas3's src/test/scala/io/github/aspen_ddp/amoebas3/tree/EntryRootManagerSuite.scala, the
-   ignored test "Aspen reproduction: KVObjectRootManager joins after deleting a tier-2 tree". It uses only Aspen:
-   - KVObjectRootManager.createNewTree under a fresh key, ByteArrayKeyOrdering, NodeAllocator with 512-byte nodes
-   - insert keys "key-00000".."key-01999" (values "value-NNNNN"), 50 keys per transaction, one transaction after another
-   - waitForTransactionsToComplete(); the root is now tier >= 2
-   - delete the same keys, 50 per transaction
-   - waitForTransactionsToComplete() never returns (the test bounds it at 120 s); expected: root at tier 0
-   The tier-1 case (60 keys inserted, 55 deleted, joins back to tier 0) works. The ignored "deletes join it back down"
-   in the same suite is the same scenario through amoebas3's EntryRootManager. Un-ignore both once this is fixed.
-
 Bug: SteppedDurableTask starts its first step from its constructor (found 2026-12-17 in amoebas3)
 
    compute/SteppedDurableTask.scala calls doNextStep() in the constructor body. doNextStep reads the task object and

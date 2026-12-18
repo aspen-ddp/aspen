@@ -39,7 +39,13 @@
   resolves, which the stores answer `AllocationPending`, waits for them to apply it, so the new node always gets its
   upper-tier entry (transaction-requirements 9.4).
   `JoinFinalizationAction` removes its key's entry only while the entry names the joined node, under the revision as
-  read, so a repeat or late run leaves the entry a later split at the same minimum added.
+  read, so a repeat or late run leaves the entry a later split at the same minimum added. One that finds the root below
+  its tier completes: the reduction deleted that tier, and no node of it held the entry.
+  The actions write upper tiers through `NodeEncoding.insert`/`delete`, which require the node's revision as read (a
+  pin on KV nodes; every DataObject write already does), so the writes of one node are serialized. Each decides from
+  the node's size whether it splits, empties or leaves a needless root; with per-key requirements alone, the parallel
+  split actions of one batch overfilled their upper-tier node (past what a split in two can hold, so later entries
+  were dropped) and concurrent joins emptied a node with no removal pending, which kept the tree from reducing.
 - Left to right navigation in a tier is guaranteed to be consistent. Navigation between tiers is not
 - Readers: every `ListNode` carries the `ObjectReader` it was read with (`ListNode.reader`), and the entry walks,
   descents and right scans (`TierEngine.containingNode`, `readRight`, the `fetch*`/`scan*` helpers, which take an
@@ -75,8 +81,12 @@
   upper-tier entry is removed. If the neighbor's minimum is longer than the empty node's by then, the predecessor may
   no longer fit and splits in the normal manner; if it cannot be split, the node stays empty. Removing the upper-tier
   entries lets `JoinFinalizationAction` reduce the root by as many tiers as are left with a single entry. It reduces
-  only a two-entry root that still holds the removed node's entry (the action runs at least once), and bumps each
-  deleted node's version so that an entry added to it before the commit aborts the reduction.
+  a two-entry root that still holds the removed node's entry (the action runs at least once), or a root left with a
+  single entry. It deletes each node it passes as read and requires the node it stops at, the new root, unchanged
+  (`NodeEncoding.prepareDeleteAsRead` / `prepareRequireUnchanged`; a `FullContentLock` on KV nodes, whose key writes
+  move no revision), so an entry added to or removed from any of them before the commit aborts the reduction. A
+  removal that read the root before a reduction made its node the root can still leave that root a single entry: a
+  removal leaving a link-less node with one entry therefore collapses a needless root after it commits.
 - The size, split and join decisions of both encodings are in pure `plan*` functions (`KeyValueListNode` over a
   `NodeShape`, `DataObjectNodeEncoding` over a `NodeContent`); `insert`, `rename`, `delete`, `relink` and `splitAt`
   only apply the plan to a Transaction. The separation exists for testing: the node-size arithmetic is subtle and needs
@@ -92,7 +102,9 @@
   concurrent inserts of disjoint keys into one node may together exceed `maxNodeSize` when it is close to the pool's
   KeyValue limit. Stores admit concurrent growth of one object only while all of it fits
   the KeyValue limit together (`server/store/CLAUDE.md`, slice-size reservations): the writers that do not fit get an
-  abort vote (`SliceSizeExceeded`) and retry, re-reading the node, which their plan then splits
+  abort vote (`SliceSizeExceeded`) and retry, re-reading the node, which their plan then splits. A node read over
+  `maxNodeSize` is split by every planner (`planInsert`, `planRename`, `planRelink`, `planBatch`) into as many nodes as
+  it needs when no split in two fits (`KeyValueListNode.splitPlan`)
 - `prepareUpdates` (both facades, and `KeyValueListNode` for a bare list) applies a batch of inserts and deletes in one
   transaction, updating each node once; `set`/`delete` are one-op batches. `TierEngine` splits the ops among each
   upper-tier node's down pointers and descends in parallel, falling back left like the single-key descent; groups
@@ -195,8 +207,9 @@
   node's revision guard (the key's range changes only through an update of its node). Only it fails with
   `KeyAlreadyExists`, when the node read holds the key. On DataObject trees `Checked` adds nothing (every
   rewrite requires the node revision); `AtRevision` is KV-only (`UnsupportedRequirement`).
-- A node deleted by a join, a tail removal, a root reduction or a DataObject `deleteList` has its version bumped, not just its revision
-  locked. A lock leaves the revision unchanged, so a racing removal that read the node as a predecessor could still
+- A node deleted by a join, a tail removal, a root reduction or a DataObject `deleteList` has its revision changed (a
+  version bump, or for KV tail removals and reductions an update at its revision under a `FullContentLock`), not just
+  its revision locked. A lock leaves the revision unchanged, so a racing removal that read the node as a predecessor could still
   rewrite it after it was deleted and leave a live node linked to a deleted one (batches empty adjacent nodes
   routinely, which exposed this as a hang). Stores now also fail every requirement on a zero-refcount object
   (`RequirementsChecker.loaded`), which closes that race on its own. The bump is kept as a second guard.

@@ -573,9 +573,8 @@ object KeyValueListNode extends Logging {
       InPlace(WithinRange(key, shape.ordering) :: reqs, List(Insert(key, value.bytes)))
     else {
       val fullContent = shape.contents + (key -> pendingEntry(value))
-      val moveList = planSplit(shape, fullContent, maxNodeSize)
-      val oldOps = if (moveList.contains(key)) Nil else List(Insert(key, value.bytes))
-      split(shape, reqs, fullContent, Set(key), moveList, oldOps)
+      splitPlan(shape, reqs, fullContent, Set(key), maxNodeSize)(moved =>
+        if (moved.contains(key)) Nil else List(Insert(key, value.bytes)))
     }
   }
 
@@ -607,10 +606,8 @@ object KeyValueListNode extends Logging {
       InPlace(WithinRange(newKey, shape.ordering) :: reqs, List(Delete(oldKey), Insert(newKey, value.bytes)))
     else {
       val fullContent = shape.contents - oldKey + (newKey -> pendingEntry(value))
-      val moveList = planSplit(shape, fullContent, maxNodeSize)
-      val oldOps =
-        if (moveList.contains(newKey)) List(Delete(oldKey)) else List(Delete(oldKey), Insert(newKey, value.bytes))
-      split(shape, reqs, fullContent, Set(newKey), moveList, oldOps)
+      splitPlan(shape, reqs, fullContent, Set(newKey), maxNodeSize)(moved =>
+        if (moved.contains(newKey)) List(Delete(oldKey)) else List(Delete(oldKey), Insert(newKey, value.bytes)))
     }
   }
 
@@ -626,6 +623,29 @@ object KeyValueListNode extends Logging {
       newContent = moveList.map(k => k -> newEntry(shape, fullContent, written)(k)).toMap,
       newTail = shape.tail.map(p => Value(p.toArray)),
       leftOps = oldOps ++ moveList.map(Delete(_)))
+
+  /** Splits a node whose new content is `fullContent` in two when that fits (`planSplit`), and otherwise into as many
+    * nodes as it needs (`planMultiSplit`, a `SplitMany`). A node as read can be over `maxNodeSize`, as concurrent
+    * inserts of disjoint keys leave it (each checks only its own insert against the node it read), so a split in two
+    * may not fit even for a single insert. `oldOps(moved)`: the node's own operations, given the keys that move to
+    * new nodes (whose `Delete`s are added here). Throws NodeSizeExceeded if no division fits.
+    */
+  private def splitPlan(shape: NodeShape,
+                        reqs: List[KeyRequirement],
+                        fullContent: Map[Key, ValueState],
+                        written: Set[Key],
+                        maxNodeSize: Int)(oldOps: Set[Key] => List[KeyValueOperation]): ChangePlan =
+    try {
+      val moveList = planSplit(shape, fullContent, maxNodeSize)
+      split(shape, reqs, fullContent, written, moveList, oldOps(moveList.toSet))
+    } catch {
+      case _: NodeSizeExceeded =>
+        val runs = planMultiSplit(shape, fullContent, maxNodeSize)
+        val entry = newEntry(shape, fullContent, written)
+        val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> entry(k)).toMap))
+        val moved = runs.tail.flatten
+        SplitMany(reqs, newNodes, shape.tail.map(p => Value(p.toArray)), oldOps(moved.toSet) ++ moved.map(Delete(_)))
+    }
 
   /** A split into more than two nodes, for a batch that adds more than two nodes can hold. The keys of each of
     * `newNodes` move to a new node allocated with that minimum; every new node but the last links to the next and
@@ -659,8 +679,7 @@ object KeyValueListNode extends Logging {
   final case class Empties(requirements: List[KeyRequirement], removed: List[Key]) extends BatchPlan
 
   /** Plans a batch of `ops`, ascending and at most one per key, all within the node's range. Generalizes
-    * `planInsert` and `planDelete`: a batch of one op plans exactly what they do, except that a node no single split
-    * can hold is split into more (`SplitMany`) rather than rejected. Every put gets the `WithinRange` and requirement
+    * `planInsert` and `planDelete`: a batch of one op plans exactly what they do. Every put gets the `WithinRange` and requirement
     * `planInsert` would give it and every deleted key its `KeyRevision` as read, as `delete` does. A requirement op
     * adds `requireRequirements` to whatever the node's update is, or makes a `RequirementsOnly` update of a node the
     * batch does not otherwise change. Throws NodeSizeExceeded if a pair cannot fit in any node, KeyAlreadyExists if a
@@ -721,18 +740,7 @@ object KeyValueListNode extends Logging {
 
         val written = puts.iterator.map(_.key).toSet
 
-        try {
-          val moveList = planSplit(shape, newContents, maxNodeSize)
-          Change(split(shape, reqs, newContents, written, moveList, unmoved(moveList.toSet)))
-        } catch {
-          case _: NodeSizeExceeded =>
-            val runs = planMultiSplit(shape, newContents, maxNodeSize)
-            val entry = newEntry(shape, newContents, written)
-            val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> entry(k)).toMap))
-            val moved = runs.tail.flatten
-            Change(SplitMany(reqs, newNodes, shape.tail.map(p => Value(p.toArray)),
-              unmoved(moved.toSet) ++ moved.map(Delete(_))))
-        }
+        Change(splitPlan(shape, reqs, newContents, written, maxNodeSize)(unmoved))
       }
     }
   }
@@ -783,8 +791,9 @@ object KeyValueListNode extends Logging {
   /** Plans pointing `shape`, the predecessor of a node being removed from the list, at `newLink`, the removed node's
     * link. Only the stored maximum and right pointer change. Fits unless `newLink`'s minimum is longer than the
     * removed node's, which is not the case for a node whose join was declined but can be if its right neighbor changed
-    * since. Then the node splits in the normal manner so that both halves, the second now pointing at `newLink`, fit.
-    * Throws NodeSizeExceeded if no split point fits.
+    * since, or for a node over the limit. Then the node splits in the normal manner (into more than two nodes if no
+    * split in two fits) so that every part, the last now pointing at `newLink`, fits. Throws NodeSizeExceeded if no
+    * division fits.
     */
   def planRelink(shape: NodeShape, newLink: Option[KeyValueListPointer], maxNodeSize: Int): ChangePlan = {
     val relinked = shape.copy(maximum = newLink.map(_.minimum), tail = newLink)
@@ -797,8 +806,7 @@ object KeyValueListNode extends Logging {
         case Some(l) => List(SetMax(l.minimum), SetRight(l.toArray))
       })
     else {
-      val moveList = planSplit(relinked, shape.contents, maxNodeSize)
-      split(relinked, Nil, shape.contents, Set(), moveList, Nil)
+      splitPlan(relinked, Nil, shape.contents, Set(), maxNodeSize)(_ => Nil)
     }
   }
 
@@ -1084,7 +1092,7 @@ object KeyValueListNode extends Logging {
   }
 
   /** Points `node`, the predecessor of a node being removed from the list, at `newLink`, the removed node's link.
-    * Splits `node` if the new link does not fit, calling `prepareForSplit` for the new node. See `planRelink`.
+    * Splits `node` if the new link does not fit, calling `prepareForSplit` for each new node. See `planRelink`.
     */
   def relink(node: KeyValueListNode,
              newLink: Option[KeyValueListPointer],

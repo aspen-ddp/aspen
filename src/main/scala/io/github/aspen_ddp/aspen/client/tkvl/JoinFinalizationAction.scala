@@ -28,6 +28,9 @@ class JoinFinalizationAction(val client: AspenClient,
   private def namesDeleteNode(node: ListNode): Boolean =
     node.get(deleteMinimum).exists(v => java.util.Arrays.equals(v.bytes, deleteNode.toArray))
 
+  /** An upper-tier node with a single entry and no right neighbor: as the root, a tier that holds nothing */
+  private def isNeedless(node: ListNode): Boolean = node.size == 1 && node.link.isEmpty
+
   def execute(): Unit = {
 
     val fcomplete = client.retryStrategy.retryUntilSuccessful {
@@ -39,24 +42,27 @@ class JoinFinalizationAction(val client: AspenClient,
         def firstChild(node: ListNode): ObjectPointer = ObjectPointer(node.get(Key.AbsoluteMinimum).get.bytes)
 
         // The new root may itself be an upper-tier node left with a single entry and no right neighbor. It is then a
-        // needless tier, so keep descending past it. Each node deleted here has its version bumped, which requires the
-        // revision read: an entry added to it since (a split finalization inserting into the root, say) aborts the
-        // collapse, and the retry rereads the root, rather than deleting the node and losing that entry.
+        // needless tier, so keep descending past it. Every node read here is held as read: each one deleted, and the
+        // one that becomes the root, whose entries decided that the reduction stops there. An entry added to or
+        // removed from any of them since (a split finalization inserting into the root, a join finalization leaving
+        // the new root a single entry) aborts the collapse, and the retry rereads the root.
         def reduce(nodeTier: Int, node: ListNode): Future[(Int, ObjectPointer)] = {
-          tx.bumpVersion(node.pointer, node.revision)
-          tx.setRefcount(node.pointer, node.refcount, node.refcount.decrement())
+          val encoding = TierEngine.encodingFor(node)
+          encoding.prepareDeleteAsRead(node)
           val child = firstChild(node)
           val childTier = nodeTier - 1
 
           if (childTier == 0)
             Future.successful((childTier, child))
           else
-            TierEngine.encodingFor(node).read(client, child, Key.AbsoluteMinimum, ordering,
-              s"Reducing tier $nodeTier root").flatMap { childNode =>
-              if (childNode.size == 1 && childNode.link.isEmpty)
-                reduce(childTier, childNode)
-              else
-                Future.successful((childTier, child))
+            encoding.read(client, child, Key.AbsoluteMinimum, ordering, s"Reducing tier $nodeTier root").flatMap {
+              childNode =>
+                if (isNeedless(childNode))
+                  reduce(childTier, childNode)
+                else {
+                  encoding.prepareRequireUnchanged(childNode)
+                  Future.successful((childTier, child))
+                }
             }
         }
 
@@ -81,6 +87,11 @@ class JoinFinalizationAction(val client: AspenClient,
               if (!namesDeleteNode(node))
                 Future.unit
               else {
+                // Left with a single entry and no right neighbor, the node is a needless tier if it is the root.
+                // A reduction that made it the root after this action read the root holds no entry of it, so this
+                // commit leaves the root needless: collapse it once committed
+                val mayLeaveNeedlessRoot = node.size == 2 && node.link.isEmpty
+
                 given tx: Transaction = client.newTransaction()
 
                 def onJoin(min: Key, ptr: ObjectPointer): Future[Unit] = {
@@ -94,6 +105,7 @@ class JoinFinalizationAction(val client: AspenClient,
                   empty <- TierEngine.encodingFor(node).delete(node, deleteMinimum, maxNodeSize, onJoin)
                   _ = if empty then TierEngine.prepareEmptyNodeRemoval(rootManager, tier, node)
                   _ <- tx.commit()
+                  _ <- if mayLeaveNeedlessRoot then collapseNeedlessRoot() else Future.unit
                 } yield ()
               }
           }
@@ -105,11 +117,28 @@ class JoinFinalizationAction(val client: AspenClient,
         } yield ()
       }
 
+      // A root of tier 1 or more with a single entry, left by a removal that raced the reduction making its node the
+      // root
+      def collapseNeedlessRoot(): Future[Unit] =
+        rootManager.getFreshRootNode().flatMap { (rootTier, ordering, orootNode) =>
+          orootNode match {
+            case Some(rootNode) if rootTier >= 1 && isNeedless(rootNode) => setNewRoot(rootTier, ordering, rootNode)
+            case _ => Future.unit
+          }
+        }
+
       // Fresh, never cached: a retry after a collision, or a repeat run, must see what the last attempt changed
-      rootManager.getFreshRootNode().flatMap { t =>
+      def attempt(): Future[Unit] = rootManager.getFreshRootNode().flatMap { t =>
         val (rootTier, ordering, orootNode) = t
         orootNode match {
           case None =>  Future.unit// Nothing to do
+          // The tree shrank past this tier: a reduction deletes only nodes holding nothing but their AbsoluteMinimum
+          // entry, and a joined or removed node is never the leftmost of its tier, so no node holds the entry any more
+          case Some(_) if tier > rootTier => Future.unit
+          // A needless root, left by a race between a removal and a reduction, is collapsed first. The collapse
+          // removes no entry of this action's, so the action then starts over against the reduced tree
+          case Some(rootNode) if rootTier >= 1 && isNeedless(rootNode) =>
+            setNewRoot(rootTier, ordering, rootNode).flatMap(_ => attempt())
           case Some(rootNode) =>
             // The root must still hold the deleted node's entry: this action runs at least once, and a repeat run
             // after the tree grew back to this tier would otherwise collapse a new two-entry root
@@ -119,6 +148,8 @@ class JoinFinalizationAction(val client: AspenClient,
               deleteFromExistingTier(rootTier, ordering, rootNode)
         }
       }
+
+      attempt()
     }
 
     completionPromise.completeWith(fcomplete)

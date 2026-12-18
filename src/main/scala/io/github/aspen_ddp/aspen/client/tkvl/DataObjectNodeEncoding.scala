@@ -40,6 +40,14 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
 
   def kind: TreeKind = TreeKind.DataObjects
 
+  def prepareDeleteAsRead(node: ListNode)(using tx: Transaction): Unit =
+    val ptr = dataPointer(node.pointer)
+    tx.bumpVersion(ptr, node.revision)
+    tx.setRefcount(ptr, node.refcount, node.refcount.decrement())
+
+  def prepareRequireUnchanged(node: ListNode)(using tx: Transaction): Unit =
+    tx.exclusiveLockRevision(dataPointer(node.pointer), node.revision)
+
   // --------------------------------------------------------------------------------------------------------------
   // Byte layout
 

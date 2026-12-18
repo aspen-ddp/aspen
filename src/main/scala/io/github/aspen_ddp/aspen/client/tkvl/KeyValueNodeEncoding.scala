@@ -10,6 +10,15 @@ import scala.concurrent.{ExecutionContext, Future}
 object KeyValueNodeEncoding extends NodeEncoding:
   def kind: TreeKind = TreeKind.KeyValueObjects
 
+  def prepareDeleteAsRead(node: ListNode)(using tx: Transaction): Unit =
+    val n = kvNode(node)
+    tx.update(n.pointer, Some(n.revision), Some(n.fullContentLock), Nil, Nil)
+    tx.setRefcount(n.pointer, n.refcount, n.refcount.decrement())
+
+  def prepareRequireUnchanged(node: ListNode)(using tx: Transaction): Unit =
+    val n = kvNode(node)
+    tx.update(n.pointer, None, Some(n.fullContentLock), Nil, Nil)
+
   private def kvNode(node: ListNode): KeyValueListNode = node match
     case n: KeyValueListNode => n
     case n => throw new IllegalArgumentException(
@@ -44,14 +53,16 @@ object KeyValueNodeEncoding extends NodeEncoding:
              requirement: PutRequirement)(using Transaction): Future[Unit] =
     val n = kvNode(node)
     given ExecutionContext = n.reader.client.clientContext
-    KeyValueListNode.insert(n, n.ordering, key, value, maxNodeSize, allocator, prepareForSplit, requirement)
+    KeyValueListNode.insert(n, n.ordering, key, value, maxNodeSize, allocator, prepareForSplit, requirement,
+      pinned = true)
 
   /** `maxNodeSize` is not needed: `KeyValueListNode.planJoin` only joins when the result is no larger than the right node */
   def delete(node: ListNode, key: Key, maxNodeSize: Int, prepareForJoin: (Key, ObjectPointer) => Future[Unit])
             (using Transaction): Future[Boolean] =
     val n = kvNode(node)
     given ExecutionContext = n.reader.client.clientContext
-    KeyValueListNode.delete(n, key, n.reader, prepareForJoin)
+    KeyValueListNode.delete(n, key, Some(n.revision), KeyValueListNode.deleteRequirements(n.shape, key), n.reader,
+      prepareForJoin)
 
   def applyBatch(node: ListNode,
                  ops: List[BatchOp],

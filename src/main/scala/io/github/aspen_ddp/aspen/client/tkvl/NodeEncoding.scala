@@ -26,6 +26,12 @@ trait NodeEncoding:
                  comment: String): Future[ListNode] =
     read(reader, pointer, minimum, ordering, comment)
 
+  // `insert` and `delete` are how the finalization actions write upper tiers. Each requires the node's revision as
+  // read and moves it, so writes of one node are serialized: each decides from the node's size whether it splits,
+  // empties or leaves a needless root, which per-key requirements alone would let concurrent actions decide from a
+  // state another is changing (a node grown past its size, or emptied with no removal pending). Upper-tier writes
+  // are rare, so the collisions this adds are too. Tier 0 is written through `applyBatch`.
+
   /** Inserts or replaces `key` in `node`, which must be the node whose range holds `key`. A node that would grow
     * past `maxNodeSize` is split: the new right node is allocated from `allocator` and `prepareForSplit` is called
     * with its minimum and pointer. `requirement` is a `PutRequirement` (`Checked` by default); encodings that cannot
@@ -115,6 +121,18 @@ trait NodeEncoding:
     * for no limit. See `NodeAllocator.nodeSizeLimit`.
     */
   def nodeSizeLimit(ida: IDA, maxSliceSize: Option[Int]): Option[Int]
+
+  /** Stages the deletion of `node` (a removal or a root reduction) under the node as read: any write of it since,
+    * an entry added or removed included, aborts the transaction. Its revision changes too, so that a racing removal
+    * that read it as a predecessor cannot rewrite it once deleted. On a KeyValue node a key write moves no object
+    * revision, so its content is locked (`FullContentLock`); every write of a DataObject node moves its revision.
+    */
+  def prepareDeleteAsRead(node: ListNode)(using tx: Transaction): Unit
+
+  /** Stages a requirement that `node` is unchanged from its read at commit, writing nothing: the node a root
+    * reduction makes the root, whose entries decide that the reduction stops there. Not a pin.
+    */
+  def prepareRequireUnchanged(node: ListNode)(using tx: Transaction): Unit
 
 object NodeEncoding:
   def apply(kind: TreeKind): NodeEncoding = kind match

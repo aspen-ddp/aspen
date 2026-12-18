@@ -4,10 +4,11 @@ import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{InterceptingReader, InvalidObject, ObjectState, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRefcount, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectPointer,
+  ObjectRefcount, Value}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 
@@ -424,6 +425,77 @@ class KeyValueListSuite extends IntegrationTestSuite {
     } yield {
       node2.tail.isEmpty should be (false)
       rootRightWhenDeletingKey3.map(_.pointer.id) should be (node2.tail.map(_.pointer.id))
+    }
+  }
+
+  /** A list of three nodes, holding keys 1, 2 and 3 one per node: the head's pointer and every node's */
+  private def threeNodeList(): Future[(KeyValueObjectPointer, List[KeyValueObjectPointer])] =
+    val value = Value(new Array[Byte](60))
+    for {
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      lptr <- alloc.allocateKeyValueObject()(using tx)
+      lst = new KeyValueListNode(client, pool.ida, lptr, ByteArrayKeyOrdering, Key.AbsoluteMinimum, tx.revision,
+        ObjectRefcount(0, 1), Map(), None)
+      _ <- lst.insert(Key(Array[Byte](1)), value, 170, alloc)(using tx)
+      _ <- tx.commit()
+      lst1 <- lst.refresh()
+      tx2 = client.newTransaction()
+      _ <- lst1.insert(Key(Array[Byte](2)), value, 170, alloc)(using tx2)
+      _ <- tx2.commit()
+      lst2 <- lst.refresh()
+      node2 <- lst2.fetchContainingNode(Key(Array[Byte](3)))
+      tx3 = client.newTransaction()
+      _ <- node2.insert(Key(Array[Byte](3)), value, 170, alloc)(using tx3)
+      _ <- tx3.commit()
+      node2 <- node2.refresh()
+    } yield {
+      (lptr, List(lptr, node2.pointer, node2.tail.get.pointer))
+    }
+
+  /** A reader whose reads of `ptr` fail with `err` while `failing` says so (consulted once per read) */
+  private def failingReads(ptr: ObjectPointer, err: => Throwable, failing: () => Boolean): InterceptingReader =
+    InterceptingReader(client, p => if p == ptr && failing() then Some(Future.failed[ObjectState](err)) else None)
+
+  atest("Delete list retries a node read that fails without proving deletion, rather than leaking the nodes past it") {
+    val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+    for {
+      (lptr, nodes) <- threeNodeList()
+      middle = nodes(1)
+      reader = failingReads(middle, new InvalidObject(middle, provesDeletion = false),
+        () => reads.incrementAndGet() <= 2)
+      _ <- KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, lptr), ByteArrayKeyOrdering,
+        None, Some(reader))
+      remaining <- Future.sequence(nodes.map(n => client.readOptional(n)))
+    } yield {
+      reads.get should be > 2
+      remaining.forall(_.isEmpty) should be (true)
+    }
+  }
+
+  atest("Delete list fails, rather than looping, when the head links to a node proven deleted") {
+    for {
+      (lptr, nodes) <- threeNodeList()
+      middle = nodes(1)
+      reader = failingReads(middle, new InvalidObject(middle, provesDeletion = true), () => true)
+      err <- KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, lptr),
+        ByteArrayKeyOrdering, None, Some(reader)).failed
+    } yield {
+      err shouldBe an [IllegalStateException]
+    }
+  }
+
+  atest("Delete list fails when a callback for an entry past the head stops retrying") {
+    val stop = new Exception("stop")
+    def deleteKV(k: Key, vs: ValueState): Future[Unit] =
+      if k == Key(Array[Byte](3)) then Future.failed(StopRetrying(stop)) else Future.unit
+    for {
+      (lptr, _) <- threeNodeList()
+      err <- KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, lptr),
+        ByteArrayKeyOrdering, Some(deleteKV)).failed
+    } yield {
+      err should be theSameInstanceAs stop
     }
   }
 

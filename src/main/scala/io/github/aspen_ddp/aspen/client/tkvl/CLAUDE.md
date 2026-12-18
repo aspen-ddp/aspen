@@ -220,3 +220,10 @@
   rewrite it after it was deleted and leave a live node linked to a deleted one (batches empty adjacent nodes
   routinely, which exposed this as a hang). Stores now also fail every requirement on a zero-refcount object
   (`RequirementsChecker.loaded`), which closes that race on its own. The bump is kept as a second guard.
+- `deleteList` (both encodings, so `deleteTree`) deletes the nodes right of the head one at a time, reading the node to
+  delete from the head's link each step, never from the step before, so a step whose commit outcome was lost cannot
+  end the walk. A node is taken as already deleted only when its read proves it (`InvalidObject.provesDeletion`); any
+  other failure is retried with backoff, since taking an unreadable node as gone would leak every node past it (and
+  `deleteTree` the tiers below it). A head that still links to a node proven deleted fails the deletion rather than
+  looping. A `StopRetrying` failure, from a callback included, fails the deletion with its reason, wherever in the list
+  it happens. Nodes are read with the `reader` given (`deleteTree` passes each tier's root node's reader)

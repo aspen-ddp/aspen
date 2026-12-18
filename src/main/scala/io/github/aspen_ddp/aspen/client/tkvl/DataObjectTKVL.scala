@@ -103,7 +103,7 @@ class DataObjectTKVL(val client: AspenClient, val rootManager: RootManager):
     checked:
       engine.deleteTree: node =>
         DataObjectNodeEncoding.deleteList(client, NodeLink(Key.AbsoluteMinimum, node.pointer), node.ordering,
-          odeleteEntry)
+          odeleteEntry, Some(node.reader))
 
 object DataObjectTKVL:
 

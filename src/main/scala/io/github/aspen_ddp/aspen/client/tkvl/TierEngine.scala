@@ -462,9 +462,11 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     */
   def deleteTree(deleteDataList: ListNode => Future[Unit]): Future[Unit] =
 
-    def readOptional(encoding: NodeEncoding, pointer: ObjectPointer, ordering: KeyOrdering): Future[Option[ListNode]] =
-      Future.delegate(encoding.read(client, pointer, Key.AbsoluteMinimum, ordering, "")).map(Some(_)).recover:
-        case _: InvalidObject => None
+    def readOptional(encoding: NodeEncoding, reader: ObjectReader, pointer: ObjectPointer,
+                     ordering: KeyOrdering): Future[Option[ListNode]] =
+      Future.delegate(encoding.read(reader, pointer, Key.AbsoluteMinimum, ordering, "")).map(Some(_)).recover:
+        // Only a proven deletion: taking a node that failed to read otherwise as gone would leak the tiers below it
+        case e: InvalidObject if e.provesDeletion => None
 
     def fetchRootNodes(encoding: NodeEncoding, path: List[(Int, ListNode)]): Future[List[(Int, ListNode)]] =
       val (tier, node) = path.head
@@ -474,7 +476,7 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
         node.get(Key.AbsoluteMinimum) match
           case None => Future.successful(path)
           case Some(v) =>
-            readOptional(encoding, ObjectPointer(v.bytes), node.ordering).flatMap:
+            readOptional(encoding, node.reader, ObjectPointer(v.bytes), node.ordering).flatMap:
               case None => Future.successful(path)
               case Some(downNode) =>
                 val nextTierDown = tier - 1
@@ -490,7 +492,8 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
           if tier == 0 then
             deleteDataList(node)
           else
-            encoding.deleteList(client, NodeLink(Key.AbsoluteMinimum, node.pointer), node.ordering, None)
+            encoding.deleteList(client, NodeLink(Key.AbsoluteMinimum, node.pointer), node.ordering, None,
+              Some(node.reader))
 
         for
           _ <- fdelete

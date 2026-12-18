@@ -2,7 +2,8 @@ package io.github.aspen_ddp.aspen.client.tkvl
 
 import java.nio.ByteBuffer
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, InvalidObject, MultipleDataUpdatesToObject, MultipleRefcountUpdatesToObject, ObjectAllocator, ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, InvalidObject, MultipleDataUpdatesToObject,
+  MultipleRefcountUpdatesToObject, ObjectAllocator, ObjectReader, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyOrdering, ObjectPointer, ObjectRevision, Value}
@@ -667,22 +668,27 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
 
   /** As `KeyValueListNode.deleteList`: empties and deletes the nodes right of `head` one at a time, relinking `head`
     * past each, then empties and deletes `head`. With `odeleteEntry`, each entry is handed to it before being removed
-    * in a transaction of its own. Nodes that are already deleted are skipped.
+    * in a transaction of its own. Nodes proven deleted (`InvalidObject.provesDeletion`) are skipped; any other read
+    * failure is retried, unless it is `StopRetrying`, which fails the deletion. Nodes are read with `reader`.
     */
   def deleteList(client: AspenClient,
                  head: NodeLink,
                  ordering: KeyOrdering,
-                 odeleteEntry: Option[(Key, Value) => Future[Unit]]): Future[Unit] =
+                 odeleteEntry: Option[(Key, Value) => Future[Unit]],
+                 reader: Option[ObjectReader] = None): Future[Unit] =
     given ExecutionContext = client.clientContext
+
+    val rd = reader.getOrElse(client)
 
     val headPointer = dataPointer(head.pointer)
 
     def readNode(ptr: DataObjectPointer): Future[DataObjectListNode] =
-      client.read(ptr, s"Deleting DataObject TKVL node ${ptr.id}").map(s => new DataObjectListNode(client, ordering, s))
+      rd.read(ptr, s"Deleting DataObject TKVL node ${ptr.id}").map(s => new DataObjectListNode(client, ordering, s))
 
+    // None only when the read proves the node deleted
     def readOptionalNode(ptr: DataObjectPointer): Future[Option[DataObjectListNode]] =
       readNode(ptr).map(Some(_)).recover:
-        case _: InvalidObject => None
+        case e: InvalidObject if e.provesDeletion => None
 
     def rewrite(node: DataObjectListNode, entries: List[(Key, Value)]): Future[Unit] =
       val tx = client.newTransaction()
@@ -710,12 +716,12 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
           case None => if node.entries.isEmpty then Future.unit else rewrite(node, Nil)
           case Some(deleteEntry) => deleteOneAtATime(ptr, node.entries, deleteEntry)
       }.recover {
-        case _: InvalidObject => ()
+        case e: InvalidObject if e.provesDeletion => ()
       }.andThen:
         case Failure(err) => logger.warn(s"Failed to delete DataObject TKVL node content ${ptr.id}: $err")
 
-    // Deletes the empty node at `ptr`, if it still exists, and links `headNode` past it
-    def deleteNode(ptr: DataObjectPointer, headNode: DataObjectListNode): Future[Unit] =
+    // Deletes the empty node at `ptr`, if it still exists, and links `headNode` past it. False if it is already deleted
+    def deleteNode(ptr: DataObjectPointer, headNode: DataObjectListNode): Future[Boolean] =
       readNode(ptr).flatMap { node =>
         val tx = client.newTransaction()
 
@@ -726,9 +732,17 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
         tx.bumpVersion(node.pointer, node.revision)
         tx.setRefcount(node.pointer, node.refcount, node.refcount.decrement())
         writeNode(headNode, encode(headNode.entries, headNode.minimum, node.link))(using tx)
-        tx.commit().map(_ => ())
+        tx.commit().map(_ => true)
       }.recover:
-        case _: InvalidObject => ()
+        case e: InvalidObject if e.provesDeletion => false
+
+    // A node `headNode` links to proven deleted: a concurrent deletion of the list deleted it and relinked the head,
+    // unless the head is unchanged, which would loop without end
+    def headMoved(headNode: DataObjectListNode): Future[Unit] =
+      readOptionalNode(headPointer).map:
+        case Some(now) if now.revision == headNode.revision =>
+          throw StopRetrying(new IllegalStateException(s"DataObject TKVL node ${headPointer.id} links to a deleted node"))
+        case _ => ()
 
     // Deletes the node `head` currently links to. False ends the walk: either `head` has no link left or it is
     // already deleted. The link is read from `head` each time rather than remembered from the previous step, so a
@@ -743,7 +757,12 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
               case None => Future.successful(false)
               case Some(link) =>
                 val ptr = dataPointer(link.pointer)
-                deleteContents(ptr).flatMap(_ => deleteNode(ptr, headNode)).map(_ => true)
+                for
+                  _ <- deleteContents(ptr)
+                  deleted <- deleteNode(ptr, headNode)
+                  _ <- if deleted then Future.unit else headMoved(headNode)
+                yield
+                  true
 
     def deleteRights(): Future[Unit] =
       deleteRight().flatMap: more =>
@@ -766,7 +785,7 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
         yield
           ()
 
-    readOptionalNode(headPointer).flatMap:
+    client.retryStrategy.retryUntilSuccessful(readOptionalNode(headPointer)).flatMap:
       case None => Future.unit
       case Some(_) => deleteRights().flatMap(_ => deleteHead())
 

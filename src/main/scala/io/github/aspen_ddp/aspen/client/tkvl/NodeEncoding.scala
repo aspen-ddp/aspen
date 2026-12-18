@@ -111,11 +111,15 @@ trait NodeEncoding:
                     maxNodeSize: Int,
                     prepareForSplit: (Key, ObjectPointer) => Future[Unit])(using Transaction): Future[ObjectPointer]
 
-  /** Deletes every node of the list starting at `head`, calling `odeleteEntry` for each entry first if given */
+  /** Deletes every node of the list starting at `head`, calling `odeleteEntry` for each entry first if given. Only a
+    * read proving a node deleted skips it; other read failures are retried. Nodes are read with `reader` (the client
+    * by default)
+    */
   def deleteList(client: AspenClient,
                  head: NodeLink,
                  ordering: KeyOrdering,
-                 odeleteEntry: Option[(Key, Value) => Future[Unit]]): Future[Unit]
+                 odeleteEntry: Option[(Key, Value) => Future[Unit]],
+                 reader: Option[ObjectReader] = None): Future[Unit]
 
   /** Largest `maxNodeSize` a node of this kind stored in a pool with this IDA and slice limit may use, or `None`
     * for no limit. See `NodeAllocator.nodeSizeLimit`.

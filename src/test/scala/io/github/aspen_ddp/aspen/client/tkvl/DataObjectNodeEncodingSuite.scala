@@ -5,7 +5,8 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 import java.util.UUID
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.{InterceptingReader, InvalidObject, ObjectAllocator, ObjectState, StopRetrying,
+  Transaction}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.ReedSolomon
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyAlreadyExists, ObjectId, ObjectPointer, Value}
@@ -476,6 +477,42 @@ class DataObjectNodeEncodingSuite extends IntegrationTestSuite:
       _ <- enc.deleteList(client, head, ordering, None)
     yield
       assert(remaining.forall(_.isEmpty))
+
+  /** A reader whose reads of `ptr` fail with `err` while `failing` says so (consulted once per read) */
+  private def failingReads(ptr: ObjectPointer, err: => Throwable, failing: () => Boolean): InterceptingReader =
+    InterceptingReader(client, p => if p == ptr && failing() then Some(Future.failed[ObjectState](err)) else None)
+
+  atest("deleteList retries a node read that fails without proving deletion, rather than leaking the nodes past it"):
+    val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+    for
+      nodes <- threeNodeList()
+      b = nodes(1).pointer
+      reader = failingReads(b, new InvalidObject(b, provesDeletion = false), () => reads.incrementAndGet() <= 2)
+      _ <- enc.deleteList(client, NodeLink(Key.AbsoluteMinimum, nodes.head.pointer), ordering, None, Some(reader))
+      remaining <- Future.sequence(nodes.map(n => client.readOptional(n.pointer.asInstanceOf[DataObjectPointer])))
+    yield
+      assert(reads.get > 2)
+      assert(remaining.forall(_.isEmpty))
+
+  atest("deleteList fails, rather than looping, when the head links to a node proven deleted"):
+    for
+      nodes <- threeNodeList()
+      b = nodes(1).pointer
+      reader = failingReads(b, new InvalidObject(b, provesDeletion = true), () => true)
+      err <- enc.deleteList(client, NodeLink(Key.AbsoluteMinimum, nodes.head.pointer), ordering, None,
+        Some(reader)).failed
+    yield
+      assert(err.isInstanceOf[IllegalStateException])
+
+  atest("deleteList fails when a callback for an entry past the head stops retrying"):
+    val stop = new Exception("stop")
+    val onEntry: (Key, Value) => Future[Unit] = (k, _) =>
+      if k == key(20) then Future.failed(StopRetrying(stop)) else Future.unit
+    for
+      nodes <- threeNodeList()
+      err <- enc.deleteList(client, NodeLink(Key.AbsoluteMinimum, nodes.head.pointer), ordering, Some(onEntry)).failed
+    yield
+      assert(err eq stop)
 
   // ---------------------------------------------------------------------------------------------------------------
   // Same-node guard

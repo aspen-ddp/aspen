@@ -111,10 +111,11 @@ object KeyValueNodeEncoding extends NodeEncoding:
   def deleteList(client: AspenClient,
                  head: NodeLink,
                  ordering: KeyOrdering,
-                 odeleteEntry: Option[(Key, Value) => Future[Unit]]): Future[Unit] =
+                 odeleteEntry: Option[(Key, Value) => Future[Unit]],
+                 reader: Option[ObjectReader]): Future[Unit] =
     given ExecutionContext = client.clientContext
     KeyValueListNode.deleteList(client, KeyValueListPointer(head.minimum, kvPointer(head.pointer)), ordering,
-      odeleteEntry.map(fn => (k, vs) => fn(k, vs.value)))
+      odeleteEntry.map(fn => (k, vs) => fn(k, vs.value)), reader)
 
   def nodeSizeLimit(ida: IDA, maxSliceSize: Option[Int]): Option[Int] =
     NodeAllocator.nodeSizeLimit(ida, maxSliceSize, TreeKind.KeyValueObjects)

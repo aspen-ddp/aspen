@@ -32,7 +32,7 @@ class TieredKeyValueList(val client: AspenClient,
   def deleteTree(odeleteKVPair: Option[(Key, ValueState) => Future[Unit]]): Future[Unit] =
     engine.deleteTree: node =>
       val kvlp = KeyValueListPointer(Key.AbsoluteMinimum, kvNode(node).pointer)
-      KeyValueListNode.deleteList(client, kvlp, node.ordering, odeleteKVPair)
+      KeyValueListNode.deleteList(client, kvlp, node.ordering, odeleteKVPair, Some(node.reader))
 
   /**
    * Splits the tree into two trees at the supplied key. All keys comparing

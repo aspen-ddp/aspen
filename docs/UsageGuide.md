@@ -842,7 +842,9 @@ index 0 and calls each step in order as the transactions implementing the step s
 
 Note that DurableTaskFactory derives from RegisteredTaskFactory. To create an instance of a DurableTask, 
 TaskExecutor looks up the UnlinkFileTask object (which is a RegisteredTaskFactory) via its UUID, casts
-the object to a DurableTaskFactory and then invokes `createTask`.
+the object to a DurableTaskFactory, invokes `createTask` and then calls the task's `start()`. A task
+begins its work there, not in its constructor: SteppedDurableTask runs its first step from `start()`, after
+the subclass's constructor has set `steps` and any field a step uses.
 
 Also note that if the transaction to complete a step fails, SteppedDurableTask will continually retry
 until the step succeeds. So if, for example, multiple entities are modifying the link count on the 

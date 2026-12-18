@@ -294,4 +294,5 @@ class SimpleTaskExecutor(val client: AspenClient,
     active += taskPointer -> task
     task.completed.foreach: _ =>
       deallocateTask(taskPointer, TaskEnrollment(client, taskPointer, kvos.contents))
+    task.start()
     task.completed

@@ -132,6 +132,45 @@ class SteppedDurableTaskSuite extends IntegrationTestSuite:
       finalContent should be("step2")
       result should be(Some("step1_done"))
 
+  atest("a stepped task runs no step until started, after its subclass's constructor has set its fields"):
+    given ExecutionContext = executionContext
+
+    val test = for
+      kvos <- client.read(radicle)
+      rootPool <- client.getStoragePool(kvos.pointer.poolId)
+      allocator = new PoolObjectAllocator(client, rootPool)
+
+      // A task object made directly, with no executor, so nothing but this test creates or starts the task
+      tx0 = client.newTransaction()
+      dataPtr <- allocator.allocateDataObject(
+        DataBuffer("initial".getBytes(StandardCharsets.UTF_8)))(using tx0)
+      (stepKey, stepValue) = SteppedDurableTask.getInitialContent(
+        Map("result" -> "none".getBytes(StandardCharsets.UTF_8)))
+      taskPtr <- allocator.allocateKeyValueObject(Map(
+        stepKey -> stepValue,
+        Key(2) -> Value(dataPtr.toArray)))(using tx0)
+      _ = tx0.bumpVersion(radicle, kvos.revision)
+      _ <- tx0.commit()
+
+      gate = TestSteppedTask.holdStep0()
+      taskKvos <- client.read(taskPtr)
+      task = TestSteppedTask.createTask(client, DurableTaskPointer(taskPtr), taskKvos.revision, taskKvos.contents,
+        null)
+
+      // A read issued after construction has completed: a step started by the constructor would have begun by now
+      _ <- client.read(taskPtr)
+      startedEarly = gate.started.isCompleted
+
+      _ = task.start()
+      _ <- gate.started.future
+      _ = gate.release.trySuccess(())
+      result <- task.completed
+    yield
+      startedEarly shouldBe false
+      result shouldBe Some("step1_done")
+
+    test.andThen(_ => TestSteppedTask.clearGate())
+
   atest("stopping a running stepped task completes with TaskStopped"):
     given ExecutionContext = executionContext
 

@@ -39,7 +39,8 @@ abstract class SteppedDurableTask(
   // Of the first read: the task object may be freed and reused by another process that runs this task too
   private var oenrollment: Option[TaskEnrollment] = None
 
-  doNextStep()
+  /** Runs the first unfinished step. Not from the constructor: a step may read a subclass's fields */
+  final override def start(): Unit = doNextStep()
 
   private def scheduleRetry(): Unit =
     val delay = ThreadLocalRandom.current().nextInt(retryDelay)
@@ -47,7 +48,7 @@ abstract class SteppedDurableTask(
     client.backgroundTaskManager.schedule(Duration(delay, MILLISECONDS)):
       doNextStep()
 
-  def doNextStep(): Unit =
+  private def doNextStep(): Unit =
     if isStopped then
       fail(new TaskStopped)
       return

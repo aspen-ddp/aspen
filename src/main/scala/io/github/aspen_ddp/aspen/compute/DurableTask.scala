@@ -25,6 +25,12 @@ trait DurableTask {
 
   def completed: Future[Option[AnyRef]]
 
+  /** Begins the task's work. Executors call it once, after `DurableTaskFactory.createTask` returns. A task class that
+    * may be subclassed must start here, not in its constructor: work started there may run on another thread before
+    * a subclass's constructor has set its fields
+    */
+  def start(): Unit = ()
+
   @volatile protected var isStopped: Boolean = false
 
   final def stop(): Unit =

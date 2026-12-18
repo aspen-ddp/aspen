@@ -121,6 +121,7 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
     // createTask ignores the TaskExecutor
     val task = FsifReleaseIndicesTask.createTask(client, DurableTaskPointer(kvos.pointer), kvos.revision,
       kvos.contents, null)
+    task.start()
     for
       _ <- task.completed
       _ <- waitForTransactionsToComplete()

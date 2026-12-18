@@ -2,16 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Bug: SteppedDurableTask starts its first step from its constructor (found 2026-12-17 in amoebas3)
-
-   compute/SteppedDurableTask.scala calls doNextStep() in the constructor body. doNextStep reads the task object and
-   runs steps(step) in the read's onComplete, which can happen on another thread before a subclass's constructor has
-   assigned `steps` (or any field a step uses). A step then sees null, the callback throws, the promise is never
-   completed, and the task hangs until something re-runs it. Exposed: any subclass with a non-lazy `steps` or
-   step-used fields, including Aspen's own client/internal/allocation/FsifReleaseIndicesTask (`val steps`).
-   amoebas3's BucketDeletionTask works around it with a lazy val. Fix options: start the first step from a separate
-   start() the factory/executor calls after construction, or defer doNextStep() to the execution context.
-
 Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 
    How to reproduce: full `sbt -J-Dio.netty.leakDetection.level=paranoid test` runs with 30 busy loops

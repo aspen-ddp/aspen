@@ -65,6 +65,7 @@ class SystemTaskRunner(val client: AspenClient,
                 bumpOne(taskStatePtr)
                 task.completed.onComplete: _ =>
                   onTaskComplete(taskId, taskStatePtr)
+                task.start()
 
   private def onTaskComplete(taskId: UUID, taskStatePtr: KeyValueObjectPointer): Unit =
     synchronized { running -= taskId }

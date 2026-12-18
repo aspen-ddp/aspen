@@ -183,6 +183,78 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       assert(onode.isEmpty)
       assert(v.isEmpty)
 
+  /** Deletes the object hosting `rm`'s root */
+  private def deleteHost(rm: KVObjectRootManager): Future[Unit] =
+    for
+      host <- client.read(rm.pointer)
+      _ <- inTx(tx => Future.successful(tx.setRefcount(rm.pointer, host.refcount, host.refcount.update(0))))
+      gone <- client.readOptional(rm.pointer)
+    yield
+      assert(gone.isEmpty)
+
+  atest("a tree whose host object was deleted reads as an empty, uncached tree that allocates nothing"):
+    for
+      rm <- multiTierTree()
+      _ <- deleteHost(rm)
+      fresh = new KVObjectRootManager(client, treeKey, rm.pointer)
+      (tier, _, onode) <- fresh.getRootNode()
+      (freshTier, _, freshNode) <- fresh.getFreshRootNode()
+      v <- new TieredKeyValueList(client, fresh).get(Key(1))
+      allocErr <- fresh.getAllocatorForTier(0).failed
+      sizeErr <- fresh.getMaxNodeSize(0).failed
+    yield
+      assert(tier == 0 && onode.isEmpty)
+      assert(freshTier == 0 && freshNode.isEmpty)
+      assert(fresh.cache.root.isEmpty)
+      assert(v.isEmpty)
+      allocErr shouldBe a [TreeHostDeleted]
+      sizeErr shouldBe a [TreeHostDeleted]
+
+  atest("writes to a tree whose host object was deleted fail with TreeHostDeleted, aborting"):
+    for
+      rm <- newTree()
+      _ <- deleteHost(rm)
+      tree <- rm.getTree()
+      setTx = client.newTransaction()
+      setErr <- tree.set(Key(1), value(1))(using setTx).failed
+      requireTx = client.newTransaction()
+      requireErr <- tree.prepareUpdates(Nil, Nil, requireAbsent = List(Key(1)))(using requireTx).failed
+      guardTx = client.newTransaction()
+      guardErr <- tree.prepareUpdates(Nil, Nil, guardAbsent = List(Key(1)))(using guardTx).failed
+      rootTx = client.newTransaction()
+      rootErr <- rm.prepareRootUpdate(0, None)(using rootTx).failed
+    yield
+      setErr shouldBe a [TreeHostDeleted]
+      requireErr shouldBe a [TreeHostDeleted]
+      guardErr shouldBe a [TreeHostDeleted]
+      rootErr shouldBe a [TreeHostDeleted]
+
+  atest("a host read failing with InvalidObject that does not prove deletion fails the root read"):
+    for
+      rm <- newTree()
+      rrm = readingWith(rm, InterceptingReader(client, p =>
+        if p == rm.pointer then Some(Future.failed[ObjectState](new InvalidObject(p, provesDeletion = false)))
+        else None))
+      err <- rrm.getFreshRootNode().failed
+    yield
+      err shouldBe a [InvalidObject]
+
+  atest("split, join and tail removal actions on a tree whose host object was deleted complete"):
+    for
+      rm <- multiTierTree()
+      (_, _, onode) <- rm.getFreshRootNode()
+      node = onode.get.pointer
+      _ <- deleteHost(rm)
+      decoded = KVObjectRootManager.createRootManager(client, rm.encode())
+      split = new SplitFinalizationAction(client, null, decoded, 1, Key(100), node)
+      join = new JoinFinalizationAction(client, null, decoded, 1, Key(100), node)
+      tail = new TailRemovalFinalizationAction(client, null, decoded, 1, Key(100), node)
+      _ = List(split, join, tail).foreach(_.execute())
+      _ <- within(scala.concurrent.duration.DurationInt(10).seconds, "the finalization actions"):
+        Future.sequence(List(split.complete, join.complete, tail.complete))
+    yield
+      succeed
+
   /** A manager for `rm`'s tree that reads through `reader` and caches nothing */
   private def readingWith(rm: KVObjectRootManager, reader: InterceptingReader): KVObjectRootManager =
     new KVObjectRootManager(client, treeKey, rm.pointer, NoCache, Some(reader))

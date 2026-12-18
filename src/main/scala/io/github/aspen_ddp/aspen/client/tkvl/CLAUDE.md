@@ -29,6 +29,13 @@
   InvalidObject) fails the read: reporting such a tree as empty would let callers delete or overwrite live content.
   AmoebaFS's managers (`SimpleDirectoryRootManager` and `SimpleFileRootManager`, in its repository) take `readWith` like
   `KVObjectRootManager`
+- A tree whose host object is proven deleted is gone for good (object ids are never reused). `KVObjectRootManager`
+  reads it as an empty tree, never cached, whose node allocator allocates nothing (`GoneNodeAllocator`): reads see an
+  empty tree and the split, join and tail removal actions finish without effect, rather than retrying forever on the
+  host read's `InvalidObject`. Its writes (`prepareRootUpdate`, `createInitialNode`, `prepareRequireEmpty`,
+  `prepareGuardEmpty`) fail with `TreeHostDeleted`, aborting: staging nothing would let a write commit without the
+  root's requirement. A host InvalidObject without proof of deletion (allocation pending) still fails the read.
+  amoebas3's `EntryRootManager` does the same for its host entry
 - Every time a new node is added to a list, an the minimum value of the new node and a pointer to the new object is
   inserted into the tier above it.
 - Tier-0 holds the data, the upper tiers consist exclusively of (minimum_key, object-pointer) pairs

@@ -82,3 +82,10 @@ final case class WrongTreeKind(expected: TreeKind, actual: TreeKind) extends Key
   */
 final case class RootAlreadyModified(pointer: ObjectPointer) extends KeyValueError:
   override def getMessage: String = s"TKVL root object ${pointer.id} is already modified in this transaction"
+
+/** The object hosting the tree's root, `pointer`, is proven deleted, so the tree is gone: it reads as empty, and a
+  * write to it (a root update, the initial node, a requirement that it stays empty) fails with this, aborting the
+  * transaction. Object ids are never reused, so the tree cannot come back.
+  */
+final case class TreeHostDeleted(pointer: ObjectPointer) extends KeyValueError:
+  override def getMessage: String = s"The object hosting the TKVL root, ${pointer.id}, is deleted"

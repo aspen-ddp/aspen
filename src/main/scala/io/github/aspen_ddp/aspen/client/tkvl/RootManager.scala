@@ -30,7 +30,8 @@ trait RootManager {
 
   /** The root as stored in its host object, read fresh and never cached. Unlike `getFreshRootNode` it does not read
    *  the root node, so it cannot mistake an unreadable root node (one a root reduction just deleted) for an empty
-   *  tree. A host read failure fails the result; an unparseable root fails it with InvalidRoot.
+   *  tree. A host read failure fails the result (except where a manager reads a proven-deleted host as a gone tree,
+   *  as `KVObjectRootManager` does); an unparseable root fails it with InvalidRoot.
    */
   def readStoredRoot(): Future[Root]
 

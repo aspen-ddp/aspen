@@ -3,17 +3,22 @@ package io.github.aspen_ddp.aspen.client.tkvl
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, KeyValueObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, InvalidObject, KeyValueObjectState, ObjectAllocator, ObjectReader, RegisteredTypeFactory, Transaction}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 /** `readWith` reads the root's host object and the root node (and so, through the nodes, every read of a walk from
   * the root); the client when None. A reader with settled reads (AspenClient.settledReader) makes the tree's reads
   * settled. Writes always read with the client (`forWrites`). Not encoded: a decoded root manager reads with its
   * client
+  *
+  * A host object proven deleted (`InvalidObject.provesDeletion`) makes the tree gone for good, as object ids are never
+  * reused: it reads as an empty tree, never cached, whose node allocator allocates nothing, so the split, join and tail
+  * removal actions of a tree deleted with its host finish without effect. Writes fail with `TreeHostDeleted`, aborting.
+  * A host read failing otherwise (an InvalidObject without proof, as while its allocation is pending) fails the read.
   */
 class KVObjectRootManager(val client: AspenClient,
                           val treeKey: Key,
@@ -42,13 +47,35 @@ class KVObjectRootManager(val client: AspenClient,
     RootManager.readRootState(
       readHost = () => readHostRoot(),
       readNode = (root, rootObject) => NodeEncoding(root.kind).read(reader, rootObject, Key.AbsoluteMinimum,
-        root.ordering, s"Root node for TKVL tree $treeKey"))
+        root.ordering, s"Root node for TKVL tree $treeKey")
+    ).map(rs => if isGone(rs) then rs.copy(cacheable = false) else rs)(using ExecutionContext.parasitic)
 
-  /** The root as stored in the host and the revision of its tree key. The decode runs on the completing thread, adding
-    * no scheduling step to every root read.
+  /** What the tree reads as once its host is deleted: tier 0, no root node, and a node allocator that allocates
+    * nothing
+    */
+  private lazy val goneRoot = Root(0, ByteArrayKeyOrdering, None, new GoneNodeAllocator(client, pointer))
+
+  private def isGone(rs: RootState): Boolean = rs.root.nodeAllocator.isInstanceOf[GoneNodeAllocator]
+
+  /** The root as stored in the host and the revision of its tree key; `goneRoot` if the host is proven deleted. The
+    * decode runs on the completing thread, adding no scheduling step to every root read.
     */
   private def readHostRoot(): Future[(Root, ObjectRevision)] =
-    reader.read(pointer, s"Object hosting TKVL Root for tree $treeKey").map(decodeRoot)(using ExecutionContext.parasitic)
+    reader.read(pointer, s"Object hosting TKVL Root for tree $treeKey").transform(hostRoot)(using ExecutionContext.parasitic)
+
+  private def hostRoot(read: Try[KeyValueObjectState]): Try[(Root, ObjectRevision)] =
+    read match
+      case Success(container) => Try(decodeRoot(container))
+      case Failure(err: InvalidObject) if err.provesDeletion => Success((goneRoot, GoneRevision))
+      case Failure(err) => Failure(err)
+
+  /** `rd`, failing with `TreeHostDeleted` and aborting the transaction if the tree is gone. Staging nothing instead
+    * would let a write commit without the root's requirement (or leave a root update's transaction unpinned)
+    */
+  private def requireHost(rd: RootState)(using tx: Transaction): RootState =
+    if isGone(rd) then
+      tx.abortAndThrow(TreeHostDeleted(pointer))
+    rd
 
   private def decodeRoot(container: KeyValueObjectState): (Root, ObjectRevision) =
     container.contents.get(treeKey) match
@@ -95,7 +122,7 @@ class KVObjectRootManager(val client: AspenClient,
   }
 
   def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] = {
-    getRData(fresh = true).map { rd =>
+    getRData(fresh = true).map(requireHost).map { rd =>
       val data = rd.root.copy(tier=newTier, orootObject=onewRoot).encode()
       val reqs = KeyValueUpdate.KeyRevision(treeKey, rd.revision) :: Nil
       val ops = Insert(treeKey, data) :: Nil
@@ -108,7 +135,7 @@ class KVObjectRootManager(val client: AspenClient,
     * every root change, rewrites the key
     */
   override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] =
-    getRData(fresh = true).map: rd =>
+    getRData(fresh = true).map(requireHost).map: rd =>
       if rd.node.isDefined then
         false
       else
@@ -127,6 +154,7 @@ class KVObjectRootManager(val client: AspenClient,
       catch case err: ConflictingRequirements => tx.abortAndThrow(err)
       true
     getRData(fresh = true).transformWith:
+      case Success(rd) if isGone(rd) => tx.abortAndThrow(TreeHostDeleted(pointer))
       case Success(rd) =>
         Future.successful(rd.node.isEmpty && guard(SharedKeyGuard.Item.Present(treeKey, rd.revision)))
       case Failure(err: InvalidRoot) =>
@@ -143,7 +171,7 @@ class KVObjectRootManager(val client: AspenClient,
     }
 
     for {
-      RootState(root, rootRevision, onode, _) <- getRData(fresh = true)
+      RootState(root, rootRevision, onode, _) <- getRData(fresh = true).map(requireHost)
 
       // Check for a race condition where multiple concurrent attempts to
       // create the initial node might clash with each other. Done before the
@@ -172,6 +200,9 @@ class KVObjectRootManager(val client: AspenClient,
 object KVObjectRootManager extends RootManagerFactory {
 
   val typeUUID: UUID = UUID.fromString("CE36789D-42F1-43F9-9464-E9B44419D8C4")
+
+  /** The revision a gone tree reads with. Nothing writes at it: every write fails `TreeHostDeleted` first */
+  private val GoneRevision = new ObjectRevision(new UUID(0, 0))
 
   /** Stores `root` under `rootKey` of `hostingObject`, which must not hold the key (`DoesNotExist`)
    * @return future to a new KVObjectManager. Future completes after the
@@ -222,3 +253,10 @@ object KVObjectRootManager extends RootManagerFactory {
     Root.create(client, ordering, nodeAllocator, initialContent, kind).map: root =>
       setNewRoot(client, pointer, key, root)
 }
+/** A gone tree's node allocator: allocates nothing, and has no node size */
+private final class GoneNodeAllocator(client: AspenClient, host: ObjectPointer) extends NodeAllocator(client, Nil):
+  override def maxNodeSize(tier: Int): Int = throw TreeHostDeleted(host)
+  override def getMaxNodeSize(tier: Int): Int = throw TreeHostDeleted(host)
+  override def validate(kind: TreeKind): Future[Unit] = Future.failed(TreeHostDeleted(host))
+  override def getAllocatorForTier(tier: Int, kind: TreeKind): Future[ObjectAllocator] =
+    Future.failed(TreeHostDeleted(host))

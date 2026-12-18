@@ -2,26 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Fix: a TKVL finalization action retries forever once its root's host object is deleted (found 2026-12-17)
-
-   `RootManager.readRootState` reads a tree as empty when the root *node* read fails `InvalidObject.provesDeletion`
-   (a `deleteTree` between deleting the nodes and clearing the root), but a failure of the *host* read itself goes
-   straight to `p.failure`. With `KVObjectRootManager` whose host KV object was deleted, `readHostRoot` fails
-   `InvalidObject(provesDeletion = true)` for good. `SplitFinalizationAction`, `JoinFinalizationAction` and
-   `TailRemovalFinalizationAction` all start from the root manager (`getFreshRootNode` / `getRootNode`); their
-   `retryUntilSuccessful` retries every failure but StopRetrying and a few named ones, and `FinalizerRunner.failed`
-   restarts a failed finalizer, so the transaction never finalizes and the action retries forever.
-
-   A host object proven deleted cannot come back (object ids are not reused), so its tree is gone: the actions should
-   finish without effect, as they already do for a tree read as empty (`orootNode == None`). Suggested: in
-   `KVObjectRootManager.readHostRoot` (or `readRootState`), read a host failing `InvalidObject.provesDeletion` as an
-   empty, uncacheable tree, with a node allocator that allocates nothing, so a write path that reaches it fails
-   rather than allocating into a gone tree (compare amoebas3's `EntryRootManager` gone root). An InvalidObject without
-   proof of deletion (allocation pending) must still fail and be retried.
-
-   Needed by amoebas3 A4: an S3 object's segment tree is rooted in a KV object of its own, freed when the object is
-   deleted, possibly while a split of that tree is still pending.
-
 Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 
    How to reproduce: full `sbt -J-Dio.netty.leakDetection.level=paranoid test` runs with 30 busy loops

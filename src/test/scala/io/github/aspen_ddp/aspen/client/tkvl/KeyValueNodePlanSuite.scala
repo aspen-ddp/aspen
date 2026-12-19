@@ -920,25 +920,37 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
         assert(newContent.keySet != Set(key(9), key(10)))
       case other => fail(s"Expected a split, got $other")
 
+  test("an end split that does not fit with the node whole moves its largest keys too"):
+    // At 1000 bytes the eight entries fit, a ninth does not, and neither does the maximum and right pointer the left
+    // node gains: key(8) moves with the new key
+    val shape = fullShape(i => 100L + i)
+    planInsert(shape, key(9), value(90), 1000, PutRequirement.Checked) match
+      case Split(_, newMinimum, newContent, _, leftOps) =>
+        assert(newMinimum == key(8))
+        assert(newContent.keySet == Set(key(8), key(9)))
+        assert(newContent(key(8)).carried.map(_.revision) == Some(shape.contents(key(8)).revision))
+        assert(newContent(key(9)).carried.isEmpty)
+        assert(deletes(leftOps) == List(key(8)))
+      case other => fail(s"Expected a split, got $other")
+    // A node read over the limit (as concurrent inserts leave it) moves as many as it needs, fewer than half
+    val over = stampedShape(14)(i => 100L + i)
+    planInsert(over, key(15), value(90), endLimit, PutRequirement.Checked) match
+      case Split(_, newMinimum, newContent, _, leftOps) =>
+        val moved = newContent.keySet - key(15)
+        assert(moved.nonEmpty && moved.size < 7)
+        assert(moved == (15 - moved.size until 15).map(key(_)).toSet)
+        assert(newMinimum == key(15 - moved.size))
+        assert(deletes(leftOps).toSet == moved)
+      case other => fail(s"Expected a split, got $other")
+
   test("an end split that does not fit falls back"):
-    // Nodes read over the limit, as concurrent inserts leave them: the left node cannot keep all it holds
-    for count <- List(14, 25) do
-      val shape = stampedShape(count)(i => 100L + i)
-      val newKey = key(count + 1)
-      val full = shape.contents + (newKey -> pending(value(90)))
-      val plan = planInsert(shape, newKey, value(90), endLimit, PutRequirement.Checked)
-      try
-        val expected = planSplit(shape, full, endLimit).toSet
-        plan match
-          case Split(_, _, newContent, _, _) => assert(newContent.keySet == expected, s"$count entries")
-          case other => fail(s"$count entries: expected a split, got $other")
-      catch
-        case _: NodeSizeExceeded =>
-          val runs = planMultiSplit(shape, full, endLimit).tail
-          plan match
-            case SplitMany(_, newNodes, _, _) =>
-              assert(newNodes.map(_.content.keySet) == runs.map(_.toSet), s"$count entries")
-            case other => fail(s"$count entries: expected a multi-split, got $other")
+    // Half the node or more would have to move: today's plan
+    val shape = stampedShape(25)(i => 100L + i)
+    val full = shape.contents + (key(26) -> pending(value(90)))
+    val runs = planMultiSplit(shape, full, endLimit).tail
+    planInsert(shape, key(26), value(90), endLimit, PutRequirement.Checked) match
+      case SplitMany(_, newNodes, _, _) => assert(newNodes.map(_.content.keySet) == runs.map(_.toSet))
+      case other => fail(s"Expected a multi-split, got $other")
 
   test("split counters count each kind"):
     val end = fullShape(i => 100L + i)

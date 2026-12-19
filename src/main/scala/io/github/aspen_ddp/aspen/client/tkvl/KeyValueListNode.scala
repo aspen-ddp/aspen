@@ -466,7 +466,7 @@ object KeyValueListNode extends Logging {
     * pointer carrying it, and the right node's minimum becomes the new minimum. When a long new minimum leaves
     * either node above `maxNodeSize`, the split point nearest the balanced one that fits both nodes is used.
     * Throws NodeSizeExceeded if no split point fits. The planners use it only when the change does not append past
-    * the node (`endSplit`), which then splits at its end instead.
+    * the node or no end split fits (`endSplit`).
     */
   def planSplit(shape: NodeShape,
                 fullContent: Map[Key, ValueState],
@@ -626,45 +626,62 @@ object KeyValueListNode extends Logging {
       leftOps = oldOps ++ moveList.filter(shape.contents.contains).map(Delete(_)))
 
   /** The keys an end split moves, ascending, when the change appends past the node: `written` is not empty and every
-    * key of it is above every key of the node as read, the node's largest key is its newest entry by
+    * key of it is above every key of the node as read, and the node's largest key is its newest entry by
     * `ValueState.timestamp` (a tie counts: a split or join gives every entry it moves its own transaction's
-    * timestamp), the left node fits keeping all it held with the smallest written key as its maximum and right
-    * pointer (sized as `planSplit` sizes it, for the node's entry count), and the written keys with the node's tail
-    * fit one new node, and the change leaves the node at least one entry. The left node then keeps everything the
-    * change does not write. None otherwise.
+    * timestamp). The written keys move, with the fewest of the node's own largest keys (none, then one, two, ...,
+    * fewer than half its entries) that let both nodes fit: the left node keeping the rest with the smallest moved key
+    * as its maximum and right pointer (sized as `planSplit` sizes it), the right node the moved keys with the node's
+    * tail. The left node gains that maximum and pointer, which a tier's last node did not store, so a node filled to
+    * the last pair often needs one or two of its keys moved too. The moved keys the node held carry their revisions,
+    * as in any split. The change must leave the node at least one entry. None when no such split fits.
     *
     * For rising keys (appends by one writer, or by several whose commits keep the order of their timestamps) this
-    * leaves full nodes behind instead of half-full ones. The rule is strict: a lower key whose attempt aborted and
-    * retried commits with a newer timestamp after a higher one, and its node then splits balanced.
+    * leaves nearly full nodes behind instead of half-full ones. The rule is strict: a lower key whose attempt aborted
+    * and retried commits with a newer timestamp after a higher one, and its node then splits balanced.
     */
   private def endSplit(shape: NodeShape,
                        fullContent: Map[Key, ValueState],
                        written: Set[Key],
                        maxNodeSize: Int): Option[List[Key]] =
-    if written.isEmpty || shape.contents.isEmpty || fullContent.size == written.size then
+    if written.isEmpty || shape.contents.isEmpty then
       None
     else
       val largest = shape.contents.keysIterator.max(using shape.ordering)
       val newest = shape.contents(largest).timestamp
-      val moved = written.toArray
-      scala.util.Sorting.quickSort(moved)(using shape.ordering)
-      val newMinimum = moved.head
+      // What the left node can keep: the held keys the change neither removes nor writes (it writes none of them,
+      // as every written key is above them), ascending
+      val held = shape.contents.keysIterator.filter(fullContent.contains).toArray
+      scala.util.Sorting.quickSort(held)(using shape.ordering)
+      val writtenKeys = written.toArray
+      scala.util.Sorting.quickSort(writtenKeys)(using shape.ordering)
 
-      def appended: Boolean = shape.ordering.compare(newMinimum, largest) > 0
+      def appended: Boolean = shape.ordering.compare(writtenKeys.head, largest) > 0
 
       def largestIsNewest: Boolean = shape.contents.valuesIterator.forall(vs => vs.timestamp <= newest)
 
-      def fits: Boolean =
-        // The new node's pointer is not known yet. This node's is the same size for a node of the same pool
-        val rightPtr = KeyValueListPointer(newMinimum, shape.pointer)
-        val leftOverhead =
-          nodeOverhead(shape.ida, shape.minimum, Some(newMinimum), Some(rightPtr), shape.contents.size)
-        val rightOverhead = nodeOverhead(shape.ida, newMinimum, None, shape.tail, moved.length)
-        val rightPairs =
-          moved.iterator.map(k => KVObjectState.idaEncodedPairSize(shape.ida, k, fullContent(k).value)).sum
-        pairsSize(shape.ida, shape.contents) + leftOverhead <= maxNodeSize && rightPairs + rightOverhead <= maxNodeSize
+      if !appended || !largestIsNewest then
+        None
+      else
+        // prefix(i): the pairs of held(0 until i)
+        val prefix = held.iterator.map(k => KVObjectState.idaEncodedPairSize(shape.ida, k, fullContent(k).value))
+          .scanLeft(0)(_ + _).toArray
+        val writtenPairs =
+          writtenKeys.iterator.map(k => KVObjectState.idaEncodedPairSize(shape.ida, k, fullContent(k).value)).sum
 
-      Option.when(appended && largestIsNewest && fits)(moved.toList)
+        // The `extra` largest held keys move with the written ones
+        def fits(extra: Int): Boolean =
+          val kept = held.length - extra
+          val newMinimum = if extra == 0 then writtenKeys.head else held(kept)
+          // The new node's pointer is not known yet. This node's is the same size for a node of the same pool
+          val rightPtr = KeyValueListPointer(newMinimum, shape.pointer)
+          val leftOverhead = nodeOverhead(shape.ida, shape.minimum, Some(newMinimum), Some(rightPtr), kept)
+          val rightOverhead = nodeOverhead(shape.ida, newMinimum, None, shape.tail, extra + writtenKeys.length)
+          val rightPairs = prefix(held.length) - prefix(kept) + writtenPairs
+          kept > 0 && prefix(kept) + leftOverhead <= maxNodeSize && rightPairs + rightOverhead <= maxNodeSize
+
+        // Fewer than half the node's entries, and never more than it keeps
+        val maxExtra = math.min((shape.contents.size + 1) / 2, held.length)
+        (0 until maxExtra).find(fits).map(extra => held.iterator.drop(held.length - extra).toList ++ writtenKeys)
 
   /** Splits a node whose new content is `fullContent`: at its end when the change appends past it (`endSplit`),
     * otherwise in two when that fits (`planSplit`), and otherwise into as many nodes as it needs (`planMultiSplit`, a

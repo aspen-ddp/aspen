@@ -11,7 +11,7 @@ import scala.util.Random
 class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
 
   // Only the node split tests at the end use the shared tree helpers, on KeyValue-object trees
-  def nodeSize(kind: TreeKind): Int = 1900
+  def nodeSize(kind: TreeKind): Int = 1024
 
   def createKey(byte: Byte): Key = Key(Array(byte))
   def createValue(byte: Byte): Value = Value(Array(byte))
@@ -538,12 +538,11 @@ class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // Node splits of rising keys (KeyValue-object trees). Keys 1000 to 1199 encode in two bytes each, and a 100 byte
-  // value makes a 128 byte pair under Replication(3, 2): a node of 1900 bytes holds 14 of them, with room left for
-  // the maximum and right pointer a split gives the left node.
+  // Node splits of rising keys (KeyValue-object trees). Keys 1000 to 1199 encode in two bytes each, with the 40 byte
+  // values of the other tree suites, in nodes of 1024 bytes.
 
   private val risingKeys: List[Key] = (1000 until 1200).toList.map(i => Key(i))
-  private val risingValue: Value = Value(Array.fill[Byte](100)(7))
+  private val risingValue: Value = Value(Array.fill[Byte](40)(7))
 
   /** Inserts `k` in a transaction of its own, retrying its aborts */
   private def insertRetrying(tree: Tree, k: Key, attempts: Int = 100): Future[Unit] =
@@ -605,8 +604,9 @@ class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
       val counts = leaves.map(_.entries.size)
       println(s"rising inserts: ${leaves.size} leaves $counts, splits $own")
       assert(counts.head >= 10)
-      assert(counts.init.forall(_ == counts.head))
-      assert(leaves.size <= math.ceil(risingKeys.size.toDouble / counts.head).toInt + 1)
+      // A leaf whose maximum and right pointer did not fit gave one or two of its keys to the next
+      assert(counts.init.forall(c => c <= counts.head && c >= counts.head - 2))
+      assert(leaves.size <= math.ceil(risingKeys.size.toDouble / (counts.head - 2)).toInt + 1)
     }
   }
 

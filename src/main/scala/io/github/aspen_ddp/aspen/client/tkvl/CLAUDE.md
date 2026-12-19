@@ -125,18 +125,21 @@
   batch leaves the neighbor alone; otherwise it is left empty for
   `TailRemovalFinalizationAction`.
 - KV trees split a node appended past at its end (`KeyValueListNode.splitPlan` via `endSplit`, so for `planInsert`,
-  `planRename` and `planBatch` alike, at every tier): when every written key is above every key of the node as read
-  and the node's largest key is its newest entry by `ValueState.timestamp` (a tie counts: a split or join gives the
-  entries it moves its own transaction's timestamp), the written keys move to a new node with the fewest of the
-  node's own largest keys (none, one, ..., fewer than half its entries) that let the left node fit with its new
-  maximum and right pointer and the right node fit too. The left node of a tier's last node gains that maximum and
-  pointer (~80 bytes plus the key), so a node full to its last pair often gives one or two keys along; those are
-  carried like any split's. If none fits, the split is balanced (`planSplit`, or `SplitMany`), as for random keys.
-  Rising keys thus leave nearly full nodes rather than half-full ones. The rule is strict: timestamps are set when a
-  transaction is built, so under concurrent writers a lower key whose attempt aborted can commit later with a newer
-  timestamp, and its node then splits balanced. `SplitCounters` counts end, balanced and multi splits process-wide,
-  as planned (aborted transactions' splits included), for measurement. `DataObjectNodeEncoding` has no per-key
-  timestamps and always splits balanced.
+  `planRename` and `planBatch` alike, at every tier): when every written key is above every key of the node as read and
+  the node's largest key is its newest entry by `ValueState.timestamp` (a tie counts: a split or join gives the entries
+  it moves its own transaction's timestamp), and the node's last update (the object's timestamp as read,
+  `NodeShape.lastUpdate`, which every update advances) has that same timestamp, the written keys move to a new node with
+  the fewest of the node's own largest keys (none, one, ..., fewer than half its entries) that let the left node fit
+  with its new maximum and right pointer and the right node fit too. The left node of a tier's last node gains that
+  maximum and pointer (~80 bytes plus the key), so a node full to its last pair often gives one or two keys along; those
+  are carried like any split's. If none fits, the split is balanced (`planSplit`, or `SplitMany`), as for random keys.
+  Rising keys thus leave nearly full nodes rather than half-full ones. The last-update condition keeps an end split's
+  left node, whose maximum and pointer update is newer than its keys, from splitting again at its end for each key
+  arriving late into the gap above it (one new node per key): it splits balanced. The rule is strict: timestamps are set
+  when a transaction is built, so under concurrent writers a lower key whose attempt aborted can commit later with a
+  newer timestamp, and its node then splits balanced. `SplitCounters` counts end, balanced and multi splits
+  process-wide, as planned (aborted transactions' splits included), for measurement. `DataObjectNodeEncoding` has no
+  per-key timestamps and always splits balanced.
 - Every write is checked by default (`PutRequirement.Checked`). On KV trees the planners derive per-key requirements
   from the node as read (`KeyValueListNode.putRequirements`/`deleteRequirements`): a put of a held key requires its
   `KeyRevision`, of an absent key `DoesNotExist`; a delete (single, batch, rename's old key, `deleteInGroups`)

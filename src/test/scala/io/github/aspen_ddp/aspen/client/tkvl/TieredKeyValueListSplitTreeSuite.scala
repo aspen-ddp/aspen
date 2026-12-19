@@ -602,7 +602,6 @@ class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
       }
     } yield {
       val counts = leaves.map(_.entries.size)
-      println(s"rising inserts: ${leaves.size} leaves $counts, splits $own")
       assert(counts.head >= 10)
       // A leaf whose maximum and right pointer did not fit gave one or two of its keys to the next
       assert(counts.init.forall(c => c <= counts.head && c >= counts.head - 2))
@@ -619,9 +618,28 @@ class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
           .flatMap(_ => checkTree(tree, rm, risingKeys))
       }
     } yield {
-      println(s"random inserts: ${leaves.size} leaves, splits $own")
       assert(own.end + own.balanced > 0)
       assert(own.end * 10 <= own.end + own.balanced)
+    }
+  }
+
+  atest("keys arriving descending into the gap above a full leaf split it balanced") {
+    // Rising keys 100 apart fill leaves by end splits; then keys descending into the gap above the last full leaf
+    // (below the next leaf's minimum, so they land in it), as late arrivals do
+    val rising = (0 until 50).toList.map(i => Key(10000 + 100 * i))
+    for {
+      (tree, rm) <- newTree(TreeKind.KeyValueObjects)
+      _ <- rising.foldLeft(Future.unit)((prev, k) => prev.flatMap(_ => insertRetrying(tree, k)))
+      before <- checkTree(tree, rm, rising)
+      gapTop = before(before.size - 1).minimum
+      late = (1 to 30).toList.map(i => Key(BigInt(gapTop.bytes).toInt - i))
+      _ <- late.foldLeft(Future.unit)((prev, k) => prev.flatMap(_ => insertRetrying(tree, k)))
+      leaves <- checkTree(tree, rm, rising ++ late)
+    } yield {
+      val first = before.head.entries.size
+      val all = rising.size + late.size
+      assert(leaves.size <= all / first * 2 + 2)
+      assert(leaves.count(_.entries.size == 1) <= 2)
     }
   }
 

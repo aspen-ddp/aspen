@@ -51,7 +51,9 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
     def shapeOf(n: Stored): NodeShape =
       val contents = n.content.map((k, vs) => k -> KeyValueObjectState.ValueState(vs.value, vs.revision, vs.timestamp))
       val tail = tailOf(n)
-      NodeShape(n.pointer, ida, ordering, n.minimum, tail.map(_.minimum), tail, contents)
+      // As if the node's last update wrote its newest entry, so that appends may split it at its end
+      val lastUpdate = contents.valuesIterator.map(_.timestamp).maxOption
+      NodeShape(n.pointer, ida, ordering, n.minimum, tail.map(_.minimum), tail, contents, lastUpdate)
 
     def sizeOf(n: Stored): Int = KVObjectState.encodedSizeIDA(ida, Some(n.minimum), n.max, None, n.right, n.content)
 
@@ -843,11 +845,15 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
 
   private val endLimit = 1024
 
-  /** A node holding key(1) to key(count), each with a value of 90 bytes, entry i written at `stamp(i)` */
+  /** A node holding key(1) to key(count), each with a value of 90 bytes, entry i written at `stamp(i)`, last updated
+    * by the newest of those writes
+    */
   private def stampedShape(count: Int)(stamp: Int => Long): NodeShape =
-    shapeHolding().copy(contents = (1 to count).map: i =>
-      key(i) -> KeyValueObjectState.ValueState(value(90), new ObjectRevision(new UUID(3, i)), HLCTimestamp(stamp(i)))
-    .toMap)
+    shapeHolding().copy(
+      contents = (1 to count).map: i =>
+        key(i) -> KeyValueObjectState.ValueState(value(90), new ObjectRevision(new UUID(3, i)), HLCTimestamp(stamp(i)))
+      .toMap,
+      lastUpdate = Some(HLCTimestamp((1 to count).map(stamp).max)))
 
   /** Eight entries (117 bytes a pair under Replication(3, 2)), too many for a ninth in place, with room left for a
     * maximum and right pointer
@@ -885,6 +891,15 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
   test("an append past a node whose largest key is not newest splits balanced"):
     // key(8), the largest, is the oldest
     val shape = fullShape(i => if i == 8 then 50L else 100L + i)
+    val expected = balancedMove(shape, shape.contents + (key(9) -> pending(value(90))))
+    assert(expected.size > 1)
+    planInsert(shape, key(9), value(90), endLimit, PutRequirement.Checked) match
+      case Split(_, _, newContent, _, _) => assert(newContent.keySet == expected)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a node whose last update is newer than its largest key splits balanced"):
+    // As an end split leaves its left node: its maximum and right pointer written after its keys
+    val shape = fullShape(i => 100L + i).copy(lastUpdate = Some(HLCTimestamp(500L)))
     val expected = balancedMove(shape, shape.contents + (key(9) -> pending(value(90))))
     assert(expected.size > 1)
     planInsert(shape, key(9), value(90), endLimit, PutRequirement.Checked) match

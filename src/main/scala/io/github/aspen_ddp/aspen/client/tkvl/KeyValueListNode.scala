@@ -23,7 +23,8 @@ class KeyValueListNode(val reader: ObjectReader,
                        val refcount: ObjectRefcount,
                        val contents: Map[Key, ValueState],
                        val tail: Option[KeyValueListPointer],
-                       val storedMaximum: Option[Key] = None) extends ListNode with Logging {
+                       val storedMaximum: Option[Key] = None,
+                       val lastUpdate: Option[HLCTimestamp] = None) extends ListNode with Logging {
 
   given ExecutionContext = reader.client.clientContext
 
@@ -33,6 +34,10 @@ class KeyValueListNode(val reader: ObjectReader,
     * with it (see `applyBatch`).
     */
   def maximum: Option[Key] = tail.map(rp => rp.minimum)
+
+  /* `lastUpdate`: the object's timestamp as read (`KeyValueObjectState.timestamp`), which every update of the object
+   * advances. None for a node not built from a read; such a node never splits at its end (`KeyValueListNode.endSplit`)
+   */
 
   def link: Option[NodeLink] = tail.map(rp => NodeLink(rp.minimum, rp.pointer))
 
@@ -45,7 +50,8 @@ class KeyValueListNode(val reader: ObjectReader,
 
   def refresh(): Future[KeyValueListNode] = reader.read(pointer, s"Refresh KVListNode node ${pointer.id}. Minimum: $minimum").map { kvos =>
     new KeyValueListNode(reader, kvos.ida, pointer, ordering, minimum,
-      kvos.revision, kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum)
+      kvos.revision, kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum,
+      Some(kvos.timestamp))
   }
 
   def keyInRange(key: Key): Boolean = {
@@ -53,7 +59,7 @@ class KeyValueListNode(val reader: ObjectReader,
   }
 
   def shape: KeyValueListNode.NodeShape =
-    KeyValueListNode.NodeShape(pointer, ida, ordering, minimum, maximum, tail, contents)
+    KeyValueListNode.NodeShape(pointer, ida, ordering, minimum, maximum, tail, contents, lastUpdate)
 
   def fullContentLock: FullContentLock = FullContentLock(contents.iterator.map(t => KeyRevision(t._1, t._2.revision)).toList)
 
@@ -70,7 +76,8 @@ class KeyValueListNode(val reader: ObjectReader,
 
       case Success(kvos) =>
         val node = new KeyValueListNode(reader, kvos.ida, right.pointer, ordering, right.minimum,
-          kvos.revision, kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum)
+          kvos.revision, kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum,
+          Some(kvos.timestamp))
 
         node.tail match {
           case None =>
@@ -189,7 +196,7 @@ class KeyValueListNode(val reader: ObjectReader,
     reader.read(nodeTail.pointer, ctx).map { kvos =>
       new KeyValueListNode(reader, kvos.ida, kvos.pointer, ordering, nodeTail.minimum,
         kvos.revision, kvos.refcount, kvos.contents,
-        kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum)
+        kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum, Some(kvos.timestamp))
     }
 
   def foldLeft[B](initialZ: B)(fn: (B, Map[Key, ValueState]) => B): Future[B] = {
@@ -361,7 +368,8 @@ object KeyValueListNode extends Logging {
             ordering: KeyOrdering,
             kvos: KeyValueObjectState): KeyValueListNode = {
     new KeyValueListNode(reader, kvos.ida, pointer.pointer, ordering, pointer.minimum, kvos.revision,
-      kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum)
+      kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum,
+      Some(kvos.timestamp))
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -383,7 +391,8 @@ object KeyValueListNode extends Logging {
                              minimum: Key,
                              maximum: Option[Key],
                              tail: Option[KeyValueListPointer],
-                             contents: Map[Key, ValueState])
+                             contents: Map[Key, ValueState],
+                             lastUpdate: Option[HLCTimestamp] = None)
 
   /** The outcome of planning an insert or rename */
   sealed abstract class ChangePlan
@@ -627,13 +636,16 @@ object KeyValueListNode extends Logging {
 
   /** The keys an end split moves, ascending, when the change appends past the node: `written` is not empty and every
     * key of it is above every key of the node as read, and the node's largest key is its newest entry by
-    * `ValueState.timestamp` (a tie counts: a split or join gives every entry it moves its own transaction's
-    * timestamp). The written keys move, with the fewest of the node's own largest keys (none, then one, two, ...,
-    * fewer than half its entries) that let both nodes fit: the left node keeping the rest with the smallest moved key
-    * as its maximum and right pointer (sized as `planSplit` sizes it), the right node the moved keys with the node's
-    * tail. The left node gains that maximum and pointer, which a tier's last node did not store, so a node filled to
-    * the last pair often needs one or two of its keys moved too. The moved keys the node held carry their revisions,
-    * as in any split. The change must leave the node at least one entry. None when no such split fits.
+    * `ValueState.timestamp` (a tie counts: a split or join gives every entry it moves its own transaction's timestamp),
+    * and the node's last update (`NodeShape.lastUpdate`, the object's timestamp as read) is that entry's: after an end
+    * split the left node's update of its maximum and right pointer is newer than its keys, so keys arriving later in
+    * the gap above it split it balanced, not one new node each. The written keys move, with the fewest of the node's
+    * own largest keys (none, then one, two, ..., fewer than half its entries) that let both nodes fit: the left node
+    * keeping the rest with the smallest moved key as its maximum and right pointer (sized as `planSplit` sizes it), the
+    * right node the moved keys with the node's tail. The left node gains that maximum and pointer, which a tier's last
+    * node did not store, so a node filled to the last pair often needs one or two of its keys moved too. The moved keys
+    * the node held carry their revisions, as in any split. The change must leave the node at least one entry. None when
+    * no such split fits.
     *
     * For rising keys (appends by one writer, or by several whose commits keep the order of their timestamps) this
     * leaves nearly full nodes behind instead of half-full ones. The rule is strict: a lower key whose attempt aborted
@@ -659,7 +671,12 @@ object KeyValueListNode extends Logging {
 
       def largestIsNewest: Boolean = shape.contents.valuesIterator.forall(vs => vs.timestamp <= newest)
 
-      if !appended || !largestIsNewest then
+      // The node's last update wrote its largest key, or allocated the node with it (a split's new node): not the
+      // update of an end split that left this node behind, which would otherwise split again for every key arriving
+      // late into the gap above it
+      def lastWroteLargest: Boolean = shape.lastUpdate.contains(newest)
+
+      if !appended || !largestIsNewest || !lastWroteLargest then
         None
       else
         // prefix(i): the pairs of held(0 until i)

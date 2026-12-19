@@ -317,8 +317,7 @@ class TierCacheTreeSuite extends TreeKindSuiteBase:
         tree = open(kind, rm)
         // Counts tiers without refreshing the warm instance's cached root
         counter = new KVObjectRootManager(client, created.treeKey, created.pointer, NoCache)
-        // KeyValue-object trees descending, as the fixture's, for the balanced splits that make tiers 1 and 2
-        _ <- setAll(tree, if kind == TreeKind.KeyValueObjects then first.reverse else first)
+        _ <- setAll(tree, first)
         tiers1 <- numTiers(counter)
         _ = assert(tiers1 == 1)
         // The root cached while the keys went in can be behind the last split. A lookup of the last key evicts it
@@ -326,6 +325,8 @@ class TierCacheTreeSuite extends TreeKindSuiteBase:
         _ <- tree.get(first.last)
         _ <- tree.get(first.last)
         _ = assert(rm.cache.root.isDefined)
+        // KeyValue-object trees descending, as the fixture's: rising keys fill their nodes by end splits, and 30 of
+        // them then fit two tiers
         rest = initial.drop(first.size)
         _ <- setAll(tree, if kind == TreeKind.KeyValueObjects then rest.reverse else rest)
         tiers2 <- numTiers(counter)

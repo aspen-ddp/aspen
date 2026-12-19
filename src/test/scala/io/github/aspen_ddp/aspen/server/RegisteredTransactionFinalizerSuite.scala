@@ -172,3 +172,91 @@ class RegisteredTransactionFinalizerSuite extends AnyFunSuite with Matchers:
     f.cancel()
     marker.cancelled should be (true)
   }
+
+  // FinalizationGates: a burst of finalizers runs at most `perType` actions of a limited class at once; the marker and
+  // unlimited classes never wait
+  class LimitedStub extends StubAction:
+    override def limitedPerHost: Boolean = true
+  class OtherStubAction extends LimitedStub
+
+  test("an action of a class that does not ask for a limit is never gated") {
+    val gates = new FinalizationGates(1)
+    new Finalizer(List(new LimitedStub), Some(gates))
+    val free = List.fill(3)(new StubAction)
+    free.foreach(a => new Finalizer(List(a), Some(gates)))
+    free.map(_.executed) should be (List(true, true, true))
+    gates.gateOf(free.head) should be (None)
+  }
+
+  test("gates run at most perType actions of a class at once, in arrival order, each class on its own") {
+    val gates = new FinalizationGates(2)
+    val as = List.fill(4)(new LimitedStub)
+    val other = new OtherStubAction
+    val finalizers = as.map(a => new Finalizer(List(a), Some(gates))) :+ new Finalizer(List(other), Some(gates))
+
+    as.map(_.executed) should be (List(true, true, false, false))
+    other.executed should be (true)
+
+    as(1).done.success(())
+    as.map(_.executed) should be (List(true, true, true, false))
+    finalizers(1).complete.isCompleted should be (true)
+
+    as(0).done.failure(new Exception("gave up"))
+    as(3).executed should be (true)
+    gates.gateOf(as(0)).get.holding should be (2)
+
+    as(2).done.success(())
+    as(3).done.success(())
+    other.done.success(())
+    gates.gateOf(as(0)).get.holding should be (0)
+    gates.gateOf(other).get.holding should be (0)
+  }
+
+  test("the marker is never gated: it executes while its finalizer's other action waits") {
+    val gates = new FinalizationGates(1)
+    val holder = new LimitedStub
+    new Finalizer(List(holder), Some(gates))
+    val waiting = new LimitedStub
+    val marker = new StubMarker
+    val f = new Finalizer(List(waiting, marker), Some(gates))
+
+    marker.executed should be (true)
+    waiting.executed should be (false)
+    gates.gateOf(marker) should be (None)
+
+    marker.done.success(())
+    holder.done.success(())
+    waiting.executed should be (true)
+    waiting.done.success(())
+    f.complete.value should be (Some(scala.util.Success(())))
+  }
+
+  test("an action cancelled before its turn never executes, settles failed and gives its place on") {
+    val gates = new FinalizationGates(1)
+    val holder = new LimitedStub
+    new Finalizer(List(holder), Some(gates))
+    val cancelledAction = new LimitedStub
+    val f = new Finalizer(List(cancelledAction), Some(gates))
+    val next = new LimitedStub
+    new Finalizer(List(next), Some(gates))
+
+    f.cancel()
+    cancelledAction.cancelled should be (true)
+    holder.done.success(())
+    cancelledAction.executed should be (false)
+    f.complete.value.exists(_.isFailure) should be (true)
+    next.executed should be (true)
+  }
+
+  test("a running action that is cancelled keeps its place until it settles") {
+    val gates = new FinalizationGates(1)
+    val running = new LimitedStub
+    val f = new Finalizer(List(running), Some(gates))
+    val next = new LimitedStub
+    new Finalizer(List(next), Some(gates))
+
+    f.cancel()
+    next.executed should be (false)
+    running.done.success(())
+    next.executed should be (true)
+  }

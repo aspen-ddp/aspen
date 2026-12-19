@@ -143,6 +143,13 @@ tls-private-key: |
     finally
       os.remove(f)
 
+  test("finalization concurrency defaults to FinalizationGates.DefaultPerType and round-trips through the yaml"):
+    sample.finalizationPerType should be(FinalizationGates.DefaultPerType)
+    sample.yamlConfig should not include "finalization-concurrency"
+    val cfg = sample.copy(finalizationConcurrency = Some(4))
+    cfg.yamlConfig should include("finalization-concurrency: 4\n")
+    HostConfig.create(io.github.aspen_ddp.aspen.common.util.YamlFormat.loadYamlString(cfg.yamlConfig)).finalizationPerType should be(4)
+
   test("object cache defaults to a quarter of the JVM's maximum heap and is omitted from the yaml"):
     sample.yamlConfig should not include "object-cache-mb"
     sample.objectCacheBytes should be((Runtime.getRuntime.maxMemory * 0.25).toLong)

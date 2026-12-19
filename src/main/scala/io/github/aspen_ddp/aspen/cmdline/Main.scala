@@ -916,7 +916,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
     val (client, network, _) = createAspenClient(bootstrapCfg, networkBridge, nnet, userTypeFactories)
 
-    val txFinalizerFactory = new RegisteredTransactionFinalizerFactory(client)
+    val txFinalizerFactory =
+      new RegisteredTransactionFinalizerFactory(client, new FinalizationGates(hostCfg.finalizationPerType))
     val txHeartbeatPeriod = Duration(1, SECONDS)
     val txRetryDelay = Duration(100, MILLISECONDS) //
     val txRetryCap = Duration(3, SECONDS)

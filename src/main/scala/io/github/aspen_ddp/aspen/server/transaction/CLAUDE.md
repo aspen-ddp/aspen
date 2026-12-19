@@ -62,6 +62,15 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   the missed stores unmarked. `complete` waits for every action, then fails with the first failure.
   An action whose type cannot be loaded, or whose factory throws, is a failed action (`Finalizer.of`), not a failed
   finalizer creation; so is one whose `execute()` throws (caught in `Finalizer`), so the marker is never orphaned
+- Finalization gates (`server/FinalizationGates`, one set per host in its `RegisteredTransactionFinalizerFactory`):
+  at most `finalization-concurrency` (host config, default 16) actions of each class that asks
+  (`FinalizationAction.limitedPerHost`: AllocationFinalizationAction) execute at once on a host; the rest wait in
+  arrival order, holding only their description. Others, the marker and TKVL's split and join actions included, are
+  never gated: limiting TKVL's left a split node unindexed (an open TKVL ordering issue). An action keeps its place
+  until it settles, even when cancelled; one cancelled before its turn never executes. Without them a burst of
+  allocations ran every AllocationFinalizationAction at once, each holding decoded copies of the allocation tree's
+  shared node while the inserts committed one at a time, until the host ran out of heap. Gated actions delay their
+  finalizer's `complete`, so their transactions hold CRL entries longer: CRL admission is the back-pressure
 - Stall alarm (paxos-transactions 7.7): a committed transaction its driver has not finalized `FinalizationStallAfter`
   (60 s) after resolving it is a stall (`TransactionDriver.finalizationStall`; `Store.stalledFinalizations` is the
   metric). Each store logs one `FINALIZATION STALLED` error line a minute while it has any (`FinalizationStallReport`).

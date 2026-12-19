@@ -8,6 +8,8 @@ import io.github.aspen_ddp.aspen.server
 import io.github.aspen_ddp.aspen.server.network.Messenger
 import io.github.aspen_ddp.aspen.server.transaction.TransactionFinalizer
 
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -15,7 +17,8 @@ import scala.util.control.NonFatal
 object RegisteredTransactionFinalizerFactory {
 
   /** Runs a committed transaction's finalization actions. Every action, the MissedUpdateFinalizationAction (the
-    * marker) included, executes at once and in parallel, so the stores that missed the transaction are marked for
+    * marker) included, executes at once and in parallel (those of a limited class once their gate admits them,
+    * FinalizationGates; the marker is never limited), so the stores that missed the transaction are marked for
     * repair whatever the other actions do, even while one of them retries for a long time (transaction-recovery 4.4).
     * `complete` covers all of them, and `cancel` cancels all of them.
     *
@@ -42,14 +45,38 @@ object RegisteredTransactionFinalizerFactory {
     * earlier would let the driver cancel the marker before it writes. The driver then starts a fresh finalizer
     * (FinalizerRunner.start).
     */
-  class Finalizer(val actions: List[FinalizationAction])(using ec: ExecutionContext) extends TransactionFinalizer {
+  class Finalizer(val actions: List[FinalizationAction], gates: Option[FinalizationGates] = None)
+                 (using ec: ExecutionContext) extends TransactionFinalizer {
 
-    /** Each action's settlement: its `complete`, or the failure its `execute()` threw */
-    private val settled: List[Future[Try[Unit]]] = actions.map { a =>
+    /** Set by `cancel`: an action still waiting for its gate then never executes */
+    private val cancelled = new AtomicBoolean(false)
+
+    private def run(a: FinalizationAction): Future[Try[Unit]] =
       try
         a.execute()
         a.complete.transform(t => Success(t))
       catch case NonFatal(err) => Future.successful(Failure(err))
+
+    /** Each action's settlement: its `complete`, or the failure its `execute()` threw. An action of a limited class
+      * executes once its gate admits it (FinalizationGates) and holds its place until it settles: a cancelled one keeps
+      * running to its end, as every action but the marker does. One cancelled before its turn never executes and
+      * settles failed; it is at-least-once, and a cancel means another finalizer runs it, or the transaction was
+      * finalized
+      */
+    private val settled: List[Future[Try[Unit]]] = actions.map { a =>
+      gates.flatMap(_.gateOf(a)) match
+        case None => run(a)
+        // Admitted at once, the action executes here, as an ungated one does: in the finalizer's constructor
+        case Some(gate) if gate.tryAcquire() =>
+          run(a).andThen(_ => gate.release())
+        case Some(gate) =>
+          gate.acquire().flatMap { _ =>
+            val result =
+              if cancelled.get then
+                Future.successful(Failure(new CancellationException("cancelled before its turn")))
+              else run(a)
+            result.andThen(_ => gate.release())
+          }
     }
 
     val complete: Future[Unit] =
@@ -72,7 +99,9 @@ object RegisteredTransactionFinalizerFactory {
       actions.map(f => (f.getClass.getSimpleName, f.complete.isCompleted))
     }
 
-    def cancel(): Unit = actions.foreach(_.cancel())
+    def cancel(): Unit =
+      cancelled.set(true)
+      actions.foreach(_.cancel())
   }
 
   object Finalizer:
@@ -80,11 +109,12 @@ object RegisteredTransactionFinalizerFactory {
       * such action is a failed one, so the others, the marker included, still run, and the driver's failure path
       * retries the whole finalizer with backoff, logged
       */
-    def of(actions: List[Try[FinalizationAction]])(using ExecutionContext): Finalizer =
+    def of(actions: List[Try[FinalizationAction]], gates: Option[FinalizationGates] = None)
+          (using ExecutionContext): Finalizer =
       new Finalizer(actions.map {
         case Success(a) => a
         case Failure(err) => new FailedFinalizationAction(err)
-      })
+      }, gates)
 
     /** Stands for an action that could not be created: it fails at once */
     private final class FailedFinalizationAction(err: Throwable) extends FinalizationAction:
@@ -92,7 +122,11 @@ object RegisteredTransactionFinalizerFactory {
       def execute(): Unit = ()
 }
 
-class RegisteredTransactionFinalizerFactory(val client: AspenClient) extends TransactionFinalizer.Factory {
+/** One per host: its gates limit the finalization actions running at once across all its finalizers */
+class RegisteredTransactionFinalizerFactory(val client: AspenClient,
+                                            val gates: FinalizationGates =
+                                              new FinalizationGates(FinalizationGates.DefaultPerType))
+  extends TransactionFinalizer.Factory {
   def create(txd: TransactionDescription, messenger: Messenger): TransactionFinalizer = {
     val actions = txd.finalizationActions.map { sfa =>
       Try {
@@ -102,6 +136,6 @@ class RegisteredTransactionFinalizerFactory(val client: AspenClient) extends Tra
       }
     }
 
-    server.RegisteredTransactionFinalizerFactory.Finalizer.of(actions)(using client.clientContext)
+    server.RegisteredTransactionFinalizerFactory.Finalizer.of(actions, Some(gates))(using client.clientContext)
   }
 }

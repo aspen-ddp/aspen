@@ -21,6 +21,11 @@ class AllocationFinalizationAction(val client: AspenClient,
   logger.debug(s"Created AllocationFinalizationAction for Tx ${txd.transactionId}, object ${newObject.id}")
   def complete: Future[Unit] = completionPromise.future
 
+  /** Every action of a pool inserts into its allocation tree's shared node, reading it (1 MiB, decoded once per store
+    * reply) on every attempt: a burst of allocations ran them all at once and exhausted the host's heap
+    */
+  override def limitedPerHost: Boolean = true
+
   /** Records the new object in its pool's allocation tree. At least once, and possibly long after the allocating
     * transaction was finalized.
     *  - its entry is already present with this pointer: an earlier run recorded it

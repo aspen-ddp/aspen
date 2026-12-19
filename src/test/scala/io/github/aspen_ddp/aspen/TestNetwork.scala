@@ -24,7 +24,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, Tra
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, printStack}
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
-import io.github.aspen_ddp.aspen.server.{RegisteredTransactionFinalizerFactory, Host, StorageDeviceConfig, transaction}
+import io.github.aspen_ddp.aspen.server.{FinalizationGates, RegisteredTransactionFinalizerFactory, Host, StorageDeviceConfig, transaction}
 import io.github.aspen_ddp.aspen.server.host.{HostThreading, JoinCeiling, LockstepThreading}
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, CrashRecoveryLogFactory, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.network.Messenger as ServerMessenger
@@ -353,6 +353,9 @@ class TestNetwork(executionContext: ExecutionContext,
       * after its backoff (FinalizerRunner), on driverTimers, which heartbeat runs */
     @volatile var failing: TransactionDescription => Boolean = _ => false
 
+    /** One network's gates, as a host's: every finalizer of the network shares their limits */
+    val gates = new FinalizationGates(FinalizationGates.DefaultPerType)
+
     /** The factory of `storeId`'s drivers */
     def forStore(storeId: StoreId): TransactionFinalizer.Factory = (txd, messenger) => create(Some(storeId), txd, messenger)
 
@@ -374,7 +377,7 @@ class TestNetwork(executionContext: ExecutionContext,
           def debugStatus: List[(String, Boolean)] = List("failing" -> false)
           def cancel(): Unit = ()
       else
-        val rfa = new RegisteredTransactionFinalizerFactory(client)
+        val rfa = new RegisteredTransactionFinalizerFactory(client, gates)
         rfa.create(txd, messenger)
   }
 

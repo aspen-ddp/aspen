@@ -165,6 +165,9 @@
   (`BatchOp.from` throws `IllegalArgumentException`). Requirements neither put nor remove, so a node whose removes
   empty it still empties (`ListBatch.empties`). No pin. DataObject planning rejects them with
   `UnsupportedRequirement` (and `DataObjectTKVL.prepareUpdates` does not take them).
+- `TieredKeyValueList.prepareUpdatesReporting(inserts, deletes)` (KV only) stages what `prepareUpdates` does and
+  yields each insert's key as the tier-0 node the batch read held it (`None` if absent or the tree was empty; a
+  declined `replaces` still reported), so a caller need not read them first (`TierEngine.prepareUpdatesReadingNodes`).
 - A batch on an empty tree (no root node) keeps every requirement, planned by the pure `ListBatch.planEmptyTree`:
   DataObject trees reject requirement ops, deletes at a revision and `AtRevision` puts with `UnsupportedRequirement`;
   on KV trees each of them that names a revision fails `KeyNotAtRevision`, aborting the transaction, as on a node

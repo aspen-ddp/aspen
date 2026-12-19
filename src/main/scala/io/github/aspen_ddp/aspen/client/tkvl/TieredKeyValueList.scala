@@ -126,6 +126,24 @@ class TieredKeyValueList(val client: AspenClient,
           _ <- if heldEmpty then guardHeldEmpty(guards) else guard(guards, 0)
         yield ()
 
+  /** `prepareUpdates(inserts, deletes)`, staging exactly what it stages, yielding one entry per insert's key: the
+    * entry as the tier-0 node the batch read held it, or `None`. An insert whose `replaces` declines it is reported
+    * too, from the node the batch read for its key. On a tree found empty every key is `None`. That a key was held
+    * at the reported revision is required at commit only through the insert's own requirement (`Checked` by
+    * default). KV trees only: a DataObject tree fails with `UnsupportedRequirement`, staging nothing.
+    */
+  def prepareUpdatesReporting(inserts: List[TKVLInsert], deletes: List[Key])
+                             (using t: Transaction): Future[Map[Key, Option[ValueState]]] =
+    Future.delegate:
+      val ops = BatchOp.from(inserts, deletes)
+      for
+        _ <- requireKeyValueTree()
+        (_, nodes) <- engine.prepareUpdatesReadingNodes(ops)
+      yield
+        inserts.iterator.map: ins =>
+          ins.key -> nodes.find(_.keyInRange(ins.key)).flatMap(node => kvNode(node).contents.get(ins.key))
+        .toMap
+
   /** Guards keys of the tree until the transaction resolves, writing nothing: each key held at its revision as given
     * (`atRevision`), or absent. Shared (`Transaction.guardKeys`): any number of transactions may guard the same keys
     * at once, and only a write of a guarded key, or of a node holding one, collides with them. Each containing node,

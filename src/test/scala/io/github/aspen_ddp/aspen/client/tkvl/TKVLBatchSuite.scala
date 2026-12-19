@@ -517,6 +517,74 @@ class TKVLBatchRequirementSuite extends TKVLBatchSuiteSupport:
       assert(err.isInstanceOf[UnsupportedRequirement])
 
   // ---------------------------------------------------------------------------------------------------------------
+  // prepareUpdatesReporting: the batch reports what each insert's tier-0 node held
+
+  atest("KeyValueObjects: prepareUpdatesReporting reports held and absent keys"):
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      _ <- inTransaction(tx => t.prepareUpdates(inserts(List(Key(1), Key(3))), Nil)(using tx))
+      held1 <- t.get(Key(1))
+      held3 <- t.get(Key(3))
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      reported <- t.prepareUpdatesReporting(keys(1 to 3).map(k => TKVLInsert(k, value(10 + k.bytes.last))), Nil)(
+                    using tx)
+      _ <- tx.commit()
+      after <- Future.sequence(keys(1 to 3).map(t.get))
+    yield
+      assert(held1.isDefined && held3.isDefined)
+      assert(reported == Map(Key(1) -> held1, Key(2) -> None, Key(3) -> held3))
+      assert(after.map(_.map(_.value.bytes.toList)) == List(11, 12, 13).map(i => Some(value(i).bytes.toList)))
+
+  atest("KeyValueObjects: prepareUpdatesReporting reports a key whose conditional insert declines"):
+    for
+      t <- kvTreeOf123()
+      held2 <- t.get(Key(2))
+      tx = client.newTransaction()
+      reported <- t.prepareUpdatesReporting(List(TKVLInsert(Key(2), value(9), replaces = Some(_ => None))), Nil)(
+                    using tx)
+    yield
+      assert(held2.isDefined)
+      assert(reported == Map(Key(2) -> held2))
+      assert(tx.isEmpty)
+
+  atest("KeyValueObjects: prepareUpdatesReporting stages the requirements of prepareUpdates"):
+    for
+      t <- kvTreeOf123()
+      raced = TestTransactions.replaySafe(client.newTransaction())
+      reported <- t.prepareUpdatesReporting(List(TKVLInsert(Key(2), value(20))), Nil)(using raced)
+      _ <- inTransaction(tx => t.set(Key(2), value(22))(using tx))
+      racedErr <- raced.commit().failed
+      after <- t.get(Key(2))
+    yield
+      assert(reported(Key(2)).isDefined)
+      assert(racedErr.isInstanceOf[TransactionAborted])
+      assert(after.map(_.value.bytes.toList) == Some(value(22).bytes.toList))
+
+  atest("KeyValueObjects: prepareUpdatesReporting on an empty tree reports every key absent"):
+    for
+      (_, rm) <- newTree(TreeKind.KeyValueObjects)
+      t = new TieredKeyValueList(client, rm)
+      tx = TestTransactions.replaySafe(client.newTransaction())
+      reported <- t.prepareUpdatesReporting(inserts(List(Key(1), Key(2))), List(Key(3)))(using tx)
+      _ <- tx.commit()
+      after <- Future.sequence(List(Key(1), Key(2)).map(t.get))
+    yield
+      assert(reported == Map(Key(1) -> None, Key(2) -> None))
+      assert(after.map(_.map(_.value.bytes.toList)) == List(1, 2).map(i => Some(value(i).bytes.toList)))
+
+  atest("DataObjects: prepareUpdatesReporting fails with UnsupportedRequirement and stages nothing"):
+    for
+      (tree, rm) <- newTree(TreeKind.DataObjects)
+      _ <- batch(tree, inserts(keys(1 to 3)), Nil)
+      t = new TieredKeyValueList(client, rm)
+      tx = client.newTransaction()
+      err <- t.prepareUpdatesReporting(inserts(List(Key(5))), Nil)(using tx).failed
+    yield
+      assert(err.isInstanceOf[UnsupportedRequirement])
+      assert(tx.isEmpty)
+
+  // ---------------------------------------------------------------------------------------------------------------
   // Batches on an empty tree (no root node): requirements are kept, never dropped
 
   atest("KeyValueObjects: on an empty tree an AtRevision put fails with KeyNotAtRevision, writing nothing"):

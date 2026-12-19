@@ -321,6 +321,14 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * a root manager whose shared check falls back to `prepareRequireEmpty`, would update the host a second time)
     */
   private[tkvl] def prepareUpdatesHoldingEmpty(ops: List[BatchOp])(using t: Transaction): Future[Boolean] =
+    prepareUpdatesReadingNodes(ops).map(_._1)
+
+  /** `prepareUpdates`, yielding true when the batch held the tree empty (see `prepareUpdatesHoldingEmpty`) and the
+    * tier-0 nodes it read: the nodes it updated, left to right, then every other tier-0 node read on the way, which
+    * includes the node of a conditional put its node declined. None were read on a tree found empty
+    */
+  private[tkvl] def prepareUpdatesReadingNodes(ops: List[BatchOp])
+                                              (using t: Transaction): Future[(Boolean, List[ListNode])] =
 
     def onSplit(newMinimum: Key, newNode: ObjectPointer): Future[Unit] =
       SplitFinalizationAction.addToTransaction(rootManager, 1, newMinimum, newNode, t)
@@ -330,17 +338,17 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
       JoinFinalizationAction.addToTransaction(rootManager, 1, delMinimum, delNode, t)
       Future.unit
 
-    def empty(rereads: Int): Future[Boolean] =
+    def empty(rereads: Int): Future[(Boolean, List[ListNode])] =
       import ListBatch.EmptyTreePlan
       writeRoot.getRoot().flatMap: root =>
         ListBatch.planEmptyTree(root.kind, ops) match
           case EmptyTreePlan.Fail(err: KeyNotAtRevision) => t.abortAndThrow(err)
           case EmptyTreePlan.Fail(err) => Future.failed(err)
-          case EmptyTreePlan.CreateInitialNode(contents) => writeRoot.createInitialNode(contents).map(_ => true)
-          case EmptyTreePlan.Unchanged => Future.successful(false)
+          case EmptyTreePlan.CreateInitialNode(contents) => writeRoot.createInitialNode(contents).map(_ => (true, Nil))
+          case EmptyTreePlan.Unchanged => Future.successful((false, Nil))
           case EmptyTreePlan.RequireEmpty =>
             writeRoot.prepareRequireEmpty().flatMap:
-              case true => Future.successful(true)
+              case true => Future.successful((true, Nil))
               case false =>
                 if rereads < RootManager.MaxRootRereads then
                   run(rereads + 1)
@@ -352,7 +360,7 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     // so all of them run within the safety net (see `navigate`).
     def locateTargets(cache: TierCache,
                       getRoot: () => Future[(Int, KeyOrdering, Option[ListNode])],
-                      restarts: Int): Future[Option[List[ListBatch.Target]]] =
+                      restarts: Int): Future[Option[(List[ListBatch.Target], List[ListNode])]] =
       getRoot().flatMap: (tier, ordering, oroot) =>
         oroot match
           case None => Future.successful(None)
@@ -362,25 +370,27 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
               _ = if located.unplaced.nonEmpty then throw new BrokenTree()
               targets <- ListBatch.withJoinSources(client, located.assigned(ordering), located.read)
             yield
-              Some(targets)
+              Some((targets, located.read.values.toList))
             fetched.recoverWith:
               case _: InvalidObject if restarts < MaxJoinRaceRestarts => locateTargets(cache, getRoot, restarts + 1)
 
     // `rereads`: how many times the tree was read as empty and then found to have a root node
-    def run(rereads: Int): Future[Boolean] =
+    def run(rereads: Int): Future[(Boolean, List[ListNode])] =
       navigate(write = true)((cache, getRoot) => locateTargets(cache, getRoot, 0)).flatMap:
         case None => empty(rereads)
-        case Some(targets) =>
+        case Some((targets, read)) =>
           for
             alloc <- writeRoot.getAllocatorForTier(0)
             maxNodeSize <- writeRoot.getMaxNodeSize(0)
             emptied <- ListBatch.stage(targets, maxNodeSize, alloc, onSplit, onJoin)
           yield
             emptied.foreach(node => prepareEmptyNodeRemoval(rootManager, 0, node))
-            false
+            val updated = targets.map(_.node)
+            val updatedIds = updated.iterator.map(_.pointer.id).toSet
+            (false, updated ++ read.filterNot(n => updatedIds.contains(n.pointer.id)))
 
     if ops.isEmpty then
-      Future.successful(false)
+      Future.successful((false, Nil))
     else
       run(0)
 

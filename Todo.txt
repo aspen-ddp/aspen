@@ -21,6 +21,10 @@ TKVL: split finalization actions run one after another leave a node unindexed (f
    notes that parallel split actions can overfill an upper-tier node); fix it; then decide whether TKVL's actions
    should be limited too.
 
+   Since then end splits (4cb8b535..5dfdc4c8; a node appended past at its newest key splits at its end) passed the
+   guard against this bug, with prepareUpdatesReporting added: 10 consecutive passing runs of `testOnly
+   *TKVLBatchSuite` and two passing `sbt test` runs (5241 tests each), 2026-12-19. The bug itself is not fixed.
+
 amoebas3 test suite: ~30 s grew to ~135-165 s from its gateways' liveness stamp interval (found 2026-12-18)
 
    amoebas3 is a user of Aspen (../amoebas3), but the cause lies in how long Aspen's in-memory TestNetwork takes to

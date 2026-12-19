@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, SetMax, SetRight, KeyValueOperation, KeyValueObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{FullContentLock, KeyRevision}
-import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, ObjectTypeError, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedKeyGuard, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, CarriedRevisions, AppendMismatch, VersionBump, WithinRangeError, GuardedKeyWritten}
+import io.github.aspen_ddp.aspen.common.transaction.{StaleObjectState, KeyTimestampError, TransactionRequirement, ContentMismatch, DataUpdate, DataUpdateOperation, KeyExistenceError, KeyValueUpdate, LocalTimeError, LocalTimeRequirement, MissingObjectUpdate, ObjectExists, ObjectTypeError, RefcountMismatch, RefcountUpdate, MissingObject, RequirementCheckFailure, RequirementError, ExclusiveRevisionLock, RevisionMismatch, SharedKeyGuard, SharedRevisionLock, SliceSizeExceeded, TransactionCollision, TransactionId, UnflaggedDelete, BlindWrite, CarriedRevisionRefused, CarriedRevisions, AppendMismatch, VersionBump, WithinRangeError, GuardedKeyWritten, FalsePin}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -1483,6 +1483,19 @@ class RequirementsCheckerSuite extends AnyFunSuite with Matchers {
       List(KeyValueUpdate(kp1, None, None, Nil, deletesKeys = false)), kvObjectWithKey(),
       Map(oid1 -> kvData(List(Delete(kk1)))))
     objErrors(oid1) shouldBe UnflaggedDelete()
+  }
+
+  test("a pinned update whose operations the store does not hold fails MissingObjectUpdate, not FalsePin") {
+    val (objErrors, _) = RequirementsTesting.check(tx1, HLCTimestamp.now,
+      List(KeyValueUpdate(kp1, None, None, List(KeyRevision(kk1, rev1)), pinned = true)), kvObjectWithKey(), Map())
+    objErrors(oid1) shouldBe MissingObjectUpdate()
+  }
+
+  test("a pinned update that writes none of its checked keys fails FalsePin") {
+    val (objErrors, _) = RequirementsTesting.check(tx1, HLCTimestamp.now,
+      List(KeyValueUpdate(kp1, None, None, List(KeyRevision(kk1, rev1)), pinned = true)), kvObjectWithKey(),
+      Map(oid1 -> kvData(Nil)))
+    objErrors(oid1) shouldBe FalsePin()
   }
 
   test("a flagged key Delete passes") {

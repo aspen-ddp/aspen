@@ -143,6 +143,6 @@ tls-private-key: |
     finally
       os.remove(f)
 
-  test("object cache defaults to a quarter of physical RAM and is omitted from the yaml"):
+  test("object cache defaults to a quarter of the JVM's maximum heap and is omitted from the yaml"):
     sample.yamlConfig should not include "object-cache-mb"
-    sample.objectCacheBytes should be((io.github.aspen_ddp.aspen.common.util.physicalMemory() * 0.25).toLong)
+    sample.objectCacheBytes should be((Runtime.getRuntime.maxMemory * 0.25).toLong)

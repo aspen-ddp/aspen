@@ -2,7 +2,6 @@ package io.github.aspen_ddp.aspen.server
 
 import io.github.aspen_ddp.aspen.common.metadata.HostId
 import io.github.aspen_ddp.aspen.common.util.YamlFormat.*
-import io.github.aspen_ddp.aspen.common.util.physicalMemory
 import io.github.aspen_ddp.aspen.server.HostConfig
 import io.github.aspen_ddp.aspen.server.store.backend.rocksdb.RocksDBBackend
 
@@ -16,7 +15,7 @@ address: 127.0.0.1
 data-port: 4750
 http-port: 4751
 store-transfer-port: 4752
-object-cache-mb: 8192         # optional. Shared by all stores on the host. default: 25% of physical RAM
+object-cache-mb: 8192         # optional. Shared by all stores on the host. default: 25% of the JVM's max heap
 rocksdb:                      # optional, as is each entry. Shared by all RocksDB stores on the host
   memory-mb: 4096             # default: 25% of physical RAM
   write-buffer-mb: 1024       # default: 25% of memory-mb
@@ -44,7 +43,7 @@ case class HostConfig(hostId: HostId,
   /** Capacity of the object cache shared by all stores on the host */
   def objectCacheBytes: Long = objectCacheMb match
     case Some(mb) => mb.toLong * 1024 * 1024
-    case None => (physicalMemory() * HostConfig.DefaultObjectCacheFraction).toLong
+    case None => (Runtime.getRuntime.maxMemory * HostConfig.DefaultObjectCacheFraction).toLong
 
   def yamlConfig: String =
     val base = s"""host-id: ${hostId.uuid}
@@ -76,7 +75,10 @@ object HostConfig extends YObject[HostConfig]:
 
   val configFilename = "aspen-host-config.yaml"
 
-  /** Share of physical RAM given to the object cache when the host config does not specify it */
+  /** Share of the JVM's maximum heap given to the object cache when the host config does not specify it. The cache
+    * lives on the heap: a share of physical RAM overflows a heap smaller than four times it, as several hosts on one
+    * machine, or one with a small -Xmx, have
+    */
   val DefaultObjectCacheFraction = 0.25
 
   /** Host-wide RocksDB limits. Unspecified values are derived from the machine. See RocksDBBackend.ResourceConfig */

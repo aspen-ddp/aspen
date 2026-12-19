@@ -264,8 +264,10 @@ object RequirementsChecker extends Logging {
             }
             if ops.exists(_.exists(_.isInstanceOf[Delete])) && !r.deletesKeys then
               throw ObjectErr(r.objectPointer.id, UnflaggedDelete())
-            // Stores that do not hold the object rely on the flag as the transaction's pin (DescriptionValidator)
-            if r.pinned && !Pins.writesCheckedKey(r, ops.getOrElse(Nil)) then
+            // Stores that do not hold the object rely on the flag as the transaction's pin (DescriptionValidator). A
+            // store without the update's operations (its client prepare never arrived) cannot judge the flag: it fails
+            // MissingObjectUpdate below, not FalsePin
+            if r.pinned && ops.exists(o => !Pins.writesCheckedKey(r, o)) then
               throw ObjectErr(r.objectPointer.id, FalsePin())
             val writes = ops.map(KVWrites.of)
             // A shared item guards a key the update only reads: one it writes is refused, as the builder refuses it

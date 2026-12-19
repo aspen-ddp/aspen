@@ -838,6 +838,128 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
 
       assert(compared == 200)
 
+  // ---------------------------------------------------------------------------------------------------------------
+  // End splits: a node appended past at its newest key
+
+  private val endLimit = 1024
+
+  /** A node holding key(1) to key(count), each with a value of 90 bytes, entry i written at `stamp(i)` */
+  private def stampedShape(count: Int)(stamp: Int => Long): NodeShape =
+    shapeHolding().copy(contents = (1 to count).map: i =>
+      key(i) -> KeyValueObjectState.ValueState(value(90), new ObjectRevision(new UUID(3, i)), HLCTimestamp(stamp(i)))
+    .toMap)
+
+  /** Eight entries (117 bytes a pair under Replication(3, 2)), too many for a ninth in place, with room left for a
+    * maximum and right pointer
+    */
+  private def fullShape(stamp: Int => Long): NodeShape = stampedShape(8)(stamp)
+
+  private def pending(v: Value): KeyValueObjectState.ValueState =
+    KeyValueObjectState.ValueState(v, ObjectRevision.Null, HLCTimestamp.now)
+
+  /** The keys a balanced split of `full` moves, as planned before end splits */
+  private def balancedMove(shape: NodeShape, full: Map[Key, KeyValueObjectState.ValueState]): Set[Key] =
+    planSplit(shape, full, endLimit).toSet
+
+  private def deletes(ops: List[io.github.aspen_ddp.aspen.common.objects.KeyValueOperation]): List[Key] =
+    ops.collect { case d: Delete => d.key }
+
+  test("an append past a node whose largest key is newest splits at the end"):
+    val shape = fullShape(i => 100L + i)
+    planInsert(shape, key(9), value(90), endLimit, PutRequirement.Checked) match
+      case Split(_, newMinimum, newContent, _, leftOps) =>
+        assert(newMinimum == key(9))
+        assert(newContent.keySet == Set(key(9)))
+        assert(deletes(leftOps).isEmpty)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a tie for newest at the largest key counts"):
+    val shape = fullShape(_ => 100L)
+    planInsert(shape, key(9), value(90), endLimit, PutRequirement.Checked) match
+      case Split(_, newMinimum, newContent, _, leftOps) =>
+        assert(newMinimum == key(9))
+        assert(newContent.keySet == Set(key(9)))
+        assert(deletes(leftOps).isEmpty)
+      case other => fail(s"Expected a split, got $other")
+
+  test("an append past a node whose largest key is not newest splits balanced"):
+    // key(8), the largest, is the oldest
+    val shape = fullShape(i => if i == 8 then 50L else 100L + i)
+    val expected = balancedMove(shape, shape.contents + (key(9) -> pending(value(90))))
+    assert(expected.size > 1)
+    planInsert(shape, key(9), value(90), endLimit, PutRequirement.Checked) match
+      case Split(_, _, newContent, _, _) => assert(newContent.keySet == expected)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a key inside the node's range splits balanced"):
+    val shape = fullShape(i => 100L + i)
+    val inside = key(5, 1)
+    val expected = balancedMove(shape, shape.contents + (inside -> pending(value(90))))
+    planInsert(shape, inside, value(90), endLimit, PutRequirement.Checked) match
+      case Split(_, _, newContent, _, _) => assert(newContent.keySet == expected)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a batch of keys all above the node moves them all"):
+    val shape = fullShape(i => 100L + i)
+    val written = List(key(9), key(10), key(11))
+    planBatch(shape, written.map(put(_, value(90))), endLimit) match
+      case Change(Split(_, newMinimum, newContent, _, leftOps)) =>
+        assert(newMinimum == key(9))
+        assert(newContent.keySet == written.toSet)
+        assert(newContent.values.forall(_.carried.isEmpty))
+        assert(leftOps.isEmpty)
+      case other => fail(s"Expected a split, got $other")
+
+  test("a batch mixing keys above and inside the node splits balanced"):
+    val shape = fullShape(i => 100L + i)
+    val written = List(key(5, 1), key(9), key(10))
+    val expected = balancedMove(shape, shape.contents ++ written.map(_ -> pending(value(90))))
+    planBatch(shape, written.map(put(_, value(90))), endLimit) match
+      case Change(Split(_, _, newContent, _, _)) =>
+        assert(newContent.keySet == expected)
+        assert(newContent.keySet != Set(key(9), key(10)))
+      case other => fail(s"Expected a split, got $other")
+
+  test("an end split that does not fit falls back"):
+    // Nodes read over the limit, as concurrent inserts leave them: the left node cannot keep all it holds
+    for count <- List(14, 25) do
+      val shape = stampedShape(count)(i => 100L + i)
+      val newKey = key(count + 1)
+      val full = shape.contents + (newKey -> pending(value(90)))
+      val plan = planInsert(shape, newKey, value(90), endLimit, PutRequirement.Checked)
+      try
+        val expected = planSplit(shape, full, endLimit).toSet
+        plan match
+          case Split(_, _, newContent, _, _) => assert(newContent.keySet == expected, s"$count entries")
+          case other => fail(s"$count entries: expected a split, got $other")
+      catch
+        case _: NodeSizeExceeded =>
+          val runs = planMultiSplit(shape, full, endLimit).tail
+          plan match
+            case SplitMany(_, newNodes, _, _) =>
+              assert(newNodes.map(_.content.keySet) == runs.map(_.toSet), s"$count entries")
+            case other => fail(s"$count entries: expected a multi-split, got $other")
+
+  test("split counters count each kind"):
+    val end = fullShape(i => 100L + i)
+    val balanced = fullShape(i => if i == 8 then 50L else 100L + i)
+    val many = stampedShape(25)(i => 100L + i)
+
+    // Other suites may plan splits at the same time: an interval holding only this plan's count is looked for
+    def countedOnce(expected: SplitCounts)(plan: => ChangePlan): Unit =
+      val deltas = (1 to 50).iterator.map: _ =>
+        val before = SplitCounters.snapshot()
+        plan
+        SplitCounters.snapshot() - before
+      .toList
+      assert(deltas.forall(d => d.end >= expected.end && d.balanced >= expected.balanced && d.many >= expected.many))
+      assert(deltas.contains(expected), s"no interval counted exactly $expected: $deltas")
+
+    countedOnce(SplitCounts(1, 0, 0))(planInsert(end, key(9), value(90), endLimit, PutRequirement.Checked))
+    countedOnce(SplitCounts(0, 1, 0))(planInsert(balanced, key(9), value(90), endLimit, PutRequirement.Checked))
+    countedOnce(SplitCounts(0, 0, 1))(planInsert(many, key(26), value(90), endLimit, PutRequirement.Checked))
+    countedOnce(SplitCounts(0, 0, 0))(planInsert(end, key(0), value(1), 4 * endLimit, PutRequirement.Checked))
+
   test("the random runs decline joins"):
     // Runs after the random tests above, which count what they exercise
     assert(declinedJoins > 0, "no join was declined")

@@ -33,7 +33,9 @@ class TierCacheTreeSuite extends TreeKindSuiteBase:
       (_, created) <- newTree(kind)
       otherRm = new KVObjectRootManager(client, created.treeKey, created.pointer, NoCache)
       other = open(kind, otherRm)
-      _ <- setAll(other, initial)
+      // KeyValue-object trees descending, so that every split is balanced, as DataObject ones split: a KeyValue-object
+      // node appended past splits at its end
+      _ <- setAll(other, if kind == TreeKind.KeyValueObjects then initial.reverse else initial)
       tiers <- allTiers(kind, otherRm)
     yield
       assert(tiers.size == 3)
@@ -323,7 +325,9 @@ class TierCacheTreeSuite extends TreeKindSuiteBase:
         _ <- tree.get(first.last)
         _ <- tree.get(first.last)
         _ = assert(rm.cache.root.isDefined)
-        _ <- setAll(tree, initial.drop(first.size))
+        // KeyValue-object trees descending, as the fixture's, for the balanced splits that make tier 2
+        rest = initial.drop(first.size)
+        _ <- setAll(tree, if kind == TreeKind.KeyValueObjects then rest.reverse else rest)
         tiers2 <- numTiers(counter)
         values <- Future.sequence(initial.map(tree.get))
         entries <- tree.entries()

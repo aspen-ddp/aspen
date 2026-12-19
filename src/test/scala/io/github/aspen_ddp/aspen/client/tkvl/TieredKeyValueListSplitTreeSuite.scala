@@ -1,12 +1,17 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
-import io.github.aspen_ddp.aspen.client.TestTransactions
+import io.github.aspen_ddp.aspen.client.{TestTransactions, TransactionAborted}
 
-import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.objects.*
 
-class TieredKeyValueListSplitTreeSuite extends IntegrationTestSuite {
+import scala.concurrent.Future
+import scala.util.Random
+
+class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
+
+  // Only the node split tests at the end use the shared tree helpers, on KeyValue-object trees
+  def nodeSize(kind: TreeKind): Int = 1900
 
   def createKey(byte: Byte): Key = Key(Array(byte))
   def createValue(byte: Byte): Value = Value(Array(byte))
@@ -529,6 +534,112 @@ class TieredKeyValueListSplitTreeSuite extends IntegrationTestSuite {
       // New tree should be able to accept new keys
       addedValue.isDefined should be (true)
       addedValue.get.value.bytes(0) should be (150.toByte)
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Node splits of rising keys (KeyValue-object trees). Keys 1000 to 1199 encode in two bytes each, and a 100 byte
+  // value makes a 128 byte pair under Replication(3, 2): a node of 1900 bytes holds 14 of them, with room left for
+  // the maximum and right pointer a split gives the left node.
+
+  private val risingKeys: List[Key] = (1000 until 1200).toList.map(i => Key(i))
+  private val risingValue: Value = Value(Array.fill[Byte](100)(7))
+
+  /** Inserts `k` in a transaction of its own, retrying its aborts */
+  private def insertRetrying(tree: Tree, k: Key, attempts: Int = 100): Future[Unit] =
+    inTransaction(tx => tree.set(k, risingValue)(using tx)).recoverWith {
+      case _: TransactionAborted if attempts > 1 => insertRetrying(tree, k, attempts - 1)
+    }
+
+  /** Every key reads back, the walk returns them in order, and every node below the top tier is indexed */
+  private def checkTree(tree: Tree, rm: RootManager, ks: List[Key]): Future[List[ListNode]] =
+    for {
+      _ <- waitForTransactionsToComplete()
+      values <- Future.sequence(ks.map(tree.get))
+      entries <- tree.entries()
+      tiers <- allTiers(TreeKind.KeyValueObjects, rm)
+    } yield {
+      assert(values.forall(_.contains(risingValue.bytes.toList)))
+      assert(entries.map(_._1) == ks.sortWith((a, b) => ordering.compare(a, b) < 0))
+      assert(unindexedNodes(tiers).isEmpty)
+      tiers.last
+    }
+
+  /** The nodes below the top tier that no entry of the tier above names */
+  private def unindexedNodes(tiers: List[List[ListNode]]): List[ListNode] =
+    tiers.sliding(2).toList.flatMap {
+      case List(upper, lower) =>
+        val named = upper.flatMap(_.entries.map((_, v) => ObjectPointer(v.bytes).id)).toSet
+        lower.filterNot(n => named.contains(n.pointer.id))
+      case _ => Nil
+    }
+
+  /** The result of `f` and the splits planned while it ran of nodes of the tree `rm` holds once it completes. Suites
+    * running in parallel plan splits too, which `SplitCounters.snapshot` would count. Nothing here deletes, so every
+    * node split is still in the tree
+    */
+  private def ownSplits[T](rm: RootManager)(f: => Future[T]): Future[(T, SplitCounts)] = {
+    val seen = new java.util.concurrent.ConcurrentLinkedQueue[(ObjectId, SplitCounts)]
+    val stop = SplitCounters.observe((id, one) => seen.add(id -> one))
+    val result = f
+    result.onComplete(_ => stop())
+    for {
+      t <- result
+      tiers <- allTiers(TreeKind.KeyValueObjects, rm)
+    } yield {
+      val nodes = tiers.flatten.map(_.pointer.id).toSet
+      val counts = seen.toArray(Array.empty[(ObjectId, SplitCounts)]).iterator.filter((id, _) => nodes.contains(id))
+        .map(_._2).foldLeft(SplitCounts(0, 0, 0))(_ + _)
+      (t, counts)
+    }
+  }
+
+  atest("rising inserts one at a time fill every leaf but the last") {
+    for {
+      (tree, rm) <- newTree(TreeKind.KeyValueObjects)
+      (leaves, own) <- ownSplits(rm) {
+        risingKeys.foldLeft(Future.unit)((prev, k) => prev.flatMap(_ => insertRetrying(tree, k)))
+          .flatMap(_ => checkTree(tree, rm, risingKeys))
+      }
+    } yield {
+      val counts = leaves.map(_.entries.size)
+      println(s"rising inserts: ${leaves.size} leaves $counts, splits $own")
+      assert(counts.head >= 10)
+      assert(counts.init.forall(_ == counts.head))
+      assert(leaves.size <= math.ceil(risingKeys.size.toDouble / counts.head).toInt + 1)
+    }
+  }
+
+  atest("random inserts rarely split at the end") {
+    val shuffled = new Random(0x5eed).shuffle(risingKeys)
+    for {
+      (tree, rm) <- newTree(TreeKind.KeyValueObjects)
+      (leaves, own) <- ownSplits(rm) {
+        shuffled.foldLeft(Future.unit)((prev, k) => prev.flatMap(_ => insertRetrying(tree, k)))
+          .flatMap(_ => checkTree(tree, rm, risingKeys))
+      }
+    } yield {
+      println(s"random inserts: ${leaves.size} leaves, splits $own")
+      assert(own.end + own.balanced > 0)
+      assert(own.end * 10 <= own.end + own.balanced)
+    }
+  }
+
+  atest("concurrent rising inserts keep every key") {
+    val writers = 8
+    // Writer w inserts the w-th of every `writers` rising keys, in order, while the others insert theirs
+    def writer(w: Int, tree: Tree): Future[Unit] =
+      risingKeys.drop(w).grouped(writers).map(_.head).foldLeft(Future.unit) { (prev, k) =>
+        prev.flatMap(_ => insertRetrying(tree, k))
+      }
+    for {
+      (tree, rm) <- newTree(TreeKind.KeyValueObjects)
+      (leaves, own) <- ownSplits(rm) {
+        Future.sequence((0 until writers).map(writer(_, tree))).flatMap(_ => checkTree(tree, rm, risingKeys))
+      }
+    } yield {
+      println(s"concurrent rising inserts: ${leaves.size} leaves, splits $own")
+      succeed
     }
   }
 }

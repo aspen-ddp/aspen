@@ -124,6 +124,18 @@
   empty tree gets a list of nodes (`allocateChain`). A node the batch empties absorbs its right neighbor only if the
   batch leaves the neighbor alone; otherwise it is left empty for
   `TailRemovalFinalizationAction`.
+- KV trees split a node appended past at its end (`KeyValueListNode.splitPlan` via `endSplit`, so for `planInsert`,
+  `planRename` and `planBatch` alike, at every tier): when every written key is above every key of the node as read,
+  the node's largest key is its newest entry by `ValueState.timestamp` (a tie counts: a split or join gives the entries
+  it moves its own transaction's timestamp), the left node still fits keeping all it held with the new maximum and
+  right pointer, and the written keys fit one new node, only the written keys move. Otherwise the split is balanced
+  (`planSplit`, or `SplitMany`), as for random keys. Rising keys thus leave full nodes rather than half-full ones. The
+  rule is strict: timestamps are set when a transaction is built, so under concurrent writers a lower key whose
+  attempt aborted commits later with a newer timestamp, and its node splits balanced. The pointer the left node
+  gains (~80 bytes plus the key) must fit in the room left by the insert that did not fit, so nodes of pairs not much
+  larger than that rarely end split. `SplitCounters` counts end, balanced and multi splits process-wide, as planned
+  (aborted transactions' splits included), for measurement. `DataObjectNodeEncoding` has no per-key timestamps and
+  always splits balanced.
 - Every write is checked by default (`PutRequirement.Checked`). On KV trees the planners derive per-key requirements
   from the node as read (`KeyValueListNode.putRequirements`/`deleteRequirements`): a put of a held key requires its
   `KeyRevision`, of an absent key `DoesNotExist`; a delete (single, batch, rename's old key, `deleteInGroups`)

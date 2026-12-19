@@ -465,7 +465,8 @@ object KeyValueListNode extends Logging {
     * the overhead of both nodes: the left node's stored maximum and right pointer become the new minimum and a
     * pointer carrying it, and the right node's minimum becomes the new minimum. When a long new minimum leaves
     * either node above `maxNodeSize`, the split point nearest the balanced one that fits both nodes is used.
-    * Throws NodeSizeExceeded if no split point fits.
+    * Throws NodeSizeExceeded if no split point fits. The planners use it only when the change does not append past
+    * the node (`endSplit`), which then splits at its end instead.
     */
   def planSplit(shape: NodeShape,
                 fullContent: Map[Key, ValueState],
@@ -611,7 +612,7 @@ object KeyValueListNode extends Logging {
     }
   }
 
-  /** `written`: the keys of `fullContent` the change writes */
+  /** `written`: the keys of `fullContent` the change writes. Only the moved keys the node holds are deleted from it */
   private def split(shape: NodeShape,
                     reqs: List[KeyRequirement],
                     fullContent: Map[Key, ValueState],
@@ -622,30 +623,80 @@ object KeyValueListNode extends Logging {
       newMinimum = moveList.head,
       newContent = moveList.map(k => k -> newEntry(shape, fullContent, written)(k)).toMap,
       newTail = shape.tail.map(p => Value(p.toArray)),
-      leftOps = oldOps ++ moveList.map(Delete(_)))
+      leftOps = oldOps ++ moveList.filter(shape.contents.contains).map(Delete(_)))
 
-  /** Splits a node whose new content is `fullContent` in two when that fits (`planSplit`), and otherwise into as many
-    * nodes as it needs (`planMultiSplit`, a `SplitMany`). A node as read can be over `maxNodeSize`, as concurrent
-    * inserts of disjoint keys leave it (each checks only its own insert against the node it read), so a split in two
-    * may not fit even for a single insert. `oldOps(moved)`: the node's own operations, given the keys that move to
-    * new nodes (whose `Delete`s are added here). Throws NodeSizeExceeded if no division fits.
+  /** The keys an end split moves, ascending, when the change appends past the node: `written` is not empty and every
+    * key of it is above every key of the node as read, the node's largest key is its newest entry by
+    * `ValueState.timestamp` (a tie counts: a split or join gives every entry it moves its own transaction's
+    * timestamp), the left node fits keeping all it held with the smallest written key as its maximum and right
+    * pointer (sized as `planSplit` sizes it, for the node's entry count), and the written keys with the node's tail
+    * fit one new node, and the change leaves the node at least one entry. The left node then keeps everything the
+    * change does not write. None otherwise.
+    *
+    * For rising keys (appends by one writer, or by several whose commits keep the order of their timestamps) this
+    * leaves full nodes behind instead of half-full ones. The rule is strict: a lower key whose attempt aborted and
+    * retried commits with a newer timestamp after a higher one, and its node then splits balanced.
+    */
+  private def endSplit(shape: NodeShape,
+                       fullContent: Map[Key, ValueState],
+                       written: Set[Key],
+                       maxNodeSize: Int): Option[List[Key]] =
+    if written.isEmpty || shape.contents.isEmpty || fullContent.size == written.size then
+      None
+    else
+      val largest = shape.contents.keysIterator.max(using shape.ordering)
+      val newest = shape.contents(largest).timestamp
+      val moved = written.toArray
+      scala.util.Sorting.quickSort(moved)(using shape.ordering)
+      val newMinimum = moved.head
+
+      def appended: Boolean = shape.ordering.compare(newMinimum, largest) > 0
+
+      def largestIsNewest: Boolean = shape.contents.valuesIterator.forall(vs => vs.timestamp <= newest)
+
+      def fits: Boolean =
+        // The new node's pointer is not known yet. This node's is the same size for a node of the same pool
+        val rightPtr = KeyValueListPointer(newMinimum, shape.pointer)
+        val leftOverhead =
+          nodeOverhead(shape.ida, shape.minimum, Some(newMinimum), Some(rightPtr), shape.contents.size)
+        val rightOverhead = nodeOverhead(shape.ida, newMinimum, None, shape.tail, moved.length)
+        val rightPairs =
+          moved.iterator.map(k => KVObjectState.idaEncodedPairSize(shape.ida, k, fullContent(k).value)).sum
+        pairsSize(shape.ida, shape.contents) + leftOverhead <= maxNodeSize && rightPairs + rightOverhead <= maxNodeSize
+
+      Option.when(appended && largestIsNewest && fits)(moved.toList)
+
+  /** Splits a node whose new content is `fullContent`: at its end when the change appends past it (`endSplit`),
+    * otherwise in two when that fits (`planSplit`), and otherwise into as many nodes as it needs (`planMultiSplit`, a
+    * `SplitMany`). A node as read can be over `maxNodeSize`, as concurrent inserts of disjoint keys leave it (each
+    * checks only its own insert against the node it read), so a split in two may not fit even for a single insert.
+    * `oldOps(moved)`: the node's own operations, given the keys that move to new nodes (whose `Delete`s are added
+    * here). Each plan is counted in `SplitCounters`. Throws NodeSizeExceeded if no division fits.
     */
   private def splitPlan(shape: NodeShape,
                         reqs: List[KeyRequirement],
                         fullContent: Map[Key, ValueState],
                         written: Set[Key],
                         maxNodeSize: Int)(oldOps: Set[Key] => List[KeyValueOperation]): ChangePlan =
-    try {
-      val moveList = planSplit(shape, fullContent, maxNodeSize)
-      split(shape, reqs, fullContent, written, moveList, oldOps(moveList.toSet))
-    } catch {
-      case _: NodeSizeExceeded =>
-        val runs = planMultiSplit(shape, fullContent, maxNodeSize)
-        val entry = newEntry(shape, fullContent, written)
-        val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> entry(k)).toMap))
-        val moved = runs.tail.flatten
-        SplitMany(reqs, newNodes, shape.tail.map(p => Value(p.toArray)), oldOps(moved.toSet) ++ moved.map(Delete(_)))
-    }
+    endSplit(shape, fullContent, written, maxNodeSize) match
+      case Some(moveList) =>
+        SplitCounters.countEnd(shape.pointer.id)
+        split(shape, reqs, fullContent, written, moveList, oldOps(moveList.toSet))
+      case None =>
+        try {
+          val moveList = planSplit(shape, fullContent, maxNodeSize)
+          SplitCounters.countBalanced(shape.pointer.id)
+          split(shape, reqs, fullContent, written, moveList, oldOps(moveList.toSet))
+        } catch {
+          case _: NodeSizeExceeded =>
+            val runs = planMultiSplit(shape, fullContent, maxNodeSize)
+            val entry = newEntry(shape, fullContent, written)
+            val newNodes = runs.tail.map(ks => NewNode(ks.head, ks.map(k => k -> entry(k)).toMap))
+            val moved = runs.tail.flatten
+            SplitCounters.countMany(shape.pointer.id)
+            SplitMany(reqs, newNodes, shape.tail.map(p => Value(p.toArray)),
+              oldOps(moved.toSet) ++ moved.map(Delete(_)))
+        }
 
   /** A split into more than two nodes, for a batch that adds more than two nodes can hold. The keys of each of
     * `newNodes` move to a new node allocated with that minimum; every new node but the last links to the next and

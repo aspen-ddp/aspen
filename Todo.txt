@@ -2,6 +2,14 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
+Consider removing the Accept messages and their associated state from the error-free commit path
+  * The client is told commit success after just seeing enough VoteCommit messages because it becomes
+    impossible to resolve anything else
+  * What if the TransactionDriver skips the Accept phase entirely when this condition is met and simply
+    sends Committed.
+    * This would remove the high-latency write to the CRL and could greatly reduce transaction time
+  * This needs careful vetting to be sure it does not violate the Paxos protocol.
+
 Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 
    How to reproduce: full `sbt -J-Dio.netty.leakDetection.level=paranoid test` runs with 30 busy loops

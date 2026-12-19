@@ -175,9 +175,20 @@ class RegisteredTransactionFinalizerSuite extends AnyFunSuite with Matchers:
 
   // FinalizationGates: a burst of finalizers runs at most `perType` actions of a limited class at once; the marker and
   // unlimited classes never wait
-  class LimitedStub extends StubAction:
-    override def limitedPerHost: Boolean = true
+  class LimitedStub(key: Any = "p") extends StubAction:
+    override def limitKey: Option[Any] = Some(key)
   class OtherStubAction extends LimitedStub
+
+  test("actions of one class with different keys never queue behind one another") {
+    val gates = new FinalizationGates(1)
+    val p1 = List(new LimitedStub("pool-1"), new LimitedStub("pool-1"))
+    val p2 = new LimitedStub("pool-2")
+    (p1 :+ p2).foreach(a => new Finalizer(List(a), Some(gates)))
+    p1.map(_.executed) should be (List(true, false))
+    p2.executed should be (true)
+    p1.head.done.success(())
+    p1(1).executed should be (true)
+  }
 
   test("an action of a class that does not ask for a limit is never gated") {
     val gates = new FinalizationGates(1)

@@ -7,8 +7,8 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.concurrent.{Future, Promise}
 
-/** A host's limits on the finalization actions running at once: at most `perType` actions of each class that asks for
-  * it (`FinalizationAction.limitedPerHost`), the others waiting their turn in arrival order
+/** A host's limits on the finalization actions running at once: at most `perType` actions of each class and key, for
+  * the classes that ask for it (`FinalizationAction.limitKey`), the others waiting their turn in arrival order
   * (`RegisteredTransactionFinalizerFactory.Finalizer`). Every other action executes at once.
   *
   * Without them a burst of committed transactions starts every action at once. Actions whose transactions update one
@@ -17,7 +17,10 @@ import scala.concurrent.{Future, Promise}
   * megabytes per action, and a host's heap runs out. Waiting actions hold only their description. The backlog itself is
   * bounded upstream: a transaction keeps its CRL entries until it is finalized, so CRL admission slows new prepares.
   *
-  * The limit is per class, not one for all, so an action never queues behind another type's. Only classes that ask are
+  * The limit is per class and key, not one for all, so an action never queues behind another type's, nor behind one
+  * writing another pool: CRL admission avoids deadlock only because finalization depends upward (CrlAdmission), and
+  * one queue across pools would put an action writing a higher tier behind actions waiting for admission to a lower
+  * tier that is full of transactions waiting for it. Only classes that ask are
   * limited: TKVL's split and join actions are not, since running them in another order than all at once left a split
   * node unindexed by its upper tier (TKVLBatchSuite, "batches growing a tree past tier 2"). The missed-update marker is
   * never limited: it runs at once, whatever the other actions do (transaction-recovery 4.4).
@@ -25,17 +28,17 @@ import scala.concurrent.{Future, Promise}
 final class FinalizationGates(val perType: Int):
   require(perType > 0, s"perType must be positive, not $perType")
 
-  private val gates = new ConcurrentHashMap[Class[?], FinalizationGates.Gate]()
+  private val gates = new ConcurrentHashMap[(Class[?], Any), FinalizationGates.Gate]()
 
   /** The gate `action` passes through, or None for the marker */
   def gateOf(action: FinalizationAction): Option[FinalizationGates.Gate] =
     action match
       case _: MissedUpdateFinalizationAction => None
-      case _ if !action.limitedPerHost => None
-      case _ => Some(gates.computeIfAbsent(action.getClass, _ => new FinalizationGates.Gate(perType)))
+      case _ => action.limitKey.map(key => gates.computeIfAbsent((action.getClass, key), _ =>
+        new FinalizationGates.Gate(perType)))
 
 object FinalizationGates:
-  /** The default `perType`: with an allocation action holding about 15 MB at its peak, about 240 MB per type */
+  /** The default `perType`: with an allocation action holding about 15 MB at its peak, about 240 MB per pool */
   val DefaultPerType = 16
 
   /** At most `limit` holders at once; `acquire` completes in arrival order as holders `release` */

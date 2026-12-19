@@ -22,9 +22,11 @@ class AllocationFinalizationAction(val client: AspenClient,
   def complete: Future[Unit] = completionPromise.future
 
   /** Every action of a pool inserts into its allocation tree's shared node, reading it (1 MiB, decoded once per store
-    * reply) on every attempt: a burst of allocations ran them all at once and exhausted the host's heap
+    * reply) on every attempt: a burst of allocations ran them all at once and exhausted the host's heap. Limited per
+    * pool: each pool's tree lives in its own tier (a data pool's in a metadata pool, a metadata pool's higher), and an
+    * action retries until it succeeds, so a pool that cannot be written holds only its own actions' places
     */
-  override def limitedPerHost: Boolean = true
+  override def limitKey: Option[Any] = Some(newObject.poolId)
 
   /** Records the new object in its pool's allocation tree. At least once, and possibly long after the allocating
     * transaction was finalized.

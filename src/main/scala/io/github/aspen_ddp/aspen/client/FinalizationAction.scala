@@ -48,10 +48,13 @@ trait FinalizationAction extends Logging {
   /** Called when a TxFinalized message is received. */
   def cancel(): Unit = ()
 
-  /** Whether a host limits how many actions of this class execute at once (server.FinalizationGates), the others
-    * waiting their turn. For an action whose transactions all update one shared object and whose attempts hold much
-    * memory while they wait on it, so that a burst of them would exhaust the heap. An action that may run late, after
-    * other actions of its transaction or of others, at least once
+  /** Some key when a host limits how many actions of this class and key execute at once (server.FinalizationGates),
+    * the others waiting their turn; None (the default) for no limit. For an action whose transactions all update one
+    * shared object and whose attempts hold much memory while they wait on it, so that a burst of them would exhaust
+    * the heap. The key names what its transactions write (the pool whose tree it updates): actions of different keys
+    * never queue behind one another, so one writing a higher admission tier never waits for one writing a lower, and
+    * an unavailable pool holds only its own actions' places. An action may run late, after other actions of its
+    * transaction or of others, at least once
     */
-  def limitedPerHost: Boolean = false
+  def limitKey: Option[Any] = None
 }

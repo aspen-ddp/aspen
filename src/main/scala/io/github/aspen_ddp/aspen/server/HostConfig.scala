@@ -144,7 +144,10 @@ object HostConfig extends YObject[HostConfig]:
     tlsPrivateKey.get(o),
     rocksdb.get(o).getOrElse(RocksDBResources()),
     objectCacheMb.get(o),
-    finalizationConcurrency.get(o)
+    finalizationConcurrency.get(o).map { n =>
+      require(n > 0, s"finalization-concurrency must be positive, not $n")
+      n
+    }
   )
 
   def loadHostConfig(file: os.Path): HostConfig =

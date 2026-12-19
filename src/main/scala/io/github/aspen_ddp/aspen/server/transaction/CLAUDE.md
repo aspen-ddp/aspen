@@ -63,8 +63,9 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   An action whose type cannot be loaded, or whose factory throws, is a failed action (`Finalizer.of`), not a failed
   finalizer creation; so is one whose `execute()` throws (caught in `Finalizer`), so the marker is never orphaned
 - Finalization gates (`server/FinalizationGates`, one set per host in its `RegisteredTransactionFinalizerFactory`):
-  at most `finalization-concurrency` (host config, default 16) actions of each class that asks
-  (`FinalizationAction.limitedPerHost`: AllocationFinalizationAction) execute at once on a host; the rest wait in
+  at most `finalization-concurrency` (host config, default 16) actions of each class and key that asks
+  (`FinalizationAction.limitKey`: AllocationFinalizationAction, keyed by pool) execute at once on a host; keys keep
+  finalization's upward dependency (CrlAdmission): an action never waits behind one writing another pool; the rest wait in
   arrival order, holding only their description. Others, the marker and TKVL's split and join actions included, are
   never gated: limiting TKVL's left a split node unindexed (an open TKVL ordering issue). An action keeps its place
   until it settles, even when cancelled; one cancelled before its turn never executes. Without them a burst of

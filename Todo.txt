@@ -35,6 +35,8 @@ Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-
      tests (TestNetwork.FinalizerFactory.stalled now names a store, and the driver factory passes it; other holders
      use `failing`). Not reproduced; fixed on the reasoning that a load gap made store 0's driver look idle, and a
      holder's own driver then held a finalizer stalled for good
+   - TKVLBatchSuite "batches growing a tree past tier 2 ..." (both suites, 7 of 8 loaded runs, and the pre-change base
+     too): its finalization waits took 8-28 s under load against a 30 s limit, with nothing stuck; 30 s -> 120 s
 
    Open:
    - FsifIntegrationSuite awaitStoresServed "every FSIF store to be Active and served" times out after 30 s (seen in

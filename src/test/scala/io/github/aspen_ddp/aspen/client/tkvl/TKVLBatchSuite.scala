@@ -104,7 +104,8 @@ abstract class TKVLBatchSuiteBase extends TKVLBatchSuiteSupport:
 
     // Each batch of the ascending inserts splits the last tier-0 node into several, whose split finalization actions
     // insert into one upper-tier node in parallel and so can leave it over the node size; the deletes then run join,
-    // tail-removal and root-reduction actions concurrently, all the way down
+    // tail-removal and root-reduction actions concurrently, all the way down. Idle, each finalization takes under a
+    // second; in a full run under heavy CPU load it took up to 28 s, so the limits only catch a hang
     atest(s"$kind: batches growing a tree past tier 2 index every node, and deleting every key reduces it to tier 0"):
       val all = keys(1 to 500)
       def inBatches(update: (List[Key], Transaction) => Future[Unit]): Future[Unit] =
@@ -112,10 +113,10 @@ abstract class TKVLBatchSuiteBase extends TKVLBatchSuiteSupport:
       for
         (tree, rm) <- newTree(kind)
         _ <- inBatches((ks, tx) => tree.prepareUpdates(inserts(ks), Nil)(using tx))
-        _ <- within(30.seconds, "finalization of the inserts")(waitForTransactionsToComplete())
+        _ <- within(120.seconds, "finalization of the inserts")(waitForTransactionsToComplete())
         grown <- allTiers(kind, rm)
         _ <- inBatches((ks, tx) => tree.prepareUpdates(Nil, ks)(using tx))
-        _ <- within(30.seconds, "finalization of the deletes")(waitForTransactionsToComplete())
+        _ <- within(120.seconds, "finalization of the deletes")(waitForTransactionsToComplete())
         emptied <- allTiers(kind, rm)
       yield
         assert(grown.size > 2)

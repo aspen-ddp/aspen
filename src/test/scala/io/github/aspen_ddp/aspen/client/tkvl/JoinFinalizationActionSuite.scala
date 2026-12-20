@@ -165,8 +165,84 @@ class JoinFinalizationActionSuite extends IntegrationTestSuite:
       orootNode.map(_.pointer) shouldBe Some(t)
       tState.map(_.contents.keySet) shouldBe Some(Set(Key.AbsoluteMinimum, k9))
 
-  // A reduction decided from the tier-1 root must not commit once a growth put a tier-2 root above it: deleting the old
-  // root and naming its child would drop the new root and the tier-1 node it indexes
+  /** Tier-1 root r over tier-0 placeholders: AbsoluteMinimum and k5 (naming `child`), linked to a tier-1 node s when
+    * `linked`. Completes with the root manager, r, s and the placeholder child
+    */
+  private def tierOneRoot(linked: Boolean) =
+    for
+      ikvos <- client.read(radicle)
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+
+      tx0 = TestTransactions.replaySafe(client.newTransaction())
+      _ = tx0.exclusiveLockRevision(radicle, ikvos.revision)
+      hosting <- alloc.allocateKeyValueObject()(using tx0)
+      child <- alloc.allocateKeyValueObject(Map[Key, Value]())(using tx0)
+      childValue = Value(child.toArray)
+      s <- alloc.allocateKeyValueObject(Map(k9 -> childValue), minimum = Some(k9))(using tx0)
+      r <- alloc.allocateKeyValueObject(Map(Key.AbsoluteMinimum -> childValue, k5 -> childValue),
+             right = if linked then Some(Value(KeyValueListPointer(k9, s).toArray)) else None)(using tx0)
+      _ <- tx0.commit()
+      _ <- waitForTransactionsToComplete()
+
+      tx1 = TestTransactions.replaySafe(client.newTransaction())
+      nodeAllocator = new SinglePoolNodeAllocator(client, Radicle.poolId)
+      fmgr = KVObjectRootManager.setNewRoot(client, hosting, Key(Array[Byte](0)),
+                Root(1, IntegerKeyOrdering, Some(r), nodeAllocator))(using tx1)
+      _ <- tx1.commit()
+      mgr <- fmgr
+    yield (mgr, r, s, child)
+
+  // A root that split has a right link until its growth commits: reducing it would orphan the sibling, and the growth
+  // would then build a root over two tiers
+  atest("a two-entry root with a right link is not reduced"):
+    for
+      (mgr, r, s, child) <- tierOneRoot(linked = true)
+      action = new JoinFinalizationAction(client, null, mgr, 1, k5, child)
+      _ = action.execute()
+      _ <- action.complete
+      _ <- waitForTransactionsToComplete()
+      (rootTier, _, orootNode) <- mgr.getFreshRootNode()
+      rState <- client.readOptional(r)
+    yield
+      rootTier shouldBe 1
+      orootNode.map(_.pointer) shouldBe Some(r)
+      rState.map(_.contents.keySet) shouldBe Some(Set(Key.AbsoluteMinimum))
+      rState.flatMap(_.right).map(v => KeyValueListPointer(v.bytes).pointer.id) shouldBe Some(s.id)
+
+  // The root the join decided to reduce is replaced before its root update: the update must abort and the retry reduce
+  // the stored root, not put the first child of the root it read in its place
+  atest("a reduction decided from a root replaced before its update retries from the stored root"):
+    for
+      (inner, r, _, child) <- tierOneRoot(linked = false)
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+      tx0 = TestTransactions.replaySafe(client.newTransaction())
+      child2 <- alloc.allocateKeyValueObject(Map[Key, Value]())(using tx0)
+      r2 <- alloc.allocateKeyValueObject(Map(Key.AbsoluteMinimum -> Value(child2.toArray),
+              k5 -> Value(child.toArray)))(using tx0)
+      _ <- tx0.commit()
+      _ <- waitForTransactionsToComplete()
+
+      replace = () =>
+        val tx = client.newTransaction()
+        for
+          _ <- inner.prepareRootUpdate(RootId(1, Some(r)), 1, Some(r2))(using tx)
+          _ <- tx.commit()
+          _ <- waitForTransactionsToComplete()
+        yield ()
+      action = new JoinFinalizationAction(client, null, new RacingRootManager(inner, replace), 1, k5, child)
+      _ = action.execute()
+      _ <- action.complete
+      _ <- waitForTransactionsToComplete()
+      root <- inner.readStoredRoot()
+    yield
+      root.tier shouldBe 0
+      root.orootObject.map(_.id) shouldBe Some(child2.id)
+
+  // A join at a split root whose growth has not run must not reduce it: the growth that follows would otherwise build
+  // an upper root without the tier-1 node it indexes. (With the right link the join makes no root update, so the
+  // `from` check is exercised by the unlinked test above.)
   atest("a reduction decided from a root that grew before its update leaves the upper root"):
     for
       ikvos <- client.read(radicle)
@@ -195,32 +271,23 @@ class JoinFinalizationActionSuite extends IntegrationTestSuite:
       inner <- fmgr
       _ <- waitForTransactionsToComplete()
 
-      // r2's growth commits between the join's read of the root and its root update
-      grown = scala.concurrent.Promise[Root]()
-      grow = () =>
-        val split = new SplitFinalizationAction(client, null, inner, 2, k9, r2)
-        split.execute()
-        for
-          _ <- split.complete
-          _ <- waitForTransactionsToComplete()
-          root <- inner.readStoredRoot()
-        yield
-          grown.success(root)
-          ()
-      action = new JoinFinalizationAction(client, null, new RacingRootManager(inner, grow), 1, k5, n1)
+      // The root has a right link, so the join only removes r's entry and makes no root update; r2's growth, which
+      // had not run, then commits
+      action = new JoinFinalizationAction(client, null, inner, 1, k5, n1)
       _ = action.execute()
       _ <- action.complete
       _ <- waitForTransactionsToComplete()
+      split = new SplitFinalizationAction(client, null, inner, 2, k9, r2)
+      _ = split.execute()
+      _ <- split.complete
+      _ <- waitForTransactionsToComplete()
 
-      grownRoot <- grown.future
       root <- inner.readStoredRoot()
       _ = root.tier shouldBe 2
       rootState <- client.read(root.orootObject.get.asInstanceOf[KeyValueObjectPointer])
       tierOne <- Future.sequence(rootState.contents.values.toList.map(v =>
                    client.read(KeyValueObjectPointer(v.value.bytes))))
     yield
-      grownRoot.tier shouldBe 2
-      root.orootObject.map(_.id) shouldBe grownRoot.orootObject.map(_.id)
       val indexed = tierOne.flatMap(_.contents.values.map(v => KeyValueObjectPointer(v.value.bytes).id))
       indexed should contain theSameElementsAs List(n0.id, n2.id)
 

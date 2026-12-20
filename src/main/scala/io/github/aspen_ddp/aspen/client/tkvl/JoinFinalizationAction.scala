@@ -142,7 +142,9 @@ class JoinFinalizationAction(val client: AspenClient,
           case Some(rootNode) =>
             // The root must still hold the deleted node's entry: this action runs at least once, and a repeat run
             // after the tree grew back to this tier would otherwise collapse a new two-entry root
-            if (tier == rootTier && rootNode.size == 2 && namesDeleteNode(rootNode))
+            // A root with a right link has split and its growth has not committed: reducing it would orphan its
+            // sibling, and the growth would then build a root over two tiers
+            if (tier == rootTier && rootNode.size == 2 && rootNode.link.isEmpty && namesDeleteNode(rootNode))
               setNewRoot(rootTier, ordering, rootNode)
             else
               deleteFromExistingTier(rootTier, ordering, rootNode)

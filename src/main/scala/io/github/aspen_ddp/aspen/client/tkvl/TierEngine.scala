@@ -471,7 +471,8 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * terms. Upper tiers are deleted through the tree's encoding. Every node is read fresh, never from the cache.
     * The root update names the root the deletion started from; if the root changed meanwhile (a growth or reduction
     * committed), it fails with `RootChanged` and the deletion starts over from a fresh read of the root: nodes already
-    * deleted read as proven deleted and are skipped.
+    * deleted read as proven deleted and are skipped. Only a `RootChanged` raised while staging restarts the deletion;
+    * a root change committed between staging and commit fails the commit, and the caller may run `deleteTree` again.
     */
   def deleteTree(deleteDataList: ListNode => Future[Unit]): Future[Unit] =
 
@@ -514,20 +515,36 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
         yield
           ()
 
+    def clearRoot(from: RootId): Future[Unit] =
+      val tx = client.newTransaction()
+      for
+        _ <- writeRoot.prepareRootUpdate(from, 0, None)(using tx)
+        _ <- tx.commit()
+        _ = rootManager.cache.clear()
+      yield
+        ()
+
+    // The root node reads as deleted: a restart after a race with a reduction can find the stored root naming a node
+    // the first pass deleted. A root still stored is cleared; none (a gone host) needs nothing.
+    def clearStaleRoot(): Future[Unit] =
+      writeRoot.readStoredRoot().flatMap: stored =>
+        if stored.orootObject.isDefined then
+          clearRoot(RootId(stored.tier, stored.orootObject)).recoverWith:
+            case _: RootChanged => deleteFromRoot()
+        else
+          Future.unit
+
     def deleteFromRoot(): Future[Unit] =
       writeRoot.getFreshRootNode().flatMap:
-        case (_, _, None) => Future.unit
+        case (_, _, None) => clearStaleRoot()
         case (tier, _, Some(node)) =>
           val encoding = encodingFor(node)
           val deleted =
             for
               path <- fetchRootNodes(encoding, List((tier, node)))
               _ <- rdelete(encoding, path)
-              tx = client.newTransaction()
-              _ <- writeRoot.prepareRootUpdate(RootId(tier, Some(node.pointer)), 0, None)(using tx)
-              _ <- tx.commit()
               // The cached root, and any upper-tier nodes cached during the deletion, name deleted nodes
-              _ = rootManager.cache.clear()
+              _ <- clearRoot(RootId(tier, Some(node.pointer)))
             yield
               ()
           deleted.recoverWith:

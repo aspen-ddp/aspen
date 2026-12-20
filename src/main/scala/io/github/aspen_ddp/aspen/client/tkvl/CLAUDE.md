@@ -253,3 +253,5 @@
   `deleteTree` the tiers below it). A head that still links to a node proven deleted fails the deletion rather than
   looping. A `StopRetrying` failure, from a callback included, fails the deletion with its reason, wherever in the list
   it happens. Nodes are read with the `reader` given (`deleteTree` passes each tier's root node's reader)
+- TKVL's finalization actions have no `limitKey` (unlimited). With `limitKey = Some(())` on `SplitFinalizationAction`
+  and `JoinFinalizationAction`, 10/10 `TKVLBatchSuite` runs passed (commit 025b25a9), so they could be limited.

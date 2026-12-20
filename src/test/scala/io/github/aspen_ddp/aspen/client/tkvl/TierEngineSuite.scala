@@ -129,6 +129,30 @@ class TierEngineSuite extends IntegrationTestSuite:
       assert(oroot.isEmpty)
       assert(upperRoot.orootObject.isEmpty)
 
+  // A reduction committed after the deletion read the root points the stored root at a node the deletion deletes: the
+  // restart reads that node as deleted, and must still clear the stored root
+  atest("deleteTree racing a root reduction clears the stored root"):
+    for
+      root <- multiTierTree()
+      (_, _, orootNode) <- root.getFreshRootNode()
+      child = KeyValueObjectPointer(orootNode.get.get(Key.AbsoluteMinimum).get.bytes)
+      reduce = () =>
+        val tx = client.newTransaction()
+        for
+          old <- root.readStoredRoot()
+          _ <- root.prepareRootUpdate(RootId(old.tier, old.orootObject), old.tier - 1, Some(child))(using tx)
+          _ <- tx.commit()
+          _ <- waitForTransactionsToComplete()
+        yield ()
+      engine = new TierEngine(client, new RacingRootManager(root, reduce))
+      _ <- engine.deleteTree: node =>
+        NodeEncoding(TreeKind.KeyValueObjects).deleteList(client, NodeLink(Key.AbsoluteMinimum, node.pointer),
+          node.ordering, None)
+      _ <- waitForTransactionsToComplete()
+      stored <- root.readStoredRoot()
+    yield
+      assert(stored.orootObject.isEmpty)
+
   // The root update of a deletion names the root it read; a growth committed after that read makes it start over
   // from the grown root, which it then deletes too, rather than clear the root and leave the grown one allocated
   atest("deleteTree racing a root growth starts over and leaves the tree empty"):

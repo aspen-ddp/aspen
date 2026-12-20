@@ -324,7 +324,7 @@ the client.
 * `commitVoters(voters, incarnations)`: `voters` is `Some(set)` if the prepare replies of this driver's current round
   (`peerDispositions`, reset by `nextRound`) hold commit votes reaching the write threshold for every referenced
   object (`countedCommitVoters`), else `None` (the outcome came from another
-  driver, a relay or an accepted value, or the current round heard too few). Any such set covers T: its votes are
+  driver or a relay, or the current round heard too few). Any such set covers T: its votes are
   fixed and durable, so a commit voter of an earlier round outside it needs no entry. `incarnations` is every store's incarnation heard in any prepare reply of any
   round; a store that reported two different incarnations is recorded as unknown for good (`recordIncarnation`).
 
@@ -452,8 +452,8 @@ Mechanism and proofs: paxos-transactions.md (transaction horizon), `server/trans
   answers `amnesiac` for T started before its `acceptorSince`. A Tx created from a cached outcome (`Tx.outcomeDecided`)
   answers that outcome as the cache now holds it (`Tx.statusForExpiry`), so an observer adopts it. A Tx resolved
   through its UnackedCommits entry answers, as any resolved Tx does, before it is frozen, but reports its saved
-  status (`Unresolved`, its vote and accept) until finalized, so no observer adopts a non-late commit from it. Its
-  accepted value may still change after such a reply; that is harmless, since T committed (its entry exists): an
+  status (`Unresolved`, its vote and accept) until finalized, so no observer adopts a non-late commit from it. It
+  never accepts anything after such a reply (T committed, so by L1 no abort is proposed); and in any case an
   observer's commit is right, and an observer's discard is one a committed T allows (a commit voter discards only after
   a lookup finds no entry, and every store that sent no `TxCommitted` gets the marks the finalizer writes). An
   unresolved Tx answers only once frozen with its objects loaded (a commit vote only once durable, `Tx.voteDurable`), or muted for
@@ -679,7 +679,7 @@ state, and no tally, which offline stores can only leave undecided, turns abort 
 * **Entry found naming its own incarnation, or none** (`Tx.unackedCommitFound`): it resolves committed without
   writing the status cache and applies its saved update; it keeps its CRL and acceptor state and waits for
   `TxFinalized` (or its driver, which now holds the proof, or expiry); a stub replaces its state when it is forgotten.
-  An entry names none when the finalizing driver did not count the votes (it learned commit from an accepted value, a
+  An entry names none when the finalizing driver did not count the votes (it learned commit from a
   `TxResolved` or a relay) and never heard from the store. That store may hold the counted vote the commit relied on:
   for a pool with `t = r` (Replication(3, 2)), the original driver dying before its marker wrote, plus one lost prepare,
   leaves T at one other store, below the read threshold, so reconcile could never restore it. Every Tx that looks up

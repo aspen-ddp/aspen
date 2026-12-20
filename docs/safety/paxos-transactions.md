@@ -837,11 +837,14 @@ threshold (1 s) or more after T started is logged (`Tx.reportLateClientPrepare`,
   own `VoteCommit` plus provers and stores that never saw T. Adopting there would re-run the finalizer and re-apply
   T, the replay late resolution exists to prevent. A commit-certain tally needs `t` voters per object all still
   holding T, the same condition under which a driver without a proof resolves. Otherwise it waits: for more replies,
-  a late `TxResolved`/`TxFinalized` (condition 2), or expiry.
+  a late `TxResolved`/`TxFinalized` (condition 2), or expiry. A replay is not excluded altogether: if `t` voters per
+  object all missed `TxFinalized`, any driver, proof holder or not, tallies commit-certain and runs the finalizer
+  again, non-late. That is harmless (actions are idempotent; the cost is extra marks and repair passes, section 12),
+  as re-proposing an accepted commit was before.
 * **Late condition 1.** A proof plus a current-round prepare quorum of valid acceptors none of whose promises carries
-  `VoteCommit` (an accepted abort is no evidence either way): `resolveLate`. Argument: every commit rests on commit
-  voters that intersect every primary quorum: a commit-certain tally has `t` of them in the primary pool (the primary
-  object is there), and expiry commits have `vc >= t` (A) or `vc > w - t` (F). A commit voter keeps its Tx, and with it
+  `VoteCommit` (an accepted abort is no evidence either way): `resolveLate`. Argument: a tally commit has `t` commit
+  voters in the primary pool (the primary object is there), which intersect every primary quorum; expiry commits are
+  excluded by the horizon gate below, since their voters are frozen and send no promise. A commit voter keeps its Tx, and with it
   answers every prepare with its vote (or its resolution), until `TxFinalized`, a late outcome or an expiry
   conclusion; a muted (rebuilt) voter sends no promise, and a frozen one is past the horizon. So a quorum of promises
   none of which shows a commit vote means T's finalization completed. A prover is not a commit voter, and its promise

@@ -158,11 +158,12 @@ cannot both gather a write threshold of commit votes on one object: the votes ho
 is a majority. So once every object has its pool's write threshold of commit votes, commit is the only outcome the
 transaction can have, and the client completes `Committed` on those votes alone, without waiting for the leader.
 
-Consensus among the DataStores is ordinary single-decree Paxos, unchanged. The designated leader tallies the votes
-from the Promises, proposes commit or abort, sends the Accept messages, and announces the outcome to the stores and
-the client once a quorum has accepted it. There is no commit-only round 1 and no self-generated Accept: any round
-may choose either value. The stores learn the outcome on the leader's path, so it takes longer for them to learn it
-than for the client. Abort is never learned from votes.
+The designated leader tallies the votes from the Promises. When every object has its write threshold of commit votes,
+it announces commit to the stores and the client at once: the durable votes already decide it, so there is no Accept
+round, and a commit costs each store a single CRL write, its vote. When some object can no longer reach its write
+threshold, the leader proposes abort through ordinary single-decree Paxos, whose only value is abort: it sends the
+Accept messages and announces abort once a quorum has accepted it. The stores learn the outcome from the leader, so
+it takes them a little longer than the client. Abort is never learned from votes.
 The client completes `Aborted` only on the leader's message, after Paxos has chosen abort. Aborts are not the fast
 path, since the client retries them anyway.
 
@@ -173,8 +174,8 @@ On such a prepare, a DataStore that has not yet voted never checks the transacti
 commit at once if an object it hosts already shows the transaction's update. Otherwise it waits (up to 5 seconds) for
 the client's own prepare, and votes abort if none arrives. Recovery therefore never gathers fresh commit votes. But no
 driver ever proposes abort unless its tally is abort-certain: some object has too few possible commit votes left to
-ever reach its write threshold. Otherwise it waits, or proposes a value its promise quorum already accepted. If enough
-stores voted commit, recovery commits.
+ever reach its write threshold. Otherwise it waits, or re-proposes an abort its promise quorum already accepted. If
+enough stores voted commit, recovery commits.
 
 One reason transactions are intended to commit/abort as fast as possible is that once a DataStore 
 votes to commit a transaction, the objects it hosts are locked to that transaction until the 
@@ -190,13 +191,13 @@ A driver tallies the votes per object, against the `w` (width) and `t` (write th
 
 1. Abort-certain, `w - a < t`: the object can no longer reach `t` commit votes. Any abort-certain object makes the
    proposal abort, so abort needs more than `w - t` abort votes on some object.
-2. Commit-certain, `c >= t`, on every object: the proposal is commit.
+2. Commit-certain, `c >= t`, on every object: the driver resolves commit at once, with no Accept.
 3. Otherwise the tally is undecided and the driver waits. A store that is silent, or answers `Undetermined` (it
    learned the outcome before voting), casts no vote, so a lack of commit votes alone never aborts. A promise quorum
-   that reports an accepted value lets the round re-propose it.
+   that reports an accepted abort lets the round re-propose it.
 
-No timestamps are compared. Votes are immutable and only accumulate, so drivers that see the same votes propose the
-same value. An undecided tally never proposes abort, however long it waits; such a transaction ends by expiry
+No timestamps are compared. Votes are immutable and only accumulate, so drivers that see the same votes reach the
+same outcome. An undecided tally never proposes abort, however long it waits; such a transaction ends by expiry
 (see the next section). Contention is expensive to resolve, so applications should be designed to avoid it in the common case.
 
 ### The Transaction Horizon
@@ -220,7 +221,7 @@ would take it for a new one. Aspen prevents this by bounding the lifetime of eve
 
 Expiry has three possible results:
 
-1. **Commit**, when the votes or an accepted commit prove that commit is the only outcome the transaction can have had.
+1. **Commit**, when the votes prove that commit is the only outcome the transaction can have had.
 2. **Discard**, when an accepted abort, or too few commit votes, rules a commit out.
 3. **Hold**, when the replies do not settle it, typically because a store is offline and could have cast the deciding
    vote. The stores keep asking, and the transaction's objects stay locked until the missing store returns or is

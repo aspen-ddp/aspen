@@ -61,9 +61,14 @@
   alone concurrent joins emptied a node with no removal pending, which kept the tree from reducing. On KV trees
   `insert` is checked per key, like a tier-0 write, so a tier's split actions commit side by side: requiring the
   revision made every action of a tier contend for one node, each round committing one and backing the rest off
-  further (amoebas3's 64-writer prefill: 10-15 aborts each, 20-50 s of backoff). Inserts only grow a node; one they
-  overfill (even past what a split in two can hold) is split by the next planner that reads it, into as many nodes
-  as it needs (`splitPlan`). A removal that read the node before an insert, which moves no KV revision, may still
+  further (amoebas3's 64-writer prefill: 10-15 aborts each, 20-50 s of backoff). Inserts only grow a node, and those
+  running together can overfill it (even past what a split in two can hold): each action therefore settles the node
+  holding its entry after its insert (`NodeEncoding.settle`, `KeyValueListNode.planSettle`), splitting it into as
+  many nodes as it needs if it is over its size. The settle step re-reads the node with a settled read (bounded by
+  `SettleReadLimit`), which reflects every insert committed before it, so the action whose insert commits last leaves
+  the node within its size even if no later insert reaches it; an ordinary read can miss a concurrent insert, and
+  the descent hands back the root node as read before the insert. Any planner also splits a node it reads over its
+  size (`splitPlan`). A removal that read the node before an insert, which moves no KV revision, may still
   plan it empty: its join keeps the inserted key, and the tail removal it leaves finds the key and removes nothing.
 - Left to right navigation in a tier is guaranteed to be consistent. Navigation between tiers is not
 - Readers: every `ListNode` carries the `ObjectReader` it was read with (`ListNode.reader`), and the entry walks,

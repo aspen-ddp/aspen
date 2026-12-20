@@ -39,6 +39,17 @@ trait NodeEncoding:
   // DataObject trees every write requires the node's revision, inserts included. Tier 0 is written through
   // `applyBatch`.
 
+  /** Splits `node` if it is over `maxNodeSize`, calling `prepareForSplit` for each new node: true when a split is
+    * staged, false (staging nothing) when the node fits. Per-key inserts into a KeyValue node can together leave it
+    * over its size, and one that no later write reaches stays so (`KeyValueListNode.planSettle`). Every DataObject
+    * write requires the node's revision and checks the size it leaves, so the default stages nothing.
+    */
+  def settle(node: ListNode,
+             maxNodeSize: Int,
+             allocator: ObjectAllocator,
+             prepareForSplit: (Key, ObjectPointer) => Future[Unit])(using Transaction): Future[Boolean] =
+    Future.successful(false)
+
   /** Inserts or replaces `key` in `node`, which must be the node whose range holds `key`. A node that would grow
     * past `maxNodeSize` is split: the new right node is allocated from `allocator` and `prepareForSplit` is called
     * with its minimum and pointer. `requirement` is a `PutRequirement` (`Checked` by default); encodings that cannot

@@ -89,18 +89,46 @@ class SplitFinalizationAction(val client: AspenClient,
                 Future.unit
 
               case Right(node) =>
-                node.get(newMinimum) match {
-                  case Some(v) if java.util.Arrays.equals(v.bytes, newNode.toArray) => Future.unit // Already indexed
-                  case _ =>
-                    for {
-                      nodeSize <- rootManager.getMaxNodeSize(tier)
-                      alloc <- rootManager.getAllocatorForTier(tier)
-                      _ <- prepareInsert(node, newNodeState.revision, nodeSize, alloc)
-                    } yield ()
-                }
+                for {
+                  nodeSize <- rootManager.getMaxNodeSize(tier)
+                  alloc <- rootManager.getAllocatorForTier(tier)
+                  _ <- node.get(newMinimum) match {
+                    case Some(v) if java.util.Arrays.equals(v.bytes, newNode.toArray) => Future.unit // Already indexed
+                    case _ => prepareInsert(node, newNodeState.revision, nodeSize, alloc)
+                  }
+                  _ <- settle(rootTier, ordering, rootNode, nodeSize, alloc)
+                } yield ()
             }
         }
       }
+
+      /** Splits the node holding the entry if it is over its size. The inserts of a tier's split actions are checked
+        * per key, so those running together can leave their node over its size, and no later insert need reach it
+        * to split it (`KeyValueListNode.planSettle`). Each action settles its node after its insert, reading it again
+        * with a settled read, which reflects every insert committed before it began, even one the stores have not
+        * applied yet: so the action whose insert commits last sees all of them, and leaves the node within its size.
+        * (An ordinary read could miss a concurrent insert, or this action's own, and the descent hands back the root
+        * node as read before the insert.) A split that aborts (a racing insert or settle) retries the whole action,
+        * which finds the entry present and settles again.
+        */
+      def settle(rootTier: Int, ordering: KeyOrdering, rootNode: ListNode, nodeSize: Int,
+                 alloc: ObjectAllocator): Future[Unit] =
+        TierEngine.fetchContainingNode(client, rootTier, tier, ordering, newMinimum, rootNode, Set()).flatMap {
+          case Left(_) => Future.unit
+          case Right(located) =>
+            val reader = client.settledReaderBy(SplitFinalizationAction.SettleReadLimit.fromNow)
+            TierEngine.encodingFor(located).read(reader, located.pointer, located.minimum, ordering,
+              s"Settling tier $tier node ${located.pointer.id}").flatMap { node =>
+              given tx: Transaction = client.newTransaction()
+              def onSplit(min: Key, ptr: ObjectPointer): Future[Unit] = {
+                SplitFinalizationAction.addToTransaction(rootManager, tier+1, min, ptr, tx)
+                Future.unit
+              }
+              TierEngine.encodingFor(node).settle(node, nodeSize, alloc, onSplit).flatMap { staged =>
+                if staged then tx.commit().map(_ => ()) else Future.unit
+              }
+            }
+        }
 
       // Fresh, never cached: a retry after a collision, or a repeat run, must see what the last attempt changed
       rootManager.getFreshRootNode().flatMap { t =>
@@ -136,6 +164,11 @@ class SplitFinalizationAction(val client: AspenClient,
 
 object SplitFinalizationAction extends RegisteredTypeFactory with FinalizationActionFactory {
   val typeUUID: UUID = UUID.fromString("68C3D242-CEA0-49D7-AA14-AB8E16D32FAD")
+
+  /** How long the settle step's read may wait for the node's lock holders to resolve; past it the attempt fails and
+    * the action retries
+    */
+  val SettleReadLimit: scala.concurrent.duration.FiniteDuration = scala.concurrent.duration.Duration(10, "seconds")
 
   def createFinalizationAction(client: AspenClient,
                                txd: TransactionDescription,

@@ -55,6 +55,14 @@ object KeyValueNodeEncoding extends NodeEncoding:
     given ExecutionContext = n.reader.client.clientContext
     KeyValueListNode.insert(n, n.ordering, key, value, maxNodeSize, allocator, prepareForSplit, requirement)
 
+  override def settle(node: ListNode,
+                      maxNodeSize: Int,
+                      allocator: ObjectAllocator,
+                      prepareForSplit: (Key, ObjectPointer) => Future[Unit])(using Transaction): Future[Boolean] =
+    val n = kvNode(node)
+    given ExecutionContext = n.reader.client.clientContext
+    KeyValueListNode.settle(n, maxNodeSize, allocator, prepareForSplit)
+
   /** `maxNodeSize` is not needed: `KeyValueListNode.planJoin` only joins when the result is no larger than the right node */
   def delete(node: ListNode, key: Key, maxNodeSize: Int, prepareForJoin: (Key, ObjectPointer) => Future[Unit])
             (using Transaction): Future[Boolean] =

@@ -894,6 +894,18 @@ object KeyValueListNode extends Logging {
     }
   }
 
+  /** The split of a node read over `maxNodeSize`, or None when it fits. Concurrent inserts of disjoint keys leave a
+    * node over its size: each checks only its own insert against the node it read. Any later write's planner splits
+    * such a node, but a node that no later write reaches stays over, so `SplitFinalizationAction`, whose per-key
+    * inserts into an upper tier overfill nodes whenever a tier grows quickly, settles the node it inserted into. The
+    * split is balanced (nothing is written, so no end split), into as many nodes as the content needs.
+    */
+  def planSettle(shape: NodeShape, maxNodeSize: Int): Option[ChangePlan] =
+    val size = pairsSize(shape.ida, shape.contents) +
+      exactOverhead(shape.ida, shape.minimum, shape.maximum, shape.tail, shape.contents.size)
+    if size <= maxNodeSize then None
+    else Some(splitPlan(shape, Nil, shape.contents, Set(), maxNodeSize)(_ => Nil))
+
   /** Operations that delete `key` from the node and absorb the right node `source` into it, or None when the
     * joined node would be larger than `source` is, since only `source` is known to fit. That happens when the node's
     * minimum key is longer than the right node's. The node then simply loses the key.
@@ -1174,6 +1186,18 @@ object KeyValueListNode extends Logging {
         }
     }
   }
+
+  /** Splits `node` if it is over `maxNodeSize` (`planSettle`), calling `prepareForSplit` for each new node. True when
+    * a split is staged; false, staging nothing, when the node fits
+    */
+  private[tkvl] def settle(node: KeyValueListNode,
+                           maxNodeSize: Int,
+                           allocator: ObjectAllocator,
+                           prepareForSplit: (Key, KeyValueObjectPointer) => Future[Unit]
+                          )(using tx: Transaction, ec: ExecutionContext): Future[Boolean] =
+    planSettle(node.shape, maxNodeSize) match
+      case None => Future.successful(false)
+      case Some(plan) => applyChange(node, plan, allocator, prepareForSplit).map(_ => true)
 
   /** Points `node`, the predecessor of a node being removed from the list, at `newLink`, the removed node's link.
     * Splits `node` if the new link does not fit, calling `prepareForSplit` for each new node. See `planRelink`.

@@ -98,6 +98,14 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
       val index = indexFor(key)
       applyPlan(index, planInsert(shapeOf(nodes(index)), key, value, maxNodeSize, PutRequirement.Checked))
 
+    /** Splits the node at `index` if it is over the limit, as `SplitFinalizationAction` settles a node */
+    def settle(index: Int): Boolean =
+      planSettle(shapeOf(nodes(index)), maxNodeSize) match
+        case None => false
+        case Some(plan) =>
+          applyPlan(index, plan)
+          true
+
     def rename(oldKey: Key, newKey: Key): Unit =
       val index = indexFor(oldKey)
       applyPlan(index, planRename(shapeOf(nodes(index)), oldKey, newKey, maxNodeSize))
@@ -332,6 +340,20 @@ class KeyValueNodePlanSuite extends AnyFunSuite:
       tier.checkInvariants("overfilled insert")
       assert(tier.nodes.size > 2)
       assert(tier.entries.map(_._1) == before :+ key(0, 200))
+
+    test(s"settling a node over the limit splits it into nodes within it, keeping every entry ($idaName)"):
+      val tier = overfilledTier(ida, 512)
+      val before = tier.entries.map(_._1)
+      assert(tier.settle(0))
+      tier.checkInvariants("settled")
+      assert(tier.nodes.size > 2)
+      assert(tier.entries.map(_._1) == before)
+      assert(tier.nodes.indices.forall(i => !tier.settle(i)))
+
+    test(s"settling a node within the limit plans nothing ($idaName)"):
+      val tier = new Tier(ida, 512)
+      tier.nodes = Vector(tier.nodes(0).copy(content = filled(ida, 512, Key.AbsoluteMinimum, None, None, 0, 40)))
+      assert(planSettle(tier.shapeOf(tier.nodes(0)), 512).isEmpty)
 
     test(s"a rename in a node over the limit that no split into two can hold splits it into more ($idaName)"):
       val tier = overfilledTier(ida, 512)

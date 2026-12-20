@@ -67,12 +67,10 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   finalizer creation; so is one whose `execute()` throws (caught in `Finalizer`), so the marker is never orphaned
 - Finalization gates (`server/FinalizationGates`, one set per host in its `RegisteredTransactionFinalizerFactory`):
   at most `finalization-concurrency` (host config, default 16) actions of each class and key that asks
-  (`FinalizationAction.limitKey`: AllocationFinalizationAction, keyed by pool) execute at once on a host, or one at a
-  time for a class with `limitOneAtATime` (TKVL's SplitFinalizationAction, keyed by tree and tier, whose inserts into
-  one node otherwise abort one another); keys keep
-  finalization's upward dependency (CrlAdmission): an action never waits behind one writing another pool or tier; the
-  rest wait in arrival order, holding only their description. Others, the marker and TKVL's join action included, are
-  never gated. An action keeps its place
+  (`FinalizationAction.limitKey`: AllocationFinalizationAction, keyed by pool) execute at once on a host; keys keep
+  finalization's upward dependency (CrlAdmission): an action never waits behind one writing another pool; the rest wait in
+  arrival order, holding only their description. Others, the marker and TKVL's actions included, are never gated
+  (a tier's split actions insert side by side, `client/tkvl/CLAUDE.md`). An action keeps its place
   until it settles, even when cancelled; one cancelled before its turn never executes. Without them a burst of
   allocations ran every AllocationFinalizationAction at once, each holding decoded copies of the allocation tree's
   shared node while the inserts committed one at a time, until the host ran out of heap. Gated actions delay their

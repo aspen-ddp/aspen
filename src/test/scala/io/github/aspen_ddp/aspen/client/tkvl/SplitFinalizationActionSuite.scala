@@ -54,20 +54,6 @@ class SplitFinalizationActionSuite extends IntegrationTestSuite:
 
   private val reason = "cannot re-add once the node is gone: its revision lock fails"
 
-  // Its inserts into one upper-tier node commit one after another: run together, all but one abort each round and
-  // back off, and the last of a burst waited out tens of seconds of backoff after the others were done
-  atest("split FAs run one at a time per tree and tier"):
-    for
-      (mgr, _, n1) <- tierOneTree()
-      (other, _, _) <- tierOneTree()
-    yield
-      def key(m: RootManager, tier: Int) = new SplitFinalizationAction(client, null, m, tier, k5, n1).limitKey
-      new SplitFinalizationAction(client, null, mgr, 1, k5, n1).limitOneAtATime shouldBe true
-      key(mgr, 1) shouldBe defined
-      key(mgr, 1) shouldBe key(mgr, 1)
-      key(mgr, 1) should not be key(mgr, 2)
-      key(mgr, 1) should not be key(other, 1)
-
   atest("upper-tier inserts of different keys planned from the same read of a node both commit"):
     // Checked per key, not under the node's revision, so that the split actions of one tier do not serialize
     val k7 = Key(7)

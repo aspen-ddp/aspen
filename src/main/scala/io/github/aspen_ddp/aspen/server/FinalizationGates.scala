@@ -8,8 +8,7 @@ import scala.collection.mutable
 import scala.concurrent.{Future, Promise}
 
 /** A host's limits on the finalization actions running at once: at most `perType` actions of each class and key, for
-  * the classes that ask for it (`FinalizationAction.limitKey`), or one for those that ask to run one at a time
-  * (`FinalizationAction.limitOneAtATime`), the others waiting their turn in arrival order
+  * the classes that ask for it (`FinalizationAction.limitKey`), the others waiting their turn in arrival order
   * (`RegisteredTransactionFinalizerFactory.Finalizer`). Every other action executes at once.
   *
   * Without them a burst of committed transactions starts every action at once. Actions whose transactions update one
@@ -21,10 +20,8 @@ import scala.concurrent.{Future, Promise}
   * The limit is per class and key, not one for all, so an action never queues behind another type's, nor behind one
   * writing another pool: CRL admission avoids deadlock only because finalization depends upward (CrlAdmission), and
   * one queue across pools would put an action writing a higher tier behind actions waiting for admission to a lower
-  * tier that is full of transactions waiting for it. Only classes that ask are limited: TKVL's split action, one at a
-  * time per tree and tier, so its inserts into one upper-tier node no longer abort one another; its join action is
-  * not. The missed-update marker is never limited: it runs at once, whatever the other actions do
-  * (transaction-recovery 4.4).
+  * tier that is full of transactions waiting for it. Only classes that ask are limited; TKVL's actions do not. The
+  * missed-update marker is never limited: it runs at once, whatever the other actions do (transaction-recovery 4.4).
   */
 final class FinalizationGates(val perType: Int):
   require(perType > 0, s"perType must be positive, not $perType")
@@ -36,7 +33,7 @@ final class FinalizationGates(val perType: Int):
     action match
       case _: MissedUpdateFinalizationAction => None
       case _ => action.limitKey.map(key => gates.computeIfAbsent((action.getClass, key), _ =>
-        new FinalizationGates.Gate(if action.limitOneAtATime then 1 else perType)))
+        new FinalizationGates.Gate(perType)))
 
 object FinalizationGates:
   /** The default `perType`: with an allocation action holding about 15 MB at its peak, about 240 MB per pool */

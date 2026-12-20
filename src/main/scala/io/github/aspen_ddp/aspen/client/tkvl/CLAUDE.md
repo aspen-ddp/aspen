@@ -258,8 +258,6 @@
   `deleteTree` the tiers below it). A head that still links to a node proven deleted fails the deletion rather than
   looping. A `StopRetrying` failure, from a callback included, fails the deletion with its reason, wherever in the list
   it happens. Nodes are read with the `reader` given (`deleteTree` passes each tier's root node's reader)
-- `SplitFinalizationAction` runs one at a time per tree and tier on a host (`limitKey` = root manager type, encoding
-  and tier; `limitOneAtATime`; `server.FinalizationGates`): its inserts into one upper-tier node can only commit one
-  after another, and a burst run together (amoebas3's 64-writer prefill) aborted one another 10-15 times each, the
-  last waiting out 20-50 s of `retryUntilSuccessful` backoff after the others were done. `JoinFinalizationAction`
-  and `TailRemovalFinalizationAction` are not limited
+- TKVL's finalization actions have no `limitKey` (unlimited): a tier's split actions insert side by side (per-key
+  checks, above), so running them one at a time per tree and tier, as was done while their inserts required the
+  node's revision, would only serialize them

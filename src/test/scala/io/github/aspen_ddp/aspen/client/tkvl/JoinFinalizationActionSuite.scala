@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.Radicle
-import io.github.aspen_ddp.aspen.common.objects.{Insert, IntegerKeyOrdering, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, SetRight, IntegerKeyOrdering, Key, KeyValueObjectPointer, Value}
 
 import scala.concurrent.Future
 
@@ -240,10 +240,53 @@ class JoinFinalizationActionSuite extends IntegrationTestSuite:
       root.tier shouldBe 0
       root.orootObject.map(_.id) shouldBe Some(child2.id)
 
-  // A join at a split root whose growth has not run must not reduce it: the growth that follows would otherwise build
-  // an upper root without the tier-1 node it indexes. (With the right link the join makes no root update, so the
-  // `from` check is exercised by the unlinked test above.)
+  // The root the join decided to reduce (no right link then) splits and grows to a tier-2 root before the join's root
+  // update: the join must abort, and the retry joins within tier 1, leaving the upper root and every tier-0 node. The
+  // split's right link changes r, so the reduction's delete of r as read also aborts it: the `from` check is shown by
+  // the replaced-root test above, which changes the stored root without touching r
   atest("a reduction decided from a root that grew before its update leaves the upper root"):
+    for
+      (inner, r, _, child) <- tierOneRoot(linked = false)
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+      // r: AbsoluteMinimum -> child, k5 -> child (the join's entry). The hook splits off r2 (k9 -> n2) and grows
+      txn = TestTransactions.replaySafe(client.newTransaction())
+      n2 <- alloc.allocateKeyValueObject(Map[Key, Value]())(using txn)
+      _ <- txn.commit()
+      _ <- waitForTransactionsToComplete()
+
+      grow = () =>
+        val tx = client.newTransaction()
+        for
+          current <- client.read(r)
+          r2 <- alloc.allocateKeyValueObject(Map(k9 -> Value(n2.toArray)), minimum = Some(k9))(using tx)
+          _ = tx.update(r, Some(current.revision), None, Nil,
+                List(new SetRight(KeyValueListPointer(k9, r2).toArray)))
+          _ <- tx.commit()
+          _ <- waitForTransactionsToComplete()
+          split = new SplitFinalizationAction(client, null, inner, 2, k9, r2)
+          _ = split.execute()
+          _ <- split.complete
+          _ <- waitForTransactionsToComplete()
+        yield ()
+      action = new JoinFinalizationAction(client, null, new RacingRootManager(inner, grow), 1, k5, child)
+      _ = action.execute()
+      _ <- action.complete
+      _ <- waitForTransactionsToComplete()
+
+      root <- inner.readStoredRoot()
+      _ = root.tier shouldBe 2
+      rootState <- client.read(root.orootObject.get.asInstanceOf[KeyValueObjectPointer])
+      tierOne <- Future.sequence(rootState.contents.values.toList.map(v =>
+                   client.read(KeyValueObjectPointer(v.value.bytes))))
+    yield
+      val tierZero = tierOne.flatMap(_.contents.values.map(v => KeyValueObjectPointer(v.value.bytes).id))
+      tierZero should contain theSameElementsAs List(child.id, n2.id)
+
+  // A join at a split root whose growth has not run must leave the root alone (it only removes its own entry): a
+  // reduction would orphan the sibling, and the growth that follows would build an upper root over two tiers. With the
+  // right link the join makes no root update, so the `from` check is exercised by the two tests around this one.
+  atest("a join at a split root leaves it for its growth"):
     for
       ikvos <- client.read(radicle)
       pool <- client.getStoragePool(Radicle.poolId)

@@ -80,12 +80,26 @@ trait RootManager {
 
   def getMaxNodeSize(tier: Int): Future[Int]
 
-  def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit]
+  /** Stages the replacement of the root by `onewRoot` at `newTier`, provided the stored root is still `from`, the
+   *  root its caller decided from: every root write names the root it replaces. Reads the root fresh; if that read
+   *  does not match `from`, aborts the transaction with `RootChanged`, staging nothing. Otherwise the update requires
+   *  that same read's revision, so a root change committed after the read aborts it too.
+   */
+  def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])
+                       (using tx: Transaction): Future[Unit]
 
   def encode(): Array[Byte]
 
   def typeId: RootManagerTypeId
 }
+
+/** A root as a caller read it, to name the root it replaces in `RootManager.prepareRootUpdate`: the tier and the root
+  * node's pointer (`None` for an empty tree)
+  */
+final case class RootId(tier: Int, root: Option[ObjectPointer]):
+  /** True if `tier` and `root` name this root (pointers compared by object id) */
+  def matches(tier: Int, root: Option[ObjectPointer]): Boolean =
+    this.tier == tier && this.root.map(_.id) == root.map(_.id)
 
 object RootManager:
 

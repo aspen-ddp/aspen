@@ -83,6 +83,13 @@ final case class WrongTreeKind(expected: TreeKind, actual: TreeKind) extends Key
 final case class RootAlreadyModified(pointer: ObjectPointer) extends KeyValueError:
   override def getMessage: String = s"TKVL root object ${pointer.id} is already modified in this transaction"
 
+/** A root update (`RootManager.prepareRootUpdate`) found the stored root, `found`, other than the one its caller
+  * decided from, `expected`: another root change committed in between. The transaction is aborted with nothing
+  * staged; a retry reads the root afresh and decides again.
+  */
+final case class RootChanged(expected: RootId, found: RootId) extends KeyValueError:
+  override def getMessage: String = s"TKVL root changed from $expected to $found before its update"
+
 /** The object hosting the tree's root, `pointer`, is proven deleted, so the tree is gone: it reads as empty, and a
   * write to it (a root update, the initial node, a requirement that it stays empty) fails with this, aborting the
   * transaction. Object ids are never reused, so the tree cannot come back.

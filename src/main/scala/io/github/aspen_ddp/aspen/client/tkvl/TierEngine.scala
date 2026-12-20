@@ -469,6 +469,9 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
   /** Deletes every node of the tree, then updates the root to an empty tree. `deleteDataList` deletes the tier-0
     * list starting at the leftmost tier-0 node it is handed, which lets a facade visit each entry in its own
     * terms. Upper tiers are deleted through the tree's encoding. Every node is read fresh, never from the cache.
+    * The root update names the root the deletion started from; if the root changed meanwhile (a growth or reduction
+    * committed), it fails with `RootChanged` and the deletion starts over from a fresh read of the root: nodes already
+    * deleted read as proven deleted and are skipped.
     */
   def deleteTree(deleteDataList: ListNode => Future[Unit]): Future[Unit] =
 
@@ -511,25 +514,26 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
         yield
           ()
 
-    for
-      (tier, ordering, onode) <- writeRoot.getFreshRootNode()
-
-      _ <- onode match
-        case None => Future.unit
-        case Some(node) =>
+    def deleteFromRoot(): Future[Unit] =
+      writeRoot.getFreshRootNode().flatMap:
+        case (_, _, None) => Future.unit
+        case (tier, _, Some(node)) =>
           val encoding = encodingFor(node)
-          for
-            path <- fetchRootNodes(encoding, List((tier, node)))
-            _ <- rdelete(encoding, path)
-            tx = client.newTransaction()
-            _ <- writeRoot.prepareRootUpdate(0, None)(using tx)
-            _ <- tx.commit()
-            // The cached root, and any upper-tier nodes cached during the deletion, name deleted nodes
-            _ = rootManager.cache.clear()
-          yield
-            ()
-    yield
-      ()
+          val deleted =
+            for
+              path <- fetchRootNodes(encoding, List((tier, node)))
+              _ <- rdelete(encoding, path)
+              tx = client.newTransaction()
+              _ <- writeRoot.prepareRootUpdate(RootId(tier, Some(node.pointer)), 0, None)(using tx)
+              _ <- tx.commit()
+              // The cached root, and any upper-tier nodes cached during the deletion, name deleted nodes
+              _ = rootManager.cache.clear()
+            yield
+              ()
+          deleted.recoverWith:
+            case _: RootChanged => deleteFromRoot()
+
+    deleteFromRoot()
 
   /** See `TieredKeyValueList.splitTree`. It writes the upper-tier nodes on its path, so it reads them fresh. Once the
     * split commits, this instance's cached upper tiers would route lookups of the moved keys into the new tree, so

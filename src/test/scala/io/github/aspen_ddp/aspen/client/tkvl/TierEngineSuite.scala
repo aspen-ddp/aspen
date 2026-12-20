@@ -5,12 +5,13 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 import java.util.UUID
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyOrdering, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 
 import scala.concurrent.Future
+import scala.util.{Failure, Success}
 
 class TierEngineSuite extends IntegrationTestSuite:
 
@@ -44,7 +45,8 @@ class TierEngineSuite extends IntegrationTestSuite:
       Future.failed(new NotImplementedError)
     def getAllocatorForTier(tier: Int): Future[ObjectAllocator] = Future.failed(new NotImplementedError)
     def getMaxNodeSize(tier: Int): Future[Int] = Future.failed(new NotImplementedError)
-    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+    def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])
+                         (using tx: Transaction): Future[Unit] =
       Future.failed(new NotImplementedError)
     def encode(): Array[Byte] = Array()
     def typeId: RootManagerTypeId = RootManagerTypeId(new UUID(0, 0))
@@ -120,9 +122,43 @@ class TierEngineSuite extends IntegrationTestSuite:
         NodeEncoding(TreeKind.KeyValueObjects).deleteList(client, NodeLink(Key.AbsoluteMinimum, node.pointer),
           node.ordering, None)
       (numTiers, _, oroot) <- root.getFreshRootNode()
-      upperRoot <- root.getRoot()
+      upperRoot <- root.readStoredRoot()
     yield
       assert(handed.map(_.pointer.id) == leftmost.map(_.pointer.id).toList)
       assert(numTiers == 0)
       assert(oroot.isEmpty)
       assert(upperRoot.orootObject.isEmpty)
+
+  // The root update of a deletion names the root it read; a growth committed after that read makes it start over
+  // from the grown root, which it then deletes too, rather than clear the root and leave the grown one allocated
+  atest("deleteTree racing a root growth starts over and leaves the tree empty"):
+    var grown: Option[KeyValueObjectPointer] = None
+    for
+      root <- multiTierTree()
+      grow = () =>
+        val tx = client.newTransaction()
+        for
+          // The stored root, not the root node: the deletion has deleted that by now
+          old <- root.readStoredRoot()
+          alloc <- root.getAllocatorForTier(old.tier + 1)
+          g <- alloc.allocateKeyValueObject(Map(Key.AbsoluteMinimum -> Value(old.orootObject.get.toArray)))(using tx)
+          _ = grown = Some(g)
+          _ <- root.prepareRootUpdate(RootId(old.tier, old.orootObject), old.tier + 1, Some(g))(using tx)
+          _ <- tx.commit()
+          _ <- waitForTransactionsToComplete()
+        yield ()
+      engine = new TierEngine(client, new RacingRootManager(root, grow))
+      _ <- engine.deleteTree: node =>
+        NodeEncoding(TreeKind.KeyValueObjects).deleteList(client, NodeLink(Key.AbsoluteMinimum, node.pointer),
+          node.ordering, None)
+      _ <- waitForTransactionsToComplete()
+      (numTiers, _, oroot) <- root.getFreshRootNode()
+      stored <- root.readStoredRoot()
+      grownRead <- client.read(grown.get).transform(Success(_))
+    yield
+      assert(numTiers == 0)
+      assert(oroot.isEmpty)
+      assert(stored.orootObject.isEmpty)
+      grownRead match
+        case Failure(e: InvalidObject) => assert(e.provesDeletion)
+        case other => fail(s"the grown root reads as $other, not deleted")

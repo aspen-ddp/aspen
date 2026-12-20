@@ -1,11 +1,11 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, TestTransactions, Transaction}
+import io.github.aspen_ddp.aspen.client.TestTransactions
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.Radicle
-import io.github.aspen_ddp.aspen.common.objects.{Insert, IntegerKeyOrdering, Key, KeyOrdering, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, IntegerKeyOrdering, Key, KeyValueObjectPointer, Value}
 
 import scala.concurrent.Future
 
@@ -44,26 +44,6 @@ class JoinFinalizationActionSuite extends IntegrationTestSuite:
       _ <- tx1.commit()
       mgr <- fmgr
     yield (mgr, u1, u3, t)
-
-  /** Delegates to `inner`, running `beforeFirstRootUpdate` once, before the first root update is staged */
-  private class RacingRootManager(inner: RootManager, beforeFirstRootUpdate: () => Future[Unit]) extends RootManager:
-    private var raced = false
-    def cache: TierCache = inner.cache
-    def getRoot(): Future[Root] = inner.getRoot()
-    def getRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = inner.getRootNode()
-    def getFreshRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = inner.getFreshRootNode()
-    def readStoredRoot(): Future[Root] = inner.readStoredRoot()
-    def createInitialNode(contents: Map[Key, Value])(using tx: Transaction): Future[Unit] =
-      inner.createInitialNode(contents)
-    def getAllocatorForTier(tier: Int): Future[ObjectAllocator] = inner.getAllocatorForTier(tier)
-    def getMaxNodeSize(tier: Int): Future[Int] = inner.getMaxNodeSize(tier)
-    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
-      val before = if raced then Future.unit else
-        raced = true
-        beforeFirstRootUpdate()
-      before.flatMap(_ => inner.prepareRootUpdate(newTier, onewRoot))
-    def encode(): Array[Byte] = inner.encode()
-    def typeId: RootManagerTypeId = inner.typeId
 
   /** Tier 2 root t over the tier-1 list u1 -> u2 -> u3. Completes with the root manager, u2, u3, t and the placeholder
     * child every tier-1 entry names (the node a tier-1 join action's entry names)
@@ -184,6 +164,65 @@ class JoinFinalizationActionSuite extends IntegrationTestSuite:
       rootTier shouldBe 2
       orootNode.map(_.pointer) shouldBe Some(t)
       tState.map(_.contents.keySet) shouldBe Some(Set(Key.AbsoluteMinimum, k9))
+
+  // A reduction decided from the tier-1 root must not commit once a growth put a tier-2 root above it: deleting the old
+  // root and naming its child would drop the new root and the tier-1 node it indexes
+  atest("a reduction decided from a root that grew before its update leaves the upper root"):
+    for
+      ikvos <- client.read(radicle)
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+      // Tier 0: n0 -> n2, after n1 was joined into n0. Tier 1: r (n0, and n1's entry the join removes) -> r2 (n2),
+      // after a split of r whose growth has not run; r is the root
+      tx0 = TestTransactions.replaySafe(client.newTransaction())
+      _ = tx0.exclusiveLockRevision(radicle, ikvos.revision)
+      hosting <- alloc.allocateKeyValueObject()(using tx0)
+      n1 <- alloc.allocateKeyValueObject(Map[Key, Value]())(using tx0)
+      n2 <- alloc.allocateKeyValueObject(Map(k9 -> Value(Array[Byte](9))), minimum = Some(k9))(using tx0)
+      n0 <- alloc.allocateKeyValueObject(Map(k3 -> Value(Array[Byte](3))),
+              right = Some(Value(KeyValueListPointer(k9, n2).toArray)))(using tx0)
+      r2 <- alloc.allocateKeyValueObject(Map(k9 -> Value(n2.toArray)), minimum = Some(k9))(using tx0)
+      r <- alloc.allocateKeyValueObject(Map(Key.AbsoluteMinimum -> Value(n0.toArray), k5 -> Value(n1.toArray)),
+              right = Some(Value(KeyValueListPointer(k9, r2).toArray)))(using tx0)
+      _ <- tx0.commit()
+      _ <- waitForTransactionsToComplete()
+
+      tx1 = TestTransactions.replaySafe(client.newTransaction())
+      nodeAllocator = new SinglePoolNodeAllocator(client, Radicle.poolId)
+      fmgr = KVObjectRootManager.setNewRoot(client, hosting, Key(Array[Byte](0)),
+                Root(1, IntegerKeyOrdering, Some(r), nodeAllocator))(using tx1)
+      _ <- tx1.commit()
+      inner <- fmgr
+      _ <- waitForTransactionsToComplete()
+
+      // r2's growth commits between the join's read of the root and its root update
+      grown = scala.concurrent.Promise[Root]()
+      grow = () =>
+        val split = new SplitFinalizationAction(client, null, inner, 2, k9, r2)
+        split.execute()
+        for
+          _ <- split.complete
+          _ <- waitForTransactionsToComplete()
+          root <- inner.readStoredRoot()
+        yield
+          grown.success(root)
+          ()
+      action = new JoinFinalizationAction(client, null, new RacingRootManager(inner, grow), 1, k5, n1)
+      _ = action.execute()
+      _ <- action.complete
+      _ <- waitForTransactionsToComplete()
+
+      grownRoot <- grown.future
+      root <- inner.readStoredRoot()
+      _ = root.tier shouldBe 2
+      rootState <- client.read(root.orootObject.get.asInstanceOf[KeyValueObjectPointer])
+      tierOne <- Future.sequence(rootState.contents.values.toList.map(v =>
+                   client.read(KeyValueObjectPointer(v.value.bytes))))
+    yield
+      grownRoot.tier shouldBe 2
+      root.orootObject.map(_.id) shouldBe grownRoot.orootObject.map(_.id)
+      val indexed = tierOne.flatMap(_.contents.values.map(v => KeyValueObjectPointer(v.value.bytes).id))
+      indexed should contain theSameElementsAs List(n0.id, n2.id)
 
   // A later split at the joined node's minimum indexes its new node under the same key; a repeat or late run of the
   // join's action must leave that entry in place

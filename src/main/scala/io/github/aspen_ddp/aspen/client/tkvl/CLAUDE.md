@@ -40,6 +40,12 @@
   inserted into the tier above it.
 - Tier-0 holds the data, the upper tiers consist exclusively of (minimum_key, object-pointer) pairs
 - The root of the tree is replaced every time the current root node is split into two nodes
+- Every root write names the root it replaces: `RootManager.prepareRootUpdate(from: RootId, ...)` reads the root as
+  stored in its host fresh (not the root node: `deleteTree` updates the root after deleting it) and, if its tier and
+  pointer are not `from`'s, aborts with `RootChanged`, staging nothing; otherwise it requires that read's revision.
+  A growth (`SplitFinalizationAction.createNewRoot`) or reduction (`JoinFinalizationAction.setNewRoot`) decided from
+  a root that has since changed would otherwise drop the other change's root; both retry under
+  `retryUntilSuccessful` from a fresh read, and `deleteTree` starts over (nodes it already deleted read as gone)
 - FinalizationActions are used to insert/remove entries in upper tiers as nodes are split/joined.
   `SplitFinalizationAction` takes the new node to be gone (a later join) only when its read proves the deletion
   (`InvalidObject.provesDeletion`). A read that fails otherwise is retried, and one straight after the split

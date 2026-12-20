@@ -68,7 +68,7 @@ class JoinFinalizationAction(val client: AspenClient,
 
         for {
           (newTier, newRoot) <- reduce(rootTier, rootNode)
-          _ <- rootManager.prepareRootUpdate(newTier, Some(newRoot))
+          _ <- rootManager.prepareRootUpdate(RootId(rootTier, Some(rootNode.pointer)), newTier, Some(newRoot))
           _ <- tx.commit()
         } yield ()
       }

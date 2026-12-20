@@ -149,3 +149,52 @@ class SplitFinalizationActionSuite extends IntegrationTestSuite:
       completedEarly shouldBe false
       during.contents.contains(k5) shouldBe false
       after.contents.get(k5).map(_.value.bytes.toList) shouldBe Some(node.toArray.toList)
+
+  // A growth decided from the tier-1 root must not commit once another growth replaced it: it would drop the other
+  // growth's root, and its new node with it. The retry finds tier 2 and inserts into it
+  atest("a growth decided from a root that changed before its update retries and indexes every node"):
+    val kA = Key(10)
+    val kB = Key(20)
+    for
+      ikvos <- client.read(radicle)
+      pool <- client.getStoragePool(Radicle.poolId)
+      alloc = pool.allocator
+      // The tier-1 list r -> a -> b, after two splits whose growths have not run; r is the root
+      tx0 = TestTransactions.replaySafe(client.newTransaction())
+      _ = tx0.exclusiveLockRevision(radicle, ikvos.revision)
+      hosting <- alloc.allocateKeyValueObject()(using tx0)
+      child <- alloc.allocateKeyValueObject(Map[Key, Value]())(using tx0)
+      childValue = Value(child.toArray)
+      b <- alloc.allocateKeyValueObject(Map(kB -> childValue), minimum = Some(kB))(using tx0)
+      a <- alloc.allocateKeyValueObject(Map(kA -> childValue), minimum = Some(kA),
+             right = Some(Value(KeyValueListPointer(kB, b).toArray)))(using tx0)
+      r <- alloc.allocateKeyValueObject(Map(Key.AbsoluteMinimum -> childValue),
+             right = Some(Value(KeyValueListPointer(kA, a).toArray)))(using tx0)
+      _ <- tx0.commit()
+      _ <- waitForTransactionsToComplete()
+
+      tx1 = TestTransactions.replaySafe(client.newTransaction())
+      nodeAllocator = new SinglePoolNodeAllocator(client, Radicle.poolId)
+      fmgr = KVObjectRootManager.setNewRoot(client, hosting, Key(Array[Byte](0)),
+                Root(1, IntegerKeyOrdering, Some(r), nodeAllocator))(using tx1)
+      _ <- tx1.commit()
+      inner <- fmgr
+      _ <- waitForTransactionsToComplete()
+
+      // b's growth commits between a's read of the root and a's root update
+      growB = () =>
+        val action = new SplitFinalizationAction(client, null, inner, 2, kB, b)
+        action.execute()
+        action.complete.flatMap(_ => waitForTransactionsToComplete())
+      action = new SplitFinalizationAction(client, null, new RacingRootManager(inner, growB), 2, kA, a)
+      _ = action.execute()
+      _ <- action.complete
+      _ <- waitForTransactionsToComplete()
+
+      root <- inner.readStoredRoot()
+      rootState <- client.read(root.orootObject.get.asInstanceOf[KeyValueObjectPointer])
+    yield
+      root.tier shouldBe 2
+      rootState.right shouldBe empty
+      val indexed = rootState.contents.values.map(v => KeyValueObjectPointer(v.value.bytes).id).toList
+      indexed should contain theSameElementsAs List(r.id, a.id, b.id)

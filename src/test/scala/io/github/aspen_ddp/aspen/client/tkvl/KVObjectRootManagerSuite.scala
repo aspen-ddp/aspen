@@ -10,6 +10,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.Future
+import scala.util.{Failure, Success}
 
 /** Root manager behavior and the tree-level edge cases that the larger TKVL suites leave out: insert requirements,
   * deletes of absent keys, deletes with requirements, the empty key, and nodes handed out by `getContainingNode`.
@@ -100,7 +101,7 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       root <- a.getRoot()
       before = a.cache.root
       // Changes the revision of the root entry behind a's back
-      _ <- inTx(tx => b.prepareRootUpdate(tier, root.orootObject)(using tx))
+      _ <- inTx(tx => b.prepareRootUpdate(RootId(tier, root.orootObject), tier, root.orootObject)(using tx))
       (_, reads) <- net.countReads(a.getFreshRootNode())
     yield
       assert(before.isDefined)
@@ -115,9 +116,9 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       (tier, _, _) <- a.getRootNode()
       root <- a.getRoot()
       _ = assert(a.cache.root.isDefined)
-      _ <- inTx(tx => b.prepareRootUpdate(tier, root.orootObject)(using tx))
+      _ <- inTx(tx => b.prepareRootUpdate(RootId(tier, root.orootObject), tier, root.orootObject)(using tx))
       // a's cached revision of the root entry is now stale
-      _ <- inTx(tx => a.prepareRootUpdate(tier, root.orootObject)(using tx))
+      _ <- inTx(tx => a.prepareRootUpdate(RootId(tier, root.orootObject), tier, root.orootObject)(using tx))
     yield
       succeed
 
@@ -222,7 +223,7 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       guardTx = client.newTransaction()
       guardErr <- tree.prepareUpdates(Nil, Nil, guardAbsent = List(Key(1)))(using guardTx).failed
       rootTx = client.newTransaction()
-      rootErr <- rm.prepareRootUpdate(0, None)(using rootTx).failed
+      rootErr <- rm.prepareRootUpdate(RootId(0, None), 0, None)(using rootTx).failed
     yield
       setErr shouldBe a [TreeHostDeleted]
       requireErr shouldBe a [TreeHostDeleted]
@@ -300,7 +301,7 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       // What a root reduction does: the host names a new root node and the old one is deleted
       tx = TestTransactions.replaySafe(client.newTransaction())
       newPtr <- alloc.allocateKeyValueObject(Map(Key(1) -> value(1)))(using tx)
-      _ <- rm.prepareRootUpdate(0, Some(newPtr))(using tx)
+      _ <- rm.prepareRootUpdate(RootId(0, Some(oldPtr)), 0, Some(newPtr))(using tx)
       _ <- tx.commit()
       _ <- waitForTransactionsToComplete()
       _ <- KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, oldPtr),
@@ -322,7 +323,7 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       rm <- newTree()
       tree <- rm.getTree()
       tx = client.newTransaction()
-      _ <- rm.prepareRootUpdate(0, None)(using tx)
+      _ <- rm.prepareRootUpdate(RootId(0, None), 0, None)(using tx)
       // The first insert replaces the root entry, so the revision the staged update requires is stale
       _ <- inTx(t => tree.set(Key(1), value(1))(using t))
       err <- tx.commit().failed
@@ -332,6 +333,24 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite:
       assert(err != null)
       assert(root.orootObject.isDefined)
       assert(bytes(v) == Some(value(1).bytes.toList))
+
+  atest("prepareRootUpdate refuses a root other than the one decided from, staging nothing"):
+    for
+      rm <- newTree()
+      tree <- rm.getTree()
+      _ <- inTx(tx => tree.set(Key(1), value(1))(using tx))
+      before <- rm.readStoredRoot()
+      tx = client.newTransaction()
+      // Decided from an empty tree, which the tree no longer is
+      staged <- rm.prepareRootUpdate(RootId(0, None), 0, None)(using tx).transform(Success(_))
+      after <- rm.readStoredRoot()
+    yield
+      staged shouldBe Failure(RootChanged(RootId(0, None), RootId(0, before.orootObject)))
+      // Aborted: never committed, its result fails at once
+      tx.result.value.flatMap(_.failed.toOption).exists(_.isInstanceOf[RootChanged]) shouldBe true
+      assert(tx.isEmpty)
+      assert(before.orootObject.isDefined)
+      after.orootObject.map(_.id) shouldBe before.orootObject.map(_.id)
 
   atest("the allocator and node size for a tier come from the root's node allocator"):
     for

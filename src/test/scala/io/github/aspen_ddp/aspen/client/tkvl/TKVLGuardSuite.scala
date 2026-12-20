@@ -368,8 +368,9 @@ class TKVLGuardSuite extends TKVLBatchSuiteSupport:
     override def prepareRequireEmpty()(using tx: Transaction): Future[Boolean] = real.prepareRequireEmpty()
     def getAllocatorForTier(tier: Int): Future[ObjectAllocator] = real.getAllocatorForTier(tier)
     def getMaxNodeSize(tier: Int): Future[Int] = real.getMaxNodeSize(tier)
-    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
-      real.prepareRootUpdate(newTier, onewRoot)
+    def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])
+                         (using tx: Transaction): Future[Unit] =
+      real.prepareRootUpdate(from, newTier, onewRoot)
     def encode(): Array[Byte] = real.encode()
     def typeId: RootManagerTypeId = real.typeId
 

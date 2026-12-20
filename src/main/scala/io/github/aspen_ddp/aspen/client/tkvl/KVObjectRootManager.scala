@@ -121,8 +121,16 @@ class KVObjectRootManager(val client: AspenClient,
     arr
   }
 
-  def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] = {
-    getRData(fresh = true).map(requireHost).map { rd =>
+  /** Compares `from` with the root as stored in the host, read fresh, not as `getFreshRootNode` reports it: a root
+    * node already deleted but still named (what `deleteTree` leaves before clearing the root) reads there as an empty
+    * tree. The update requires the tree key's revision from that same read, so a root changed before the read fails
+    * the comparison and one changed after it fails the commit.
+    */
+  def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])
+                       (using tx: Transaction): Future[Unit] = {
+    readHostRoot().map((root, revision) => requireHost(RootState(root, revision, None))).map { rd =>
+      if !from.matches(rd.root.tier, rd.root.orootObject) then
+        tx.abortAndThrow(RootChanged(from, RootId(rd.root.tier, rd.root.orootObject)))
       val data = rd.root.copy(tier=newTier, orootObject=onewRoot).encode()
       val reqs = KeyValueUpdate.KeyRevision(treeKey, rd.revision) :: Nil
       val ops = Insert(treeKey, data) :: Nil

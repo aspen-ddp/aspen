@@ -174,7 +174,7 @@ class TKVLPartialGetSuite extends TreeKindSuiteBase:
     def getAllocatorForTier(tier: Int): Future[io.github.aspen_ddp.aspen.client.ObjectAllocator] =
       real.getAllocatorForTier(tier)
     def getMaxNodeSize(tier: Int): Future[Int] = real.getMaxNodeSize(tier)
-    def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])
-                         (using tx: Transaction): Future[Unit] = real.prepareRootUpdate(newTier, onewRoot)
+    def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])
+                         (using tx: Transaction): Future[Unit] = real.prepareRootUpdate(from, newTier, onewRoot)
     def encode(): Array[Byte] = real.encode()
     def typeId: RootManagerTypeId = real.typeId

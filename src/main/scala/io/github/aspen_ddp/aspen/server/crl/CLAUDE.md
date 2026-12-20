@@ -1,7 +1,10 @@
 ### Crash Recovery Log
 - Files (`crl/simple`): `SimpleCRL.scala` (the CRL thread, rotation, growth, record handling), `CrlRequests.scala` (the requests queued for the CRL thread; re-exported by `SimpleCRL`), `CrlDirectory.scala` (`Sizing`/`SizingFile` and the stateless creation, check and uncommitted-growth cleanup of a CRL directory; both re-exported by `SimpleCRL`), `LogEntry`/`LogContent` (entry format), `Recovery`/`StreamReader`/`StreamWriter`/`Stream` (recovery and I/O). Growth and rotation stay in `SimpleCRL`: both read and write the CRL thread state (ring, streams, writer)
 - Similar to a write-ahead-log in traditional databases
-- Stores the state necessary for Paxos as well as the TransactionDescription, commit/abort vote, and object data
+- Stores the state necessary for Paxos as well as the TransactionDescription, commit/abort vote, and object data.
+  A commit makes one save per store, its vote: commit is decided by votes, and Paxos accepts only abort, so the
+  accepted proposal is stored without a value (mask bit 1); bit 2, which once marked an accepted commit, fails the
+  entry's decode (`CorruptedEntry`)
 - A record's saved `TransactionStatus` is persisted (bits 3-4 of the static record's Paxos mask byte), so disk
   recovery returns the status `readStoreState` and `crl_save.log` do (crash-recovery-log C15). A recovered Tx restores a
   saved resolution from it (`Tx.oresolution`, transaction-recovery 7.2)

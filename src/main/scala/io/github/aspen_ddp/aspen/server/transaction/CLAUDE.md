@@ -85,18 +85,19 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
 #### Paxos
 - Transactions are initiated by the client but the Paxos participants are the DataStores hosting only one
   of the targeted objects. This is done to reduce the number of participants and does not affect correctness.
-- The Paxos algorithm itself is unmodified but some clever message handling is done to reduce the number of
-  round-trips and optimize data flow. The details are only important when working on transaction message
-  handling.
+- Commit is decided by votes, not by Paxos: once every object has its pool's write threshold of durable, immutable
+  commit votes (P-VC), the driver resolves commit at once (`TransactionDriver.resolveByVotes`), with no Accept round,
+  so a commit costs each store one CRL write, its vote. Paxos (single-decree, unmodified) only ever proposes and
+  accepts abort: `Accept`, `Accepted`, the acceptor's `accepted`, a promise's `lastAccepted`, the CRL entry and
+  `TxStatus.acceptedAbort` carry no value (paxos-transactions 2, 7.2)
 - The CRL stores the persistent state Paxos requires (`server/crl/CLAUDE.md`)
 - The driver tallies each object's votes from its own pool's stores. `Undetermined` (a Tx resolved before it voted)
-  is no vote: it counts neither as a reply nor as an abort. A round whose votes cannot decide proposes an accepted
-  value its promise quorum reports (paxos-transactions 7.2)
+  is no vote: it counts neither as a reply nor as an abort. A round whose votes cannot decide re-proposes an abort its
+  promise quorum reports accepted (`Proposer.maySendAccept`; paxos-transactions 7.2)
 - Every object is classified (paxos-transactions 7.2): commit-certain (`c >= t`), abort-certain (`w - a < t`) or
-  undecided. Any abort-certain object decides abort at once; all commit-certain decides commit. An undecided tally only
-  waits (silence may be transient): a driver never proposes abort on it, since a client may learn commit from stores'
-  votes. Expiry ends such a Tx (the expiry rules A-G below). A proposed abort (abort-certain tally) is an ordinary Paxos
-  proposal (paxos-transactions P7a): an accepted value in the quorum still wins
+  undecided. Any abort-certain object makes the driver propose abort (`Proposer.proposeAbort`); all commit-certain
+  resolves commit at once. An undecided tally only waits (silence may be transient): a driver never proposes abort on
+  it, since a client may learn commit from stores' votes. Expiry ends such a Tx (the expiry rules A and C-G below)
 - Proposer ids are pool indexes, so only the primary pool's stores propose (`TransactionDriver.mayPropose`). A driver on
   any other store is learn-only: it sends prepares and resolves, proves late and finalizes from what it hears, but sets
   no proposal and sends no Accept. A Tx counts prepares and heartbeats as driver activity only from a primary-pool
@@ -106,7 +107,7 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   (`Store.driveTransaction(initialProposal = true)`), keeps the initial proposal `(1, L)`. Every other driver starts
   at round 2 or higher, above the highest id its own acceptor promised or accepted (`TransactionDriver.Start`,
   `Tx.highestProposal`; paxos-transactions 7.5)
-- The local proposal is sticky across rounds (votes are immutable), so a later round skips the tally: its first
+- The local abort proposal is sticky across rounds (votes are immutable), so a later round skips the tally: its first
   prepare quorum queues the Accept at once (`queueAcceptMessages`, `acceptQueuedThisRound`; paxos-transactions 7.3)
 - A conflicting second outcome (split decision) is logged as an error and counted in the host status cache's
   `splitDecisions` (`TransactionStatusCache.recordSplitDecision`) by the cache itself, the Tx (`receiveResolved`,
@@ -119,14 +120,18 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   a key's, at the transaction's start timestamp, for a KeyValueUpdate without a required revision:
   `RequirementsApplyer.appliedBy`), proves it committed.
   The store answers `TxResolved(committed, proof = true)` (`Tx.proveCommitted`) for its driver only and applies
-  nothing, records nothing in the status cache, and casts no commit vote. A driver holding a proof never proposes
-  abort (an abort Paxos already accepted still resolves). A resolution reached after the transaction was forgotten
+  nothing, records nothing in the status cache, and casts no commit vote. A driver holding a proof never proposes or
+  sends an Accept, even of an abort it proposed before the proof (paxos-transactions 10.5). It resolves normally only
+  on a commit-certain tally of its post-proof round: commit votes short of that may be a voter that missed
+  TxFinalized, whose own vote must not re-run the finalizer. It resolves late once more than `w - t` valid acceptors
+  promise in a post-proof round without a commit vote (`promisesWithoutCommitVote`): a tally commit's `t` voters keep
+  T until TxFinalized, so one of them answering without its vote means T was finalized. Otherwise it waits. A resolution reached after the transaction was forgotten
   is late (`late = true`; the cached outcome is finalized): the driver runs no finalization actions, and a store
   applies it only when it holds its own commit vote and its UnackedCommits entry names the store's own incarnation
   (UnackedCommits below). Everything else (abort vote, prover, muted Tx) applies nothing and sends no TxCommitted.
-  A proof plus a memoryless post-proof quorum resolves late only while T is inside the horizon by the driver's
-  clock (`TransactionDriver.Start.pastHorizon`): an expiry commit is accepted by no acceptor, so its unfrozen holders
-  answer memoryless promises while its finalizer runs, and a late outcome would cancel that finalizer. It exists only
+  That late resolution happens only while T is inside the horizon by the driver's clock
+  (`TransactionDriver.Start.pastHorizon`): an expiry commit has no tally behind it, so its unfrozen holders answer
+  memoryless promises while its finalizer runs, and a late outcome would cancel that finalizer. It exists only
   past horizon + expiry margin by the decider's clock, and the 8 s margin covers inter-host skew
 - Driver prepares are prefer-abort (`fromClient == false`): a Tx with no vote and no client prepare never checks
   requirements on one. It proves at once if it can (`appliedBy`), else withholds its whole response until the data, a
@@ -171,8 +176,8 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   acceptor having forgotten T (on TxFinalized) implies that
 - A recovered unresolved commit vote looks its entry up (`UnackedCommitLookup`, from the
   Host) once loaded and again before accepting any abort. It is driven as any idle Tx is, without waiting for the lookup (no
-  driver only while the CRL loads, `Frontend.recoveryPending`): under the forget floor no store that forgot T answers a driver, so Paxos cannot choose
-  abort over a chosen commit (paxos-transactions 6.4, 10.10). A found entry proves the commit to its own
+  driver only while the CRL loads, `Frontend.recoveryPending`): under the forget floor no store that forgot T answers a driver, so no
+  driver can count an abort-certain tally over a commit decided by votes (paxos-transactions 6.4, 10.10). A found entry proves the commit to its own
   driver, at its start or, if one already runs, through `Frontend.onCommitProven` -> `Store.giveProof`; the Tx applies
   its saved update locally, logs
   it at info and stays until TxFinalized, writing no status-cache entry (a Tx holding a late commit that finds its
@@ -217,7 +222,7 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   (`Tx.savedStatus`): restored as resolved it would seed the host cache with a non-finalized `Committed` for a T its
   peers forgot and lose `notOwedHere`; restored unresolved it looks its entry up again (transaction-recovery 7.2)
   Until finalized, its status replies report the saved status too (`Tx.statusForExpiry`: `Unresolved`, with its
-  vote and accept), so no peer's expiry adopts a non-late commit from it; peers decide by the tally
+  vote), so no peer's expiry adopts a non-late commit from it; peers decide by the tally
 - Coverage: entries exist only for unacknowledged counted voters (every silent store when the voters are unknown).
   These reach the write threshold, so uncounted voters and non-voters are repaired by their ErrorTree marks alone
   (transaction-recovery 5.3). Any narrowing of entries must keep this rule
@@ -237,30 +242,30 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   (`determineDisposition` returns at once while T's outcome is unknown here and it is not muted) and sends no delayed
   prepare response, so a frozen Tx still undecided (an in-flight commit, a collision, a late client prepare) stays a
   non-voter for good. Before that it is silent
-- A reply (`TxStatusResponse.TxStatus`) carries the outcome if known, plus `accepted` (the latest accepted value),
+- A reply (`TxStatusResponse.TxStatus`) carries the outcome if known, plus `acceptedAbort` (its acceptor accepted
+  abort, the only value ever accepted),
   `votedCommit` (a commit voter holds T's update for its objects; reported, and counted in a Tx's own round, only
   once a CRL save holding the vote is durable, `Tx.voteDurable`: rules A and F rely on the vote's locks surviving a
   crash. An unresolved commit voter whose save is in flight is silent, to its own expiry round too
   (`Tx.ownExpiryStatus`), so that round holds rather than discard a commit by D or E; a vote decided just before the
   freeze whose response is dropped is still saved, `Tx.saveUndurableVote`) and `amnesiac` (a rebuilt store, for T started
   before its `acceptorSince`, `Frontend.mayHaveForgottenUndecided`: no state, but its old incarnation may have
-  accepted T). A silent store counts as possibly having accepted commit and possibly holding the update
+  accepted an abort of T). A silent store counts as possibly having voted commit and possibly holding the update
 - The pure `ExpiryTally.decide` rules, in order (client 1-RTT commit design, section 4.3(b); proofs in
-  `ExpiryTally.decideUnknown`'s scaladoc, checked exhaustively by `ExpiryTallyConsistencySuite`). Two lemmas carry
-  them, both from immutable votes and from drivers proposing abort only on an abort-certain tally: **L1** every
-  accepted abort traces back to an abort-certain tally (so some object never had `t` commit votes: no commit was
-  chosen or reported), **L2** every accepted commit to a commit-certain tally or a proof (commit is T's only outcome).
+  `ExpiryTally.decideUnknown`'s scaladoc, checked exhaustively by `ExpiryTallyConsistencySuite`). One lemma carries
+  it, from immutable votes and from drivers proposing abort only on an abort-certain tally: **L1** every accepted
+  abort traces back to an abort-certain tally (so some object never had `t` commit votes: no commit was decided or
+  reported). No accepted commit exists, so there is no rule B.
   Counts per pool of every referenced object, changed or lock-only, with that pool's write threshold `t`: `vc` replied
-  and voted commit, `k` amnesiac, `s` silent; every other replier is a provable non-commit-voter. Primary pool: `aa` /
-  `ac` report abort / commit as their latest accept, `k_p` its amnesiac stores. Per changed pool `r` is its read
+  and voted commit, `k` amnesiac, `s` silent; every other replier is a provable non-commit-voter. Primary pool: `aa`
+  report an accepted abort, `k_p` its amnesiac stores. Per changed pool `r` is its read
   threshold, `IDA.consistentRestoreThreshold` (a majority, never `restoreThreshold`).
   (1) **Adopt** any reply with an outcome (a commit over an abort): a committed one through `TxResolved` (late if
   finalized or late, so a commit vote looks up its entry), an aborted one as a `TxFinalized` abort.
   (A) **Commit** when every referenced pool has `vc >= t` (no tally was abort-certain, so by L1 no abort was accepted;
-  a client may have learned commit from these votes). (B) **Commit** when `ac >= 1` and every changed pool has
-  `vc >= r` (L2). (C) **Discard** when `aa >= 1` (L1). (D) **Discard** when some changed pool has `vc + s < r` (the
-  update can never be restored; `dataLost`, logged as an error, when `ac >= 1` or every pool has `vc + k + s >= t`: a
-  commit may have been chosen or reported). (E) **Discard** when some pool has `vc + k + s < t` (no tally was
+  a client may have learned commit from these votes). (C) **Discard** when `aa >= 1` (L1). (D) **Discard** when
+  some changed pool has `vc + s < r` (the update can never be restored; `dataLost`, logged as an error, when every
+  pool has `vc + k + s >= t`: a commit may have been decided or reported). (E) **Discard** when some pool has `vc + k + s < t` (no tally was
   commit-certain). (F) **Commit** when no store of T is silent, every pool has `vc + k >= t` and `vc > w - t`,
   `k_p + n_p < t` (`n_p`: primary stores replying "unknown") and every changed pool has `vc >= r` (only the amnesiac
   and "unknown" stores, fewer than a quorum, could hide an accepted abort: a store that accepted, was finalized or
@@ -272,7 +277,7 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   (logged `UNDECIDABLE TRANSACTION`, then every `Frontend.UndecidableLogRounds` rounds). Accepted divergence: one store discards by C over an abort accepted
   by fewer than a quorum, the accepter forgets T, and another commits by F: no client heard abort (never chosen),
   F's locked voters exclude a conflicting commit, and the commit's missed-update marks repair the discarder.
-  On a commit (A, B, F) the deciding store sends `TxResolved(commit)` to every store of T, applies it (a commit
+  On a commit (A, F) the deciding store sends `TxResolved(commit)` to every store of T, applies it (a commit
   voter's locks have kept its locked parts unchanged: repair defers to a store's own locks, and a conflicting commit
   would need a locked voter), and its driver finalizes it (`Frontend.onExpiryCommit` -> `Store.finalizeExpiryCommit`),
   whose missed-update marks repair the stores that never applied it.

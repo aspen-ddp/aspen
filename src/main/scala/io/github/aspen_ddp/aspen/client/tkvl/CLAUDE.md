@@ -45,8 +45,8 @@
   pointer are not `from`'s, aborts with `RootChanged`, staging nothing; otherwise it requires that read's revision.
   A growth (`SplitFinalizationAction.createNewRoot`) or reduction (`JoinFinalizationAction.setNewRoot`) decided from
   a root that has since changed would otherwise drop the other change's root; both retry under
-  `retryUntilSuccessful` from a fresh read, and `deleteTree` starts over (nodes it already deleted read as gone)
-  A root with a right link is never reduced (`JoinFinalizationAction`)
+  `retryUntilSuccessful` from a fresh read, and `deleteTree` starts over (nodes it already deleted read as gone).
+  A root with a right link is never reduced (`JoinFinalizationAction`).
 - FinalizationActions are used to insert/remove entries in upper tiers as nodes are split/joined.
   `SplitFinalizationAction` takes the new node to be gone (a later join) only when its read proves the deletion
   (`InvalidObject.provesDeletion`). A read that fails otherwise is retried, and one straight after the split

@@ -169,7 +169,7 @@ entry up again ([transaction-recovery.md](transaction-recovery.md)).
 |--------------------|-----------|-----------------------|------------------|
 | Prepare answered, objects loaded | `Tx.answerPrepareAsAcceptor` | sends `TxPrepareResponse` (Promise or Nack, vote, collisions) and the vote to the client | promise, vote, txd, object data |
 | Prepare answered before the objects loaded | `Tx.sendDelayedPrepare` | sends the delayed `TxPrepareResponse` | as above; the disposition is decided now |
-| Accept | `Tx.receiveAccept` | sends `TxAcceptResponse` | accepted proposal and value |
+| Accept (always abort) | `Tx.receiveAccept` | sends `TxAcceptResponse` | accepted proposal |
 | A frozen Tx (past expiry) holds a decided vote no save holds yet | `Tx.saveUndurableVote` | nothing sent; the save's completion sets `voteDurable` | the vote a later status reply reports ([paxos-transactions.md](paxos-transactions.md), expiry) |
 | Object data adopted from a later prepare | `Tx.saveAdoptedData` | posts: releases a commit held for the data (`adoptedDataUnsaved`) | the data a commit will apply |
 | An object this transaction allocated is being deleted, or a key its applied blind Insert wrote | `Tx.persistWithoutUpdateOf` | posts: lets the backend deletion proceed | a restart must not allocate the object, or Insert the key, again over the deletion (transaction-recovery.md, transaction-requirements.md) |

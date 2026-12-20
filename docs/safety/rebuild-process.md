@@ -603,8 +603,7 @@ mute, not on the failure budget:
 * A late commit reaching the rebuilt store for a muted transaction applies nothing; its owed state comes back through
   the ErrorTree or UnackedCommits entries the finalizer wrote for it.
 * **Inherited votes.** A commit vote the old incarnation cast still counts for its transaction T (a driver keeps it
-  until a nack or proof starts a new round, which a muted store never causes; a client's vote count is final; expiry
-  rule B does not look at lock-only pools), but the rebuilt store holds none of T's locks. A transaction T' started
+  until a nack or proof starts a new round, which a muted store never causes; a client's vote count is final), but the rebuilt store holds none of T's locks. A transaction T' started
   after `acceptor-since` must not get its commit vote on an object T may lock, or T' commits (in Replication(3,2) with
   T's abort voter) and T can still commit after it. So `finish` writes `inherited-votes`
   (`RebuildingStore.writeInheritedVotes`, durable, carried by transfers) holding the pass start plus the horizon plus

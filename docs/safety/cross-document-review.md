@@ -71,7 +71,7 @@ ends.
 
 The premises other subsystems take from this:
 
-* **Finalization precedes forgetting a Paxos-chosen commit.** `TxFinalized(commit)` is sent only after every
+* **Finalization precedes forgetting a tally-decided commit.** `TxFinalized(commit)` is sent only after every
   finalization action completed, the missed-update marker last, so every ErrorTree mark and UnackedCommits entry of
   T is durable before any acceptor forgets T (transaction-recovery.md, finalizer). Late resolution
   (`TransactionDriver.resolveLate`) runs no actions on the strength of this, and finalizes with empty `owed` even when
@@ -84,11 +84,10 @@ The premises other subsystems take from this:
   (`TransactionStatusCache.updateStatus`).
 * **An expiry conclusion of a known commit is sound by counting, not by that premise.** A Tx that knows its outcome
   concludes once more than `w - t` primary stores are non-holders (`ExpiryTally.decideKnown`). Every expiry commit
-  rule leaves at least `t` primary stores that are commit voters or amnesiac (A: `vc >= t`; B: an accepted commit
-  traces back to a commit-certain tally; F: `vc + k >= t`), and both kinds count as holders. So more than `w - t`
+  rule leaves at least `t` primary stores that are commit voters or amnesiac (A: `vc >= t`; F: `vc + k >= t`), and both kinds count as holders. So more than `w - t`
   non-holders need one of them to have forgotten T first, which only `TxFinalized`, a late outcome or a discard does.
-  Late condition 1 is the one inference that does rely on "a memoryless quorum means T was finalized", which holds
-  only for a commit chosen by Paxos: it is taken only inside the horizon by the driver's clock, and an expiry commit
+  Late condition 1 is the one inference that does rely on "a quorum without commit votes means T was finalized",
+  which holds only for a commit whose voters still answer prepares, as a tally commit's do: it is taken only inside the horizon by the driver's clock, and an expiry commit
   exists only past the horizon plus the expiry margin by the decider's clock, a margin that covers the inter-host
   skew (paxos-transactions.md, late condition 1).
 * **A recovered or expiring commit vote is not dropped silently.** It accepts an abort, or discards itself, only after
@@ -401,8 +400,7 @@ The premises other subsystems take from this:
   (transaction-requirements.md 8.5), and the shared lock did its work during the vote.
 * A rebuild copies state from ordinary reads and ignores the locks they report, and the rebuilt store holds no lock
   for any transaction its old incarnation voted in. Those votes still count: a driver keeps a vote until a nack or a
-  proof starts a new round (a muted store sends neither), a client's vote count is final, and expiry rule B places no
-  condition on lock-only pools. So the rebuilt store holds **inherited votes** instead
+  proof starts a new round (a muted store sends neither), and a client's vote count is final. So the rebuilt store holds **inherited votes** instead
   (`Frontend.inheritedVoteLock`, rebuild-process.md 6.4): it votes abort (`InheritedVoteLock`) on every object until a
   query of its peers' held votes (`HeldVote`, in `CurrentAllocationsReply`, built by `Frontend.heldVotes`) completes
   past `RebuildingStore.inheritedVotesAfter` (the pass start plus the horizon and twice `AcceptorSinceMargin`, after

@@ -221,14 +221,16 @@ A **proof** (`TxResolved(proof = true)`, sent to the Tx's last proposer) comes o
 (`Tx.mayProve`: nothing accepted and no recovered Paxos state) whose decided vote is abort and whose object shows the
 update. The prover applies nothing, records nothing in the status cache, stays live as an ordinary acceptor, and is
 forgotten only on `TxFinalized` or a late outcome (`Tx.applyNothing`). A driver holding a proof never proposes abort,
-starts a fresh round with its first proof, adopts only an accepted commit, and resolves late once a prepare quorum of
-that post-proof round reports no accepted commit (`Proposer.prepareQuorumWithoutAcceptedCommit`). A recovered or
+starts a fresh round with its first proof, resolves commit normally only on a commit-certain tally, and resolves late
+once a prepare quorum of valid acceptors in that post-proof round shows no commit vote (paxos-transactions.md 10.5). A recovered or
 expiring commit vote that found its UnackedCommits entry proves the commit to its own store's driver the same way.
 
-A driver therefore learns the outcome by: an `Accepted` quorum (`learner.finalValue`); a peer's non-proof
+A driver therefore learns the outcome by: a commit-certain tally (commit, no Accept); an `Accepted` quorum (abort,
+`learner.finalValue`); a peer's non-proof
 `TxResolved`; a peer's `TxFinalized`; a late message (`late = true`) or, inside the horizon by the driver's clock, a
-proof plus a memoryless post-proof quorum (both `resolveLate`). A recovery driver that runs Paxos proposes the highest accepted value its promise quorum reports
-(`Proposer.proposalValue`), so a value chosen before the takeover is kept.
+proof plus a memoryless post-proof quorum (both `resolveLate`). A recovery driver that runs Paxos proposes an accepted abort its promise quorum reports
+(`Proposer.proposalValue`), so an abort chosen before the takeover is kept; a commit decided before it is decided
+again by the same immutable votes.
 
 ### 4.3 Proposal-id competition
 
@@ -290,9 +292,10 @@ the client.
   it (which a committed T allows only after its finalization). Finding an UnackedCommits entry applies the update but
   keeps the Tx until one of those. So an acceptor having forgotten T implies every finalization action completed. A
   durable UnackedCommits entry implies only that T committed: the other actions may still be failing. This is the
-  premise `resolveLate` relies on when it runs no actions (a memoryless quorum shows it only for a commit chosen by
-  Paxos, so late condition 1 is taken only inside the horizon by the driver's clock, before any expiry commit, which
-  no acceptor accepts, can exist: paxos-transactions.md, late condition 1), and the late branches of `Tx.unackedCommitFound`,
+  premise `resolveLate` relies on when it runs no actions (a quorum without commit votes shows it only for a commit
+  whose voters still answer, which a tally commit's do, so late condition 1 is taken only inside the horizon by the
+  driver's clock, before any expiry commit, whose frozen voters answer nothing, can exist: paxos-transactions.md,
+  late condition 1), and the late branches of `Tx.unackedCommitFound`,
   `Tx.unackedCommitNotOwed` and `Tx.concludeOwedCommit` rely on it too. A muted Tx is dropped without `TxFinalized`
   once its objects load (`Frontend.forgetMuted`), but it never voted commit; a prover, like any acceptor, is forgotten
   only on `TxFinalized` or a late outcome (`Tx.applyNothing`); `unackedCommitFound`, `unackedCommitNotOwed` (for a recovered or expiring
@@ -660,7 +663,7 @@ committed, finalized and forgot T.
 relay reports the commit late; 4.2). Below its floor it refuses the driver outright. A peer that never saw T and is
 above its floor creates a prefer-abort Tx: it proves if an object shows T's update, otherwise votes abort after
 `MissingDataWait`; it can never be a fresh commit vote. So every promise a driver counts comes from real acceptor
-state, and Paxos, safe with offline acceptors, never chooses abort once commit was chosen.
+state, and no tally, which offline stores can only leave undecided, turns abort once commit was decided.
 
 **What S does** (`Tx.needsUnackedCheck`: recovered or expiring, `VoteCommit`, unresolved, no restored resolution):
 
@@ -740,7 +743,7 @@ lookup that finds no entry.
                     |
         (VoteCommit: lock() requirement locks)
                     |
-   TxAccept -> CRL.save -> TxAcceptResponse      (acceptor role)
+   TxAccept (abort only) -> CRL.save -> TxAcceptResponse      (acceptor role)
                     |
    TxResolved(c) / proof-holding driver / own entry -> resolved(c): statusCache(c) unless from the tree
         abort:  CRL state deleted at once (held for a lookup if needsUnackedCheck)

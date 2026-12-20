@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxAcceptResponse, TxC
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueOperation, Metadata, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ReadError}
 import io.github.aspen_ddp.aspen.common.paxos.{Accept, Acceptor, PersistentState, Prepare, ProposalId}
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, CarriedRevisions, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, RevisionMismatch, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
+import io.github.aspen_ddp.aspen.common.transaction.{BackendCommitFailed, CarriedRevisions, InheritedGrowthLock, InheritedVoteLock, DataUpdate, InvalidDescription, KeyExistenceError, NoClientPrepare, OutcomeKnown, KeyValueUpdate, ObjectUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, RequirementError, RevisionMismatch, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus}
 import io.github.aspen_ddp.aspen.common.util.{SlowOp, SlowOpThrottle}
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.network.Messenger
@@ -793,7 +793,7 @@ class Tx( trs: TransactionRecoveryState,
   /** The lock holders this transaction may wait for instead of voting abort: every failed requirement is a collision
     * with a holder that still holds its locks here and is either
     *  - one this transaction is built on, one whose revision of the object, or of a key of it (KeyRevision), it
-    *    requires. That is a single writer's next
+    *    requires, the key's insert included (absentKeyPredecessor). That is a single writer's next
     *    transaction on an object arriving before this store learned the outcome of the previous one: the holder's
     *    commit, which the writer has already seen, makes the requirement pass; or
     *  - a SharedRevisionLock holder of the object. Its collision is raised only once the requirement's own checks
@@ -818,6 +818,7 @@ class Tx( trs: TransactionRecoveryState,
         case (oid, TransactionCollision(holder))
           if (buildsOn(oid, holder) || sharedLocker(oid, holder)) && frontend.holdsLocks(holder) => Some(holder)
         case (oid, RevisionMismatch()) => unappliedPredecessor(oid)
+        case (oid, KeyExistenceError()) => absentKeyPredecessor(oid)
         case _ => None
       if holders.forall(_.isDefined) then Some(holders.flatten.toSet) else None
 
@@ -833,6 +834,17 @@ class Tx( trs: TransactionRecoveryState,
   private def unappliedPredecessor(oid: ObjectId): Option[TransactionId] =
     requiredRevisionsOf(oid).iterator.map((_, rev) => TransactionId(rev.lastUpdateTxUUID))
       .find(holder => holder != transactionId && frontend.holdsUnapplied(holder))
+
+  /** The transaction whose revision of a key of `oid` this one requires (KeyRevision) where the key is absent here,
+    * when this store holds it unapplied: the same writer's previous write inserted the key and has not applied here
+    * yet, whether it still holds the key's absent-key lock or never voted here. The KeyRevision fails on the key's
+    * existence (KeyExistenceError) before any lock is checked, so unappliedPredecessor never sees it
+    */
+  private def absentKeyPredecessor(oid: ObjectId): Option[TransactionId] =
+    requiredRevisionsOf(oid).iterator.collect:
+      case (Some(key), rev) if !objects.get(oid).flatMap(_.kvState).exists(_.content.contains(key)) =>
+        TransactionId(rev.lastUpdateTxUUID)
+    .find(holder => holder != transactionId && frontend.holdsUnapplied(holder))
 
   /** The held, unapplied transactions (unappliedPredecessor) whose revisions of objects this committed transaction
     * changes it requires, where the object here is not at that revision yet. Its apply waits for them: they committed

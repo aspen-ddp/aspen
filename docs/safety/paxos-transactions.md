@@ -611,8 +611,9 @@ responses at its current id from valid acceptors, and it only ever learns abort.
 ### 7.6 Learn-only drivers
 
 A driver on a store outside the primary pool (`mayPropose = false`) sends prepares and resolves, proves late and
-finalizes from what it hears, but never tallies, never sets a proposal and never sends an Accept
-(`currentAcceptMessage` returns none). It learns a commit from a `TxResolved` or `TxFinalized`. `designatedLeader` checks the pool too. With no primary store reachable, the Tx ends by expiry, which counts
+finalizes from what it hears, but never sets a proposal and never sends an Accept (`currentAcceptMessage` returns
+none). It resolves commit on a commit-certain tally of its prepare replies, which needs no proposal (7.2), and
+otherwise learns the outcome from a `TxResolved` or `TxFinalized`; an abort-certain tally decides nothing there. `designatedLeader` checks the pool too. With no primary store reachable, the Tx ends by expiry, which counts
 only replies.
 
 ### 7.7 Finalization failures

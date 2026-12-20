@@ -133,7 +133,8 @@ abstract class TransactionDriver(
     * store's pool index, so a store of another pool with the same index would be a second proposer with the same ids,
     * and an acceptor accepts an equal id with any value. A driver on any other store is learn-only: it sends prepares,
     * whose replies (and the status-cache relays they draw) tell it the outcome, and it resolves, proves late and
-    * finalizes as any driver does, but it never sets a proposal and never sends an Accept. Its prepares do not count as
+    * finalizes as any driver does, a commit-certain tally included, but it never sets a proposal and never sends an
+    * Accept. Its prepares do not count as
     * activity at the primary stores (Tx.receivePrepare), so one of them still takes the transaction over when idle
     */
   val mayPropose: Boolean = storeId.poolId == txd.primaryObject.poolId
@@ -414,17 +415,20 @@ abstract class TransactionDriver(
               // promise. An expiry commit's voters are frozen and send no promise, which the horizon gate excludes
               // (see resolveLate). Otherwise it waits: for a late message, a TxFinalized, or expiry
               // (Store.removeExpiredDrivers)
-              if (mayPropose && tally() == Tally.CommitCertain)
+              if (tally() == Tally.CommitCertain)
                 resolveByVotes()
               else if (!start.pastHorizon() && promisesWithoutCommitVote > ida.width - ida.writeThreshold)
                 resolveLate()
-            } else if (mayPropose && !proposer.haveLocalProposal) {
+            } else if (!proposer.haveLocalProposal) {
+              // A commit-certain tally decides T for any driver, a learn-only one included (paxos-transactions 7.6):
+              // it needs no proposal. Abort needs one, which only a primary-pool driver may make
               tally() match {
+                case Tally.CommitCertain =>
+                  resolveByVotes()
+                case _ if !mayPropose =>
                 case Tally.AbortCertain =>
                   proposer.proposeAbort()
                   queueAcceptMessages()
-                case Tally.CommitCertain =>
-                  resolveByVotes()
                 case Tally.Undecided =>
                   // The votes cannot decide yet, but a promise of this round's quorum carries an accepted abort,
                   // which a proposer may always propose. Without this, stores answering Undetermined (resolved
@@ -479,7 +483,6 @@ abstract class TransactionDriver(
   /** Valid acceptors whose promise of the current round carries no commit vote */
   private def promisesWithoutCommitVote: Int =
     peerDispositions.count((s, d) => d != TransactionDisposition.VoteCommit && isValidAcceptor(s))
-
 
   /** A commit-certain tally: every object has its pool's write threshold of durable, immutable commit votes, so
     * commit is T's only outcome (P-VC) and no Accept round is needed (paxos-transactions 7.2). Resolves at once

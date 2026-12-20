@@ -305,7 +305,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
 
   // paxos-transactions 7.6: proposer ids are pool indexes, so a store of another pool with the leader's index would
   // share its ids
-  test("a driver on a secondary-pool store is learn-only: no proposal and no Accept, but it learns the outcome") {
+  private def learnOnlyFixture(finalized: Promise[Unit] = Promise[Unit]()) =
     val otherPool = PoolId(java.util.UUID.randomUUID())
     val otherObj = DataObjectPointer(ObjectId(java.util.UUID.randomUUID()), otherPool, Array[Byte]())
     val txd = mktxd(simpleObj, List(DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite),
@@ -313,26 +313,41 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val secondary = StoreId(otherPool, 0)
     val messenger = new TMessenger()
     val finalizer = new TFinalizer()
-    val finalizedSent = Promise[Unit]()
-    val driver = new TTD(secondary, messenger, mkprep(1, 0, 0, txd), finalizer, _ => finalizedSent.trySuccess(()))
+    val driver = new TTD(secondary, messenger, mkprep(1, 0, 0, txd), finalizer, _ => finalized.trySuccess(()))
+    val stores = List(ds0, ds1, ds2, StoreId(otherPool, 0), StoreId(otherPool, 1), StoreId(otherPool, 2))
+    (driver, messenger, finalizer, txd, secondary, stores)
 
+  test("a driver on a secondary-pool store is learn-only, but resolves commit on a commit-certain tally, sending no Accept") {
+    val (driver, messenger, finalizer, txd, _, stores) = learnOnlyFixture()
     driver.designatedLeader shouldBe false
     driver.mayPropose shouldBe false
 
-    for from <- List(ds0, ds1, ds2, StoreId(otherPool, 0), StoreId(otherPool, 1), StoreId(otherPool, 2)) do
+    for from <- stores do
       promiseFrom(driver, from, TransactionDisposition.VoteCommit)
 
-    // A learn-only driver never tallies: a commit-certain tally resolves nothing here
+    driver.testHaveLocalProposal shouldBe false
+    driver.hasOutcome shouldBe true
+    finalizer.created shouldBe true
+    resolutions(messenger) shouldBe txd.allDataStores.map(to => (to, true, false)).toSet
+    accepts(messenger) shouldBe Nil
+  }
+
+  test("a learn-only driver proposes nothing on an abort-certain tally, and learns the outcome from a TxResolved") {
+    val finalizedSent = Promise[Unit]()
+    val (driver, messenger, finalizer, txd, secondary, stores) = learnOnlyFixture(finalizedSent)
+
+    for from <- stores do
+      promiseFrom(driver, from, TransactionDisposition.VoteAbort)
+
     driver.testHaveLocalProposal shouldBe false
     driver.hasOutcome shouldBe false
-    finalizer.created shouldBe false
     resolutions(messenger) shouldBe Set()
     accepts(messenger) shouldBe Nil
 
-    driver.receiveTxResolved(TxResolved(secondary, ds1, txd.transactionId, committed = true, late = false,
+    driver.receiveTxResolved(TxResolved(secondary, ds1, txd.transactionId, committed = false, late = false,
       proof = false))
     scala.concurrent.Await.result(finalizedSent.future, scala.concurrent.duration.Duration(5, "s"))
-    finalizer.created shouldBe true
+    finalizer.created shouldBe false
     accepts(messenger) shouldBe Nil
   }
 

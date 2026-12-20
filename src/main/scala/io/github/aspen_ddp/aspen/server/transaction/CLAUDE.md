@@ -99,8 +99,8 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   resolves commit at once. An undecided tally only waits (silence may be transient): a driver never proposes abort on
   it, since a client may learn commit from stores' votes. Expiry ends such a Tx (the expiry rules A and C-G below)
 - Proposer ids are pool indexes, so only the primary pool's stores propose (`TransactionDriver.mayPropose`). A driver on
-  any other store is learn-only: it sends prepares and resolves, proves late and finalizes from what it hears, but sets
-  no proposal and sends no Accept. A Tx counts prepares and heartbeats as driver activity only from a primary-pool
+  any other store is learn-only: it sends prepares and resolves (a commit-certain tally included), proves late and
+  finalizes from what it hears, but sets no proposal and sends no Accept. A Tx counts prepares and heartbeats as driver activity only from a primary-pool
   sender (`Tx.fromProposer`), so a learn-only driver's retransmits never stop a primary store taking over an idle
   transaction; with no primary store reachable, the Tx ends by expiry (paxos-transactions 7.6)
 - Only the designated leader's first driver, the one its client's prepare creating the Tx starts
@@ -393,7 +393,9 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   (its votes were not needed, or arrived after the outcome: `OutcomeKnown`). A requirement whose required revision, of
   the object or of a key under `KeyRevision` (`Tx.requiredRevisionsOf`), is that of a transaction this store holds and
   has not yet released (`releaseObjects`: applied or concluded) is waited
-  for like a lock holder. At vote: a `RevisionMismatch` on such a revision joins `awaitableHolders` (withheld at most
+  for like a lock holder. At vote: a `RevisionMismatch` on such a revision joins `awaitableHolders`, as does a
+  `KeyExistenceError` on a key whose required revision is such a transaction's (`absentKeyPredecessor`: it inserted
+  the key, and `KeyRevision` fails on the key's existence before any lock is checked) (withheld at most
   `Tx.CollisionWait`, then the check repeats and votes as it finds). At apply: a committed transaction that holds no
   locks waits in `awaitLockOrder` for each such predecessor of an object it changes whose revision the object (or the
   key) is not at yet (`unappliedPredecessors`), through `awaitLocksReleased` only, never `lockOrderWaiters`, so no vote waits for
@@ -402,7 +404,11 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   so the predecessor committed; each outcome comes from its own leader, so they can arrive in either order. Without
   it the successor fails its re-check, the store is behind on the object, and every later write of it fails the same
   way until repair (each one marked, each finalization waiting `errorTimeout`). A required revision this store holds
-  no transaction for is a real conflict or a store already behind: it votes abort at once, as before
+  no transaction for is a real conflict or a store already behind: it votes abort at once, as before.
+  Not covered: a key a TKVL split, join or relink moved keeps the revision of its last writer (client/tkvl CLAUDE.md,
+  "Moves keep key revisions"), and the new node's object revision is the allocation's, so nothing a later write
+  requires names the move. A write of a moved key reaching a store before the move applied there is not ordered after
+  it: it votes abort (the key is absent there) or, committed, fails its apply re-check, and the store is repaired
 - A commit decision can overtake the data too. The store holds the commit until the data, a client's prepare, or
   TxFinalized arrives, then applies it and sends TxCommitted, so the driver marks no missed update for that store
   if the data beat the finalizer's `errorTimeout` (2 s). Stores that miss it are marked in the ErrorTree

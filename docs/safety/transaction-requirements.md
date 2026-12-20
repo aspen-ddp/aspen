@@ -806,7 +806,8 @@ transactions (in flight when the hold opened) and exempt ones (the repair proofs
 A transaction whose check fails only with collisions against holders it is **built on** (`Tx.buildsOn`: one of its
 `DataUpdate`, `VersionBump`, `ExclusiveRevisionLock`, `SharedRevisionLock`, KV `requiredRevision` or `KeyRevision`
 requirements on that object requires the revision the holder writes, of the object or of the key; a single writer's
-successive writes of one key, as a TKVL node's, take the `KeyRevision` form), or against
+successive writes of one key, as a TKVL node's, take the `KeyRevision` form, and the key may still be absent here,
+the holder having inserted it: `Tx.absentKeyPredecessor`), or against
 **`SharedRevisionLock` holders** of the object (`Tx.sharedLocker`), and that
 still hold locks here (`Frontend.holdsLocks`: a Tx in `transactions` holding locks, a commit held for its turn
 included; one finalized while held has left `transactions`, but the objects it changes stay pending in `heldCommits`, so

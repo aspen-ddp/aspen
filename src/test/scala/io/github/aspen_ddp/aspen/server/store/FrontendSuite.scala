@@ -2481,9 +2481,18 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   private def writeKey1(rev: ObjectRevision): KeyValueUpdate =
     KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.KeyRevision(k(1), rev)))
 
-  private def sendKV(frontend: Frontend, txd: TransactionDescription, fromClient: Boolean = true): Unit =
+  private def sendKV(frontend: Frontend, txd: TransactionDescription, fromClient: Boolean = true,
+                     key: Int = 1): Unit =
     frontend.receiveTransactionMessage(mkPrepare(txd, fromClient = fromClient)
-      .copy(objectUpdates = List(ObjectUpdate(oid2, insertOf(1)))))
+      .copy(objectUpdates = List(ObjectUpdate(oid2, insertOf(key)))))
+
+  /** An insert of key 4 of kvPtr, absent from the object */
+  private val insertKey4: KeyValueUpdate =
+    KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.DoesNotExist(k(4))))
+
+  /** A write of key 4 of kvPtr under KeyRevision at `rev` */
+  private def writeKey4(rev: ObjectRevision): KeyValueUpdate =
+    KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.KeyRevision(k(4), rev)))
 
   test("a key write built on a key lock holder's write waits for it, then votes commit") {
     val (frontend, _, net) = lockFixture()
@@ -2522,6 +2531,51 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     key1Revision shouldBe rev0
     resolve(frontend, net, txid1, committed = true)
     key1Revision shouldBe ObjectRevision(txid2)
+  }
+
+  // The same writer's next write of a key its previous write inserted: here the key is still absent, so the
+  // KeyRevision fails on the key's existence, before any lock is checked
+  test("a key write built on an insert of the key that holds its absent-key lock waits for it, then votes commit") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(insertKey4)), insertOf(4)).disposition shouldBe
+      TransactionDisposition.VoteCommit
+    sendKV(frontend, lockTxd(txid2, List(writeKey4(ObjectRevision(txid1)))), key = 4)
+    prepareResponses(net, txid2) shouldBe empty
+    resolve(frontend, net, txid1, committed = true)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  test("a key write built on a held insert of the key that has not voted yet waits for it to apply, then votes commit") {
+    val (frontend, _, net) = lockFixture()
+    sendKV(frontend, lockTxd(txid1, List(insertKey4)), fromClient = false, key = 4)
+    net.txMessage()
+    sendKV(frontend, lockTxd(txid2, List(writeKey4(ObjectRevision(txid1)))), key = 4)
+    prepareResponses(net, txid2) shouldBe empty
+
+    sendKV(frontend, lockTxd(txid1, List(insertKey4)), key = 4)
+    prepareResponses(net, txid1).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+    prepareResponses(net, txid2) shouldBe empty
+    resolve(frontend, net, txid1, committed = true)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  test("a committed key write resolved before the insert of the key it builds on applies after it") {
+    val (frontend, backend, net) = lockFixture()
+    sendKV(frontend, lockTxd(txid1, List(insertKey4)), fromClient = false, key = 4)
+    sendKV(frontend, lockTxd(txid2, List(writeKey4(ObjectRevision(txid1)))), fromClient = false, key = 4)
+    net.txMessage()
+    def key4Revision = backend.m(oid2).kvState.get.content.get(k(4)).map(_.revision)
+
+    resolve(frontend, net, txid2, committed = true)
+    key4Revision shouldBe None
+    resolve(frontend, net, txid1, committed = true)
+    key4Revision shouldBe Some(ObjectRevision(txid2))
+  }
+
+  test("a key write requiring an absent key's revision from a transaction the store does not hold votes abort at once") {
+    val (frontend, _, net) = lockFixture()
+    sendKV(frontend, lockTxd(txid2, List(writeKey4(ObjectRevision(txid1)))), key = 4)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
   }
 
   test("prepares that arrive during a wait are answered when it ends, the latest proposal included") {

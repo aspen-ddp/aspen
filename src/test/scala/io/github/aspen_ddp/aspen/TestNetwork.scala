@@ -173,7 +173,10 @@ object TestNetwork {
                                clientSlowOps: SlowOpPolicy = SlowOpPolicy.Disabled,
                                /** The hosts' stores' slow-operation reporting (Frontend.slowOps) */
                                hostSlowOps: SlowOpPolicy = SlowOpPolicy.Default,
-                               driveHeartbeat: Option[FiniteDuration] = None)
+                               driveHeartbeat: Option[FiniteDuration] = None,
+                               /** The CRL of every store the bootstrap host loads, in place of recordCrl's choice:
+                                 * a benchmark's on-disk CRLs, say */
+                               crl: Option[CrashRecoveryLog] = None)
 
   /** Opens a fresh no-op CRL for each device, creating the crl directory a real one would, so discovery does not
     * take the device's stores to have lost theirs */
@@ -640,7 +643,8 @@ class TestNetwork(executionContext: ExecutionContext,
   FinalizerFactory.client = client
 
   /** The CRL of every store the bootstrap host loads */
-  val crl: CrashRecoveryLog = if hostOptions.recordCrl then new RecordingCRL() else new TestCRL()
+  val crl: CrashRecoveryLog =
+    hostOptions.crl.getOrElse(if hostOptions.recordCrl then new RecordingCRL() else new TestCRL())
 
   /** The timers of every store-side driver, run by heartbeat: recovery drivers' retransmits
     * (HostOptions.recoveryDrivers), and every driver's restart of a failed finalizer (FinalizerRunner), which a host's

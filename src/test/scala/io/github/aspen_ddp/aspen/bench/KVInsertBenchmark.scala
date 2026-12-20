@@ -37,6 +37,8 @@ import scala.util.control.NonFatal
   * default 64), inserted by batches.
   *
   * Run with: sbt 'set Test / run / fork := true' 'Test/runMain io.github.aspen_ddp.aspen.bench.KVInsertBenchmark 64'
+  * Add `crl=<dir>` for on-disk CRLs, one per store (PerStoreDiskCrl), on a real disk (not tmpfs): without it the CRL
+  * is TestCRL, whose saves complete at once, so CRL write latency is not measured.
   * Each phase prints its wall-clock start, to cut a JFR recording to it. Argument `quick` for smoke checks. Pin the
   * JVM (`taskset -c 0-3 sbt ...`): unpinned latencies on a desktop are bimodal from CPU clock scaling (see
   * docs/superpowers/specs/2026-12-05-kv-read-path-performance-design.md). When cutting a JFR recording, print it with
@@ -70,12 +72,13 @@ object KVInsertBenchmark:
       t.setDaemon(true)
       t
 
-  private def network(): TestNetwork =
+  /** With `crl`, every store writes its own SimpleCRL on disk under it (PerStoreDiskCrl); else the no-op TestCRL */
+  private def network(crl: Option[os.Path]): TestNetwork =
     scribe.Logger.root.clearHandlers().withHandler(minimumLevel = Some(scribe.Level.Warn)).replace()
     val ec = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(8, daemonFactory("kvins-ec")))
     val net = new TestNetwork(ec, ida = Replication(3, 2),
       threading = _ => new StoreThreadPool(maxThreads = 3),
-      hostOptions = TestNetwork.HostOptions(clientStatusCache = true))
+      hostOptions = TestNetwork.HostOptions(clientStatusCache = true, crl = crl.map(new PerStoreDiskCrl(_))))
     val heartbeat = Executors.newSingleThreadScheduledExecutor(daemonFactory("kvins-heartbeat"))
     heartbeat.scheduleWithFixedDelay(() =>
       try net.heartbeat()
@@ -143,7 +146,10 @@ object KVInsertBenchmark:
     val quick = args.contains("quick")
     val nodeSize = args.find(_.forall(_.isDigit)).map(_.toInt * 1024).getOrElse(64 * 1024)
     val n = if quick then 200 else 2000
-    val net = network()
+    // crl=<dir>: on-disk CRLs, one per store, under a fresh directory inside <dir> (not tmpfs, for real DSYNC writes)
+    val crlRoot = args.collectFirst { case a if a.startsWith("crl=") => os.Path(a.drop(4)) / s"kvins-${UUID.randomUUID()}" }
+    crlRoot.foreach(d => println(s"CRLs on disk under $d"))
+    val net = network(crlRoot)
     val client = net.client
     given ExecutionContext = client.clientContext
 
@@ -243,4 +249,5 @@ object KVInsertBenchmark:
     println(s"readKeys         ${pct(readKeys)}")
     println(s"overwrite-small  ${pct(small)}")
     println(s"overwrite-node   ${pct(big)}")
+    crlRoot.foreach(d => os.remove.all(d))
     println(s"sink $sink, setup retries $retries")

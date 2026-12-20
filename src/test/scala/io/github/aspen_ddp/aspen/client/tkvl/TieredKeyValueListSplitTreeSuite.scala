@@ -656,7 +656,7 @@ class TieredKeyValueListSplitTreeSuite extends TreeKindSuiteBase {
         Future.sequence((0 until writers).map(writer(_, tree))).flatMap(_ => checkTree(tree, rm, risingKeys))
       }
     } yield {
-      println(s"concurrent rising inserts: ${leaves.size} leaves, splits $own")
+      info(s"concurrent rising inserts: ${leaves.size} leaves, splits $own")
       succeed
     }
   }

@@ -14,6 +14,9 @@ import scribe.Logging
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success}
 
+/** `lastUpdate` is the object's timestamp as read (`KeyValueObjectState.timestamp`), which every update of the object
+  * advances. None for a node not built from a read; such a node never splits at its end (`KeyValueListNode.endSplit`)
+  */
 class KeyValueListNode(val reader: ObjectReader,
                        val ida: IDA,
                        val pointer: KeyValueObjectPointer,
@@ -34,10 +37,6 @@ class KeyValueListNode(val reader: ObjectReader,
     * with it (see `applyBatch`).
     */
   def maximum: Option[Key] = tail.map(rp => rp.minimum)
-
-  /* `lastUpdate`: the object's timestamp as read (`KeyValueObjectState.timestamp`), which every update of the object
-   * advances. None for a node not built from a read; such a node never splits at its end (`KeyValueListNode.endSplit`)
-   */
 
   def link: Option[NodeLink] = tail.map(rp => NodeLink(rp.minimum, rp.pointer))
 

@@ -23,7 +23,9 @@ TKVL: split finalization actions run one after another leave a node unindexed (f
 
    Since then end splits (4cb8b535..5dfdc4c8; a node appended past at its newest key splits at its end) passed the
    guard against this bug, with prepareUpdatesReporting added: 10 consecutive passing runs of `testOnly
-   *TKVLBatchSuite` and two passing `sbt test` runs (5241 tests each), 2026-12-19. The bug itself is not fixed.
+   *TKVLBatchSuite` (the pattern matches TKVLBatchSuite only, not TKVLBatchRequirementSuite, which holds the
+   prepareUpdatesReporting tests) and two passing `sbt test` runs (5241 tests each), 2026-12-19. The bug itself is
+   not fixed.
 
 amoebas3 test suite: ~30 s grew to ~135-165 s from its gateways' liveness stamp interval (found 2026-12-18)
 

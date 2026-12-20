@@ -145,7 +145,8 @@
   answering `ObjectNotFound`: the miss predates it
 - A prepare that reaches a store after its transaction was finalized is not applied there: the store relies on
   missed-update repair. A collision is an ordinary abort vote, even with an already-completed transaction, except
-  one with a lock holder the transaction is built on (it requires the revision the holder writes), or only with
+  one with a lock holder the transaction is built on (it requires the revision the holder writes, of the object or of
+  a key under `KeyRevision`), or only with
   `SharedRevisionLock` holders of the object (it gets in once they release, whatever their outcome): the store then
   withholds its vote until the holder releases its locks, or for `Tx.CollisionWait` (500 ms, checked at heartbeat),
   so a single writer's next transaction need not abort while a store is behind on the previous one's outcome. A

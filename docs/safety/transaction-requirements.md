@@ -804,8 +804,9 @@ transactions (in flight when the hold opened) and exempt ones (the repair proofs
 ### 8.4 `CollisionWait`: waiting out a holder the transaction is built on, or a shared locker
 
 A transaction whose check fails only with collisions against holders it is **built on** (`Tx.buildsOn`: one of its
-`DataUpdate`, `VersionBump`, `ExclusiveRevisionLock`, `SharedRevisionLock` or KV `requiredRevision` requirements on that
-object requires the revision the holder writes; a key requirement such as `KeyRevision` is never built on), or against
+`DataUpdate`, `VersionBump`, `ExclusiveRevisionLock`, `SharedRevisionLock`, KV `requiredRevision` or `KeyRevision`
+requirements on that object requires the revision the holder writes, of the object or of the key; a single writer's
+successive writes of one key, as a TKVL node's, take the `KeyRevision` form), or against
 **`SharedRevisionLock` holders** of the object (`Tx.sharedLocker`), and that
 still hold locks here (`Frontend.holdsLocks`: a Tx in `transactions` holding locks, a commit held for its turn
 included; one finalized while held has left `transactions`, but the objects it changes stay pending in `heldCommits`, so

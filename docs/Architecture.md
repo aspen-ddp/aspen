@@ -182,7 +182,7 @@ votes to commit a transaction, the objects it hosts are locked to that transacti
 transaction completes with a commit/abort decision. If two transactions simultaneously try to update 
 the same object, a DataStore grants VoteCommit to at most one of them: the other sees a collision with the lock
 holder, which is an ordinary VoteAbort. There is one exception. If the transaction builds on the holder (it requires
-the revision the holder writes, and the holder still holds its locks), the DataStore withholds its vote until the
+the revision the holder writes, of the object or of one of its keys, and the holder still holds its locks), the DataStore withholds its vote until the
 holder releases its locks, then checks the requirements again. Past `Tx.CollisionWait` (500 ms, checked at the store's
 1 s heartbeat) it stops waiting and votes abort. A withheld vote takes no locks, so waits cannot form cycles.
 

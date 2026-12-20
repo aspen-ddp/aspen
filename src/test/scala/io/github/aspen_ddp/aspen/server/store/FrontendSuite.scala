@@ -2474,6 +2474,56 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
   }
 
+  // The key-level form of the waits above: a single writer's next write of a key, under KeyRevision at the revision
+  // its previous write gave the key, reaching a store before that write applied there. Voting abort would leave the
+  // store behind on the key until repair, as every later write of it requires a revision the store never gets
+  /** A write of key 1 of kvPtr under KeyRevision at `rev` */
+  private def writeKey1(rev: ObjectRevision): KeyValueUpdate =
+    KeyValueUpdate(kvPtr, None, None, List(KeyValueUpdate.KeyRevision(k(1), rev)))
+
+  private def sendKV(frontend: Frontend, txd: TransactionDescription, fromClient: Boolean = true): Unit =
+    frontend.receiveTransactionMessage(mkPrepare(txd, fromClient = fromClient)
+      .copy(objectUpdates = List(ObjectUpdate(oid2, insertOf(1)))))
+
+  test("a key write built on a key lock holder's write waits for it, then votes commit") {
+    val (frontend, _, net) = lockFixture()
+    prepare(frontend, net, lockTxd(txid1, List(writeKey1(rev0))), insertOf(1)).disposition shouldBe
+      TransactionDisposition.VoteCommit
+    sendKV(frontend, lockTxd(txid2, List(writeKey1(ObjectRevision(txid1)))))
+    prepareResponses(net, txid2) shouldBe empty
+    resolve(frontend, net, txid1, committed = true)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  test("a key write built on a held transaction that has not voted yet waits for it to apply, then votes commit") {
+    val (frontend, _, net) = lockFixture()
+    // Only the driver's prepare has arrived: txid1 waits for its client's, undecided and holding no locks
+    sendKV(frontend, lockTxd(txid1, List(writeKey1(rev0))), fromClient = false)
+    net.txMessage()
+    sendKV(frontend, lockTxd(txid2, List(writeKey1(ObjectRevision(txid1)))))
+    prepareResponses(net, txid2) shouldBe empty
+
+    sendKV(frontend, lockTxd(txid1, List(writeKey1(rev0))))
+    prepareResponses(net, txid1).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+    prepareResponses(net, txid2) shouldBe empty
+    resolve(frontend, net, txid1, committed = true)
+    prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteCommit)
+  }
+
+  test("a committed key write resolved before the predecessor it builds on applies after it") {
+    val (frontend, backend, net) = lockFixture()
+    // Driver prepares carrying the data: neither transaction votes here (each waits for its client's prepare)
+    sendKV(frontend, lockTxd(txid1, List(writeKey1(rev0))), fromClient = false)
+    sendKV(frontend, lockTxd(txid2, List(writeKey1(ObjectRevision(txid1)))), fromClient = false)
+    net.txMessage()
+    def key1Revision = backend.m(oid2).kvState.get.content(k(1)).revision
+
+    resolve(frontend, net, txid2, committed = true)
+    key1Revision shouldBe rev0
+    resolve(frontend, net, txid1, committed = true)
+    key1Revision shouldBe ObjectRevision(txid2)
+  }
+
   test("prepares that arrive during a wait are answered when it ends, the latest proposal included") {
     val (frontend, _, net) = lockFixture()
     prepare(frontend, net, lockTxd(txid1, List(overwrite(op1))))

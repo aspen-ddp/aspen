@@ -427,6 +427,7 @@ decided in `Tx.determineDisposition`, in this order:
    stores.
 6. Otherwise `RequirementsChecker.check`. If every failure is a collision with a lock holder this transaction builds on
    or a `SharedRevisionLock` holder of the object (`Tx.awaitableHolders`: it requires the revision the holder writes,
+   of the object or, under `KeyRevision`, of a key,
    or the holder only shares the object's lock; either way the holder still holds its locks), the vote
    is withheld for up to `Tx.CollisionWait`. Otherwise `VoteCommit` (no errors) or `VoteAbort`. Growing KeyValue
    updates are checked against `Frontend.maxKVSliceSize`, and on a rebuilt store that guards an object against

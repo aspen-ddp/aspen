@@ -792,7 +792,8 @@ class Tx( trs: TransactionRecoveryState,
 
   /** The lock holders this transaction may wait for instead of voting abort: every failed requirement is a collision
     * with a holder that still holds its locks here and is either
-    *  - one this transaction is built on, one whose revision of the object it requires. That is a single writer's next
+    *  - one this transaction is built on, one whose revision of the object, or of a key of it (KeyRevision), it
+    *    requires. That is a single writer's next
     *    transaction on an object arriving before this store learned the outcome of the previous one: the holder's
     *    commit, which the writer has already seen, makes the requirement pass; or
     *  - a SharedRevisionLock holder of the object. Its collision is raised only once the requirement's own checks
@@ -820,7 +821,8 @@ class Tx( trs: TransactionRecoveryState,
         case _ => None
       if holders.forall(_.isDefined) then Some(holders.flatten.toSet) else None
 
-  /** The transaction whose revision of `oid` this one requires, when this store holds it but has not applied it yet:
+  /** The transaction whose revision of `oid`, or of one of its keys (KeyRevision), this one requires, when this store
+    * holds it but has not applied it yet:
     * a single writer's next transaction arriving before the previous one applied here, with no lock to wait for. That
     * happens when the previous one's prepare reached this store after its outcome was known (it votes abort unchecked,
     * OutcomeKnown, and applies as a non-voter once its objects load) or before it decided a vote. Its apply makes the
@@ -829,8 +831,8 @@ class Tx( trs: TransactionRecoveryState,
     * (releaseObjects -> Frontend.locksReleased) once it has applied or learned it aborted
     */
   private def unappliedPredecessor(oid: ObjectId): Option[TransactionId] =
-    requiredRevisionOf(oid).map(_.lastUpdateTxUUID).map(TransactionId(_))
-      .filter(holder => holder != transactionId && frontend.holdsUnapplied(holder))
+    requiredRevisionsOf(oid).iterator.map((_, rev) => TransactionId(rev.lastUpdateTxUUID))
+      .find(holder => holder != transactionId && frontend.holdsUnapplied(holder))
 
   /** The held, unapplied transactions (unappliedPredecessor) whose revisions of objects this committed transaction
     * changes it requires, where the object here is not at that revision yet. Its apply waits for them: they committed
@@ -842,17 +844,27 @@ class Tx( trs: TransactionRecoveryState,
     */
   private def unappliedPredecessors(): Set[TransactionId] =
     changedHere.flatMap: oid =>
-      unappliedPredecessor(oid).filter: p =>
-        !objects.get(oid).exists(_.metadata.revision == ObjectRevision(p))
+      requiredRevisionsOf(oid).collect:
+        case (key, rev) if !hasRevision(oid, key, rev) => TransactionId(rev.lastUpdateTxUUID)
+      .filter(p => p != transactionId && frontend.holdsUnapplied(p))
 
-  /** The revision of `oid` this transaction's requirements on it require, if any */
-  private def requiredRevisionOf(oid: ObjectId): Option[ObjectRevision] =
-    requirements.collectFirst:
-      case r: DataUpdate if r.objectPointer.id == oid => r.requiredRevision
-      case r: VersionBump if r.objectPointer.id == oid => r.requiredRevision
-      case r: ExclusiveRevisionLock if r.objectPointer.id == oid => r.requiredRevision
-      case r: SharedRevisionLock if r.objectPointer.id == oid => r.requiredRevision
-      case r: KeyValueUpdate if r.objectPointer.id == oid && r.requiredRevision.isDefined => r.requiredRevision.get
+  /** Whether `oid` here (its key `key`, if given) is at `rev` */
+  private def hasRevision(oid: ObjectId, key: Option[Key], rev: ObjectRevision): Boolean = key match
+    case None => objects.get(oid).exists(_.metadata.revision == rev)
+    case Some(k) => objects.get(oid).flatMap(_.kvState).flatMap(_.content.get(k)).exists(_.revision == rev)
+
+  /** The revisions this transaction's requirements on `oid` require: of the object (key None), or of one of its keys
+    * under KeyRevision, the form a single writer's successive writes of one key take (TKVL nodes, for one) */
+  private def requiredRevisionsOf(oid: ObjectId): List[(Option[Key], ObjectRevision)] =
+    requirements.flatMap:
+      case r: DataUpdate if r.objectPointer.id == oid => List(None -> r.requiredRevision)
+      case r: VersionBump if r.objectPointer.id == oid => List(None -> r.requiredRevision)
+      case r: ExclusiveRevisionLock if r.objectPointer.id == oid => List(None -> r.requiredRevision)
+      case r: SharedRevisionLock if r.objectPointer.id == oid => List(None -> r.requiredRevision)
+      case r: KeyValueUpdate if r.objectPointer.id == oid =>
+        r.requiredRevision.map(None -> _).toList ++
+          r.requirements.collect { case kr: KeyValueUpdate.KeyRevision => Some(kr.key) -> kr.revision }
+      case _ => Nil
 
   /** This Tx has not yet released its objects (releaseObjects): it has neither applied its commit here nor concluded */
   def holdsObjects: Boolean = !objectsReleased
@@ -869,7 +881,8 @@ class Tx( trs: TransactionRecoveryState,
       case r: VersionBump => r.objectPointer.id == oid && r.requiredRevision == rev
       case r: ExclusiveRevisionLock => r.objectPointer.id == oid && r.requiredRevision == rev
       case r: SharedRevisionLock => r.objectPointer.id == oid && r.requiredRevision == rev
-      case r: KeyValueUpdate => r.objectPointer.id == oid && r.requiredRevision.contains(rev)
+      case r: KeyValueUpdate => r.objectPointer.id == oid && (r.requiredRevision.contains(rev) ||
+        r.requirements.exists { case kr: KeyValueUpdate.KeyRevision => kr.revision == rev; case _ => false })
       case _ => false
 
   /** `holder`, which this transaction waits for, has released its locks: it has applied its commit or aborted */

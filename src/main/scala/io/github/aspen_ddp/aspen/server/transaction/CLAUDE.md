@@ -390,12 +390,13 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   `locksObject(oid)` (locked and referencing the object) is what makes a Tx an in-flight writer for a hold
 - Unapplied predecessors (`Tx.unappliedPredecessor`, `Frontend.holdsUnapplied`): a single writer's next transaction
   can reach a store before the previous one applied there with no lock to wait for, when that store voted on neither
-  (its votes were not needed, or arrived after the outcome: `OutcomeKnown`). A requirement whose required revision is
-  that of a transaction this store holds and has not yet released (`releaseObjects`: applied or concluded) is waited
+  (its votes were not needed, or arrived after the outcome: `OutcomeKnown`). A requirement whose required revision, of
+  the object or of a key under `KeyRevision` (`Tx.requiredRevisionsOf`), is that of a transaction this store holds and
+  has not yet released (`releaseObjects`: applied or concluded) is waited
   for like a lock holder. At vote: a `RevisionMismatch` on such a revision joins `awaitableHolders` (withheld at most
   `Tx.CollisionWait`, then the check repeats and votes as it finds). At apply: a committed transaction that holds no
-  locks waits in `awaitLockOrder` for each such predecessor of an object it changes whose revision the object is not
-  at yet (`unappliedPredecessors`), through `awaitLocksReleased` only, never `lockOrderWaiters`, so no vote waits for
+  locks waits in `awaitLockOrder` for each such predecessor of an object it changes whose revision the object (or the
+  key) is not at yet (`unappliedPredecessors`), through `awaitLocksReleased` only, never `lockOrderWaiters`, so no vote waits for
   it and a predecessor never waits for its successor. Never once queued for its turn (`commitQueued`): it is then in
   `heldCommits`, where the predecessor's own commit would queue behind it (`holdForTurn`), each waiting for the other. Sound: the successor committed on the predecessor's revision,
   so the predecessor committed; each outcome comes from its own leader, so they can arrive in either order. Without

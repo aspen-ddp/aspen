@@ -396,9 +396,9 @@ class TransactionImpl(val client: AspenClient,
                   HLCTimestamp.update(ts)
                   client.txStatusCache.transactionCommitted(txd.transactionId)
                   promise.success(ts)
-                case Success(ClientOutcome.Aborted) =>
+                case Success(ClientOutcome.Aborted(cause)) =>
                   client.txStatusCache.transactionAborted(txd.transactionId)
-                  promise.failure(TransactionAborted(txd))
+                  promise.failure(TransactionAborted(txd, cause))
                 case Success(ClientOutcome.Unknown) =>
                   // Neither outcome is known, so nothing definite is recorded
                   promise.failure(TransactionOutcomeUnknown(txd))

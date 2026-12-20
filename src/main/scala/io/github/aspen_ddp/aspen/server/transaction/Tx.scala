@@ -81,6 +81,8 @@ class Tx( trs: TransactionRecoveryState,
   private def pointerOf(objectId: ObjectId): ObjectPointer = pointersById(objectId)
   private var disposition = trs.disposition
   private var collisions: List[TransactionId] = Nil
+  /** This store's abort vote failed only requirements that committed state broke (RequirementError.stale) */
+  private var staleAbort = false
   private var txStatus = trs.status
   /** A recovered Tx restores the resolution its saved status records: a prepare or accept after the resolution saves
     * the Tx again with it (paxos-transactions 6.4, recovered votes). Its commit is then applied, or its abort's state
@@ -1142,7 +1144,8 @@ class Tx( trs: TransactionRecoveryState,
     }
   }
 
-  /** Sends the prepare response and, for a commit or abort vote, the vote itself to the originating client. Only
+  /** Sends the prepare response and, for a commit or abort vote, the vote itself to the originating client (an abort
+    * vote marked `stale` when its requirements failed only against committed state). Only
     * called from the completion handler of the CRL save that holds the vote: a client may act on the vote (1-RTT
     * commit), so it must be durable first
     */
@@ -1150,7 +1153,8 @@ class Tx( trs: TransactionRecoveryState,
     net.sendTransactionMessage(r)
     if r.disposition == TransactionDisposition.VoteCommit || r.disposition == TransactionDisposition.VoteAbort then
       txd.originatingClient.foreach: client =>
-        net.sendClientResponse(TransactionVote(client, storeId, transactionId, r.disposition))
+        net.sendClientResponse(TransactionVote(client, storeId, transactionId, r.disposition,
+          stale = r.disposition == TransactionDisposition.VoteAbort && staleAbort))
 
   /** Why the description breaks a rule the store checks before voting (DescriptionValidator), if it does. Checked
     * at vote only: the result depends on the description and the store's pool alone, so a committed transaction
@@ -1287,6 +1291,8 @@ class Tx( trs: TransactionRecoveryState,
     }}
 
     disposition = if (m.isEmpty && l.isEmpty) TransactionDisposition.VoteCommit else TransactionDisposition.VoteAbort
+    staleAbort = disposition == TransactionDisposition.VoteAbort &&
+      m.valuesIterator.forall(RequirementError.stale) && l.forall(RequirementError.stale)
     if votedAt == SlowOp.Unset then votedAt = System.nanoTime()
 
     if disposition == TransactionDisposition.VoteAbort && oresolution.isEmpty && !outcomeKnown && mayProve &&

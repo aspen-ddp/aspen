@@ -39,7 +39,10 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
 - The stores check all local state against the TransactionRequirements and determine their Commit/Abort decision
 - The CrashRecoveryLog is used to store this decision and Paxos is then used to arrive at an overall commit/abort decision
 - Each store sends its vote to the originating client (`TransactionVote`) from the handler of the CRL save that holds
-  it, alongside every prepare response (`Tx.sendPrepareResponse`; never for a muted or frozen Tx, nor an Undetermined vote)
+  it, alongside every prepare response (`Tx.sendPrepareResponse`; never for a muted or frozen Tx, nor an Undetermined vote).
+  An abort vote is marked `stale` when every requirement error behind it is `RequirementError.stale` (a revision,
+  refcount, content, key-existence or range mismatch against committed state: another transaction committed first,
+  not a collision with one still holding locks nor a store-local refusal); a recovered vote is never marked
 - The client and all stores are informed of the final decision
 - If committed, FinalizationActions are then run. Once complete, the CRL content is dropped and the transaction is forgotten.
 - A Tx's object data is dropped from its CRL state once its commits persist, in memory only (`crl/CLAUDE.md`). Two

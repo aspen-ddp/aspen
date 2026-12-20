@@ -314,8 +314,12 @@ final case class TransactionVote(
                                   toClient: ClientId,
                                   fromStore: StoreId,
                                   transactionId: TransactionId,
-                                  disposition: TransactionDisposition.Value) extends ClientResponse:
-  override def toString: String = f"TransactionVote to $toClient from $fromStore tx $transactionId disposition $disposition"
+                                  disposition: TransactionDisposition.Value,
+                                  /** An abort vote whose requirements failed only against committed state
+                                    * (RequirementError.stale): the client's retry need not back off */
+                                  stale: Boolean = false) extends ClientResponse:
+  override def toString: String =
+    f"TransactionVote to $toClient from $fromStore tx $transactionId disposition $disposition stale $stale"
 
 /**
  * Sent in response to a transaction message if the recipient does not host the

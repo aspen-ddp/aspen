@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.client.internal.transaction
 
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
-import io.github.aspen_ddp.aspen.client.{ReadDriverClient, TransactionStatusCache}
+import io.github.aspen_ddp.aspen.client.{AbortCause, ReadDriverClient, TransactionStatusCache}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.network.{ClientId, ClientRequest, HostMessage, TransactionFinalized, TransactionResolved, TransactionVote, TxMessage, TxPrepare}
@@ -114,7 +114,7 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       val d2 = f.driver(0.millis)
       d2.begin()
       d2.receive(TransactionResolved(client0, StoreId(poolId, 1), d2.txd.transactionId, committed = false))
-      d2.result.value.get.get should be(ClientOutcome.Aborted)
+      d2.result.value.get.get should be(ClientOutcome.Aborted(AbortCause.Unknown))
     finally f.done()
 
   private val pool2 = PoolId(UUID.fromString("22222222-2222-2222-2222-222222222222"))
@@ -128,8 +128,9 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       Nil, None, Nil, Nil, ida, Map(poolId -> ida, pool2 -> ida2))
 
   private def vote(d: ClientTransactionDriver, pool: PoolId, idx: Int,
-                   disp: TransactionDisposition.Value = TransactionDisposition.VoteCommit): Unit =
-    d.receive(TransactionVote(client0, StoreId(pool, idx.toByte), d.txd.transactionId, disp))
+                   disp: TransactionDisposition.Value = TransactionDisposition.VoteCommit,
+                   stale: Boolean = false): Unit =
+    d.receive(TransactionVote(client0, StoreId(pool, idx.toByte), d.txd.transactionId, disp, stale))
 
   private def resolved(d: ClientTransactionDriver, committed: Boolean): Unit =
     d.receive(TransactionResolved(client0, StoreId(poolId, 1), d.txd.transactionId, committed))
@@ -165,7 +166,26 @@ class ClientTransactionDriverSuite extends AnyFunSuite with Matchers:
       (0 until 3).foreach(i => vote(d, poolId, i, TransactionDisposition.VoteAbort))
       d.result.isCompleted shouldBe false
       resolved(d, false)
-      d.result.value shouldBe Some(scala.util.Success(ClientOutcome.Aborted))
+      d.result.value shouldBe Some(scala.util.Success(ClientOutcome.Aborted(AbortCause.Other)))
+    finally f.done()
+
+  test("an abort whose received abort votes are all stale is Stale; one other abort vote makes it Other"):
+    val f = new Fixture
+    try
+      val d = f.driver(0.millis)
+      d.begin()
+      vote(d, poolId, 0, TransactionDisposition.VoteAbort, stale = true)
+      vote(d, poolId, 1, TransactionDisposition.VoteCommit)
+      vote(d, poolId, 2, TransactionDisposition.VoteAbort, stale = true)
+      resolved(d, false)
+      d.result.value shouldBe Some(scala.util.Success(ClientOutcome.Aborted(AbortCause.Stale)))
+
+      val d2 = f.driver(0.millis)
+      d2.begin()
+      vote(d2, poolId, 0, TransactionDisposition.VoteAbort, stale = true)
+      vote(d2, poolId, 1, TransactionDisposition.VoteAbort)
+      resolved(d2, false)
+      d2.result.value shouldBe Some(scala.util.Success(ClientOutcome.Aborted(AbortCause.Other)))
     finally f.done()
 
   test("a duplicate vote counts once"):

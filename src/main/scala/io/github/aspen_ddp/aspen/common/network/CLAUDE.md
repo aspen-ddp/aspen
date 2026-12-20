@@ -22,7 +22,8 @@
   in `Codec`/`codec.proto` and the QUIC message codec like the other client messages. Handling: `server/store/CLAUDE.md`
   (Write holds) and `client/internal/CLAUDE.md` (write-hold sessions)
 - `TransactionVote` (client response): a store's durable vote (`TransactionDisposition`) on a transaction, sent to
-  the originating client. `TransactionManager.receive(vote)` hands it to the registered driver and keeps the driver
+  the originating client. `stale` marks an abort vote whose requirements failed only against committed state
+  (`RequirementError.stale`), which makes the client's `AbortCause`. `TransactionManager.receive(vote)` hands it to the registered driver and keeps the driver
 - `ClientGossip` is the one `Gossip` message applications send (`AspenClient.sendGossip`); the others are hosts'
   announcements. It reaches the client through `MessageHandler.onClientGossipReceived`, on hosts too, and is never
   retransmitted by `GossipRetransmitter`

@@ -53,8 +53,7 @@ object KeyValueNodeEncoding extends NodeEncoding:
              requirement: PutRequirement)(using Transaction): Future[Unit] =
     val n = kvNode(node)
     given ExecutionContext = n.reader.client.clientContext
-    KeyValueListNode.insert(n, n.ordering, key, value, maxNodeSize, allocator, prepareForSplit, requirement,
-      pinned = true)
+    KeyValueListNode.insert(n, n.ordering, key, value, maxNodeSize, allocator, prepareForSplit, requirement)
 
   /** `maxNodeSize` is not needed: `KeyValueListNode.planJoin` only joins when the result is no larger than the right node */
   def delete(node: ListNode, key: Key, maxNodeSize: Int, prepareForJoin: (Key, ObjectPointer) => Future[Unit])

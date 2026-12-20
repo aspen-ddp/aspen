@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.client.internal.transaction
 
-import io.github.aspen_ddp.aspen.client.ReadDriverClient
+import io.github.aspen_ddp.aspen.client.{AbortCause, ReadDriverClient}
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.TransactionData
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.network.{TransactionFinalized, TransactionResolved, TransactionVote, TxPrepare}
@@ -15,14 +15,23 @@ import scala.concurrent.{Future, Promise}
 /** How a client transaction driver concluded. Unknown: the transaction is past the horizon without a resolution, so it
   * may have committed or aborted and the client can no longer find out */
 enum ClientOutcome:
-  case Committed, Aborted, Unknown
+  case Committed
+  /** `cause`: from the abort votes that reached the client before the outcome */
+  case Aborted(cause: AbortCause = AbortCause.Unknown)
+  case Unknown
 
 object ClientOutcome:
-  def apply(committed: Boolean): ClientOutcome = if committed then Committed else Aborted
+  def apply(committed: Boolean, abortCause: => AbortCause): ClientOutcome =
+    if committed then Committed else Aborted(abortCause)
+
+  /** The same conclusion, whatever the abort causes */
+  def sameConclusion(a: ClientOutcome, b: ClientOutcome): Boolean = (a, b) match
+    case (_: Aborted, _: Aborted) => true
+    case _ => a == b
 
 object ClientTransactionDriver {
   /** A store's first vote and when it arrived (nanoClock), for the slow snapshot's "how long ago" */
-  final case class Vote(disposition: TransactionDisposition.Value, at: Long)
+  final case class Vote(disposition: TransactionDisposition.Value, at: Long, stale: Boolean = false)
 
   type Factory = (ReadDriverClient, TransactionDescription, Map[StoreId, TransactionData]) => ClientTransactionDriver
 
@@ -126,7 +135,8 @@ class ClientTransactionDriver(
     */
   protected def complete(outcome: ClientOutcome): Unit = synchronized {
     promise.future.value.flatMap(_.toOption).foreach { first =>
-      if (first != outcome && first != ClientOutcome.Unknown && outcome != ClientOutcome.Unknown)
+      if (!ClientOutcome.sameConclusion(first, outcome) && first != ClientOutcome.Unknown &&
+          outcome != ClientOutcome.Unknown)
         logger.error(s"Split decision: transaction ${txd.transactionId} concluded $first, then reported $outcome")
     }
     if (!promise.isCompleted) {
@@ -150,13 +160,13 @@ class ClientTransactionDriver(
 
   def receive(finalized: TransactionFinalized): Unit = synchronized {
     if leaderOutcome == SlowOp.Unset then leaderOutcome = nanoClock()
-    complete(ClientOutcome(finalized.committed))
+    complete(ClientOutcome(finalized.committed, abortCause))
     stop()
   }
 
   def receive(resolved: TransactionResolved): Unit = synchronized {
     if leaderOutcome == SlowOp.Unset then leaderOutcome = nanoClock()
-    complete(ClientOutcome(resolved.committed))
+    complete(ClientOutcome(resolved.committed, abortCause))
     stop()
   }
 
@@ -171,11 +181,19 @@ class ClientTransactionDriver(
               s"transaction ${txd.transactionId}; ignoring the later vote")
         case None =>
           val now = nanoClock()
-          votes += vote.fromStore -> ClientTransactionDriver.Vote(vote.disposition, now)
+          votes += vote.fromStore -> ClientTransactionDriver.Vote(vote.disposition, now, vote.stale)
           if firstVote == SlowOp.Unset then firstVote = now
           if (commitCertain)
             if outcomeFromVotes == SlowOp.Unset then outcomeFromVotes = nanoClock()
             complete(ClientOutcome.Committed)
+  }
+
+  /** What the abort votes received so far say about why the transaction aborted (AbortCause) */
+  protected def abortCause: AbortCause = synchronized {
+    val aborts = votes.valuesIterator.filter(_.disposition == TransactionDisposition.VoteAbort).toList
+    if aborts.isEmpty then AbortCause.Unknown
+    else if aborts.forall(_.stale) then AbortCause.Stale
+    else AbortCause.Other
   }
 
   /** Every referenced object has at least its pool's writeThreshold commit votes */

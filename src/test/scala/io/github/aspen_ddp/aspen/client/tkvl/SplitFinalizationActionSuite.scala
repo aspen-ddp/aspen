@@ -68,6 +68,26 @@ class SplitFinalizationActionSuite extends IntegrationTestSuite:
       key(mgr, 1) should not be key(mgr, 2)
       key(mgr, 1) should not be key(other, 1)
 
+  atest("upper-tier inserts of different keys planned from the same read of a node both commit"):
+    // Checked per key, not under the node's revision, so that the split actions of one tier do not serialize
+    val k7 = Key(7)
+    for
+      (_, t, n1) <- tierOneTree()
+      pool <- client.getStoragePool(Radicle.poolId)
+      node <- KeyValueNodeEncoding.read(client, t, Key.AbsoluteMinimum, IntegerKeyOrdering, "test")
+      tx1 = TestTransactions.replaySafe(client.newTransaction())
+      _ <- KeyValueNodeEncoding.insert(node, k5, Value(n1.toArray), 4096, pool.allocator, (_, _) => Future.unit,
+             PutRequirement.Checked)(using tx1)
+      _ <- tx1.commit()
+      tx2 = TestTransactions.replaySafe(client.newTransaction())
+      _ <- KeyValueNodeEncoding.insert(node, k7, Value(n1.toArray), 4096, pool.allocator, (_, _) => Future.unit,
+             PutRequirement.Checked)(using tx2)
+      _ <- tx2.commit()
+      _ <- waitForTransactionsToComplete()
+      after <- client.read(t)
+    yield
+      after.contents.keySet should be(Set(Key.AbsoluteMinimum, k5, k7))
+
   atest("a split FA run a second time after the first committed completes without change"):
     for
       (mgr, t, n1) <- tierOneTree()

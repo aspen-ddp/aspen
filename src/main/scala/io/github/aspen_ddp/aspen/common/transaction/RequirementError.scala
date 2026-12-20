@@ -2,6 +2,17 @@ package io.github.aspen_ddp.aspen.common.transaction
 
 sealed abstract class RequirementError
 
+object RequirementError:
+  /** True for an error that means only that the object's committed state is no longer what the transaction read: a
+    * transaction that changed it committed first. A retry from a fresh read usually succeeds at once, so the client
+    * need not back off (`TransactionVote.stale`). A collision with a transaction still holding locks, and every
+    * store-local refusal, is not stale
+    */
+  def stale(e: RequirementError): Boolean = e match
+    case _: RevisionMismatch | _: RefcountMismatch | _: ContentMismatch | _: KeyExistenceError | _: WithinRangeError =>
+      true
+    case _ => false
+
 case class TransactionCollision(txid: TransactionId) extends RequirementError
 
 case class LocalTimeError() extends RequirementError

@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.client.internal.transaction
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.internal.BaseAspenClient
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.TransactionData
-import io.github.aspen_ddp.aspen.client.{ReadDriverClient, StoragePool, Transaction, TransactionAborted, TransactionOutcomeUnknown, TransactionStatusCache}
+import io.github.aspen_ddp.aspen.client.{AbortCause, ReadDriverClient, StoragePool, Transaction, TransactionAborted, TransactionOutcomeUnknown, TransactionStatusCache}
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -64,7 +64,9 @@ class TransactionOutcomeUnknownSuite extends IntegrationTestSuite:
       err shouldBe a[TransactionOutcomeUnknown]
       txm.pending should be(Set())
 
-  atest("an Aborted outcome still fails commit with TransactionAborted and is recorded"):
-    commitWith(ClientOutcome.Aborted).map: (err, recorded) =>
-      err shouldBe a[TransactionAborted]
+  atest("an Aborted outcome fails commit with TransactionAborted carrying its cause, and is recorded"):
+    commitWith(ClientOutcome.Aborted(AbortCause.Stale)).map: (err, recorded) =>
+      err match
+        case TransactionAborted(_, cause) => cause should be(AbortCause.Stale)
+        case other => fail(s"expected TransactionAborted, got $other")
       recorded.size should be(1)

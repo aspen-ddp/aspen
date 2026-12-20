@@ -55,11 +55,16 @@
   `JoinFinalizationAction` removes its key's entry only while the entry names the joined node, under the revision as
   read, so a repeat or late run leaves the entry a later split at the same minimum added. One that finds the root below
   its tier completes: the reduction deleted that tier, and no node of it held the entry.
-  The actions write upper tiers through `NodeEncoding.insert`/`delete`, which require the node's revision as read (a
-  pin on KV nodes; every DataObject write already does), so the writes of one node are serialized. Each decides from
-  the node's size whether it splits, empties or leaves a needless root; with per-key requirements alone, the parallel
-  split actions of one batch overfilled their upper-tier node (past what a split in two can hold, so later entries
-  were dropped) and concurrent joins emptied a node with no removal pending, which kept the tree from reducing.
+  The actions write upper tiers through `NodeEncoding.insert`/`delete`. `delete` requires the node's revision as
+  read (a pin on KV nodes; every DataObject write already does), so the removals of one node are serialized: each
+  decides from the node's size whether it empties the node or leaves a needless root, and with per-key requirements
+  alone concurrent joins emptied a node with no removal pending, which kept the tree from reducing. On KV trees
+  `insert` is checked per key, like a tier-0 write, so a tier's split actions commit side by side: requiring the
+  revision made every action of a tier contend for one node, each round committing one and backing the rest off
+  further (amoebas3's 64-writer prefill: 10-15 aborts each, 20-50 s of backoff). Inserts only grow a node; one they
+  overfill (even past what a split in two can hold) is split by the next planner that reads it, into as many nodes
+  as it needs (`splitPlan`). A removal that read the node before an insert, which moves no KV revision, may still
+  plan it empty: its join keeps the inserted key, and the tail removal it leaves finds the key and removes nothing.
 - Left to right navigation in a tier is guaranteed to be consistent. Navigation between tiers is not
 - Readers: every `ListNode` carries the `ObjectReader` it was read with (`ListNode.reader`), and the entry walks,
   descents and right scans (`TierEngine.containingNode`, `readRight`, the `fetch*`/`scan*` helpers, which take an

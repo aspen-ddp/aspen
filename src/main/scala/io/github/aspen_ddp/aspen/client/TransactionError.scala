@@ -123,7 +123,23 @@ abstract class TransactionProcessingError extends TransactionError {
   def txd: TransactionDescription
 }
 
-final case class TransactionAborted(txd: TransactionDescription) extends TransactionProcessingError
+/** The transaction aborted. `cause` is what the client learned from the stores' abort votes (`AbortCause`) */
+final case class TransactionAborted(txd: TransactionDescription, cause: AbortCause = AbortCause.Unknown)
+  extends TransactionProcessingError
+
+/** Why a transaction aborted, as far as its client learned from the abort votes that reached it before the outcome */
+enum AbortCause:
+  /** Every abort vote received failed only requirements that committed state broke (`RequirementError.stale`):
+    * another transaction committed first. A retry from a fresh read usually succeeds, so retry strategies do not back
+    * off far (`ExponentialBackoffRetryStrategy.staleBackoffLimit`)
+    */
+  case Stale
+  /** An abort vote failed for another reason: a collision with a transaction still holding locks, a slice-size
+    * reservation, a store-local refusal
+    */
+  case Other
+  /** No abort vote reached the client before the outcome */
+  case Unknown
 
 /** The transaction may have committed or aborted and the client can no longer find out: it was not resolved within the
   * transaction horizon, so no store will join it again. A new instance of the transaction can never change the

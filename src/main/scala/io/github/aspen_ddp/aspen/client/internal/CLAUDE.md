@@ -71,7 +71,12 @@
   fails or proves it deleted, which a client that learned the commit from the votes (before any store applied it)
   needs to read its own new object. Callers that drop or skip an object on absence (repair, rebuild, the allocation
   and split finalization actions) act only on the proof
-- `ClientTransactionDriver.result` is a `ClientOutcome` (`Committed`, `Aborted`, `Unknown`). `SimpleClientTransactionDriver`
+- `ClientTransactionDriver.result` is a `ClientOutcome` (`Committed`, `Aborted(cause)`, `Unknown`). The cause
+  (`AbortCause`, carried by `TransactionAborted`) comes from the abort votes received before the outcome: `Stale`
+  when every one is marked `stale` (the transaction lost to one that already committed), `Other` when any is not,
+  `Unknown` when none arrived. `ExponentialBackoffRetryStrategy` caps its window after a `Stale` abort at
+  `staleBackoffLimit` (256 ms) instead of `backoffLimit` (60 s): a retry from a fresh read usually succeeds, while
+  contenders that each lose in turn otherwise backed off up to a minute. `SimpleClientTransactionDriver`
   stops retransmitting and completes `Unknown` once the client's clock is past `startTimestamp + horizon + MaxStartLead`
   (`TransactionHorizon.clientGiveUp`), checked at each retransmit tick. A transaction already that late at `begin()`
   fails fast with `Unknown` without sending. `TransactionImpl` maps `Unknown` to `TransactionOutcomeUnknown`.

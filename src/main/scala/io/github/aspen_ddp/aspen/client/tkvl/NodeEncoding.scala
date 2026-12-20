@@ -26,11 +26,18 @@ trait NodeEncoding:
                  comment: String): Future[ListNode] =
     read(reader, pointer, minimum, ordering, comment)
 
-  // `insert` and `delete` are how the finalization actions write upper tiers. Each requires the node's revision as
-  // read and moves it, so writes of one node are serialized: each decides from the node's size whether it splits,
-  // empties or leaves a needless root, which per-key requirements alone would let concurrent actions decide from a
-  // state another is changing (a node grown past its size, or emptied with no removal pending). Upper-tier writes
-  // are rare, so the collisions this adds are too. Tier 0 is written through `applyBatch`.
+  // `insert` and `delete` are how the finalization actions write upper tiers. `delete` requires the node's revision
+  // as read and moves it, so the removals of one node are serialized: each decides from the node's size whether it
+  // empties the node or leaves a needless root, which per-key requirements alone would let concurrent removals decide
+  // from a state another is changing (a node emptied with no removal pending). `insert` is checked per key, as tier-0
+  // writes are, so the split actions of one tier commit side by side: inserts only grow a node, and a node they grow
+  // past its size is split by the next planner that reads it, into as many nodes as it needs. An in-place insert
+  // moves no revision of a KeyValue node, so the removals' requirement does not order them against inserts: a
+  // removal that read the node before an insert may still plan it empty. Its join keeps the inserted key beside the
+  // absorbed content, and the tail removal it leaves for a node it empties reads the node fresh, finds the key and
+  // removes nothing (and deletes only under a content lock, which the insert fails). On
+  // DataObject trees every write requires the node's revision, inserts included. Tier 0 is written through
+  // `applyBatch`.
 
   /** Inserts or replaces `key` in `node`, which must be the node whose range holds `key`. A node that would grow
     * past `maxNodeSize` is split: the new right node is allocated from `allocator` and `prepareForSplit` is called

@@ -483,6 +483,7 @@ message TransactionVote {
   StoreId from_store = 2;
   UUID transaction_id = 3;
   TransactionDisposition disposition = 4;
+  bool stale = 5;
 }
 
 //---------------------------------------------------------------------------

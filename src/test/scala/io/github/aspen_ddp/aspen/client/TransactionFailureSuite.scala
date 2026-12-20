@@ -77,6 +77,21 @@ class TransactionFailureSuite extends IntegrationTestSuite:
     yield
       thrown.reason should be theSameInstanceAs reason
 
+  atest("a transaction requiring a revision another committed first aborts Stale"):
+    given ExecutionContext = executionContext
+    for
+      before <- client.read(radicle)
+      winner = client.newTransaction()
+      _ = winner.bumpVersion(radicle, before.revision)
+      _ <- winner.commit()
+      loser = client.newTransaction()
+      _ = loser.bumpVersion(radicle, before.revision)
+      err <- loser.commit().failed
+    yield
+      err match
+        case TransactionAborted(_, cause) => cause should be(AbortCause.Stale)
+        case other => fail(s"expected TransactionAborted, got $other")
+
   atest("abortAndThrow after commit throws AbortAfterCommit"):
     given ExecutionContext = executionContext
     val tx = client.newTransaction()

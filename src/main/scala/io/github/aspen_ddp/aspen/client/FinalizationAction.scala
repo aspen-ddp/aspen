@@ -57,4 +57,12 @@ trait FinalizationAction extends Logging {
     * transaction or of others, at least once
     */
   def limitKey: Option[Any] = None
+
+  /** With a limitKey: true when the actions of this class and key execute one at a time on a host, rather than up to
+    * its finalization concurrency. For actions whose transactions all write one object, so that they can only commit
+    * one after another: run together, all but one abort each round and back off, each further than the last, and the
+    * last of a burst waits out a long backoff after the others are done (TKVL's upper-tier inserts,
+    * SplitFinalizationAction). Taken from the first action of its class and key the host sees
+    */
+  def limitOneAtATime: Boolean = false
 }

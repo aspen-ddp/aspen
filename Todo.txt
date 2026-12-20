@@ -2,20 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-amoebas3 test suite: ~30 s grew to ~135-165 s from its gateways' liveness stamp interval (found 2026-12-18)
-
-   amoebas3 is a user of Aspen (../amoebas3), but the cause lies in how long Aspen's in-memory TestNetwork takes to
-   commit a small transaction when the suite is busy. An amoebas3 gateway rewrites a liveness stamp in its state
-   object every `stampInterval`, exits if none of its stamps commits within 2 x the interval, and waits a settle
-   period of 3 x the interval before starting its background work, which many tests wait for. With the tests' old
-   intervals (300-750 ms), a stamp commit occasionally took longer than two intervals under a loaded full run, the
-   gateway exited, and tests flaked. The tests' interval was raised to 1.5 s (amoebas3 b10a5f8; PatternsSuite and
-   others), which ended the flake and multiplied the run time by four to five.
-
-   To do: find why a single-object commit on the in-memory network can take over a second under load (CPU
-   starvation of the test executors, CRL admission, a timer, a retry backoff), fix that in Aspen or its fixtures if
-   it is theirs, then drop the amoebas3 tests' interval back to 300-750 ms and check that full runs stay green.
-
 Consider removing the Accept messages and their associated state from the error-free commit path
   * The client is told commit success after just seeing enough VoteCommit messages because it becomes
     impossible to resolve anything else

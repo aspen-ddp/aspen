@@ -190,6 +190,22 @@ class RegisteredTransactionFinalizerSuite extends AnyFunSuite with Matchers:
     p1(1).executed should be (true)
   }
 
+  class OneAtATimeStub(key: Any = "tree") extends LimitedStub(key):
+    override def limitOneAtATime: Boolean = true
+
+  test("actions limited one at a time run one per key, whatever perType is") {
+    val gates = new FinalizationGates(4)
+    val as = List.fill(3)(new OneAtATimeStub)
+    val elsewhere = new OneAtATimeStub("other tree")
+    (as :+ elsewhere).foreach(a => new Finalizer(List(a), Some(gates)))
+    as.map(_.executed) should be (List(true, false, false))
+    elsewhere.executed should be (true)
+    as.head.done.success(())
+    as.map(_.executed) should be (List(true, true, false))
+    as(1).done.success(())
+    as(2).executed should be (true)
+  }
+
   test("an action of a class that does not ask for a limit is never gated") {
     val gates = new FinalizationGates(1)
     new Finalizer(List(new LimitedStub), Some(gates))

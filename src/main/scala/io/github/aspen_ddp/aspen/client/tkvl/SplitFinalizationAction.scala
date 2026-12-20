@@ -22,6 +22,16 @@ class SplitFinalizationAction(val client: AspenClient,
 
   def complete: Future[Unit] = completionPromise.future
 
+  /** One at a time per tree and tier: every action of a tier inserts into the same upper-tier node (until it splits),
+    * which only one transaction at a time can update. Run together, a burst of them (a tree growing fast) aborted one
+    * another for up to a minute of backoff. An action waits only behind ones writing the same tier of the same tree,
+    * never another tree's or a tier above or below it (FinalizationGates)
+    */
+  override def limitKey: Option[Any] =
+    Some((rootManager.typeId, scala.collection.immutable.ArraySeq.unsafeWrapArray(rootManager.encode()), tier))
+
+  override def limitOneAtATime: Boolean = true
+
   def execute(): Unit = {
 
     val fcomplete = client.retryStrategy.retryUntilSuccessful {

@@ -2,31 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-TKVL: split finalization actions run one after another leave a node unindexed (found 2026-12-19)
-
-   TKVLBatchSuite "batches growing a tree past tier 2 index every node, and deleting every key reduces it to tier 0"
-   (and ReedSolomonTKVLBatchSuite's copy, both tree kinds) fails at its `assert(unindexed(grown).isEmpty)` when
-   TKVL's split and join finalization actions do not all start at once: after every transaction has finalized
-   (no action skipped or cancelled), a tier-0 node exists that no upper-tier node points to. Found while adding
-   FinalizationGates (83fe3c91): limiting SplitFinalizationAction and JoinFinalizationAction to 16 at a time made
-   the test fail in about half the runs, or nearly every run once admitted actions were executed in the finalizer's
-   constructor; with no limit, or only AllocationFinalizationAction limited, 0 of 5 failed. So it is a latent
-   ordering bug in the split action's upper-tier insert (SplitFinalizationAction / TierEngine), not in the gates:
-   the tree is only correct today because every split's insert runs concurrently with the others. A host under
-   load, a slow store or a finalizer restart can produce the same order in production.
-
-   To do: reproduce by giving TKVL's actions a `limitKey` (Some(()) is enough) and running the test; find which
-   insert loses the new node's pointer (an insert into an upper-tier node that is itself splitting, or one that
-   reads a stale upper tier and lands in a node already replaced, are the first suspects; the test's own comment
-   notes that parallel split actions can overfill an upper-tier node); fix it; then decide whether TKVL's actions
-   should be limited too.
-
-   Since then end splits (4cb8b535..5dfdc4c8; a node appended past at its newest key splits at its end) passed the
-   guard against this bug, with prepareUpdatesReporting added: 10 consecutive passing runs of `testOnly
-   *TKVLBatchSuite` (the pattern matches TKVLBatchSuite only, not TKVLBatchRequirementSuite, which holds the
-   prepareUpdatesReporting tests) and two passing `sbt test` runs (5241 tests each), 2026-12-19. The bug itself is
-   not fixed.
-
 amoebas3 test suite: ~30 s grew to ~135-165 s from its gateways' liveness stamp interval (found 2026-12-18)
 
    amoebas3 is a user of Aspen (../amoebas3), but the cause lies in how long Aspen's in-memory TestNetwork takes to

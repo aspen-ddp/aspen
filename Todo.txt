@@ -10,6 +10,16 @@ Consider removing the Accept messages and their associated state from the error-
     * This would remove the high-latency write to the CRL and could greatly reduce transaction time
   * This needs careful vetting to be sure it does not violate the Paxos protocol.
 
+Consider adding a StreamingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
+use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
+The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then
+when a split is needed, the transactions collide with one another badly and increase commit latency until one succeeds.
+In the "Streaming" model, we track which lookups are in-flight to reduce the number of concurrent re-reads of the same
+node and buffer key/value pairs for writing while a commit is in-flight. All of the pending inserts that were buffered
+while a read or commit is in progress should be batch applied, potentially splitting the node. No optimization should
+be made to reduce contention in the presence of other processes updating the same node, for that we rely on the
+existing contention model.
+
 Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 
    How to reproduce: full `sbt -J-Dio.netty.leakDetection.level=paranoid test` runs with 30 busy loops

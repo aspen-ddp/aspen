@@ -194,10 +194,10 @@ abstract class TransactionDriver(
   protected var knownResolved: Set[StoreId] = Set()
   protected var resolvedValue: Boolean = false
 
-  /** A store proved the commit (a `TxResolved` with `proof = true`): this driver never proposes abort, adopts only an
-    * accepted commit, and resolves late once a prepare quorum of the current round reports no accepted commit
-    * (paxos-transactions 10.5), but only while T is inside the horizon by this host's clock (`Start.pastHorizon`). See
-    * `resolveLate`
+  /** A store proved the commit (a `TxResolved` with `proof = true`): this driver never proposes or sends an Accept,
+    * resolves normally only on a commit-certain tally of a post-proof round, and resolves late once more than `w - t`
+    * valid acceptors promise in a post-proof round without a commit vote (paxos-transactions 10.5), but only while T is
+    * inside the horizon by this host's clock (`Start.pastHorizon`). See `resolveLate`
     */
   private var holdsProof: Boolean = false
 
@@ -691,7 +691,7 @@ abstract class TransactionDriver(
   }
 
   /** The stores this driver received commit votes from, when they reach the write threshold of every object; None
-    * otherwise (the outcome came from another driver or a recovered accepted value). Only these voters can hold a
+    * otherwise (the outcome came from another driver). Only these voters can hold a
     * saved commit vote that the commit relied on, so only they need a UnackedCommits entry
     */
   private def countedCommitVoters: Option[Set[StoreId]] =
@@ -703,25 +703,23 @@ abstract class TransactionDriver(
 
   /** Resolves a late commit: one this driver reaches only after the transaction was finalized and forgotten
     * (docs/superpowers/specs/2026-11-09-replay-pins-design.md, 1b and 1c). Reached on:
-    *  - a proof (`TxResolved` with `proof = true`) held together with a prepare quorum of valid acceptors, in a round
-    *    started after the proof arrived, none of whose promises carries an accepted commit (paxos-transactions 10.5).
-    *    The proof shows the commit was chosen at some ballot c, so a quorum Q accepted it before the proof was sent,
-    *    and so before any post-proof prepare. Every value accepted at c or higher is commit, so a reported accepted
-    *    abort predates c and shows nothing of Q's acceptance. That quorum intersects the responding one, so some
-    *    acceptor in Q forgot the transaction. An acceptor forgets a
-    *    committed transaction only on TxFinalized, or on a late commit, which follows it (Tx.unackedCommitFound
+    *  - a proof (`TxResolved` with `proof = true`) held together with more than `w - t` valid acceptors of the primary
+    *    pool promising, in a round started after the proof arrived, without a commit vote (paxos-transactions 10.5,
+    *    late condition 1). The proof shows T committed. Inside the horizon every commit is a tally commit, decided by
+    *    `t` durable, immutable commit votes in the primary pool, so at most `w - t` primary stores are not among its
+    *    voters, and such a count includes a voter that answered without its vote. A commit voter keeps its Tx, and
+    *    answers every prepare with its vote, until TxFinalized, or a late commit, which follows it (Tx.unackedCommitFound
     *    applies an owed update but keeps the Tx until then, as Tx.unackedCommitNotOwed does for a recovered vote,
     *    applying nothing); a rebuilt one is muted and does not answer. The mute
     *    compares the client-chosen start timestamp with the rebuilt store's acceptor-since time, and holds because no
     *    store joins a transaction started more than Frontend.MaxStartLead ahead of its host's clock: residual, hosts'
     *    clocks skewed by more than RebuildingStore.AcceptorSinceMargin less that lead, or a zombie old copy. A prover
-    *    (Tx.proveCommitted) answers the post-proof round with a promise carrying no accepted value: it holds no state
-    *    for the transaction, so if it was in Q it forgot on TxFinalized too. Promises to earlier rounds never count: they may have been given
-    *    before Q accepted, at a higher proposal of another driver, and then prove nothing (the prover may be a muted
-    *    rebuilt store while that driver's finalizer still runs). The first proof therefore starts a new round
+    *    (Tx.proveCommitted) answers the post-proof round with no commit vote: it holds no state for the transaction, so
+    *    if it was a voter it forgot on TxFinalized too. Promises to earlier rounds never count: they may have been given
+    *    before the voters voted, and then prove nothing. The first proof therefore starts a new round
     *    (`receiveTxResolved`). Taken only while T is inside the horizon by this host's clock (`Start.pastHorizon`).
-    *    The argument needs a commit chosen by Paxos: an expiry commit (Frontend.decideExpiry) is accepted by no
-    *    acceptor, and its holders not yet frozen by their own clocks answer memoryless promises while the expiry
+    *    The argument needs a tally commit: an expiry commit (Frontend.decideExpiry) has no tally behind it, and its
+    *    holders not yet frozen by their own clocks answer memoryless promises while the expiry
     *    driver's finalizer still writes its marks; resolving late then would cancel that finalizer. An expiry commit is
     *    decided only past the horizon plus the expiry margin by the decider's clock, and the margin (8 s) covers the
     *    inter-host skew (RebuildingStore.AcceptorSinceMargin less MaxStartLead), so it exists only once T is past the
@@ -736,8 +734,7 @@ abstract class TransactionDriver(
     * (RegisteredTransactionFinalizerFactory.Finalizer; see the ordering premise on `onResolution`). So this runs no
     * finalizer (and cancels any it started: re-running them would itself be
     * a replay) and finalizes at once. Every TxResolved and TxFinalized sent from here on carries `late = true`, so
-    * receiving stores apply the commit only where an UnackedCommits entry says it is owed. A late commit sends no
-    * accepts.
+    * receiving stores apply the commit only where an UnackedCommits entry says it is owed.
     */
   private def resolveLate(): Unit = synchronized {
     if (!finalized) {

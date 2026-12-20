@@ -29,7 +29,7 @@ trait FinalizationAction extends Logging {
 
   /** Called once, right after creation, with the stores whose commit votes the driver counted towards a write
     * threshold of every object, or None when it learned the outcome without counting them (another driver's
-    * resolution, or a recovered accepted value). `incarnations` holds the incarnation of every store the driver heard
+    * resolution). `incarnations` holds the incarnation of every store the driver heard
     * from in any prepare reply, whatever `voters` is; a store absent from it never answered this driver
     */
   def commitVoters(voters: Option[Set[StoreId]], incarnations: Map[StoreId, StoreIncarnation]): Unit = ()

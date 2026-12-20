@@ -1338,9 +1338,9 @@ class Tx( trs: TransactionRecoveryState,
     * (TransactionDriver.resolveLate). Nothing is saved, no locks are taken, and nothing is recorded in the status
     * cache: a status there must stem from a real outcome.
     *
-    * Only a memoryless acceptor proves (mayProve); one holding an accepted value, or Paxos state recovered from the
+    * Only a memoryless acceptor proves (mayProve); one holding an accepted abort, or Paxos state recovered from the
     * CRL, votes as usual instead. The prover stays live. It answers later prepares as an ordinary acceptor, with its
-    * abort vote and a promise carrying no accepted value, saved as usual; those promises are what let the driver
+    * abort vote and a promise carrying no accepted abort, saved as usual; those promises are what let the driver
     * resolve late. A muted prover keeps sending the proof only. Like any acceptor it is forgotten only on TxFinalized
     * or a late outcome, and applies nothing whatever the outcome (applyNothing): it holds no commit vote, so it is not
     * owed the commit.

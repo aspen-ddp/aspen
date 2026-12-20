@@ -201,6 +201,9 @@ abstract class TransactionDriver(
     */
   private var holdsProof: Boolean = false
 
+  /** This driver's own tally was commit-certain (resolveByVotes) */
+  private var committedByVotes: Boolean = false
+
   /** The commit is late (see `resolveLate`): every TxResolved and TxFinalized this driver sends carries `late = true` */
   protected var late: Boolean = false
 
@@ -247,7 +250,7 @@ abstract class TransactionDriver(
     sb.append(s"***** Transaction Status: ${txd.transactionId}")
     sb.append(s"  Store: $storeId. Age: ${ageNanos(System.nanoTime()) / 1000000} ms\n")
     sb.append(s"  Objects: ${txd.allReferencedObjectsSet}\n")
-    sb.append(s"  Resolved: $resolved. Finalized: $finalized. Result: ${learner.finalValue}\n")
+    sb.append(s"  Resolved: $resolved. Finalized: $finalized. Committed: $resolvedValue\n")
     sb.append(s"  Peer Dispositions: $peerDispositions\n")
     sb.append(s"  Accepted Peers: $acceptedPeers\n")
     sb.append(s"  Finalizer: ${finalizerRunner.debugStatus}\n")
@@ -400,65 +403,41 @@ abstract class TransactionDriver(
           if (isValidAcceptor(msg.from))
             proposer.receivePromise(paxos.Promise(msg.from.poolIndex, msg.proposalId, promise.lastAccepted))
 
-          // A proof holder (paxos-transactions 10.5) adopts only an accepted commit of the current, post-proof round:
-          // commit was chosen at some ballot c and every value accepted at c or higher is commit, so an accepted abort
-          // predates c. A quorum reporting no accepted commit is memoryless and resolves late, inside the horizon only
-          // (see resolveLate): past it the proof holder waits for a TxFinalized or an accepted commit, or is stopped
-          // with its store's Tx (Store.removeExpiredDrivers). Neither case uses the vote tally,
-          // which picks only a local proposal (a proof holder needs none, and the prover never votes, so the tally
-          // could wait forever); Proposer.commitProven makes the proposal commit or none
-          if (holdsProof && !resolved && !start.pastHorizon() && proposer.prepareQuorumWithoutAcceptedCommit)
-            resolveLate()
-          else if (holdsProof && !resolved && proposer.prepareQuorumReached && proposer.proposalValue.isDefined)
-            shouldSendAcceptMessages = mayPropose
-          else if (mayPropose && !holdsProof && proposer.prepareQuorumReached && !proposer.haveLocalProposal) {
-
-            // Every object is classified, none skipped (paxos-transactions 7.2). Votes never change, so an object that
-            // can no longer reach its write threshold of commit votes, whatever the silent stores say, makes abort
-            // certain however many answers other objects still lack. An object is undecided while it has fewer than its
-            // write threshold of commit votes and could still reach it
-            var abortCertain = false
-            var undecided = false
-
-            for (ptr <- allObjects) {
-              var nAbortVotes = 0
-              var nCommitVotes = 0
-              val objIDA = txd.poolIDAMap(ptr.poolId)
-
-              (0 until objIDA.width).foreach { poolIndex =>
-                // Undetermined is no vote (paxos-transactions 7.2): a Tx resolved before it voted answers so, and
-                // counting it as an abort could let a later round propose abort over write-threshold real commit votes
-                peerDispositions.get(StoreId(ptr.poolId, poolIndex.toByte)).foreach {
-                  case TransactionDisposition.Undetermined => ()
-                  case TransactionDisposition.VoteCommit => nCommitVotes += 1
-                  case _ => nAbortVotes += 1
-                }
+          if (!resolved && proposer.prepareQuorumReached) {
+            if (holdsProof) {
+              // A proof holder (paxos-transactions 10.5) never proposes. It resolves normally only on a commit-certain
+              // tally, the evidence any driver resolves on: commit votes short of that may be a voter that missed
+              // TxFinalized, whose own vote alone must not re-run the finalizer and re-apply T. More than w - t valid
+              // acceptors promising this round without a commit vote resolves late, inside the horizon only: a tally
+              // commit has `t` primary voters, so one of them answered without its vote, and a voter keeps T (and
+              // answers with its vote) until TxFinalized or a late outcome; a rebuilt voter is muted and sends no
+              // promise. An expiry commit's voters are frozen and send no promise, which the horizon gate excludes
+              // (see resolveLate). Otherwise it waits: for a late message, a TxFinalized, or expiry
+              // (Store.removeExpiredDrivers)
+              if (mayPropose && tally() == Tally.CommitCertain)
+                resolveByVotes()
+              else if (!start.pastHorizon() && promisesWithoutCommitVote > ida.width - ida.writeThreshold)
+                resolveLate()
+            } else if (mayPropose && !proposer.haveLocalProposal) {
+              tally() match {
+                case Tally.AbortCertain =>
+                  proposer.proposeAbort()
+                  queueAcceptMessages()
+                case Tally.CommitCertain =>
+                  resolveByVotes()
+                case Tally.Undecided =>
+                  // The votes cannot decide yet, but a promise of this round's quorum carries an accepted abort,
+                  // which a proposer may always propose. Without this, stores answering Undetermined (resolved
+                  // before voting) would stall a round whose quorum already reports the chosen abort
+                  if (proposer.maySendAccept)
+                    queueAcceptMessages()
               }
-
-              if (objIDA.width - nAbortVotes < objIDA.writeThreshold)
-                abortCertain = true
-              else if (nCommitVotes < objIDA.writeThreshold)
-                undecided = true
-            }
-
-            if (abortCertain) {
-              proposer.setLocalProposal(false)
-              queueAcceptMessages()
-            } else if (!undecided) {
-              // A write threshold of commit votes on every object (P6). A driver holding a proof never reaches here
-              proposer.setLocalProposal(true)
-              queueAcceptMessages()
-            } else if (proposer.maySendAccept) {
-              // The votes cannot decide yet, but a promise of this round's quorum carries an accepted value, which a
-              // proposer may always propose. Without this, stores answering Undetermined (resolved before voting)
-              // would stall a round whose quorum already reports the chosen value
+            } else if (mayPropose && !acceptQueuedThisRound) {
+              // A later round (paxos-transactions 7.3). The local proposal (abort) outlives the round it was set in:
+              // votes never change, so the tally would decide the same again. Without this the Accept would wait for
+              // the next periodic retransmit
               queueAcceptMessages()
             }
-          } else if (mayPropose && !holdsProof && proposer.prepareQuorumReached && !acceptQueuedThisRound) {
-            // A later round (paxos-transactions 7.3). The local proposal outlives the round it was set in: votes never
-            // change, so the tally would decide the same again. Proposer.proposalValue still prefers an accepted value
-            // the new quorum reports. Without this the Accept would wait for the next periodic retransmit
-            queueAcceptMessages()
           }
       }
     }
@@ -466,6 +445,48 @@ abstract class TransactionDriver(
     // call outside synchronization block
     sendMessages()
   }
+
+  private enum Tally:
+    case AbortCertain, CommitCertain, Undecided
+
+  /** Classifies every object of the current round's votes (paxos-transactions 7.2), none skipped. Votes never
+    * change, so an object that can no longer reach its write threshold of commit votes, whatever the silent stores
+    * say, makes abort certain however many answers other objects still lack. An object is undecided while it has fewer
+    * than its write threshold of commit votes and could still reach it. Undetermined is no vote: a Tx resolved before
+    * it voted answers so, and counting it as an abort could let a later round propose abort over write-threshold real
+    * commit votes
+    */
+  private def tally(): Tally =
+    var abortCertain = false
+    var undecided = false
+    for ptr <- allObjects do
+      var nAbortVotes = 0
+      var nCommitVotes = 0
+      val objIDA = txd.poolIDAMap(ptr.poolId)
+      (0 until objIDA.width).foreach: poolIndex =>
+        peerDispositions.get(StoreId(ptr.poolId, poolIndex.toByte)).foreach:
+          case TransactionDisposition.Undetermined => ()
+          case TransactionDisposition.VoteCommit => nCommitVotes += 1
+          case _ => nAbortVotes += 1
+      if objIDA.width - nAbortVotes < objIDA.writeThreshold then
+        abortCertain = true
+      else if nCommitVotes < objIDA.writeThreshold then
+        undecided = true
+    if abortCertain then Tally.AbortCertain
+    else if undecided then Tally.Undecided
+    else Tally.CommitCertain
+
+  /** Valid acceptors whose promise of the current round carries no commit vote */
+  private def promisesWithoutCommitVote: Int =
+    peerDispositions.count((s, d) => d != TransactionDisposition.VoteCommit && isValidAcceptor(s))
+
+
+  /** A commit-certain tally: every object has its pool's write threshold of durable, immutable commit votes, so
+    * commit is T's only outcome (P-VC) and no Accept round is needed (paxos-transactions 7.2). Resolves at once
+    */
+  private def resolveByVotes(): Unit =
+    committedByVotes = true
+    onResolution(committed = true, sendResolutionMessage = true)
 
   def receiveTxAcceptResponse(msg: TxAcceptResponse): Unit = {
 
@@ -483,14 +504,13 @@ abstract class TransactionDriver(
         case Left(nack) =>
           onNack(nack.promisedId)
 
-        case Right(accepted) =>
+        case Right(_) =>
           acceptedPeers += msg.from
 
-          logger.trace(s"Received Accepted from ${msg.from}. ProposalId: ${msg.proposalId}. Committed: ${accepted.value}")
+          logger.trace(s"Received Accepted (abort) from ${msg.from}. ProposalId: ${msg.proposalId}")
 
-          learner.receiveAccepted(paxos.Accepted(msg.from.poolIndex, msg.proposalId, accepted.value))
-
-          learner.finalValue.foreach(onResolution(_, sendResolutionMessage = true))
+          if (learner.receiveAccepted(paxos.Accepted(msg.from.poolIndex, msg.proposalId)))
+            onResolution(committed = false, sendResolutionMessage = true)
       }
     }
 
@@ -507,10 +527,9 @@ abstract class TransactionDriver(
       } else if (msg.committed && msg.proof) {
         // The first proof starts a new round: promises to prepares sent before it may predate the choice of commit
         // (see resolveLate), so they never count. Every later round is post-proof too. A driver that already
-        // resolved learned the outcome by Paxos, and its own finalizer must complete
+        // resolved learned the outcome, and its own finalizer must complete
         val start = !holdsProof && !resolved && !finalized
         holdsProof = true
-        proposer.commitProven()
         if (start)
           nextRound()
         start
@@ -609,8 +628,11 @@ abstract class TransactionDriver(
     proposer.nextRound()
   }
 
-  /** The outcome to send in place of prepares: a late commit, or the value the learner learned */
-  private def knownOutcome: Option[Boolean] = if late then Some(true) else learner.finalValue
+  /** The outcome to send in place of prepares: a late commit, a commit this driver's tally decided, or the abort its
+    * learner learned */
+  private def knownOutcome: Option[Boolean] =
+    if late || committedByVotes then Some(true)
+    else Option.when(learner.abortChosen)(false)
 
   protected def sendPrepareMessages(): Unit = {
     val (proposalId, alreadyPrepared, ofinal, isLate) = synchronized {
@@ -639,9 +661,11 @@ abstract class TransactionDriver(
     }
   }
 
-  /** The Accept of the current round, if any. None on a learn-only driver (mayPropose) */
+  /** The Accept (of abort) of the current round, if any. None on a learn-only driver (mayPropose) and on a proof
+    * holder, which knows T committed and never proposes (paxos-transactions 10.5), even an abort it proposed before the
+    * proof arrived */
   protected def currentAcceptMessage(): Option[paxos.Accept] = synchronized {
-    if mayPropose then proposer.currentAcceptMessage() else None
+    if mayPropose && !holdsProof then proposer.currentAcceptMessage() else None
   }
 
   protected def sendAcceptMessages(): Unit = {
@@ -650,7 +674,7 @@ abstract class TransactionDriver(
     } foreach { t =>
       val (paxAccept, alreadyAccepted) = t
       val messages = primaryObjectDataStores.filter(!alreadyAccepted.contains(_)).map { toStoreId =>
-        TxAccept(toStoreId, storeId, txd.transactionId, paxAccept.proposalId, paxAccept.proposalValue)
+        TxAccept(toStoreId, storeId, txd.transactionId, paxAccept.proposalId)
       }.toList
       if (messages.nonEmpty)
         logger.trace(s"Sending TxAccept(${txd.transactionId}) to ${messages.head.to.poolId}:(${messages.map(_.to.poolIndex)})")

@@ -23,8 +23,8 @@ class Acceptor(val peerId: Byte,
 
   def receiveAccept(m: Accept): Either[Nack,Accepted] =
     def accept =
-      state = state.copy(promised = Some(m.proposalId), accepted=Some((m.proposalId, m.proposalValue)))
-      Right(Accepted(peerId, m.proposalId, m.proposalValue))
+      state = state.copy(promised = Some(m.proposalId), accepted = Some(m.proposalId))
+      Right(Accepted(peerId, m.proposalId))
 
     state.promised match
       case Some(promisedId) =>

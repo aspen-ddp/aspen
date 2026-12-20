@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, ObjectUpdate, TransactionDescription, TransactionDisposition, TransactionId, TransactionStatus}
-import io.github.aspen_ddp.aspen.server.crl.simple.{Recovery, StreamId, StreamLocation, Tx}
+import io.github.aspen_ddp.aspen.server.crl.simple.{CorruptedEntry, Recovery, StreamId, StreamLocation, Tx, TxId}
 import io.github.aspen_ddp.aspen.server.FilePreallocationSuite
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
 import io.github.aspen_ddp.aspen.server.{DurableFiles, FilePreallocation, StorageDeviceConfig}
@@ -42,7 +42,7 @@ object SimpleCRLSuite:
   val status = TransactionStatus.Unresolved
   val promise = ProposalId(1, 1)
   val accept = ProposalId(2, 2)
-  val pax = PersistentState(Some(promise), Some((accept, true)))
+  val pax = PersistentState(Some(promise), Some(accept))
 
   val timestamp = HLCTimestamp(2)
 
@@ -121,6 +121,26 @@ class SimpleCRLSuite extends FileBasedTests {
     while !onCrl(crl)(crl.idleForTest) do
       assert(System.nanoTime() < deadline, "the CRL did not settle")
       Thread.sleep(1)
+
+  // paxos-transactions 7.2: abort is the only value ever accepted. Mask bit 2 once marked an accepted commit
+  test("a static record's accepted proposal is an abort; one with the old accepted-commit bit fails to decode") {
+    def record(mask: Int): ByteBuffer =
+      val bb = ByteBuffer.allocate(Tx.StaticBaseSize.toInt)
+      Tx.putTxId(bb, TxId(StoreId(PoolId(new UUID(0, 1)), 1), TransactionId(new UUID(0, 2))))
+      Tx.putStreamLocation(bb, StreamLocation(StreamId(0), 0, 0))
+      bb.put(1.toByte) // VoteCommit
+      bb.put(mask.toByte)
+      bb.putInt(promise.number)
+      bb.put(promise.peer)
+      bb.putInt(accept.number)
+      bb.put(accept.peer)
+      bb.putInt(0) // No updates
+      bb.flip()
+      bb
+
+    Tx.loadTx(record(0x3)).paxosAcceptorState shouldBe PersistentState(Some(promise), Some(accept))
+    an [CorruptedEntry] should be thrownBy Tx.loadTx(record(0x7))
+  }
 
   test("Save & Recover CRL Saved State File Foo") {
     val savePath = tdir / "crl_save_file.log"
@@ -657,7 +677,7 @@ class SimpleCRLSuite extends FileBasedTests {
 
     val committed = trsValidTxd.copy(status = TransactionStatus.Committed)
     val aborted = trsValidTxd2.copy(status = TransactionStatus.Aborted,
-      paxosAcceptorState = PersistentState(Some(promise), Some((accept, false))))
+      paxosAcceptorState = PersistentState(Some(promise), Some(accept)))
     val unresolved = trsValidTxd4
     saveAndWait(i.crl, transactionId, committed)
     saveAndWait(i.crl, transactionId2, aborted)
@@ -1146,7 +1166,7 @@ class SimpleCRLSuite extends FileBasedTests {
     assert(i2.trsList.length == 1)
     assert(i2.trsList.head.disposition == TransactionDisposition.VoteCommit)
     assert(i2.trsList.head.paxosAcceptorState.promised == Some(promise))
-    assert(i2.trsList.head.paxosAcceptorState.accepted == Some((accept, true)))
+    assert(i2.trsList.head.paxosAcceptorState.accepted == Some(accept))
 
     i2.crl.shutdown()
   }

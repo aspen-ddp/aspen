@@ -222,7 +222,8 @@ A **proof** (`TxResolved(proof = true)`, sent to the Tx's last proposer) comes o
 update. The prover applies nothing, records nothing in the status cache, stays live as an ordinary acceptor, and is
 forgotten only on `TxFinalized` or a late outcome (`Tx.applyNothing`). A driver holding a proof never proposes abort,
 starts a fresh round with its first proof, resolves commit normally only on a commit-certain tally, and resolves late
-once a prepare quorum of valid acceptors in that post-proof round shows no commit vote (paxos-transactions.md 10.5). A recovered or
+once more than `w - t` valid acceptors in that post-proof round promise without a commit vote (paxos-transactions.md
+10.5). A recovered or
 expiring commit vote that found its UnackedCommits entry proves the commit to its own store's driver the same way.
 
 A driver therefore learns the outcome by: a commit-certain tally (commit, no Accept); an `Accepted` quorum (abort,
@@ -292,7 +293,7 @@ the client.
   it (which a committed T allows only after its finalization). Finding an UnackedCommits entry applies the update but
   keeps the Tx until one of those. So an acceptor having forgotten T implies every finalization action completed. A
   durable UnackedCommits entry implies only that T committed: the other actions may still be failing. This is the
-  premise `resolveLate` relies on when it runs no actions (a quorum without commit votes shows it only for a commit
+  premise `resolveLate` relies on when it runs no actions (more than `w - t` promises without a commit vote show it only for a commit
   whose voters still answer, which a tally commit's do, so late condition 1 is taken only inside the horizon by the
   driver's clock, before any expiry commit, whose frozen voters answer nothing, can exist: paxos-transactions.md,
   late condition 1), and the late branches of `Tx.unackedCommitFound`,

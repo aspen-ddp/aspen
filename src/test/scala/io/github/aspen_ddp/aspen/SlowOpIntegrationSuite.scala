@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.client.internal.SlowOpSweeper
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
-  TransactionVote, TxAccept, TxMessage, TxPrepare}
+  TransactionVote, TxFinalized, TxMessage, TxPrepare, TxResolved}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.util.SlowOpPolicy
@@ -123,8 +123,8 @@ class SlowOpIntegrationSuite extends IntegrationTestSuite:
     tx.update(radicle, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array[Byte](1))))
     val holder = tx.id.uuid.toString
 
-    // Every Accept of the transaction is held back, so no store learns its outcome and their commit votes keep its
-    // locks; the client still completes the commit from the stores' votes alone
+    // The leader's outcome of the transaction (TxResolved, TxFinalized) is held back, so no store learns it and their
+    // commit votes keep its locks; the client still completes the commit from the stores' votes alone
     var held = List[TxMessage]()
     def release(): Unit =
       val toDeliver = synchronized:
@@ -137,8 +137,11 @@ class SlowOpIntegrationSuite extends IntegrationTestSuite:
     LogCapture.duringFuture(LogCapture.Aspen, collector(lines)):
       net.dropTxMessage = m => synchronized:
         m match
-          case a: TxAccept if a.transactionId == tx.id =>
-            held = held :+ a
+          case r: TxResolved if r.transactionId == tx.id =>
+            held = held :+ r
+            true
+          case f: TxFinalized if f.transactionId == tx.id =>
+            held = held :+ f
             true
           case _ => false
 

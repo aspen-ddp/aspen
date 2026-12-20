@@ -1068,9 +1068,9 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     (frontend, net)
 
   // paxos-transactions 6.2: the wait for the client's prepare is for live transactions only
-  test("a recovered undecided Tx answers a driver's prepare at once, with an abort vote and what it accepted") {
-    val accepted = (ProposalId(2, 2), true)
-    val (frontend, net) = recoveredUndecided(PersistentState(Some(accepted._1), Some(accepted)))
+  test("a recovered undecided Tx answers a driver's prepare at once, with an abort vote and the abort it accepted") {
+    val accepted = ProposalId(2, 2)
+    val (frontend, net) = recoveredUndecided(PersistentState(Some(accepted), Some(accepted)))
     frontend.receiveTransactionMessage(driverPrepare(dataUpdateTxd).copy(proposalId = ProposalId(3, 2)))
     votes(net).map(v => (v.disposition, v.response)) shouldBe
       List((TransactionDisposition.VoteAbort, Right(TxPrepareResponse.Promise(Some(accepted)))))
@@ -1083,10 +1083,10 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       List((TransactionDisposition.VoteAbort, Right(TxPrepareResponse.Promise(None))))
   }
 
-  test("a recovered Tx whose acceptor accepted a value does not prove, and promises what it accepted") {
+  test("a recovered Tx whose acceptor accepted abort does not prove, and promises the abort it accepted") {
     // cross-document-review 5.2: only a memoryless acceptor proves. An accept has no disposition guard, so an undecided
     // Tx may hold one
-    val accepted = (ProposalId(2, 2), true)
+    val accepted = ProposalId(2, 2)
     val backend = new MapBackend(storeId)
     val os = new ObjectState(oid1, Metadata(provenRev, ObjectRefcount(1, 1), HLCTimestamp(100)), ObjectType.Data,
       DataBuffer(appliedData))
@@ -1094,7 +1094,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     val cache = new HostObjectCache(1024 * 1024).forStore(storeId)
     cache.insert(os) // So the recovered transaction loads during construction
     val trs = TransactionRecoveryState(storeId, dataUpdateTxd.serialize(), Nil, TransactionDisposition.Undetermined,
-      TransactionStatus.Unresolved, PersistentState(Some(accepted._1), Some(accepted)))
+      TransactionStatus.Unresolved, PersistentState(Some(accepted), Some(accepted)))
     val crl = new TestCrl:
       override def getFullRecoveryState(storeId: StoreId): List[TransactionRecoveryState] = List(trs)
     val net = new TestNet
@@ -1115,7 +1115,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     frontend.transactions.contains(txid1) shouldBe true
   }
 
-  test("a live Tx that accepted a value before its objects loaded does not prove") {
+  test("a live Tx that accepted abort before its objects loaded does not prove") {
     val backend = new DeferredCommitBackend
     backend.deferReads = true
     val net = new TestNet
@@ -1126,7 +1126,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       DataBuffer(appliedData))
     frontend.receiveTransactionMessage(clientPrepare(dataUpdateTxd))
     frontend.receiveTransactionMessage(TxAccept(storeId, StoreId(poolId, dataUpdateTxd.designatedLeaderUID), txid1,
-      ProposalId.initialProposal(dataUpdateTxd.designatedLeaderUID), true))
+      ProposalId.initialProposal(dataUpdateTxd.designatedLeaderUID)))
     backend.deliverReads()
 
     resolvedMessages(net) shouldBe Nil
@@ -1339,7 +1339,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       val txd = lockTxd(txid1, List(overwrite(op1))).copy(startTimestamp = ago(FiniteDuration(3, SECONDS)))
       frontend.receiveTransactionMessage(clientPrepare(txd))
       frontend.receiveTransactionMessage(TxAccept(storeId, StoreId(poolId, txd.designatedLeaderUID), txid1,
-        ProposalId.initialProposal(txd.designatedLeaderUID), true))
+        ProposalId.initialProposal(txd.designatedLeaderUID)))
 
       acceptResponses(net) shouldBe Nil
       crl.txSaved shouldBe false
@@ -1821,7 +1821,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     val txd = lockTxd(txid1, List(overwrite(op1))).copy(startTimestamp = ahead(FiniteDuration(3600, SECONDS)))
     frontend.receiveTransactionMessage(clientPrepare(txd))
     frontend.receiveTransactionMessage(TxAccept(storeId, StoreId(poolId, txd.designatedLeaderUID), txid1,
-      ProposalId.initialProposal(txd.designatedLeaderUID), true))
+      ProposalId.initialProposal(txd.designatedLeaderUID)))
 
     votes(net) shouldBe Nil
     acceptResponses(net) shouldBe Nil
@@ -1910,7 +1910,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       admitAndReceive(frontend, clientPrepare(txd))
       admitAndReceive(frontend, driverPrepare(txd))
       frontend.receiveTransactionMessage(TxAccept(storeId, recoveryDriver, txid1,
-        ProposalId.initialProposal(txd.designatedLeaderUID), true))
+        ProposalId.initialProposal(txd.designatedLeaderUID)))
 
       frontend.transactions.contains(txid1) shouldBe false
       net.sentTx shouldBe empty
@@ -4291,8 +4291,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       val txd = lockTxd(unackedTxid, List(deleteK2))
       frontend.receiveTransactionMessage(TxPrepare(storeId, unackedDriver, txd, ProposalId(5, 2.toByte), Nil,
         fromClient = false))
-      frontend.receiveTransactionMessage(TxAccept(storeId, unackedDriver, unackedTxid, ProposalId(5, 2.toByte),
-        value = true))
+      frontend.receiveTransactionMessage(TxAccept(storeId, unackedDriver, unackedTxid, ProposalId(5, 2.toByte)))
 
       val saved = crl.savedStates.drop(before).filter(_.txd.transactionId == unackedTxid)
       saved.size shouldBe 2
@@ -6171,7 +6170,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     crl.completeHeldTxSaves()
     backend.get(newPtr.id) shouldBe None
     // The update is gone from txid1's state for good: its later saves leave it out
-    frontend.receiveTransactionMessage(TxAccept(storeId, storeId, txid1, ProposalId(9, 0), value = true))
+    frontend.receiveTransactionMessage(TxAccept(storeId, storeId, txid1, ProposalId(9, 0)))
     crl.completeHeldTxSaves()
     crl.savedStates.last.objectUpdates shouldBe Nil
   }
@@ -6261,7 +6260,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     crl.completeHeldTxSaves()
     kvKeys(backend) should not contain k(4)
     // The update is gone from txid1's state for good: its later saves leave it out
-    frontend.receiveTransactionMessage(TxAccept(storeId, storeId, txid1, ProposalId(9, 0), value = true))
+    frontend.receiveTransactionMessage(TxAccept(storeId, storeId, txid1, ProposalId(9, 0)))
     crl.completeHeldTxSaves()
     crl.savedStates.last.objectUpdates shouldBe Nil
   }
@@ -7007,7 +7006,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     val prepare = mkPrepare(p1.txd, fromClient = false).copy(from = driver, proposalId = ProposalId(5, 2))
     store.frontend.admitPrepare(prepare) shouldBe PrepareAdmission.Admitted
     store.frontend.receiveTransactionMessage(prepare)
-    store.frontend.receiveTransactionMessage(TxAccept(storeId, driver, txid1, ProposalId(5, 2), value = false))
+    store.frontend.receiveTransactionMessage(TxAccept(storeId, driver, txid1, ProposalId(5, 2)))
 
     crl.savedStates.size shouldBe saves
     net.sentTx.collect { case r: TxResolved if r.to == driver => (r.transactionId, r.committed, r.proof) } shouldBe
@@ -7424,11 +7423,11 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   private def statusResponses(net: TestNet): List[TxStatusResponse] =
     net.sentTx.collect { case r: TxStatusResponse => r }
 
-  test("a store holding T answers a status request only once frozen, with its vote and latest accept") {
+  test("a store holding T answers a status request only once frozen, with its vote and whether it accepted abort") {
     withExpiryFrontend: (frontend, _, net, _, _, clock, _) =>
       val txd = expiringTxd(List(overwrite(op1)))
       frontend.receiveTransactionMessage(clientPrepare(txd))
-      frontend.receiveTransactionMessage(TxAccept(storeId, peer1, txid1, ProposalId.initialProposal(0.toByte), true))
+      frontend.receiveTransactionMessage(TxAccept(storeId, peer1, txid1, ProposalId.initialProposal(0.toByte)))
       net.sentTx = Nil
       // Before T's expiry its acceptor may still accept: its state is not final, so it does not answer
       frontend.receiveTransactionMessage(statusRequest(txd.startTimestamp))
@@ -7439,7 +7438,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       statusResponses(net).map(r => (r.to, r.requestUUID, r.status)) shouldBe
         List((StoreId(poolId, 1), reqUUID,
           Some(TxStatusResponse.TxStatus(TransactionStatus.Unresolved, finalized = false, late = false,
-            holdsAcceptorState = true, accepted = Some(true), votedCommit = true))))
+            holdsAcceptorState = true, acceptedAbort = true, votedCommit = true))))
   }
 
   test("a frozen commit voter whose vote save is not durable is silent to status requests until it is") {
@@ -7464,12 +7463,12 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       passHorizon(clock)
       frontend.expiryHeartbeat()
       // With its own vote counted this would be rule A: two commit votes, the write threshold of Replication(3, 2)
-      reply(frontend, net, peer1, acceptedCommit)
+      reply(frontend, net, peer1, commitVoter)
       net.sentTx.collect { case r: TxResolved => r } shouldBe Nil
 
       crl.completeHeldTxSaves()
       frontend.expiryHeartbeat()
-      reply(frontend, net, peer1, acceptedCommit)
+      reply(frontend, net, peer1, commitVoter)
       net.sentTx.collect { case r: TxResolved => (r.to, r.committed) }.toSet shouldBe
         Set((peer1, true), (peer2, true))
   }
@@ -7485,7 +7484,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       frontend.transactions(txid1).vote shouldBe TransactionDisposition.VoteCommit
       passHorizon(clock)
       frontend.expiryHeartbeat()
-      reply(frontend, net, peer1, acceptedCommit)
+      reply(frontend, net, peer1, commitVoter)
       reply(frontend, net, peer2, nonVoter)
       lookup.requests shouldBe Nil
       frontend.transactions.contains(txid1) shouldBe true
@@ -7494,7 +7493,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       // Once durable, its next round counts the vote: rule A
       crl.completeHeldTxSaves()
       frontend.expiryHeartbeat()
-      reply(frontend, net, peer1, acceptedCommit)
+      reply(frontend, net, peer1, commitVoter)
       reply(frontend, net, peer2, nonVoter)
       net.sentTx.collect { case r: TxResolved => (r.to, r.committed) }.toSet shouldBe
         Set((peer1, true), (peer2, true))
@@ -7585,7 +7584,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   }
 
   // cross-document-review 2.2. Replication(3, 2): read threshold 2, width - writeThreshold 1
-  test("an expiring commit voter whose peers accepted commit decides commit, applies it and has it finalized") {
+  test("an expiring commit voter whose peer voted commit decides commit, applies it and has it finalized") {
     var finalizing: List[TransactionId] = Nil
     withExpiryFrontendAdmitting(CrlAdmission.Unlimited, txd => finalizing ::= txd.transactionId):
       (frontend, backend, net, _, lookup, clock, statusCache) =>
@@ -7593,7 +7592,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
         frontend.receiveTransactionMessage(clientPrepare(txd))
         passHorizon(clock)
         frontend.expiryHeartbeat()
-        reply(frontend, net, peer1, acceptedCommit)
+        reply(frontend, net, peer1, commitVoter)
 
         // ExpiryTally rule A, with store 2 silent: this store and store 1 voted commit, the write threshold of
         // Replication(3, 2). No tally had the two non-commit votes an abort-certain one needs, so by L1 no abort was
@@ -7613,11 +7612,11 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       passHorizon(clock)
       net.sentTx = Nil
       frontend.receiveTransactionMessage(driverPrepare(txd))
-      frontend.receiveTransactionMessage(TxAccept(storeId, peer1, txid1, ProposalId(2, 1.toByte), false))
+      frontend.receiveTransactionMessage(TxAccept(storeId, peer1, txid1, ProposalId(2, 1.toByte)))
 
       votes(net) shouldBe Nil
       net.sentTx.collect { case r: TxAcceptResponse => r } shouldBe Nil
-      frontend.transactions(txid1).statusForExpiry.accepted shouldBe None
+      frontend.transactions(txid1).statusForExpiry.acceptedAbort shouldBe false
   }
 
   test("a store with only a cached outcome answers with it") {
@@ -7765,9 +7764,9 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   private val holding = Some(TxStatusResponse.TxStatus(TransactionStatus.Unresolved, finalized = false, late = false,
     holdsAcceptorState = true))
 
-  /** A frozen peer that voted commit and whose latest accept is commit */
-  private val acceptedCommit = Some(TxStatusResponse.TxStatus(TransactionStatus.Unresolved, finalized = false,
-    late = false, holdsAcceptorState = true, accepted = Some(true), votedCommit = true))
+  /** A frozen peer that voted commit */
+  private val commitVoter = Some(TxStatusResponse.TxStatus(TransactionStatus.Unresolved, finalized = false,
+    late = false, holdsAcceptorState = true, votedCommit = true))
 
   test("a Tx past the horizon queries every other store of the transaction, backing off to eight heartbeats") {
     withExpiryFrontend: (frontend, _, net, _, _, clock, _) =>

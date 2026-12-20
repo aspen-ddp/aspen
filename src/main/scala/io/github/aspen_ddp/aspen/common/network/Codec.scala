@@ -527,18 +527,11 @@ object Codec extends Logging:
 
 
   def encode(o: TxPrepareResponse): codec.TxPrepareResponse =
-    val (responseType, promisedId, lastAcceptedId, lastAcceptedValue) = o.response match
+    val (responseType, promisedId, lastAcceptedId) = o.response match
       case Left(nack) =>
-        (codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_NACK,
-          Some(encode(nack.promisedId)), None, false)
+        (codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_NACK, Some(encode(nack.promisedId)), None)
       case Right(promise) =>
-        promise.lastAccepted match
-          case Some((pid, value)) =>
-            (codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_PROMISE,
-              None, Some(encode(pid)), value)
-          case None =>
-            (codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_PROMISE,
-              None, None, false)
+        (codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_PROMISE, None, promise.lastAccepted.map(encode))
 
     val arr = new Array[Byte](o.collisions.size * 16)
     val bb = ByteBuffer.wrap(arr)
@@ -555,7 +548,6 @@ object Codec extends Logging:
       proposalId = Some(encode(o.proposalId)),
       promisedId = promisedId,
       lastAcceptedId = lastAcceptedId,
-      lastAcceptedValue = lastAcceptedValue,
       disposition = encodeTransactionDisposition(o.disposition),
       transactionCollisions = ByteString.copyFrom(arr),
       incarnation = o.incarnation.map(i => encodeUUID(i.uuid))
@@ -569,8 +561,7 @@ object Codec extends Logging:
       case codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_NACK =>
         Left(TxPrepareResponse.Nack(decode(m.promisedId.get)))
       case codec.TxPrepareResponseType.TX_PREPARE_RESPONSE_TYPE_PROMISE =>
-        val la = m.lastAcceptedId.map(pid => (decode(pid), m.lastAcceptedValue))
-        Right(TxPrepareResponse.Promise(la))
+        Right(TxPrepareResponse.Promise(m.lastAcceptedId.map(decode)))
       case codec.TxPrepareResponseType.Unrecognized(_) =>
         throw new EncodingError("Unknown Prepare Response Type")
     val proposalId = decode(m.proposalId.get)
@@ -597,21 +588,18 @@ object Codec extends Logging:
       to = Some(encode(o.to)),
       from = Some(encode(o.from)),
       transactionUuid = Some(encodeUUID(o.transactionId.uuid)),
-      proposalId = Some(encode(o.proposalId)),
-      value = o.value
+      proposalId = Some(encode(o.proposalId))
     )
 
   def decode(m: codec.TxAccept): TxAccept =
     TxAccept(decode(m.to.get), decode(m.from.get), TransactionId(decodeUUID(m.transactionUuid.get)),
-      decode(m.proposalId.get), m.value)
+      decode(m.proposalId.get))
 
 
   def encode(o: TxAcceptResponse): codec.TxAcceptResponse =
-    val (isNack, promisedId, value) = o.response match
-      case Left(nack) =>
-        (true, Some(encode(nack.promisedId)), false)
-      case Right(accepted) =>
-        (false, None, accepted.value)
+    val (isNack, promisedId) = o.response match
+      case Left(nack) => (true, Some(encode(nack.promisedId)))
+      case Right(_) => (false, None)
 
     codec.TxAcceptResponse(
       to = Some(encode(o.to)),
@@ -619,15 +607,14 @@ object Codec extends Logging:
       transactionUuid = Some(encodeUUID(o.transactionId.uuid)),
       proposalId = Some(encode(o.proposalId)),
       isNack = isNack,
-      promisedId = promisedId,
-      value = value
+      promisedId = promisedId
     )
 
   def decode(m: codec.TxAcceptResponse): TxAcceptResponse =
     val response = if m.isNack then
       Left(TxAcceptResponse.Nack(decode(m.promisedId.get)))
     else
-      Right(TxAcceptResponse.Accepted(m.value))
+      Right(TxAcceptResponse.Accepted)
 
     TxAcceptResponse(decode(m.to.get), decode(m.from.get), TransactionId(decodeUUID(m.transactionUuid.get)),
       decode(m.proposalId.get), response)
@@ -747,8 +734,7 @@ object Codec extends Logging:
       late = late,
       holdsAcceptorState = holds,
       status = status,
-      hasAccepted = stat.exists(_.accepted.nonEmpty),
-      acceptedCommit = stat.exists(_.accepted.contains(true)),
+      acceptedAbort = stat.exists(_.acceptedAbort),
       votedCommit = stat.exists(_.votedCommit),
       amnesiac = stat.exists(_.amnesiac)
     )
@@ -756,7 +742,7 @@ object Codec extends Logging:
   def decode(m: codec.TxStatusResponse): TxStatusResponse =
     val status = if m.haveStatus then
       Some(TxStatusResponse.TxStatus(decodeTransactionStatus(m.status), m.isFinalized, m.late, m.holdsAcceptorState,
-        accepted = if m.hasAccepted then Some(m.acceptedCommit) else None, votedCommit = m.votedCommit,
+        acceptedAbort = m.acceptedAbort, votedCommit = m.votedCommit,
         amnesiac = m.amnesiac))
     else
       None
@@ -1335,14 +1321,12 @@ object Codec extends Logging:
   def encode(o: PersistentState): codec.PersistentState =
     codec.PersistentState(
       promised = o.promised.map(encode),
-      acceptedProposalId = o.accepted.map((pid, _) => encode(pid)),
-      acceptedValue = o.accepted.map((_, value) => value).getOrElse(false)
+      acceptedProposalId = o.accepted.map(encode)
     )
 
   def decode(m: codec.PersistentState): PersistentState =
     val promised = m.promised.map(decode)
-    val accepted = m.acceptedProposalId.map(pid => (decode(pid), m.acceptedValue))
-    PersistentState(promised, accepted)
+    PersistentState(promised, m.acceptedProposalId.map(decode))
 
 
   def encode(o: TransactionRecoveryState): codec.TransactionRecoveryState =

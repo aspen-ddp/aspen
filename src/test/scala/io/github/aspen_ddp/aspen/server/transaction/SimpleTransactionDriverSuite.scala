@@ -62,12 +62,10 @@ class SimpleTransactionDriverSuite extends AnyFunSuite with Matchers {
       txd, finalizer, TransactionDriver.Start(initialProposal = true))
     val proposal = ProposalId(1, 0)
 
+    // A commit-certain tally resolves at once, with no Accept round
     for from <- List(ds0, ds1, ds2) do
       driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, from, txd.transactionId,
         Right(TxPrepareResponse.Promise(None)), proposal, TransactionDisposition.VoteCommit, Nil))
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, proposal,
-        Right(TxAcceptResponse.Accepted(true))))
 
     messenger.clear()
     (driver, messenger, tasks)
@@ -165,7 +163,7 @@ class SimpleTransactionDriverSuite extends AnyFunSuite with Matchers {
   }
 
   // paxos-transactions 7.6: the retransmit timer sends the current Accept itself; a learn-only driver must not
-  test("a learn-only driver's retransmits send prepares, never an Accept of an adopted value") {
+  test("a learn-only driver's retransmits send prepares, never an Accept of an adopted abort") {
     val otherPool = PoolId(java.util.UUID.randomUUID())
     val otherObj = DataObjectPointer(ObjectId(java.util.UUID.randomUUID()), otherPool, Array[Byte]())
     val txd = mktxd(simpleObj, List(DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite),
@@ -176,7 +174,7 @@ class SimpleTransactionDriverSuite extends AnyFunSuite with Matchers {
 
     for from <- List(ds0, ds1, ds2) do
       driver.receiveTxPrepareResponse(TxPrepareResponse(secondary, from, txd.transactionId,
-        Right(TxPrepareResponse.Promise(Some((ProposalId(1, 0), true)))), round, TransactionDisposition.VoteCommit, Nil))
+        Right(TxPrepareResponse.Promise(Some(ProposalId(1, 0)))), round, TransactionDisposition.VoteAbort, Nil))
     messenger.clear()
 
     tasks.fireAll()

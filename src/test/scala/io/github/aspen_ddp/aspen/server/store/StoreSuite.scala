@@ -405,7 +405,7 @@ class StoreSuite extends AnyFunSuite with Matchers:
     def promise(from: StoreId, disposition: TransactionDisposition.Value): Unit =
       store.receiveTransactionMessage(TxPrepareResponse(leader, from, txid1, Right(TxPrepareResponse.Promise(None)),
         round, disposition, Nil))
-    def sentAccepts = batchNet.batched.collect { case a: TxAccept => (a.to, a.value) }.toSet
+    def sentAccepts = batchNet.batched.collect { case a: TxAccept => a.to }.toSet
 
     promise(leader, TransactionDisposition.VoteCommit)
     promise(peer, TransactionDisposition.VoteAbort)
@@ -561,9 +561,10 @@ class StoreSuite extends AnyFunSuite with Matchers:
     net.sentTx.collect { case p: TxPrepare if p.transactionId == foundTxid => p.proposalId }.maxOption
       .getOrElse(initialProposal)
 
-  private def promise(store: Store, from: Int, p: ProposalId, accepted: Option[(ProposalId, Boolean)]): Unit =
+  private def promise(store: Store, from: Int, p: ProposalId, accepted: Option[ProposalId],
+                      disposition: TransactionDisposition.Value = TransactionDisposition.VoteAbort): Unit =
     store.receiveTransactionMessage(TxPrepareResponse(storeId, StoreId(poolId, from.toByte), foundTxid,
-      Right(TxPrepareResponse.Promise(accepted)), p, TransactionDisposition.VoteAbort, Nil))
+      Right(TxPrepareResponse.Promise(accepted)), p, disposition, Nil))
 
   test("a found recovered vote's driver never decides abort and resolves late on memoryless promises") {
     val (store, net, finalizer) = foundEntryStore()
@@ -573,7 +574,7 @@ class StoreSuite extends AnyFunSuite with Matchers:
     promise(store, 1, p, None)
     promise(store, 2, p, None)
 
-    net.sentTx.collect { case a: TxAccept => a.value } shouldBe Nil
+    net.sentTx.collect { case a: TxAccept => a } shouldBe Nil
     // The proof started a post-proof round, whose promises are what count
     p should not be initialProposal
     net.sentTx.collect { case f: TxFinalized => (f.committed, f.late) }.distinct shouldBe List((true, true))
@@ -599,7 +600,7 @@ class StoreSuite extends AnyFunSuite with Matchers:
     promise(store, 1, p, None)
     promise(store, 2, p, None)
 
-    net.sentTx.collect { case a: TxAccept => a.value } shouldBe Nil
+    net.sentTx.collect { case a: TxAccept => a } shouldBe Nil
     net.sentTx.collect { case f: TxFinalized => f } shouldBe Nil
     net.sentTx.collect { case r: TxResolved if r.late => r } shouldBe Nil
     finalizer.created shouldBe 0
@@ -612,18 +613,14 @@ class StoreSuite extends AnyFunSuite with Matchers:
     store.frontend.transactions.contains(foundTxid) shouldBe false
   }
 
-  test("a found recovered vote's driver adopts an accepted commit and resolves normally") {
+  test("a found recovered vote's driver resolves normally on a commit-certain tally") {
     val (store, net, finalizer) = foundEntryStore()
     val p = currentProposal(net)
-    promise(store, 1, p, Some((initialProposal, true)))
-    promise(store, 2, p, None)
+    // Its peers still hold their commit votes: T is not finalized
+    promise(store, 1, p, None, TransactionDisposition.VoteCommit)
+    promise(store, 2, p, None, TransactionDisposition.VoteCommit)
 
-    val accepts = net.sentTx.collect { case a: TxAccept => a }
-    accepts.map(_.value).distinct shouldBe List(true)
-    for i <- List(1, 2) do
-      store.receiveTransactionMessage(TxAcceptResponse(storeId, StoreId(poolId, i.toByte), foundTxid,
-        accepts.head.proposalId, Right(TxAcceptResponse.Accepted(true))))
-
+    net.sentTx.collect { case a: TxAccept => a } shouldBe Nil
     finalizer.created shouldBe 1
     net.sentTx.collect { case f: TxFinalized => (f.committed, f.late) }.distinct shouldBe List((true, false))
   }
@@ -633,12 +630,8 @@ class StoreSuite extends AnyFunSuite with Matchers:
     finalizer.handedOff = Set(leader)
     finalizer.completion = scala.concurrent.Promise() // Never completes: the mark is still being written
     val p = currentProposal(net)
-    promise(store, 1, p, Some((initialProposal, true)))
-    promise(store, 2, p, None)
-    val accepts = net.sentTx.collect { case a: TxAccept => a }
-    for i <- List(1, 2) do
-      store.receiveTransactionMessage(TxAcceptResponse(storeId, StoreId(poolId, i.toByte), foundTxid,
-        accepts.head.proposalId, Right(TxAcceptResponse.Accepted(true))))
+    promise(store, 1, p, None, TransactionDisposition.VoteCommit)
+    promise(store, 2, p, None, TransactionDisposition.VoteCommit)
     finalizer.created shouldBe 1
     net.sentTx = Nil
 
@@ -654,12 +647,8 @@ class StoreSuite extends AnyFunSuite with Matchers:
     val (store, net, finalizer) = foundEntryStore()
     finalizer.completion = scala.concurrent.Promise() // The finalization actions are still running
     val p = currentProposal(net)
-    promise(store, 1, p, Some((initialProposal, true)))
-    promise(store, 2, p, None)
-    val accepts = net.sentTx.collect { case a: TxAccept => a }
-    for i <- List(1, 2) do
-      store.receiveTransactionMessage(TxAcceptResponse(storeId, StoreId(poolId, i.toByte), foundTxid,
-        accepts.head.proposalId, Right(TxAcceptResponse.Accepted(true))))
+    promise(store, 1, p, None, TransactionDisposition.VoteCommit)
+    promise(store, 2, p, None, TransactionDisposition.VoteCommit)
     finalizer.created shouldBe 1
     net.sentTx = Nil
 
@@ -693,7 +682,7 @@ class StoreSuite extends AnyFunSuite with Matchers:
     p should not be initialProposal
     promise(store, 1, p, None)
     promise(store, 2, p, None)
-    net.sentTx.collect { case a: TxAccept => a.value } shouldBe Nil
+    net.sentTx.collect { case a: TxAccept => a } shouldBe Nil
     net.sentTx.collect { case f: TxFinalized => (f.committed, f.late) }.distinct shouldBe List((true, true))
     finalizer.created shouldBe 0
   }
@@ -709,11 +698,7 @@ class StoreSuite extends AnyFunSuite with Matchers:
     for i <- List(1, 2) do
       store.receiveTransactionMessage(TxPrepareResponse(storeId, StoreId(poolId, i.toByte), foundTxid,
         Right(TxPrepareResponse.Promise(None)), p, TransactionDisposition.VoteCommit, Nil))
-    val accepts = net.sentTx.collect { case a: TxAccept => a }
-    accepts.map(_.value).distinct shouldBe List(true)
-    for i <- List(1, 2) do
-      store.receiveTransactionMessage(TxAcceptResponse(storeId, StoreId(poolId, i.toByte), foundTxid,
-        accepts.head.proposalId, Right(TxAcceptResponse.Accepted(true))))
+    net.sentTx.collect { case a: TxAccept => a } shouldBe Nil
     finalizer.created shouldBe 1
 
     // The non-late commit reaches the Tx: it applies T and releases its locks with no lookup answered
@@ -774,29 +759,23 @@ class StoreSuite extends AnyFunSuite with Matchers:
       own.foreach(store.receiveTransactionMessage)
 
     deliverOwn() // The driver's prepare to its own store: held while the Tx loads
-    // The peers promise with commit votes, which decide commit without this store's vote
+    // The peers promise with commit votes, which decide commit without this store's vote, and with no Accept
     val p = prepares.head.proposalId
     for i <- List(1, 2) do
       store.receiveTransactionMessage(TxPrepareResponse(storeId, StoreId(poolId, i.toByte), txid1,
         Right(TxPrepareResponse.Promise(None)), p, TransactionDisposition.VoteCommit, Nil))
-    val accepts = net.sentTx.collect { case a: TxAccept => a }
-    accepts.map(_.value).distinct shouldBe List(true)
-    deliverOwn() // Its accept: held too
-    for i <- List(1, 2) do
-      store.receiveTransactionMessage(TxAcceptResponse(storeId, StoreId(poolId, i.toByte), txid1, p,
-        Right(TxAcceptResponse.Accepted(true))))
+    net.sentTx.collect { case a: TxAccept => a } shouldBe Nil
     finalizer.created shouldBe 1
     net.sentTx.collect { case r: TxResolved => r.committed }.distinct shouldBe List(true)
     deliverOwn() // Its resolution and finalization: held as well
     fromOwnTx shouldBe Nil
     backend.get(oid1).get.metadata.revision shouldBe rev0
 
-    // Loaded: the held traffic reaches the Tx in order. It promises with its recovered vote, accepts, and applies
+    // Loaded: the held traffic reaches the Tx in order. It promises with its recovered vote and applies
     backend.deliver()
     net.sentTx.collect { case r: TxPrepareResponse if r.from == storeId => (r.proposalId, r.disposition, r.response) } shouldBe
       List((p, TransactionDisposition.VoteCommit, Right(TxPrepareResponse.Promise(None))))
-    net.sentTx.collect { case r: TxAcceptResponse if r.from == storeId => r.response } shouldBe
-      List(Right(TxAcceptResponse.Accepted(true)))
+    net.sentTx.collect { case r: TxAcceptResponse if r.from == storeId => r } shouldBe Nil
     backend.get(oid1).get.metadata.revision shouldBe ObjectRevision(txid1)
     // The stub finalizer completed at once: the driver's TxFinalized, held with the rest, then concluded the Tx
     store.frontend.transactions.contains(txid1) shouldBe false

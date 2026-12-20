@@ -171,10 +171,11 @@ object TransactionDriverSuite {
           created = created :+ f
           f
 
+  /** Commits `driver`'s transaction by a commit-certain tally of its first round: no Accept round */
   def commitBy(driver: TransactionDriver, txd: TransactionDescription): Unit =
     for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
+      driver.receiveTxPrepareResponse(TxPrepareResponse(driver.storeId, from, txd.transactionId,
+        Right(TxPrepareResponse.Promise(None)), ProposalId(1, 0), TransactionDisposition.VoteCommit, Nil))
 
 }
 
@@ -183,11 +184,15 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
   import TransactionDriverSuite._
 
   private def promiseFrom(driver: TransactionDriver, from: StoreId, disposition: TransactionDisposition.Value,
-                      accepted: Option[(ProposalId, Boolean)] = None, proposal: ProposalId = ProposalId(1, 0)): Unit =
+                      accepted: Option[ProposalId] = None, proposal: ProposalId = ProposalId(1, 0)): Unit =
     driver.receiveTxPrepareResponse(TxPrepareResponse(driver.storeId, from, driver.txd.transactionId,
       Right(TxPrepareResponse.Promise(accepted)), proposal, disposition, Nil))
 
+  /** Every Accept carries abort */
   private def accepts(messenger: TMessenger): List[TxAccept] = messenger.messages.collect { case a: TxAccept => a }
+
+  private def resolutions(messenger: TMessenger): Set[(StoreId, Boolean, Boolean)] =
+    messenger.messages.collect { case r: TxResolved => (r.to, r.committed, r.late) }.toSet
 
   // paxos-transactions 7.2: a Tx resolved before it voted answers Undetermined. Counted as aborts, two of them make
   // commit look impossible for a width-3, threshold-2 object, though they are no votes at all
@@ -204,16 +209,16 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     accepts(messenger) shouldBe Nil
   }
 
-  test("a quorum reporting an accepted value is proposed while Undetermined replies leave the tally undecided") {
+  test("a quorum reporting an accepted abort is proposed while Undetermined replies leave the tally undecided") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
     val driver = new TTD(ds0, messenger, mkprep(2, 0, 0, txd), new TFinalizer(), _ => ())
 
-    promiseFrom(driver, ds1, TransactionDisposition.Undetermined, accepted = Some((ProposalId(1, 1), true)))
+    promiseFrom(driver, ds1, TransactionDisposition.Undetermined, accepted = Some(ProposalId(1, 1)))
     promiseFrom(driver, ds2, TransactionDisposition.Undetermined)
 
     driver.testHaveLocalProposal shouldBe false
-    accepts(messenger).map(a => (a.to, a.value)).toSet shouldBe Set((ds0, true), (ds1, true), (ds2, true))
+    accepts(messenger).map(_.to).toSet shouldBe Set(ds0, ds1, ds2)
   }
 
   // paxos-transactions 7.2: the tally stopped at the first object short of answers, even when another object could no
@@ -234,7 +239,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       promiseFrom(driver, StoreId(otherPool, 1), TransactionDisposition.VoteAbort)
       promiseFrom(driver, StoreId(otherPool, 2), TransactionDisposition.VoteAbort)
 
-      accepts(messenger).map(a => (a.to, a.value)).toSet shouldBe Set((ds0, false), (ds1, false), (ds2, false))
+      accepts(messenger).map(_.to).toSet shouldBe Set(ds0, ds1, ds2)
   }
 
   // One commit vote, one abort vote and a silent store leave the outcome to the silent store. The driver
@@ -262,18 +267,27 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
 
     promiseFrom(driver, ds0, TransactionDisposition.VoteAbort)
     promiseFrom(driver, ds1, TransactionDisposition.VoteAbort)
-    accepts(messenger).map(a => (a.to, a.value)).toSet shouldBe Set((ds0, false), (ds1, false), (ds2, false))
+    accepts(messenger).map(_.to).toSet shouldBe Set(ds0, ds1, ds2)
+    resolutions(messenger) shouldBe Set()
   }
 
-  test("a quorum reporting an accepted commit is proposed over an abort vote") {
+  // paxos-transactions 7.2: the durable votes already make commit T's only outcome, so an Accept round would add a CRL
+  // write per primary store and a round trip of held locks, and decide nothing
+  test("a commit-certain tally resolves commit at once, with no Accept") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
-    val driver = new TTD(ds0, messenger, mkprep(2, 0, 0, txd), new TFinalizer(), _ => ())
+    val finalizer = new TFinalizer(autoComplete = false)
+    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
 
-    promiseFrom(driver, ds0, TransactionDisposition.VoteCommit, accepted = Some((ProposalId(1, 1), true)))
-    promiseFrom(driver, ds1, TransactionDisposition.VoteAbort)
+    promiseFrom(driver, ds0, TransactionDisposition.VoteCommit)
+    resolutions(messenger) shouldBe Set()
+    promiseFrom(driver, ds1, TransactionDisposition.VoteCommit)
 
-    accepts(messenger).map(a => (a.to, a.value)).toSet shouldBe Set((ds0, true), (ds1, true), (ds2, true))
+    accepts(messenger) shouldBe Nil
+    driver.testHaveLocalProposal shouldBe false
+    driver.hasOutcome shouldBe true
+    resolutions(messenger) shouldBe txd.allDataStores.map(to => (to, true, false)).toSet
+    finalizer.createCount shouldBe 1
   }
 
   test("a driver holding a proof does not propose abort on an undecided tally") {
@@ -286,7 +300,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     promiseFrom(driver, ds0, TransactionDisposition.VoteCommit, proposal = round)
     promiseFrom(driver, ds1, TransactionDisposition.VoteAbort, proposal = round)
 
-    accepts(messenger).filter(!_.value) shouldBe Nil
+    accepts(messenger) shouldBe Nil
   }
 
   // paxos-transactions 7.6: proposer ids are pool indexes, so a store of another pool with the leader's index would
@@ -306,9 +320,13 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     driver.mayPropose shouldBe false
 
     for from <- List(ds0, ds1, ds2, StoreId(otherPool, 0), StoreId(otherPool, 1), StoreId(otherPool, 2)) do
-      promiseFrom(driver, from, TransactionDisposition.VoteCommit, accepted = Some((ProposalId(1, 0), true)))
+      promiseFrom(driver, from, TransactionDisposition.VoteCommit)
 
+    // A learn-only driver never tallies: a commit-certain tally resolves nothing here
     driver.testHaveLocalProposal shouldBe false
+    driver.hasOutcome shouldBe false
+    finalizer.created shouldBe false
+    resolutions(messenger) shouldBe Set()
     accepts(messenger) shouldBe Nil
 
     driver.receiveTxResolved(TxResolved(secondary, ds1, txd.transactionId, committed = true, late = false,
@@ -405,7 +423,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
   test("Simple PrepareResponse Handling") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val prep = mkprep(1, 0, 0, txd)
-    val finalizer = new TFinalizer()
+    val finalizer = new TFinalizer(false) // Still running: its TxResolved is not replaced by TxFinalized
     val messenger = new TMessenger()
     var completed = false
 
@@ -431,10 +449,8 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       TransactionDisposition.VoteCommit,
       Nil))
 
-    messenger.messages.toSet should be(Set(
-      TxAccept(ds0, ds0, txd.transactionId, ProposalId(1, 0), value = true),
-      TxAccept(ds1, ds0, txd.transactionId, ProposalId(1, 0), value = true),
-      TxAccept(ds2, ds0, txd.transactionId, ProposalId(1, 0), value = true)))
+    accepts(messenger) should be (Nil)
+    resolutions(messenger) should be (txd.allDataStores.map(to => (to, true, false)).toSet)
   }
 
   // paxos-transactions 7.3: the local proposal outlives its round, so the tally does not run again after a round
@@ -445,8 +461,8 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val messenger = new TMessenger()
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), new TFinalizer(), _ => ())
 
-    promiseFrom(driver, ds0, TransactionDisposition.VoteCommit)
-    promiseFrom(driver, ds1, TransactionDisposition.VoteCommit)
+    promiseFrom(driver, ds0, TransactionDisposition.VoteAbort)
+    promiseFrom(driver, ds1, TransactionDisposition.VoteAbort)
     driver.testHaveLocalProposal shouldBe true
     accepts(messenger).map(_.proposalId).toSet shouldBe Set(ProposalId(1, 0))
 
@@ -457,14 +473,14 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     round2 should be > ProposalId(5, 1)
     messenger.clear()
 
-    promiseFrom(driver, ds0, TransactionDisposition.VoteCommit, proposal = round2)
+    promiseFrom(driver, ds0, TransactionDisposition.VoteAbort, proposal = round2)
     accepts(messenger) shouldBe Nil
-    promiseFrom(driver, ds1, TransactionDisposition.VoteCommit, proposal = round2)
-    accepts(messenger).toSet shouldBe Set(ds0, ds1, ds2).map(to => TxAccept(to, ds0, txd.transactionId, round2, value = true))
+    promiseFrom(driver, ds1, TransactionDisposition.VoteAbort, proposal = round2)
+    accepts(messenger).toSet shouldBe Set(ds0, ds1, ds2).map(to => TxAccept(to, ds0, txd.transactionId, round2))
 
     // A further promise of the same round queues no second batch
     messenger.clear()
-    promiseFrom(driver, ds2, TransactionDisposition.VoteCommit, proposal = round2)
+    promiseFrom(driver, ds2, TransactionDisposition.VoteAbort, proposal = round2)
     accepts(messenger) shouldBe Nil
   }
 
@@ -496,7 +512,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
   test("Ignore invalid acceptors") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val prep = mkprep(1, 0, 0, txd)
-    val finalizer = new TFinalizer()
+    val finalizer = new TFinalizer(false) // Still running: its TxResolved is not replaced by TxFinalized
     val messenger = new TMessenger()
     var completed = false
 
@@ -544,10 +560,8 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       TransactionDisposition.VoteCommit,
       Nil))
 
-    messenger.messages.toSet should be (Set(
-      TxAccept(ds0,ds0,txd.transactionId,ProposalId(1,0),value = true),
-      TxAccept(ds1,ds0,txd.transactionId,ProposalId(1,0),value = true),
-      TxAccept(ds2,ds0,txd.transactionId,ProposalId(1,0),value = true)))
+    accepts(messenger) should be (Nil)
+    resolutions(messenger) should be (txd.allDataStores.map(to => (to, true, false)).toSet)
   }
 
   test("Multi-object PrepareResponse Handling") {
@@ -559,7 +573,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
 
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: DataUpdate(otherObj, rev, DataUpdateOperation.Overwrite) ::Nil)
     val prep = mkprep(1, 0, 0, txd)
-    val finalizer = new TFinalizer()
+    val finalizer = new TFinalizer(false) // Still running: the driver stays resolved, so its TxResolved is not replaced
     val messenger = new TMessenger()
     var completed = false
 
@@ -607,10 +621,8 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       TransactionDisposition.VoteCommit,
       Nil))
 
-    messenger.messages.toSet should be (Set(
-      TxAccept(ds0,ds0,txd.transactionId,ProposalId(1,0),value = true),
-      TxAccept(ds1,ds0,txd.transactionId,ProposalId(1,0),value = true),
-      TxAccept(ds2,ds0,txd.transactionId,ProposalId(1,0),value = true)))
+    accepts(messenger) should be (Nil)
+    resolutions(messenger) should be (txd.allDataStores.map(to => (to, true, false)).toSet)
   }
 
   test("Multi-object PrepareResponse Handling - Abort") {
@@ -694,9 +706,9 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       Nil))
 
     messenger.messages.toSet should be (Set(
-      TxAccept(ds0,ds0,txd.transactionId,ProposalId(1,0),value = false),
-      TxAccept(ds1,ds0,txd.transactionId,ProposalId(1,0),value = false),
-      TxAccept(ds2,ds0,txd.transactionId,ProposalId(1,0),value = false)))
+      TxAccept(ds0, ds0, txd.transactionId, ProposalId(1, 0)),
+      TxAccept(ds1, ds0, txd.transactionId, ProposalId(1, 0)),
+      TxAccept(ds2, ds0, txd.transactionId, ProposalId(1, 0))))
   }
 
   // A store's vote is fixed when the prepare is first evaluated, so a re-sent prepare gets the same collision back.
@@ -723,9 +735,9 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
         List(txdA.transactionId)))
 
     messenger.messages.toSet should be(Set(
-      TxAccept(ds0, ds0, txd.transactionId, ProposalId(1, 0), value = false),
-      TxAccept(ds1, ds0, txd.transactionId, ProposalId(1, 0), value = false),
-      TxAccept(ds2, ds0, txd.transactionId, ProposalId(1, 0), value = false)))
+      TxAccept(ds0, ds0, txd.transactionId, ProposalId(1, 0)),
+      TxAccept(ds1, ds0, txd.transactionId, ProposalId(1, 0)),
+      TxAccept(ds2, ds0, txd.transactionId, ProposalId(1, 0))))
 
     for from <- List(ds0, ds1) do
       driver.receiveTxAcceptResponse(TxAcceptResponse(
@@ -733,7 +745,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
         from,
         txd.transactionId,
         ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(false))))
+        Right(TxAcceptResponse.Accepted)))
 
     completed should be(true)
   }
@@ -752,7 +764,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       ds0,
       txd.transactionId,
       ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(false))))
+      Right(TxAcceptResponse.Accepted)))
 
     driver.testFinalized should be (false)
     completed should be (false)
@@ -762,13 +774,13 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       ds1,
       txd.transactionId,
       ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(false))))
+      Right(TxAcceptResponse.Accepted)))
 
     driver.testFinalized should be (true)
     completed should be (true)
   }
 
-  test("Simple AcceptResponse Handling - Commit") {
+  test("a commit-certain tally starts the finalizer; another driver's TxFinalized finalizes") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val prep = mkprep(1, 0, 0, txd)
     val finalizer = new TFinalizer(false)
@@ -777,23 +789,13 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
 
     val driver =  new TTD(ds0, messenger, prep, finalizer, uuid => completed = true)
 
-    driver.receiveTxAcceptResponse(TxAcceptResponse(
-      ds0,
-      ds0,
-      txd.transactionId,
-      ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(true))))
+    promiseFrom(driver, ds0, TransactionDisposition.VoteCommit)
 
     driver.testFinalized should be (false)
     completed should be (false)
     finalizer.created should be (false)
 
-    driver.receiveTxAcceptResponse(TxAcceptResponse(
-      ds0,
-      ds1,
-      txd.transactionId,
-      ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(true))))
+    promiseFrom(driver, ds1, TransactionDisposition.VoteCommit)
 
     driver.testFinalized should be (false)
     completed should be (false)
@@ -816,9 +818,6 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     for from <- List(ds0, ds1) do
       driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, from, txd.transactionId,
         Right(TxPrepareResponse.Promise(None)), ProposalId(1, 0), TransactionDisposition.VoteCommit, Nil))
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
 
     finalizer.created should be (true)
     finalizer.voters should be (Some(Some(Set(ds0, ds1))))
@@ -848,9 +847,6 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, from, txd.transactionId,
         Right(TxPrepareResponse.Promise(None)), ProposalId(1, 0), TransactionDisposition.VoteCommit, Nil,
         Some(incs(from))))
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
 
     finalizer.created should be (true)
     finalizer.voters should be (Some(Some(Set(ds0, ds1))))
@@ -899,7 +895,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val inc1 = StoreIncarnation(new java.util.UUID(4, 2))
 
     // ds0 reports two incarnations, then the first again: once conflicted, it stays unknown
-    for (from, inc) <- List(ds0 -> inc0, ds1 -> inc1, ds0 -> inc0b, ds0 -> inc0) do
+    for (from, inc) <- List(ds0 -> inc0, ds0 -> inc0b, ds0 -> inc0, ds1 -> inc1) do
       driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, from, txd.transactionId,
         Right(TxPrepareResponse.Promise(None)), ProposalId(1, 0), TransactionDisposition.VoteCommit, Nil, Some(inc)))
     driver.receiveTxResolved(io.github.aspen_ddp.aspen.common.network.TxResolved(ds0, ds1, txd.transactionId,
@@ -923,7 +919,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       ds0,
       txd.transactionId,
       ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(false))))
+      Right(TxAcceptResponse.Accepted)))
 
     driver.testFinalized should be (false)
     completed should be (false)
@@ -933,7 +929,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       ds3,
       txd.transactionId,
       ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(false))))
+      Right(TxAcceptResponse.Accepted)))
 
     driver.testFinalized should be (false)
     completed should be (false)
@@ -943,7 +939,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       ds1,
       txd.transactionId,
       ProposalId(1,0),
-      Right(TxAcceptResponse.Accepted(false))))
+      Right(TxAcceptResponse.Accepted)))
 
     driver.testFinalized should be (true)
     completed should be (true)
@@ -952,13 +948,9 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
   // Late commits (docs/superpowers/specs/2026-11-09-replay-pins-design.md, 1b and 1c)
 
   private def promise(driver: TTD, txd: TransactionDescription, from: StoreId, disposition: TransactionDisposition.Value,
-                      lastAccepted: Option[(ProposalId, Boolean)] = None): Unit =
+                      lastAccepted: Option[ProposalId] = None): Unit =
     driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, from, txd.transactionId,
       Right(TxPrepareResponse.Promise(lastAccepted)), driver.testProposalId, disposition, Nil))
-
-  private def accepted(driver: TTD, txd: TransactionDescription, from: StoreId): Unit =
-    driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, driver.testProposalId,
-      Right(TxAcceptResponse.Accepted(true))))
 
   private def proofFrom(driver: TTD, txd: TransactionDescription, from: StoreId): Unit =
     driver.receiveTxResolved(TxResolved(ds0, from, txd.transactionId, committed = true, late = false, proof = true))
@@ -972,8 +964,13 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     case _ => true
   }
 
-  private def abortAccepts(messenger: TMessenger): List[TxAccept] =
-    messenger.messages.collect { case a: TxAccept if !a.value => a }
+  private def abortAccepts(messenger: TMessenger): List[TxAccept] = accepts(messenger)
+
+  private def allNonLateCommits(messages: List[TxMessage]): Boolean = messages.forall {
+    case r: TxResolved => !r.late && r.committed
+    case f: TxFinalized => !f.late && f.committed
+    case _ => true
+  }
 
   test("a proof with a quorum of memoryless promises resolves late, runs no finalizer, and sends late everywhere") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
@@ -1041,19 +1038,20 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     }
   }
 
-  test("past the horizon a proof holder still adopts an accepted commit of its post-proof round") {
+  test("past the horizon a proof holder still resolves on a commit-certain tally") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
-    val finalizer = new TFinalizer()
+    val finalizer = new TFinalizer(autoComplete = false)
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => (),
       start = TransactionDriver.Start(pastHorizon = () => true))
 
     proofFrom(driver, txd, ds1)
-    promise(driver, txd, ds0, TransactionDisposition.VoteCommit, Some((ProposalId(1, 2), true)))
-    promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
+    promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
+    promise(driver, txd, ds2, TransactionDisposition.VoteCommit)
 
-    outcomes(messenger) should be (Nil)
-    messenger.messages.collect { case a: TxAccept => a.value }.toSet should be (Set(true))
+    accepts(messenger) should be (Nil)
+    finalizer.createCount should be (1)
+    resolutions(messenger) should be (txd.allDataStores.map(to => (to, true, false)).toSet)
   }
 
   // The counterexample to counting pre-proof promises: they may predate another driver's choice of commit at a higher
@@ -1066,7 +1064,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => completed = true)
 
     // Votes reach a quorum but cannot decide: one commit vote, one abort vote, of three stores
-    promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
+    promise(driver, txd, ds1, TransactionDisposition.VoteCommit)
     promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
     messenger.messages.collect { case a: TxAccept => a } should be (Nil)
     val preProofRound = driver.testProposalId
@@ -1080,11 +1078,13 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     messenger.messages.collect { case p: TxPrepare => p.proposalId }.toSet should be (Set(driver.testProposalId))
 
     // A late answer to the pre-proof round is discarded
-    driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, ds1, txd.transactionId,
+    driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, ds0, txd.transactionId,
       Right(TxPrepareResponse.Promise(None)), preProofRound, TransactionDisposition.VoteAbort, Nil))
     completed should be (false)
 
-    promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
+    // ds1, the commit voter of the pre-proof round, has since been finalized and forgot T: a post-proof quorum of
+    // stores without a commit vote
+    promise(driver, txd, ds0, TransactionDisposition.VoteAbort)
     completed should be (false)
     promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
 
@@ -1095,7 +1095,35 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     allLate(outcomes(messenger)) should be (true)
   }
 
-  test("memoryless promises before the proof, then a post-proof round remembering the commit, commit normally") {
+  // paxos-transactions 10.5: a commit voter that missed TxFinalized holds its vote after its peers forgot T. Its own
+  // driver's post-proof quorum is its own VoteCommit plus stores without one: adopting would re-run the finalizer and
+  // re-apply T. More than w - t of them include a voter that lost its vote, so T was finalized: late
+  test("a proof holder with its own commit vote resolves late once more than w - t promises carry no commit vote") {
+    val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
+    val messenger = new TMessenger()
+    val finalizer = new TFinalizer()
+    var completed = false
+    val driver = new TTD(ds0, messenger, mkprep(2, 0, 0, txd), finalizer, _ => completed = true)
+
+    proofFrom(driver, txd, ds1)
+    promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
+    promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
+
+    // A quorum, but only w - t = 1 store without a commit vote: the other voter may still hold T unfinalized
+    completed should be (false)
+    finalizer.createCount should be (0)
+    accepts(messenger) should be (Nil)
+    outcomes(messenger) should be (Nil)
+
+    promise(driver, txd, ds1, TransactionDisposition.VoteAbort) // the prover's promise carries its abort vote
+    completed should be (true)
+    finalizer.createCount should be (0)
+    accepts(messenger) should be (Nil)
+    outcomes(messenger) should not be (Nil)
+    allLate(outcomes(messenger)) should be (true)
+  }
+
+  test("a proof holder with a commit-certain post-proof tally commits normally and runs the finalizer") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
     val finalizer = new TFinalizer()
@@ -1105,59 +1133,21 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
     promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
 
-    // Meanwhile another driver chose commit at a higher proposal and a store shows it
+    // Meanwhile a store applied T and proves it; its peers still hold their commit votes
     proofFrom(driver, txd, ds1)
-    promise(driver, txd, ds0, TransactionDisposition.VoteCommit, Some((ProposalId(1, 2), true)))
-    promise(driver, txd, ds2, TransactionDisposition.VoteAbort, Some((ProposalId(1, 2), true)))
-
-    finalizer.createCount should be (0)
-    outcomes(messenger) should be (Nil)
-    messenger.messages.collect { case a: TxAccept => a.value }.toSet should be (Set(true))
-
-    for from <- List(ds0, ds2) do accepted(driver, txd, from)
-
-    // The finalizer completes on another thread
-    scala.concurrent.Await.result(finalizedSent.future, scala.concurrent.duration.Duration(5, "s"))
-    finalizer.createCount should be (1)
-    outcomes(messenger) should not be (Nil)
-    outcomes(messenger).forall {
-      case r: TxResolved => !r.late && r.committed
-      case f: TxFinalized => !f.late && f.committed
-      case _ => true
-    } should be (true)
-  }
-
-  test("a proof with an accepted commit among the promises resolves normally and runs the finalizer") {
-    val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
-    val messenger = new TMessenger()
-    val finalizer = new TFinalizer()
-    val finalizedSent = Promise[Unit]()
-    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => finalizedSent.trySuccess(()))
-
-    proofFrom(driver, txd, ds1)
-    promise(driver, txd, ds0, TransactionDisposition.VoteCommit, Some((ProposalId(1, 2), true)))
+    promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
     promise(driver, txd, ds2, TransactionDisposition.VoteCommit)
 
-    finalizer.createCount should be (0)
-    messenger.messages.collect { case a: TxAccept => a.value }.toSet should be (Set(true))
-    outcomes(messenger) should be (Nil)
-
-    for from <- List(ds0, ds2) do accepted(driver, txd, from)
+    accepts(messenger) should be (Nil)
 
     // The finalizer completes on another thread
     scala.concurrent.Await.result(finalizedSent.future, scala.concurrent.duration.Duration(5, "s"))
     finalizer.createCount should be (1)
     outcomes(messenger) should not be (Nil)
-    outcomes(messenger).forall {
-      case r: TxResolved => !r.late && r.committed
-      case f: TxFinalized => !f.late && f.committed
-      case _ => true
-    } should be (true)
+    allNonLateCommits(outcomes(messenger)) should be (true)
   }
 
-  // paxos-transactions 10.5: a proof means commit was chosen at some ballot c, and every value accepted at c or higher
-  // is commit. An accepted abort can only predate c, so a post-proof quorum reporting no accepted commit is memoryless
-  test("a proof holder whose post-proof quorum reports only an older accepted abort resolves late and sends no abort") {
+  test("a proof holder whose post-proof quorum reports only an accepted abort resolves late and sends no abort") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
     val finalizer = new TFinalizer()
@@ -1165,7 +1155,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => completed = true)
 
     proofFrom(driver, txd, ds1)
-    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some((ProposalId(1, 2), false)))
+    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some(ProposalId(1, 2)))
     promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
 
     completed should be (true)
@@ -1175,27 +1165,12 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     allLate(outcomes(messenger)) should be (true)
   }
 
-  test("a proof holder adopts an accepted commit even when an accepted abort has a higher ballot") {
+  test("a pre-proof local abort proposal is never sent once a proof arrives") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
     val finalizer = new TFinalizer()
-    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
-
-    proofFrom(driver, txd, ds1)
-    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some((ProposalId(1, 1), true)))
-    promise(driver, txd, ds2, TransactionDisposition.VoteAbort, Some((ProposalId(1, 2), false)))
-
-    abortAccepts(messenger) should be (Nil)
-    messenger.messages.collect { case a: TxAccept => a.value }.toSet should be (Set(true))
-    driver.testFinalized should be (false)
-    outcomes(messenger) should be (Nil)
-  }
-
-  test("a pre-proof local abort proposal is not sent once the post-proof round reports an accepted commit") {
-    val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
-    val messenger = new TMessenger()
-    val finalizer = new TFinalizer()
-    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
+    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => (),
+      start = TransactionDriver.Start(pastHorizon = () => true))
 
     // A quorum of abort votes before the proof: the driver proposes abort at its first round
     for from <- List(ds0, ds1, ds2) do promise(driver, txd, from, TransactionDisposition.VoteAbort)
@@ -1203,27 +1178,27 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     messenger.clear()
 
     proofFrom(driver, txd, ds1)
-    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some((ProposalId(1, 2), true)))
+    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some(ProposalId(1, 0)))
     promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
 
     abortAccepts(messenger) should be (Nil)
-    messenger.messages.collect { case a: TxAccept => a.value }.toSet should be (Set(true))
+    outcomes(messenger) should be (Nil)
   }
 
-  test("a driver holding a proof never proposes abort, even when votes say abort") {
+  test("a driver holding a proof never proposes abort, even when votes say abort and a quorum reports it accepted") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
     val finalizer = new TFinalizer()
-    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
+    // Past the horizon, so the quorum does not resolve late either
+    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => (),
+      start = TransactionDriver.Start(pastHorizon = () => true))
 
     proofFrom(driver, txd, ds1)
-    // A quorum of abort votes, one remembering an accepted commit: Paxos adopts the accepted value
-    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some((ProposalId(1, 2), true)))
-    promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
+    promise(driver, txd, ds0, TransactionDisposition.VoteAbort, Some(ProposalId(1, 2)))
+    promise(driver, txd, ds2, TransactionDisposition.VoteAbort, Some(ProposalId(1, 2)))
 
     driver.testHaveLocalProposal should be (false)
     abortAccepts(messenger) should be (Nil)
-    messenger.messages.collect { case a: TxAccept => a.value }.toSet should be (Set(true))
     finalizer.createCount should be (0)
     driver.testFinalized should be (false)
   }
@@ -1276,9 +1251,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     var completed = false
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => completed = true)
 
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
+    commitBy(driver, txd)
     finalizer.createCount should be (1)
     messenger.clear()
 
@@ -1301,9 +1274,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val finalizer = new TFinalizer()
     finalizer.handedOff = Set(ds1)
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
+    commitBy(driver, txd)
     // The finalizer completes on another thread
     val deadline = System.nanoTime() + 5_000_000_000L
     while !driver.testFinalized && System.nanoTime() < deadline do Thread.sleep(5)
@@ -1335,9 +1306,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       finalizer.handedOff = handedOff
       var completed = false
       val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => completed = true)
-      for from <- List(ds0, ds1) do
-        driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-          Right(TxAcceptResponse.Accepted(true))))
+      commitBy(driver, txd)
       finalizer.createCount should be (1)
       messenger.clear()
 
@@ -1362,9 +1331,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     val finalizer = new TFinalizer(autoComplete = false)
     finalizer.handedOff = Set(ds0)
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
+    commitBy(driver, txd)
     driver.receiveTxFinalized(TxFinalized(ds0, ds1, txd.transactionId, committed = true, late = false, owed = Set(ds1),
       startTimestamp = HLCTimestamp.now))
     messenger.clear()
@@ -1387,9 +1354,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     finalizer.handedOff = Set(ds0)
     val calls = new java.util.concurrent.atomic.AtomicInteger()
     val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => calls.incrementAndGet())
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
+    commitBy(driver, txd)
     driver.receiveTxFinalized(TxFinalized(ds0, ds1, txd.transactionId, committed = true, late = false, owed = Set(ds1),
       startTimestamp = HLCTimestamp.now))
     driver.testFinalized should be (true)
@@ -1440,9 +1405,6 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
 
     for from <- List(ds0, ds1) do
       promise(driver, txd, from, TransactionDisposition.VoteCommit)
-    for from <- List(ds0, ds1) do
-      driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(true))))
     finalizer.createCount should be (1)
 
     proofFrom(driver, txd, ds2)
@@ -1469,7 +1431,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     messenger.messages.collect { case p: TxPrepare => p } should be (Nil)
   }
 
-  test("a resolved driver holding a proof sends no accepts for an adopted value") {
+  test("a resolved driver holding a proof sends no accepts") {
     val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
     val messenger = new TMessenger()
     val finalizer = new TFinalizer(autoComplete = false)
@@ -1480,8 +1442,8 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     proofFrom(driver, txd, ds2)
     messenger.clear()
 
-    promise(driver, txd, ds0, TransactionDisposition.VoteCommit, Some((ProposalId(1, 2), true)))
-    promise(driver, txd, ds2, TransactionDisposition.VoteAbort)
+    promise(driver, txd, ds0, TransactionDisposition.VoteCommit)
+    promise(driver, txd, ds2, TransactionDisposition.VoteCommit)
 
     messenger.messages.collect { case a: TxAccept => a } should be (Nil)
     finalizer.createCount should be (1)
@@ -1598,7 +1560,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       ExecutionContext.parasitic)
     for from <- List(ds0, ds1) do
       driver.receiveTxAcceptResponse(TxAcceptResponse(ds0, from, txd.transactionId, ProposalId(1, 0),
-        Right(TxAcceptResponse.Accepted(false))))
+        Right(TxAcceptResponse.Accepted)))
     driver.testFinalized should be (true)
     driver.finalizationStall(System.nanoTime() + TransactionDriver.FinalizationStallAfter.toNanos * 2) should be (None)
   }

@@ -69,6 +69,11 @@ object TestNetwork {
   class RecordingCRL extends CrashRecoveryLog:
     private var states: Map[StoreId, Map[TransactionId, TransactionRecoveryState]] = Map()
     private var stubs: Map[StoreId, Map[TransactionId, HLCTimestamp]] = Map()
+    private var saveCounts: Map[(StoreId, TransactionId), Int] = Map()
+
+    /** How many times `storeId` saved `txid`'s state: each one a durable CRL write on a real device */
+    def saves(storeId: StoreId, txid: TransactionId): Int = synchronized:
+      saveCounts.getOrElse((storeId, txid), 0)
 
     def getFullRecoveryState(storeId: StoreId): List[TransactionRecoveryState] = synchronized:
       states.getOrElse(storeId, Map()).values.toList
@@ -76,6 +81,7 @@ object TestNetwork {
     def save(txid: TransactionId, state: TransactionRecoveryState, completionHandler: () => Unit): Unit =
       synchronized:
         states += state.storeId -> (states.getOrElse(state.storeId, Map()) + (txid -> state))
+        saveCounts += (state.storeId, txid) -> (saveCounts.getOrElse((state.storeId, txid), 0) + 1)
       completionHandler()
 
     def dropTransactionObjectData(storeId: StoreId, txid: TransactionId): Unit = ()
@@ -145,8 +151,8 @@ object TestNetwork {
     * @param transactionHorizon the hosts' (Host.transactionHorizon), and the client's too: its transactions give up
     *                           with TransactionOutcomeUnknown past it (HorizonClientDriver)
     * @param driveHeartbeat TestNetwork.heartbeat is called this often, on the network's ExecutionContext (a lockstep
-    *                       test's own thread), until stopDrivingHeartbeat. A transaction that stalls (its Accepts
-    *                       held past acceptCutoff, say) then ends as in production: its client gives up with
+    *                       test's own thread), until stopDrivingHeartbeat. A transaction that stalls (an abort's
+    *                       Accepts held past acceptCutoff, say) then ends as in production: its client gives up with
     *                       TransactionOutcomeUnknown past the horizon, and store expiry concludes it. Without it,
     *                       nothing ends such a transaction and the test hangs. Off by default: heartbeats also start
     *                       expiry, collision-wait timeouts and the stores' periodic work, which most tests time
@@ -393,7 +399,7 @@ class TestNetwork(executionContext: ExecutionContext,
   @volatile var unreachableStores: Set[StoreId] = Set()
 
   /** Further transaction messages to drop, as a test chooses (a store missing a transaction's outcome, say). A
-    * transaction's Accepts held past acceptCutoff can no longer resolve it */
+    * transaction's Accepts (of abort: a commit has none) held past acceptCutoff can no longer resolve it */
   @volatile var dropTxMessage: TxMessage => Boolean = _ => false
 
   /** Transaction messages to record, sent by the client or by a store, whether or not they are then dropped */
@@ -729,8 +735,8 @@ class TestNetwork(executionContext: ExecutionContext,
   private var lastHeartbeat: Long = System.nanoTime()
 
   /** How long after a transaction starts its stores stop answering Accepts: the horizon plus the stores' expiry
-    * margin (Frontend.expiryMargin), past which a Tx is frozen (Frontend.pastExpiry). An Accept delivered later (one a
-    * test held through dropTxMessage) is ignored, so the transaction resolves only through store expiry, and its
+    * margin (Frontend.expiryMargin), past which a Tx is frozen (Frontend.pastExpiry). An Accept (of abort, the only
+    * value accepted) delivered later (one a test held through dropTxMessage) is ignored, so the transaction resolves only through store expiry, and its
     * client, if still waiting, completes only at its give-up: both run only from heartbeat (HostOptions.driveHeartbeat).
     * 52 s with the default 5 s heartbeat and 20 s horizon
     */

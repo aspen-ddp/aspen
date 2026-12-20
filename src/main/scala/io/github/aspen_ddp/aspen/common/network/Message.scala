@@ -365,28 +365,29 @@ final case class TxPrepareResponse(
 
 object TxPrepareResponse {
   case class Nack(promisedId: ProposalId)
-  case class Promise(lastAccepted: Option[(ProposalId,Boolean)])
+  /** @param lastAccepted the id at which the store accepted abort, the only value ever accepted */
+  case class Promise(lastAccepted: Option[ProposalId])
 }
 
 final case class TxAccept(
                            to: StoreId,
                            from: StoreId,
                            transactionId: TransactionId,
-                           proposalId: ProposalId,
-                           value: Boolean) extends TxMessage:
-  override def toString: String = f"TxAccept to $to from $from tx $transactionId proposalId $proposalId value $value"
+                           proposalId: ProposalId) extends TxMessage:
+  override def toString: String = f"TxAccept (abort) to $to from $from tx $transactionId proposalId $proposalId"
 
 final case class TxAcceptResponse(
                                    to: StoreId,
                                    from: StoreId,
                                    transactionId: TransactionId,
                                    proposalId: ProposalId,
-                                   response: Either[TxAcceptResponse.Nack, TxAcceptResponse.Accepted]) extends TxMessage:
+                                   response: Either[TxAcceptResponse.Nack, TxAcceptResponse.Accepted.type]) extends TxMessage:
   override def toString: String = f"TxAcceptResponse to $to from $from tx $transactionId proposalId $proposalId response $response"
 
 object TxAcceptResponse {
   case class Nack(promisedId: ProposalId)
-  case class Accepted(value: Boolean)
+  /** Accepted abort */
+  case object Accepted
 }
 
 final case class TxResolved(
@@ -452,7 +453,7 @@ object TxStatusResponse {
     * A response with no status means: not held, not remembered, and below the store's forget floor, so it can never
     * join the transaction
     */
-  /** `accepted`: the replying Tx's latest accepted Paxos value (true: commit), None if it accepted nothing.
+  /** `acceptedAbort`: the replying Tx accepted abort, the only value ever accepted (paxos-transactions 7.2).
     * `votedCommit`: the replying Tx holds a durable commit vote (Tx.statusForExpiry), so it keeps T's update for its
     * objects and its locks across a crash, and applies it on a commit.
     * `amnesiac`: the replying store was rebuilt after T started (Frontend.mayHaveForgottenUndecided): it holds no
@@ -460,6 +461,6 @@ object TxStatusResponse {
     * clock, when it promises and accepts nothing more (Tx.frozen), so the state it reports is final (ExpiryTally)
     */
   case class TxStatus(status: TransactionStatus.Value, finalized: Boolean, late: Boolean, holdsAcceptorState: Boolean,
-                      accepted: Option[Boolean] = None, votedCommit: Boolean = false, amnesiac: Boolean = false)
+                      acceptedAbort: Boolean = false, votedCommit: Boolean = false, amnesiac: Boolean = false)
 }
 

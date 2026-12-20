@@ -13,17 +13,15 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import java.util.UUID
 
-/** Exhaustive check of ExpiryTally rules A-G over the true final states the protocol can produce: no two observers
+/** Exhaustive check of ExpiryTally rules A and C-G over the true final states the protocol can produce: no two observers
   * of one state decide commit and discard, no observer commits over a chosen abort, and none commits where a
   * conflicting transaction may have committed (some pool with fewer than `t` commit votes and `t` stores holding none
   * of T's locks). Reported states are final (a frozen Tx's vote and accepts never change), so observers differ only
   * in which stores are silent to them.
   *
   * The model is the true final state of each store: its vote (commit, abort, or none: it never joined T), its latest
-  * accept (primary pool only), whether it was rebuilt (amnesiac), and whether it forgot T (it finalized or discarded T
+  * accept (primary pool only; abort is the only value ever accepted), whether it was rebuilt (amnesiac), and whether it forgot T (it finalized or discarded T
   * and its cached outcome expired). Only states the protocol can produce are kept:
-  *  - an accepted commit only if every pool truly has its write threshold `t` of commit votes (L2; a proof of commit
-  *    implies one too)
   *  - an accepted abort only if some pool truly has more than `w - t` non-commit votes (L1)
   *  - at most `t` amnesiac stores per pool; a store that never joined T accepted nothing
   * A store's reply derives from its true state: an amnesiac store replies amnesiac whatever it held; a store that never
@@ -43,7 +41,7 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
     case Commit, Abort, NotJoined
 
   /** One store's true final state */
-  private case class St(amnesiac: Boolean, vote: Vote, accepted: Option[Boolean], forgotten: Boolean = false):
+  private case class St(amnesiac: Boolean, vote: Vote, acceptedAbort: Boolean, forgotten: Boolean = false):
     val reply: Option[TxStatus] =
       if amnesiac then
         Some(TxStatus(TransactionStatus.Unresolved, finalized = false, late = false, holdsAcceptorState = true,
@@ -52,27 +50,27 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
         None
       else
         Some(TxStatus(TransactionStatus.Unresolved, finalized = false, late = false, holdsAcceptorState = true,
-          accepted = accepted, votedCommit = vote == Vote.Commit))
+          acceptedAbort = acceptedAbort, votedCommit = vote == Vote.Commit))
     def commitVote: Boolean = vote == Vote.Commit
     /** Distinct for distinct states: the key silent sets are deduplicated by */
-    val ord: Int = (if amnesiac then 1 else 0) + 2 * vote.ordinal + 6 * accepted.fold(0)(a => if a then 1 else 2) +
-      18 * (if forgotten then 1 else 0)
+    val ord: Int = (if amnesiac then 1 else 0) + 2 * vote.ordinal + 6 * (if acceptedAbort then 1 else 0) +
+      12 * (if forgotten then 1 else 0)
     override def toString: String =
       (if amnesiac then "amnesiac " else "") + (if forgotten then "forgotten " else "") + vote +
-        accepted.fold("")(a => s"/accepted ${if a then "commit" else "abort"}")
+        (if acceptedAbort then "/accepted abort" else "")
 
   private val primaryStates: Vector[St] =
     val joined = for
       a <- Vector(false, true)
       v <- Vector(Vote.Commit, Vote.Abort)
-      acc <- Vector(None, Some(true), Some(false))
+      acc <- Vector(false, true)
     yield St(a, v, acc)
-    joined :+ St(amnesiac = false, Vote.NotJoined, None)
+    joined :+ St(amnesiac = false, Vote.NotJoined, acceptedAbort = false)
   private val secondaryStates: Vector[St] =
     for
       a <- Vector(false, true)
       v <- Vector(Vote.Commit, Vote.NotJoined)
-    yield St(a, v, None)
+    yield St(a, v, acceptedAbort = false)
 
   /** Every multiset of `n` elements of `states`, as non-decreasing index sequences */
   private def multisets(states: Vector[St], n: Int): Iterator[Vector[St]] =
@@ -130,7 +128,7 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
     val mayAbort: Boolean = byPool.exists((_, ida, sts) => ida.width - commits(sts) > ida.width - ida.writeThreshold)
     private val primaryIda = cfg.txd.primaryObjectIDA
     /** At least a quorum of primary stores truly accepted abort: abort was chosen, and a client may have been told */
-    val chosenAbort: Boolean = byPool.head._3.count(_.accepted.contains(false)) >= primaryIda.writeThreshold
+    val chosenAbort: Boolean = byPool.head._3.count(_.acceptedAbort) >= primaryIda.writeThreshold
     /** Some pool truly had fewer than `t` commit votes and at least `t` stores that hold none of T's locks (not live
       * commit voters: they voted abort, never joined, were rebuilt or forgot T), so a conflicting transaction may
       * have committed there, and T's requirement may have failed */
@@ -139,10 +137,8 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
         sts.count(st => !(st.commitVote && !st.amnesiac && !st.forgotten)) >= ida.writeThreshold
     def valid: Boolean =
       val all = byPool.flatMap(_._3)
-      val accCommit = all.exists(_.accepted.contains(true))
-      val accAbort = all.exists(_.accepted.contains(false))
-      byPool.forall((_, ida, sts) => sts.count(_.amnesiac) <= ida.writeThreshold) &&
-        (!accCommit || commitCertain) && (!accAbort || mayAbort)
+      val accAbort = all.exists(_.acceptedAbort)
+      byPool.forall((_, ida, sts) => sts.count(_.amnesiac) <= ida.writeThreshold) && (!accAbort || mayAbort)
 
     private def name(id: StoreId) = s"${if id.poolId == poolId then "p" else "s"}${id.poolIndex}"
     def describe(silent: Set[StoreId]): String =
@@ -177,13 +173,13 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
     def replies(silent: Set[StoreId]): Map[StoreId, Option[TxStatus]] =
       stores.iterator.collect { case (id, st) if !silent.contains(id) => id -> st.reply }.toMap
 
-    /** Whether a view's Discard was rule C: A and B did not fire (it discarded), and it saw an accepted abort */
+    /** Whether a view's Discard was rule C: A did not fire (it discarded), and it saw an accepted abort */
     def discardByC(rs: Map[StoreId, Option[TxStatus]]): Boolean =
-      rs.exists((id, r) => id.poolId == poolId && r.exists(s => !s.amnesiac && s.accepted.contains(false)))
+      rs.exists((id, r) => id.poolId == poolId && r.exists(s => !s.amnesiac && s.acceptedAbort))
 
-    /** Whether a view's Commit was rule A or B (else F) */
-    def commitByAOrB(rs: Map[StoreId, Option[TxStatus]]): Boolean =
-      rs.valuesIterator.flatten.exists(s => !s.amnesiac && s.accepted.contains(true)) || cfg.pools.forall:
+    /** Whether a view's Commit was rule A (else F) */
+    def commitByA(rs: Map[StoreId, Option[TxStatus]]): Boolean =
+      cfg.pools.forall:
         (pid, ida, _) => rs.count((id, r) => id.poolId == pid && r.exists(_.votedCommit)) >= ida.writeThreshold
 
     /** This world with the stores of `ids` forgetting T */
@@ -208,8 +204,8 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
     case Decision.Commit =>
       if w.chosenAbort then fail(s"Committed over a chosen abort: ${w.describe(silent)}")
       if w.conflictPossible then fail(s"Committed though a conflicting commit was possible: ${w.describe(silent)}")
-      if w.commitByAOrB(rs) && !w.commitCertain then
-        fail(s"A or B committed with no commit-certain tally: ${w.describe(silent)}")
+      if w.commitByA(rs) && !w.commitCertain then
+        fail(s"A committed with no commit-certain tally: ${w.describe(silent)}")
     case Decision.Discard(false) if w.commitCertain && !forgotten =>
       fail(s"Discarded without dataLost though a tally was commit-certain: ${w.describe(silent)}")
     case _ =>

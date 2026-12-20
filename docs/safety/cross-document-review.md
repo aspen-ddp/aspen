@@ -86,7 +86,7 @@ The premises other subsystems take from this:
   concludes once more than `w - t` primary stores are non-holders (`ExpiryTally.decideKnown`). Every expiry commit
   rule leaves at least `t` primary stores that are commit voters or amnesiac (A: `vc >= t`; F: `vc + k >= t`), and both kinds count as holders. So more than `w - t`
   non-holders need one of them to have forgotten T first, which only `TxFinalized`, a late outcome or a discard does.
-  Late condition 1 is the one inference that does rely on "a quorum without commit votes means T was finalized",
+  Late condition 1 is the one inference that does rely on "more than `w - t` promises without a commit vote mean T was finalized",
   which holds only for a commit whose voters still answer prepares, as a tally commit's do: it is taken only inside the horizon by the driver's clock, and an expiry commit
   exists only past the horizon plus the expiry margin by the decider's clock, a margin that covers the inter-host
   skew (paxos-transactions.md, late condition 1).

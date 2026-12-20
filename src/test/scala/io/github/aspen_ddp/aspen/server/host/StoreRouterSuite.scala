@@ -420,7 +420,7 @@ class StoreRouterSuite extends AnyFunSuite with Matchers:
       val executor = fx.ctx.router.entry(s0).get.executor
       loaded.isCompleted should be(false)
 
-      fx.ctx.router.deliverTx(TxAccept(s0, peer, txid, ProposalId(1, 0), value = true))
+      fx.ctx.router.deliverTx(TxAccept(s0, peer, txid, ProposalId(1, 0)))
       fx.awaitExecutor(executor)
       fx.net.tx.asScala.map(_._1).collect { case m: TxAcceptResponse => m } should be(empty)
 

@@ -71,7 +71,11 @@ object Tx:
     val accept_num = bb.getInt()
     val accept_peer = bb.get()
     val promised = if ((pmask & 1 << 0) != 0) Some(ProposalId(prom_num, prom_peer)) else None
-    val accepted = if ((pmask & 1 << 1) != 0) Some((ProposalId(accept_num, accept_peer), (pmask & 1 << 2) != 0)) else None
+    // Bit 2 once marked an accepted commit, which no longer exists: abort is the only value ever accepted
+    // (paxos-transactions 7.2). An entry written before that has no reading now, so it fails to decode
+    if (pmask & 1 << 2) != 0 then
+      throw CorruptedEntry("Accepted commit in a CRL entry: written by an older format, which is not supported")
+    val accepted = if ((pmask & 1 << 1) != 0) Some(ProposalId(accept_num, accept_peer)) else None
     val paxState = PersistentState(promised, accepted)
     val status = (pmask >> 3) & 3 match
       case 0 => TransactionStatus.Unresolved
@@ -109,8 +113,8 @@ object Tx:
     *    tx_disposition: TransactionDisposition, 1
     *    paxos_state: paxos::PersistentState, 11 (1:mask-byte + 5:proposalId + 5:proposalId)
     *        bit 0 - have promise proposal
-    *        bit 1 - have accepted proposal
-    *        bit 2 - accepted boolean value (only valid if bit 1 is set)
+    *        bit 1 - have accepted proposal (abort, the only value ever accepted)
+    *        bit 2 - unused: it once marked an accepted commit, and an entry with it set fails to decode
     *        bits 3-4 - the saved TransactionStatus: 0 Unresolved, 1 Committed, 2 Aborted. Recovery restores it, so a
     *                   crash returns the status readStoreState does (crash-recovery-log C15)
     *    object_updates: 4-byte-count, num_updates * (16:objuuid + FileLocation))
@@ -130,10 +134,8 @@ object Tx:
     var mask = 0
     if state.paxosAcceptorState.promised.isDefined then
       mask |= 1 << 0
-    state.paxosAcceptorState.accepted.foreach: t =>
-      mask |= 1 << 1
-      if t._2 then
-        mask |= 1 << 2 // Mark as accepted
+    if state.paxosAcceptorState.accepted.isDefined then
+      mask |= 1 << 1 // An accepted abort
     mask |= (state.status match
       case TransactionStatus.Unresolved => 0
       case TransactionStatus.Committed => 1
@@ -153,9 +155,9 @@ object Tx:
       case None =>
         bb.putInt(0)
         bb.put(0.toByte)
-      case Some(t) =>
-        bb.putInt(t._1.number)
-        bb.put(t._1.peer)
+      case Some(pid) =>
+        bb.putInt(pid.number)
+        bb.put(pid.peer)
 
     bb.putInt(form.updateCount)
     if form.keepUpdates then

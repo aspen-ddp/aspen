@@ -835,19 +835,23 @@ threshold (1 s) or more after T started is logged (`Tx.reportLateClientPrepare`,
   (non-late, finalizing). Commit votes short of that never resolve it: a commit voter that missed `TxFinalized` (a lost
   message, or a crash and recovery) still holds its vote after its peers forgot T, and its own driver's quorum is its
   own `VoteCommit` plus provers and stores that never saw T. Adopting there would re-run the finalizer and re-apply
-  T, the replay late resolution exists to prevent. A commit-certain tally needs `t` voters per object all still
+  T, the replay late resolution exists to prevent; late condition 1 resolves it instead, once more than `w - t` peers
+  answer without a commit vote. A commit-certain tally needs `t` voters per object all still
   holding T, the same condition under which a driver without a proof resolves. Otherwise it waits: for more replies,
   a late `TxResolved`/`TxFinalized` (condition 2), or expiry. A replay is not excluded altogether: if `t` voters per
   object all missed `TxFinalized`, any driver, proof holder or not, tallies commit-certain and runs the finalizer
   again, non-late. That is harmless (actions are idempotent; the cost is extra marks and repair passes, section 12),
   as re-proposing an accepted commit was before.
-* **Late condition 1.** A proof plus a current-round prepare quorum of valid acceptors none of whose promises carries
-  `VoteCommit` (an accepted abort is no evidence either way): `resolveLate`. Argument: a tally commit has `t` commit
-  voters in the primary pool (the primary object is there), which intersect every primary quorum; expiry commits are
-  excluded by the horizon gate below, since their voters are frozen and send no promise. A commit voter keeps its Tx, and with it
-  answers every prepare with its vote (or its resolution), until `TxFinalized`, a late outcome or an expiry
-  conclusion; a muted (rebuilt) voter sends no promise, and a frozen one is past the horizon. So a quorum of promises
-  none of which shows a commit vote means T's finalization completed. A prover is not a commit voter, and its promise
+* **Late condition 1.** A proof plus a current-round prepare quorum in which more than `w - t` valid acceptors'
+  promises carry no `VoteCommit` (an accepted abort is no evidence either way): `resolveLate`. Argument: a tally
+  commit has `t` commit voters in the primary pool (the primary object is there), so at most `w - t` primary stores
+  are not among them, and more than `w - t` promises without a commit vote include one of its voters; expiry commits
+  are excluded by the horizon gate below, since their voters are frozen and send no promise. A commit voter keeps its
+  Tx, and with it answers every prepare with its vote (or its resolution), until `TxFinalized`, a late outcome or an
+  expiry conclusion; a muted (rebuilt) voter sends no promise, and a frozen one is past the horizon. So a voter
+  promising without its vote means T's finalization completed. A quorum (`t > w - t`) with no commit vote always
+  qualifies; counting rather than requiring the whole quorum lets a driver whose own store still holds its commit
+  vote, having missed `TxFinalized` or found its UnackedCommits entry, resolve late beside peers that forgot T. A prover is not a commit voter, and its promise
   carries its abort vote (6.3). The argument relies on the commit voters' retention while the decider's finalizer
   runs, which holds for a tally commit; the condition is taken only while T is inside the horizon by the driver's
   own clock (`TransactionDriver.Start.pastHorizon`). An expiry commit

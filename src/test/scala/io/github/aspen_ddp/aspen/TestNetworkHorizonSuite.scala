@@ -67,28 +67,23 @@ class TestNetworkHorizonSuite extends IntegrationTestSuite with org.scalatest.Pa
     if System.nanoTime() >= deadline then Future.unit
     else Future { Thread.sleep(2); net.handleEvents() }.flatMap(_ => pumpUntil(deadline))
 
-  /** Whether every store has applied the insert of `testKey` */
-  private def applied(kp: KeyValueObjectPointer): Boolean =
-    net.stores.forall: s =>
-      net.hostFor(s.storeId).control.router.loaded.get(s.storeId)
-        .flatMap(_.frontend.objectCache.get(kp.id)).flatMap(_.kvState).exists(_.content.contains(testKey))
-
-  /** Runs one committing insert with its Accepts held, delivered `at` after the commit starts; yields whether every
-    * store applied it after a further second of events, with no heartbeat
+  /** Runs one aborting insert (the key exists, so every store votes abort) with its Accepts held, delivered `at` after
+    * the commit starts; yields how many were delivered and whether the transaction concluded after a further second of
+    * events, with no heartbeat. Abort is the only value Paxos accepts: a commit is decided by its votes, with no Accept
     */
   private def heldInsert(at: FiniteDuration): Future[(Int, Boolean)] =
     for
-      kp <- allocate()
+      kp <- allocate(Map(testKey -> Value(Array[Byte](0))))
       _ <- waitForTransactionsToComplete()
       tx = insertKey(kp)
       hold = Hold(() => tx.id)
       started = System.nanoTime()
-      _ <- tx.commit()
+      _ = tx.commit() // Completes only with the leader's abort
       _ <- pumpUntil(started + at.toNanos)
       delivered = hold.release()
       _ <- pumpUntil(System.nanoTime() + Duration(1, SECONDS).toNanos)
     yield
-      (delivered, applied(kp))
+      (delivered, !net.hasTransactions)
 
   test("acceptCutoff is the horizon plus the stores' expiry margin"):
     // Heartbeat 100 ms: margin = MaxStartLead 2 s + txHeartbeatTimeout 500 ms + heartbeat 100 ms
@@ -102,7 +97,7 @@ class TestNetworkHorizonSuite extends IntegrationTestSuite with org.scalatest.Pa
   atest("held Accepts delivered past acceptCutoff are ignored, until heartbeat expires the transaction"):
     for
       (delivered, done) <- heldInsert(net.acceptCutoff + Duration(1, SECONDS))
-      // Expiry, which only heartbeat runs, decides the commit every store voted for
+      // Expiry, which only heartbeat runs, decides the abort every store voted for
       _ <- {
         def loop(until: Long): Future[Unit] =
           if !net.hasTransactions then Future.unit

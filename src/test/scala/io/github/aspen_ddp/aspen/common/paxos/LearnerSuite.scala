@@ -5,13 +5,14 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 class LearnerSuite extends AnyFunSuite with Matchers:
+  // The Learner only ever learns abort: every Accept carries abort (paxos-transactions 7.2)
 
   test("Basic Resolution"):
 
     val l = new Learner(3, 2)
 
-    l.receiveAccepted(Accepted(0, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(1, ProposalId(1, 0), true)) should be(Some(true))
+    l.receiveAccepted(Accepted(0, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(1, ProposalId(1, 0))) should be(true)
 
     val b = l.peerBitset
 
@@ -23,10 +24,10 @@ class LearnerSuite extends AnyFunSuite with Matchers:
 
     val l = new Learner(3, 2)
 
-    l.receiveAccepted(Accepted(0, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(0, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(0, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(1, ProposalId(1, 0), true)) should be(Some(true))
+    l.receiveAccepted(Accepted(0, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(0, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(0, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(1, ProposalId(1, 0))) should be(true)
 
     val b = l.peerBitset
 
@@ -38,8 +39,8 @@ class LearnerSuite extends AnyFunSuite with Matchers:
 
     val l = new Learner(3, 2)
 
-    l.receiveAccepted(Accepted(0, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(1, ProposalId(1, 0), true)) should be(Some(true))
+    l.receiveAccepted(Accepted(0, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(1, ProposalId(1, 0))) should be(true)
 
     var b = l.peerBitset
 
@@ -47,7 +48,7 @@ class LearnerSuite extends AnyFunSuite with Matchers:
     b.get(1) should be(true)
     b.get(2) should be(false)
 
-    l.receiveAccepted(Accepted(2, ProposalId(1, 0), true)) should be(Some(true))
+    l.receiveAccepted(Accepted(2, ProposalId(1, 0))) should be(true)
 
     b = l.peerBitset
 
@@ -59,10 +60,10 @@ class LearnerSuite extends AnyFunSuite with Matchers:
 
     val l = new Learner(3, 2)
 
-    l.receiveAccepted(Accepted(0, ProposalId(5, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(1, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(2, ProposalId(1, 0), true)) should be(None)
-    l.receiveAccepted(Accepted(2, ProposalId(5, 0), true)) should be(Some(true))
+    l.receiveAccepted(Accepted(0, ProposalId(5, 0))) should be(false)
+    l.receiveAccepted(Accepted(1, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(2, ProposalId(1, 0))) should be(false)
+    l.receiveAccepted(Accepted(2, ProposalId(5, 0))) should be(true)
 
     val b = l.peerBitset
 
@@ -74,7 +75,7 @@ class LearnerSuite extends AnyFunSuite with Matchers:
 
     val l = new Learner(3, 2)
 
-    l.receiveAccepted(Accepted(0, ProposalId(1, 0), true)) should be(None)
+    l.receiveAccepted(Accepted(0, ProposalId(1, 0))) should be(false)
 
     var b = l.peerBitset
 
@@ -82,7 +83,7 @@ class LearnerSuite extends AnyFunSuite with Matchers:
     b.get(1) should be(false)
     b.get(2) should be(false)
 
-    l.receiveAccepted(Accepted(1, ProposalId(5, 0), true)) should be(None)
+    l.receiveAccepted(Accepted(1, ProposalId(5, 0))) should be(false)
 
     b = l.peerBitset
 
@@ -90,7 +91,7 @@ class LearnerSuite extends AnyFunSuite with Matchers:
     b.get(1) should be(true)
     b.get(2) should be(false)
 
-    l.receiveAccepted(Accepted(2, ProposalId(5, 0), true)) should be(Some(true))
+    l.receiveAccepted(Accepted(2, ProposalId(5, 0))) should be(true)
 
     b = l.peerBitset
 

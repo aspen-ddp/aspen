@@ -314,14 +314,13 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
 
     val promise = TxPrepareResponse(
       storeId(1), storeId(2), TransactionId(uuid(3)),
-      Right(TxPrepareResponse.Promise(Some((ProposalId(4, 1.toByte), true)))),
+      Right(TxPrepareResponse.Promise(Some(ProposalId(4, 1.toByte)))),
       ProposalId(3, 1.toByte), TransactionDisposition.VoteCommit, Nil
     )
     val decodedPromise = Codec.decode(Codec.encode(promise))
     decodedPromise.response.isRight shouldBe true
     val promiseValue = decodedPromise.response.toOption.get
-    promiseValue.lastAccepted.get._1 shouldBe ProposalId(4, 1.toByte)
-    promiseValue.lastAccepted.get._2 shouldBe true
+    promiseValue.lastAccepted shouldBe Some(ProposalId(4, 1.toByte))
 
     val promiseNoLast = TxPrepareResponse(
       storeId(1), storeId(2), TransactionId(uuid(3)),
@@ -343,12 +342,8 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     Codec.decode(Codec.encode(base.copy(incarnation = Some(StoreIncarnation(new UUID(0, 0)))))).incarnation shouldBe None
 
   test("TxAccept round-trip"):
-    val original = TxAccept(storeId(1), storeId(2), TransactionId(uuid(3)), ProposalId(4, 1.toByte), true)
-    val decoded = Codec.decode(Codec.encode(original))
-    decoded.to shouldBe original.to
-    decoded.from shouldBe original.from
-    decoded.transactionId shouldBe original.transactionId
-    decoded.value shouldBe true
+    val original = TxAccept(storeId(1), storeId(2), TransactionId(uuid(3)), ProposalId(4, 1.toByte))
+    Codec.decode(Codec.encode(original)) shouldBe original
 
   test("TxAcceptResponse round-trip"):
     val nack = TxAcceptResponse(
@@ -360,10 +355,9 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
 
     val accepted = TxAcceptResponse(
       storeId(1), storeId(2), TransactionId(uuid(3)),
-      ProposalId(4, 1.toByte), Right(TxAcceptResponse.Accepted(true))
+      ProposalId(4, 1.toByte), Right(TxAcceptResponse.Accepted)
     )
-    val decodedAccepted = Codec.decode(Codec.encode(accepted))
-    decodedAccepted.response.toOption.get.value shouldBe true
+    Codec.decode(Codec.encode(accepted)) shouldBe accepted
 
   test("TxResolved round-trip"):
     for
@@ -424,10 +418,10 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     val lateStatus = withStatus.copy(status = Some(TxStatusResponse.TxStatus(TransactionStatus.Committed, finalized = true, late = true, holdsAcceptorState = false)))
     Codec.decode(Codec.encode(lateStatus)) shouldBe lateStatus
 
-    // The expiry tally's fields: the latest accept (none, commit, abort), the vote, and amnesia
-    for accepted <- List(None, Some(true), Some(false)); voted <- List(false, true); amnesiac <- List(false, true) do
+    // The expiry tally's fields: an accepted abort, the vote, and amnesia
+    for acceptedAbort <- List(false, true); voted <- List(false, true); amnesiac <- List(false, true) do
       val expiry = withStatus.copy(status = Some(TxStatusResponse.TxStatus(TransactionStatus.Unresolved,
-        finalized = false, late = false, holdsAcceptorState = true, accepted = accepted, votedCommit = voted,
+        finalized = false, late = false, holdsAcceptorState = true, acceptedAbort = acceptedAbort, votedCommit = voted,
         amnesiac = amnesiac)))
       Codec.decode(Codec.encode(expiry)) shouldBe expiry
 
@@ -624,11 +618,10 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     decoded.objectId shouldBe original.objectId
 
   test("PersistentState round-trip"):
-    val full = PersistentState(Some(ProposalId(1, 2.toByte)), Some((ProposalId(3, 4.toByte), true)))
+    val full = PersistentState(Some(ProposalId(1, 2.toByte)), Some(ProposalId(3, 4.toByte)))
     val decodedFull = Codec.decode(Codec.encode(full))
     decodedFull.promised.get shouldBe ProposalId(1, 2.toByte)
-    decodedFull.accepted.get._1 shouldBe ProposalId(3, 4.toByte)
-    decodedFull.accepted.get._2 shouldBe true
+    decodedFull.accepted shouldBe Some(ProposalId(3, 4.toByte))
 
     val empty = PersistentState(None, None)
     val decodedEmpty = Codec.decode(Codec.encode(empty))

@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, Read, TransactionFinalized, TransactionResolved,
-  TransactionVote, TxAccept, TxMessage}
+  TransactionVote, TxAccept, TxFinalized, TxMessage, TxResolved}
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceState
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Insert, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.client.registries.Registry
@@ -104,6 +104,12 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
     case m: TransactionFinalized => m.transactionId == txid
     case _ => false
 
+  /** The outcome of T on its way to a store: with these dropped, the stores hold their votes and apply nothing */
+  private def outcomeToStores(txid: TransactionId)(m: TxMessage): Boolean = m match
+    case r: TxResolved => r.transactionId == txid
+    case f: TxFinalized => f.transactionId == txid
+    case _ => false
+
   /** A data object every store holds */
   private def allocateX(): Future[DataObjectPointer] =
     for
@@ -135,20 +141,20 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
       xAfter.revision shouldBe ObjectRevision(tx.id)
       xAfter.data.getByteArray.toSeq shouldBe Seq[Byte](2)
 
-  test("the client learns commit while the Accept round is blocked, and the stores commit once it is unblocked"):
+  test("the client learns commit while the leader's outcome is lost to the stores, and the stores commit once it arrives"):
     for
       x <- allocateX()
       xBefore <- client.read(x)
       tx = client.newTransaction()
-      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ = net.dropTxMessage = outcomeToStores(tx.id)
       _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
-      // Every Accept is dropped for the whole wait, so no leader outcome exists: only the votes can complete it
+      // The leader's outcome reaches no store for the whole wait: they hold their votes, unapplied
       result <- outcome(tx.commit(), clock = false)
-      _ = withClue("the client completed Committed with no Accept delivered: "):
+      _ = withClue("the client completed Committed while no store learned the outcome: "):
             result shouldBe a[Success[?]]
             holders(tx.id) shouldBe Set(0, 1, 2)
             (0 until 3).foreach(i => storeRevision(i, x) shouldBe Some(xBefore.revision))
-      // The leader's driver retransmits its Accepts once they are no longer dropped
+      // The leader's driver retransmits its outcome once it is no longer dropped
       _ = net.dropTxMessage = _ => false
       _ <- settle(clock = true)
       xAfter <- client.read(x)
@@ -158,6 +164,49 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
         (0 until 3).foreach(i => storeRevision(i, x) shouldBe Some(ObjectRevision(tx.id)))
       xAfter.revision shouldBe ObjectRevision(tx.id)
       xAfter.data.getByteArray.toSeq shouldBe Seq[Byte](2)
+
+  // paxos-transactions 7.2: a commit-certain tally resolves at once. A store that missed the leader's TxResolved and
+  // TxFinalized concludes T through its own driver, which its peers' proofs end, never through an Accept round
+  test("a store that missed the leader's outcome concludes T through its own driver, with no Accept ever sent"):
+    var accepts = 0
+    for
+      x <- allocateX()
+      xBefore <- client.read(x)
+      tx = client.newTransaction()
+      _ = net.dropTxMessage = (m: TxMessage) =>
+        if m.isInstanceOf[TxAccept] && m.transactionId == tx.id then accepts += 1
+        outcomeToStores(tx.id)(m) && m.to == sid(2)
+      _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
+      _ <- pump(tx.commit(), clock = false)
+      _ <- eventually("stores 0 and 1 applied T", clock = false):
+             (0 until 2).forall(i => storeRevision(i, x).contains(ObjectRevision(tx.id)))
+      _ = withClue("store 2 has not learned the outcome: "):
+            storeRevision(2, x) shouldBe Some(xBefore.revision)
+            holders(tx.id) should contain (2)
+      _ = net.dropTxMessage = (m: TxMessage) =>
+        if m.isInstanceOf[TxAccept] && m.transactionId == tx.id then accepts += 1
+        false
+      // Its own heartbeat drives T: its peers, which applied T, prove the commit
+      _ <- eventually("store 2 concluded T", clock = true)(holders(tx.id).isEmpty)
+      _ <- settle(clock = true)
+    yield
+      withClue("every store applied the commit and finalized T: "):
+        holders(tx.id) shouldBe Set()
+        (0 until 3).foreach(i => storeRevision(i, x) shouldBe Some(ObjectRevision(tx.id)))
+      accepts shouldBe 0
+
+  test("a commit makes one CRL save per store: its vote"):
+    for
+      x <- allocateX()
+      xBefore <- client.read(x)
+      tx = client.newTransaction()
+      _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
+      _ <- pump(tx.commit(), clock = false)
+      _ <- settle(clock = false)
+    yield
+      val crl = net.crl.asInstanceOf[TestNetwork.RecordingCRL]
+      (0 until 3).foreach(i => storeRevision(i, x) shouldBe Some(ObjectRevision(tx.id)))
+      (0 until 3).map(i => crl.saves(sid(i), tx.id)) shouldBe Seq(1, 1, 1)
 
   test("a transaction with abort votes is reported aborted only by the leader"):
     // Two abort votes on Replication(3, 2) make T abort-certain, but the client completes Aborted only from the
@@ -240,7 +289,7 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
       x <- allocateX()
       xBefore <- client.read(x)
       tx = client.newTransaction()
-      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ = net.dropTxMessage = outcomeToStores(tx.id)
       _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
       // Every Accept is dropped, so only the votes can complete it
       result <- outcome(tx.commit(), clock = false)
@@ -296,7 +345,7 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
       _ <- settle(clock = false)
       registry = Registry(client, ptr, treeKey)
       tx = client.newTransaction()
-      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ = net.dropTxMessage = outcomeToStores(tx.id)
       _ <- registry.prepareRegister(key, Value(Array[Byte](7)))(using tx)
       result <- outcome(tx.commit(), clock = false)
       _ = result shouldBe a[Success[?]]
@@ -321,7 +370,7 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
       kvos <- client.read(ptr)
       before = StorageDeviceState(kvos)
       tx = client.newTransaction()
-      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ = net.dropTxMessage = outcomeToStores(tx.id)
       _ = tx.update(ptr, None, None,
             List(KeyRevision(StorageDeviceState.StateKey, kvos.contents(StorageDeviceState.StateKey).revision)),
             List(Insert(StorageDeviceState.StateKey, before.copy(currentUsage = before.currentUsage + 1).encode())))
@@ -348,7 +397,7 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
       pool <- client.getStoragePool(Radicle.poolId)
       tx = client.newTransaction()
       _ = tx.replaySafe("test")
-      _ = net.dropTxMessage = (m: TxMessage) => m.isInstanceOf[TxAccept] && m.transactionId == tx.id
+      _ = net.dropTxMessage = outcomeToStores(tx.id)
       x <- pool.allocator.allocateDataObject(DataBuffer(Array[Byte](7)))(using tx)
       // Every Accept is dropped, so only the votes can complete it
       result <- outcome(tx.commit(), clock = false)

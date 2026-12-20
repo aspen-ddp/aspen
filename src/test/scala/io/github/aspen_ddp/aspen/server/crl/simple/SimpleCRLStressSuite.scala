@@ -77,7 +77,7 @@ class SimpleCRLStressSuite extends FileBasedTests:
         assert(done.poll(10, TimeUnit.SECONDS) == "", s"seed $seed: a save was not written")
 
     def paxos(n: Int): PersistentState =
-      PersistentState(Some(ProposalId(n, 1)), if n % 2 == 0 then Some((ProposalId(n, 1), true)) else None)
+      PersistentState(Some(ProposalId(n, 1)), if n % 2 == 0 then Some(ProposalId(n, 1)) else None)
 
     /** A new transaction, admitted only below the limit, with 0 to 3 updates and at most T counted */
     def newTransaction(op: Int, holdFor: Int): Unit =

@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen
 
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, TestTransactions, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
-import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
+import io.github.aspen_ddp.aspen.common.network.{TxFinalized, TxMessage, TxResolved}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard, TransactionId}
 
@@ -94,18 +94,21 @@ class SharedKeyGuardIntegrationSuite extends IntegrationTestSuite:
       else Future { Thread.sleep(1); net.handleEvents() }.flatMap(_ => loop())
     loop()
 
-  // Every Accept of the two transactions is held back, so no store learns their outcome and their commit votes keep
-  // their locks; the client still completes each commit from the stores' votes alone. Once both have committed, every
-  // store has voted for both (the eventually below), and holds both guards on the key at once. The held Accepts are
-  // then delivered, and both guards are released
+  // The leader's outcome of the two transactions (TxResolved, TxFinalized) is held back, so no store learns it and
+  // their commit votes keep their locks; the client still completes each commit from the stores' votes alone. Once
+  // both have committed, every store has voted for both (the eventually below), and holds both guards on the key at
+  // once. The held outcomes are then delivered, and both guards are released
   atest("two transactions hold their guards on one key at the same time, on every store"):
     val lock = new Object
     var holding = Set[TransactionId]()
     var held = List[TxMessage]()
     net.dropTxMessage = m => lock.synchronized:
       m match
-        case a: TxAccept if holding.contains(a.transactionId) =>
-          held = held :+ a
+        case r: TxResolved if holding.contains(r.transactionId) =>
+          held = held :+ r
+          true
+        case f: TxFinalized if holding.contains(f.transactionId) =>
+          held = held :+ f
           true
         case _ => false
     for

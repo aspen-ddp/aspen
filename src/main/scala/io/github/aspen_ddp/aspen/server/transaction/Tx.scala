@@ -469,9 +469,9 @@ class Tx( trs: TransactionRecoveryState,
   private var provenCommitted: Boolean = false
 
   /** Whether this Tx may prove the commit (proveCommitted): its acceptor holds no state for the transaction from
-    * before this store learned of it. A prover must be a memoryless acceptor, so one whose acceptor accepted a value
+    * before this store learned of it. A prover must be a memoryless acceptor, so one whose acceptor accepted abort
     * (TxAccept has no disposition guard), or that recovered any Paxos state from the CRL, answers as an ordinary
-    * acceptor instead, its promise carrying what it accepted. A promise this live Tx gave is no such state: the first
+    * acceptor instead, its promise carrying the accepted abort. A promise this live Tx gave is no such state: the first
     * prepare is always answered before the objects load (the Frontend starts the reads after it), and the acceptor
     * keeps it, and every later one, while it lives
     */
@@ -1776,8 +1776,8 @@ class Tx( trs: TransactionRecoveryState,
   def receiveAccept(m: TxAccept): Unit = if stateDeleted then answerResolved(m.from) else if !muted && !frozen then {
     updateLastEvent()
 
-    val result = acceptor.receiveAccept(Accept(m.proposalId, m.value)) match {
-      case Right(a) => Right(TxAcceptResponse.Accepted(a.proposalValue))
+    val result = acceptor.receiveAccept(Accept(m.proposalId)) match {
+      case Right(_) => Right(TxAcceptResponse.Accepted)
       case Left(n) => Left(TxAcceptResponse.Nack(n.promisedProposalId))
     }
     val tar = TxAcceptResponse(m.from, storeId, transactionId, m.proposalId, result)
@@ -2087,7 +2087,7 @@ class Tx( trs: TransactionRecoveryState,
     */
   def highestProposal: Option[ProposalId] =
     val ps = acceptor.persistentState
-    (ps.promised.toList ++ ps.accepted.map(_._1).toList).maxOption
+    (ps.promised.toList ++ ps.accepted.toList).maxOption
 
   /** A muted Tx holds no acceptor state. It is a permanent non-holder only if muted for good, below the store's forget
     * floor. One muted for starting too far ahead is forgotten once its objects load, and a retransmission once the clock
@@ -2145,7 +2145,7 @@ class Tx( trs: TransactionRecoveryState,
       case _ if resolvedFromTree && ofinalized.isEmpty => (savedStatus, false, false)
       case _ => (txStatus, ofinalized.nonEmpty, lateOutcome)
     TxStatusResponse.TxStatus(status, finalized, late = late, holdsAcceptorState = !nonHolder,
-      accepted = if muted then None else acceptor.persistentState.accepted.map(_._2),
+      acceptedAbort = !muted && acceptor.persistentState.accepted.isDefined,
       votedCommit = !muted && disposition == TransactionDisposition.VoteCommit && voteDurable,
       amnesiac = amnesiac)
 

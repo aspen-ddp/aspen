@@ -41,11 +41,10 @@ class ExpiryTallySuite extends AnyFunSuite with Matchers:
 
   /** A store below its floor with no Tx and no cached outcome */
   private val unknown: Option[TxStatus] = None
-  /** A frozen holder: its vote and latest accept */
-  private def holder(voted: Boolean = true, accepted: Option[Boolean] = None): Option[TxStatus] =
+  /** A frozen holder: its vote and whether it accepted abort, the only value ever accepted */
+  private def holder(voted: Boolean = true, acceptedAbort: Boolean = false): Option[TxStatus] =
     Some(TxStatus(TransactionStatus.Unresolved, finalized = false, late = false, holdsAcceptorState = true,
-      accepted = accepted, votedCommit = voted))
-  private val acceptedCommit = holder(accepted = Some(true))
+      acceptedAbort = acceptedAbort, votedCommit = voted))
   /** A rebuilt store, for T started before its acceptor */
   private val amnesiac: Option[TxStatus] = Some(TxStatus(TransactionStatus.Unresolved, finalized = false,
     late = false, holdsAcceptorState = true, amnesiac = true))
@@ -63,7 +62,7 @@ class ExpiryTallySuite extends AnyFunSuite with Matchers:
       case Decision.Adopt(committed, _) => committed shouldBe false
       case other => fail(s"Expected an aborted Adopt, got $other")
 
-  // ---- Rules A-G, one by one ----
+  // ---- Rules A and C-G, one by one (there is no rule B: no commit is ever accepted) ----
 
   test("every pool at its write threshold of commit votes commits though a secondary store is silent and nothing was accepted"):
     // Rule A
@@ -71,15 +70,19 @@ class ExpiryTallySuite extends AnyFunSuite with Matchers:
       primary(3) -> holder(), primary(4) -> unknown, secondary(0) -> holder(), secondary(1) -> holder())) shouldBe
       Decision.Commit
 
-  test("one accepted commit with commit voters at the read threshold commits"):
-    // Rule B: the accept traces back to a commit-certain tally (L2). The old rule needed more than w - t = 1 accepts
-    ExpiryTally.decide(txd, Map(primary(0) -> acceptedCommit, primary(1) -> holder(), primary(2) -> holder(),
-      primary(3) -> unknown)) shouldBe Decision.Commit
+  test("commit voters short of the write threshold with a store silent hold"):
+    // Where rule B once committed on an accepted commit: three commit voters (below t = 4, at the read threshold), one
+    // store unknown and one silent. The silent store may be a commit voter (A once it answers) or have accepted abort
+    // (C), so the tally holds until it answers; with every store replied, F decides
+    ExpiryTally.decide(txd, Map(primary(0) -> holder(), primary(1) -> holder(), primary(2) -> holder(),
+      primary(3) -> unknown)) shouldBe Decision.Hold(undecidable = false)
+    ExpiryTally.decide(txd, Map(primary(0) -> holder(), primary(1) -> holder(), primary(2) -> holder(),
+      primary(3) -> unknown, primary(4) -> amnesiac)) shouldBe Decision.Commit
 
   test("an accepted abort discards"):
     // Rule C: the accept traces back to an abort-certain tally (L1), though the visible votes are not
     ExpiryTally.decide(txd, Map(primary(0) -> holder(), primary(1) -> holder(), primary(2) -> holder(),
-      primary(3) -> holder(voted = false, accepted = Some(false)))) shouldBe Decision.Discard(dataLost = false)
+      primary(3) -> holder(voted = false, acceptedAbort = true))) shouldBe Decision.Discard(dataLost = false)
 
   test("the F6 split, one commit vote, one abort vote and an unknown store, discards"):
     // Every store replied, none amnesiac. Rule E: at most one commit voter, short of the write threshold of two, so no
@@ -162,31 +165,25 @@ class ExpiryTallySuite extends AnyFunSuite with Matchers:
     ExpiryTally.decide(txd, Map(primary(0) -> holder(), primary(1) -> holder(), primary(2) -> amnesiac,
       primary(3) -> amnesiac, primary(4) -> unknown)) shouldBe Decision.Discard(dataLost = true)
 
-  // ---- Commit (A, B, F) ----
+  // ---- Commit (A, F) ----
 
-  test("commit accepts beyond width - writeThreshold and commit voters at the read threshold commit"):
-    // cross-document-review 2.2: the leader, which also accepted commit, was rebuilt; store 4 never heard of T
-    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> acceptedCommit,
-      primary(3) -> acceptedCommit, primary(4) -> unknown)) shouldBe Decision.Commit
-    // Two accepts suffice (any quorum that chose abort would include one of them); a voter need not have accepted
-    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> acceptedCommit,
+  test("commit voters at the read threshold beside a rebuilt store and an unknown one commit"):
+    // cross-document-review 2.2: the leader was rebuilt; store 4 never heard of T. Every store replied (F)
+    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> holder(), primary(2) -> holder(),
       primary(3) -> holder(), primary(4) -> unknown)) shouldBe Decision.Commit
-    // An accept counts whatever the acceptor's own vote
-    ExpiryTally.decide(txd, Map(primary(0) -> holder(), primary(1) -> holder(), primary(2) -> holder(),
-      primary(3) -> holder(voted = false, accepted = Some(true)), primary(4) -> holder(voted = false,
-        accepted = Some(true)))) shouldBe Decision.Commit
 
-  test("a silent store is never counted as an accept or a vote toward commit"):
-    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> acceptedCommit,
+  test("a silent store is never counted as a vote toward commit"):
+    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> holder(), primary(2) -> holder(),
       primary(4) -> unknown)) shouldBe Decision.Hold(undecidable = false)
 
   // ---- Discard (C, D, E) ----
 
-  test("too few commit voters to restore the update discard, as lost if the commit may have been chosen"):
-    // Three commit accepts and an amnesiac: a commit may be chosen, but only two stores hold its update
-    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> acceptedCommit,
-      primary(3) -> holder(voted = false, accepted = Some(true)), primary(4) -> unknown)) shouldBe
-      Decision.Discard(dataLost = true)
+  test("too few commit voters to restore the update discard, as lost only if the votes may have decided commit"):
+    // Two commit voters, a non-voter, an amnesiac and an unknown store: only two stores hold the update, and at most
+    // three can have voted commit, short of t = 4, so no commit was decided (dataLost = true: the test below)
+    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> holder(), primary(2) -> holder(),
+      primary(3) -> holder(voted = false), primary(4) -> unknown)) shouldBe
+      Decision.Discard(dataLost = false)
     // No commit can have been chosen: discarded, and nothing was lost
     ExpiryTally.decide(txd, Map(primary(0) -> unknown, primary(1) -> holder(), primary(2) -> holder(),
       primary(3) -> unknown, primary(4) -> unknown)) shouldBe Decision.Discard(dataLost = false)
@@ -200,20 +197,15 @@ class ExpiryTallySuite extends AnyFunSuite with Matchers:
     // learned commit from their votes, so they commit (A)
     ExpiryTally.decide(txd, (0 until 5).map(i => primary(i) -> holder()).toMap) shouldBe Decision.Commit
 
-  test("one commit accept with a rebuilt store commits: the accept shows the tally was commit-certain"):
-    // Under the old rules one accept, with the amnesiac store 0, could not make a quorum, so it discarded. By L2 the
-    // accept traces back to a commit-certain tally (or a proof), and three voters hold the update, its read threshold
-    // (B)
-    ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> holder(),
-      primary(3) -> holder(), primary(4) -> unknown)) shouldBe Decision.Commit
 
   test("a secondary pool's object below its read threshold discards as lost"):
     val two = withSecondary
-    val primaryOk = Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> acceptedCommit,
-      primary(3) -> acceptedCommit, primary(4) -> unknown)
+    val primaryOk = Map(primary(0) -> amnesiac, primary(1) -> holder(), primary(2) -> holder(),
+      primary(3) -> holder(), primary(4) -> unknown)
     ExpiryTally.decide(two, primaryOk ++ Map(secondary(0) -> holder(), secondary(1) -> holder(),
       secondary(2) -> unknown)) shouldBe Decision.Commit
-    ExpiryTally.decide(two, primaryOk ++ Map(secondary(0) -> holder(), secondary(1) -> unknown,
+    // One holder, short of the read threshold of two; with the amnesiac store the votes may have decided commit
+    ExpiryTally.decide(two, primaryOk ++ Map(secondary(0) -> holder(), secondary(1) -> amnesiac,
       secondary(2) -> unknown)) shouldBe Decision.Discard(dataLost = true)
     // A silent secondary store may hold the update: hold
     ExpiryTally.decide(two, primaryOk ++ Map(secondary(0) -> holder(), secondary(1) -> unknown)) shouldBe
@@ -232,12 +224,11 @@ class ExpiryTallySuite extends AnyFunSuite with Matchers:
     ExpiryTally.decide(txd, Map(primary(0) -> amnesiac, primary(1) -> holder(), primary(2) -> holder(),
       primary(3) -> holder())) shouldBe Decision.Hold(undecidable = false)
 
-  test("a rebuilt leader that accepted commit with every store a commit voter commits"):
-    // Replication(3, 2): its leader, which accepted commit, was rebuilt. Under the old rules this was undecidable (a
-    // commit chosen by stores 0 and 1, or an abort by 0 and 2). By L1 no abort was ever accepted: stores 1 and 2 voted
-    // commit, so no tally had more than w - t = 1 non-commit votes. Commit by votes (A)
+  test("a rebuilt leader with every other store a commit voter commits"):
+    // Replication(3, 2): its leader was rebuilt. By L1 no abort was ever accepted: stores 1 and 2 voted commit, so no
+    // tally had more than w - t = 1 non-commit votes. Commit by votes (A)
     val r32 = txdWith(Replication(3, 2))
-    ExpiryTally.decide(r32, Map(primary(0) -> amnesiac, primary(1) -> acceptedCommit, primary(2) -> holder())) shouldBe
+    ExpiryTally.decide(r32, Map(primary(0) -> amnesiac, primary(1) -> holder(), primary(2) -> holder())) shouldBe
       Decision.Commit
 
   // ---- A Tx that already knows the outcome (resolved, waiting for a TxFinalized that may never come) ----

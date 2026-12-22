@@ -1007,7 +1007,7 @@ class Tx( trs: TransactionRecoveryState,
       repairedUnder += objectId
 
   private def opsOf(update: DataBuffer): List[KeyValueOperation] =
-    KeyValueOperation.decode(update, ObjectRevision(transactionId), txd.startTimestamp)
+    KeyValueOperation.decode(update.asReadOnlyBuffer(), ObjectRevision(transactionId), txd.startTimestamp)
 
   private def trsObjectUpdates: List[ObjectUpdate] =
     if !saveObjectUpdates then Nil

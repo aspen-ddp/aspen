@@ -18,7 +18,7 @@ final class AppliedStubs(horizon: Duration, expiryMargin: Duration):
   /** Each stub's expiry (`expiresAt`) and txid, soonest first, so a heartbeat looks only at the stubs due. One entry
     * per stub recorded; an entry whose stub is gone, or carries another start, is stale and skipped when it comes up
     */
-  private val expiry = scala.collection.mutable.PriorityQueue[(Long, TransactionId)]()(
+  private val expiry = scala.collection.mutable.PriorityQueue[(Long, TransactionId)]()(using
     Ordering.by[(Long, TransactionId), Long](_._1).reverse)
 
   /** Stubs past their expiry that a Tx for their transaction still kept, rechecked at each heartbeat */

@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.server.rebuild
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState, KeyValueObjectState, MetadataObjectState, ObjectState, ReadTimeout}
+import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectRangeState, DataObjectRangesState, DataObjectState, KeyValueObjectState, MetadataObjectState, ObjectState, ReadTimeout}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
@@ -535,6 +535,9 @@ class RebuildingStore(client: AspenClient,
         (ObjectType.Data, Metadata(dos.revision, dos.refcount, dos.timestamp))
       case _: MetadataObjectState =>
         throw new Exception(s"Unsupported object type for rebuild: $ptr")
+      case _: DataObjectRangeState | _: DataObjectRangesState =>
+        // Only ranged reads return these, and the reads below are of whole objects
+        throw new Exception(s"Partial object state read for rebuild: $ptr")
 
     val fos = ptr match
       case p: KeyValueObjectPointer => reader.read(p)

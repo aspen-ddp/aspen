@@ -30,7 +30,7 @@ class BootstrapHttpServer(port: Int,
     // The handler pool is daemon but the JDK's HTTP-Dispatcher thread is not. That is harmless:
     // run_host never returns and main always exits via System.exit.
     val s = HttpServer.create(new InetSocketAddress(port), 0)
-    s.createContext("/", handle)
+    s.createContext("/", ex => handle(ex))
     s.setExecutor(executor)
     s.start()
     server = s

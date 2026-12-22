@@ -56,5 +56,5 @@ lazy val root = (project in file(".")).
   Test / testOptions += Tests.Setup(cl => cl.loadClass("io.github.aspen_ddp.aspen.TestLoggingConfig$").getField("MODULE$").get(null))
 
  Compile / PB.targets := Seq(
-  scalapb.gen(flatPackage = true) -> (Compile / sourceManaged).value
+  scalapb.gen(flatPackage = true, scala3Sources = true) -> (Compile / sourceManaged).value
  )

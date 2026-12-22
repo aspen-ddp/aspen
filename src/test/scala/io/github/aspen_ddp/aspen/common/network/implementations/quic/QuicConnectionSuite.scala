@@ -495,8 +495,8 @@ class QuicConnectionSuite extends AnyFunSuite with Matchers with BeforeAndAfterA
     val payload = java.nio.ByteBuffer.allocateDirect(256 * 1024)
     val enc = QuicMessageCodec.encode(dataPrepareOf(1, DataBuffer(payload)), PooledByteBufAllocator.DEFAULT)
     fx.conn.submit(enc) shouldBe true
-    eventually("the write to be queued")(fx.conn.drainedItems == 1)
-    fx.conn.pendingStreamBytes should be > 0L
+    // Not drainedItems, which counts the item before its bytes are written to the stream
+    eventually("the write to be queued")(fx.conn.pendingStreamBytes > 0L)
     onLoop(fx.loop):
       ch.config().setAllocator(new FailingLargeDirectAllocator(0))
       fx.conn.close()

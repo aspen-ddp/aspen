@@ -2673,7 +2673,9 @@ class FrontendSuite extends AnyFunSuite with Matchers {
         resolve(frontend, net, txid, committed = true)
         frontend.receiveTransactionMessage(TxFinalized(storeId, storeId, txid, committed = true, late = false,
           owed = Set(), startTimestamp = HLCTimestamp.now))
-    val all = lines.toArray(Array.empty[String]).toList
+    // Only the lines naming these transactions: suites running in parallel log slow transactions of their own meanwhile
+    val all = lines.toArray(Array.empty[String]).toList.filter: l =>
+      List(txid1, txid2).exists(t => l.contains(t.toString))
     // The threshold is zero, so each Tx's client prepare and TxResolved are late too, and the three lines of each Tx
     // share the cap: 6 lines, 1 logged
     val capped = all.filter(l => l.contains("SLOW TX") || l.contains("Late "))

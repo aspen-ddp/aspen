@@ -104,7 +104,9 @@ class RebuildIoSuite extends IntegrationTestSuite with ControlFixture:
 
   private def running(host: Host, s: StoreId): Boolean = host.control.rebuilds.hasRunningRebuild(s)
 
-  /** Both devices in the tree, sA Rebuilding on A and sB on B, each rebuild started */
+  /** Both devices in the tree, sA Rebuilding on A and sB on B, each rebuild started. Each device's next check is held,
+   *  and so any after it: a settled rebuild has the devices checked, and as this host only records its store loads, that
+   *  check would find the rebuilt stores missing and start rebuilding them again */
   private def startBoth(r: Bench, eA: UUID, eB: UUID)(using ExecutionContext): Future[Unit] =
     for
       _ <- net.createDevice(deviceA)
@@ -112,6 +114,7 @@ class RebuildIoSuite extends IntegrationTestSuite with ControlFixture:
       _ <- setDeviceState(deviceA)(_.setRebuilding(sA, eA))
       _ <- setDeviceState(deviceB)(_.setRebuilding(sB, eB))
       _ <- waitForTransactionsToComplete()
+      _ = List(deviceA, deviceB).foreach(recorded(r.host).armLookup)
       _ = start(r.host, deviceA, sA, eA)
       _ = start(r.host, deviceB, sB, eB)
       _ <- pump(r.host, "both rebuilds created")(r.factory.created.size == 2)

@@ -689,7 +689,7 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
       _ = factory.opened.size should be(1)
       _ = gate.countDown()
       _ <- closing
-      _ <- yieldUntil(!host.control.devices.closingCrls.contains(deviceDir))
+      _ <- yieldUntilLoudly("the CRL to close")(!host.control.devices.closingCrls.contains(deviceDir))
       reloaded = discoverNow(host)
     yield
       host.control.devices.closingCrls.contains(deviceDir) should be(false)
@@ -1021,7 +1021,8 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     os.remove.all(CrashRecoveryLog.deviceCrlDir(deviceDir))
     markedLost(deviceDir) should be(false)
 
-    factory.opened.head.shutdownCalled.future.flatMap(_ => yieldUntil(host.control.devices.closingCrls.isEmpty)).map: _ =>
+    factory.opened.head.shutdownCalled.future.flatMap(_ =>
+      yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty)).map: _ =>
       discoverNow(host) should be(List(deviceA))
       markedLost(deviceDir) should be(true)
       os.list(deviceDir).exists(_.last.startsWith("crl.lost-")) should be(false)

@@ -135,7 +135,7 @@ class DerivedSilenceSuite extends IntegrationTestSuite with ControlFixture:
       _ = host.control.shutdown.unloadDevice(deviceA)
       unloaded = List(served, rebuilt, listed).map(host.control.copyRegistry.silence)
       unloadedAnswer = List(served, rebuilt, listed).map(host.control.router.answersUnknown)
-      _ <- yieldUntil(!host.control.devices.closingCrls.contains(dev))
+      _ <- yieldUntilLoudly("the CRL to close")(!host.control.devices.closingCrls.contains(dev))
       reloaded = discoverNow(host)
       _ = host.testingOnlyHandleEvents()
       // Loaded, before its first reconcile: still silent by what its last tree entry listed

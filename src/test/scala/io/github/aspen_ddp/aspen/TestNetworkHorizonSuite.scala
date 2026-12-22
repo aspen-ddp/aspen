@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen
 
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
@@ -117,9 +118,11 @@ class TestNetworkHorizonSuite extends IntegrationTestSuite with org.scalatest.Pa
       _ <- waitForTransactionsToComplete()
       tx = insertKey(kp)
       hold = Hold(() => tx.id)
-      started = System.nanoTime()
+      // Timed by the clock the client gives up by. It is shared by every suite of the run, and one that observes a later
+      // timestamp moves it ahead of real time
+      started = HLCTimestamp.now
       err <- within(Duration(15, SECONDS), "the commit")(tx.commit()).failed
-      elapsed = Duration(System.nanoTime() - started, "nanos")
+      elapsed = Duration(HLCTimestamp.now.wallTime - started.wallTime, MILLISECONDS)
       _ = hold.release()
     yield
       err shouldBe a[TransactionOutcomeUnknown]

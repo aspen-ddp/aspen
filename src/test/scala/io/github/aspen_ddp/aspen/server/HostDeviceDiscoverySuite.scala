@@ -171,7 +171,7 @@ class HostDeviceDiscoverySuite extends IntegrationTestSuite with ControlFixture:
     loadedDevices(host).keySet should be(empty)
 
     // A later scan, once the CRL the failed load opened has shut down, retries it from scratch and succeeds.
-    yieldUntil(host.control.devices.closingCrls.isEmpty).map: _ =>
+    yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty).map: _ =>
       host.control.devices.closingCrls should be(empty)
       checkAllNow(host)
       loadedDevices(host).keySet should be(Set(deviceA))
@@ -607,7 +607,8 @@ class HostDeviceDiscoverySuite extends IntegrationTestSuite with ControlFixture:
       Map(storeId -> StorageDeviceState.StoreEntry(StorageDeviceState.StoreStatus.Initializing, None)),
       deviceSetId))
 
-    yieldUntil(!loadedDevices(host).contains(deviceA) && host.control.devices.closingCrls.isEmpty).map: _ =>
+    yieldUntilLoudly("the CRL to close")(!loadedDevices(host).contains(deviceA) &&
+                                         host.control.devices.closingCrls.isEmpty).map: _ =>
       loadedDevices(host).keySet should be(empty)
       host.control.discovery.disownedDeviceDirs should be(Set(deviceDir))
       // Its owning-host file still names this host, but the scan leaves it alone
@@ -756,7 +757,7 @@ class HostDeviceDiscoverySuite extends IntegrationTestSuite with ControlFixture:
       _ = loadedDevices(host).keySet should be(empty)
       _ = os.exists(deviceDir / DeviceMarkers.ShutdownStateFile) should be(false)
       _ = recorded(host).gossipedOnline should be(empty)
-      _ <- yieldUntil(host.control.devices.closingCrls.isEmpty)
+      _ <- yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty)
       _ = scanNow(host)
     yield
       loadedDevices(host).keySet should be(Set(deviceA))

@@ -441,6 +441,28 @@ trait ControlFixture:
       Future(()).flatMap(_ => yieldUntil(condition, maxYields - 1))
 
 
+  /** yieldUntil for a condition that a real thread makes true, such as a device's CRL finishing its close
+   *  (LocalDevices.closingCrls), which a count of yields does not bound: fails with `what` once `timeout` of real time
+   *  has passed without it.
+   *
+   *  Which wait to use:
+   *   - yieldUntil: everything waited for runs on the test's own queue (lockstep hosts and their lane jobs)
+   *   - yieldUntilLoudly: a real thread is involved, but no transaction of the network needs pumping
+   *   - awaitLoudly: the network's transactions must be pumped too */
+  protected def yieldUntilLoudly(what: String, timeout: FiniteDuration = FiniteDuration(20, SECONDS))
+                                (condition: => Boolean): Future[Unit] =
+    given ExecutionContext = executionContext
+    val deadline = System.nanoTime() + timeout.toNanos
+    def loop(): Future[Unit] =
+      yieldUntil(condition, 20).flatMap: _ =>
+        if condition then
+          Future.unit
+        else if System.nanoTime() - deadline > 0 then
+          Future.failed(new AssertionError(s"Timed out after $timeout waiting for $what"))
+        else
+          loop()
+    loop()
+
   /** Yields and pumps the network's transactions until `condition` holds, failing with `what` once `timeout` of real
    *  time has passed without it: never a silent end. For waits on work that crosses real-time hops (the client's
    *  retries, CRL threads), whose progress a count of yields does not bound */

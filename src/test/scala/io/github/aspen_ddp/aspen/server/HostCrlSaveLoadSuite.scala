@@ -105,7 +105,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       loaded.isCompleted && storeOf(host).exists(_.frontend.transactions.contains(txid))
 
     for
-      _ <- yieldUntil(recovered)
+      _ <- yieldUntilLoudly("the store to recover its transactions")(recovered)
       _ <- loaded
     yield
       val store = storeOf(host).get
@@ -127,7 +127,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       loaded.isCompleted && storeOf(host).exists(_.objectCache.get(oid).flatMap(_.lockedToTransaction).contains(txid))
 
     for
-      _ <- yieldUntil(locked)
+      _ <- yieldUntilLoudly("the recovered transaction to lock its object")(locked)
       _ <- loaded
     yield
       val store = storeOf(host).get
@@ -149,7 +149,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       loaded.isCompleted && storeOf(host).exists(_.frontend.transactions.contains(txid))
 
     for
-      _ <- yieldUntil(recovered)
+      _ <- yieldUntilLoudly("the store to recover its transactions")(recovered)
       _ <- loaded
     yield
       val store = storeOf(host).get
@@ -172,7 +172,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       loaded.isCompleted && storeOf(host).exists(_.frontend.transactions.contains(txid))
 
     for
-      _ <- yieldUntil(recovered)
+      _ <- yieldUntilLoudly("the store to recover its transactions")(recovered)
       _ <- loaded
     yield
       storeOf(host).get.frontend.appliedStubs.keySet should be (Set(stubbed))
@@ -214,14 +214,14 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       storeOf(host).exists(_.frontend.transactions.contains(other))
 
     for
-      _ <- yieldUntil(reading)
+      _ <- yieldUntilLoudly("the load to read the recovery state")(reading)
       // Sent once the store is built, so the transaction starts after the store's load (Frontend.forgetFloorMillis)
       _ = host.receiveTransactionMessage(TxPrepare(crlStoreId, net.storeId0, overwriteTxd(other, 1),
             ProposalId.initialProposal(1), List(ObjectUpdate(oid, DataBuffer(Array[Byte](2)))), true))
       _ = host.testingOnlyHandleEvents()
       waiting = storeOf(host).map(_.frontend.transactions.keySet)
       _ = crl.answer.success(())
-      _ <- yieldUntil(handled)
+      _ <- yieldUntilLoudly("the host to handle the prepare")(handled)
     yield
       withClue("the store is served and holds the prepare while its read is outstanding: "):
         waiting should be (Some(Set()))
@@ -295,7 +295,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       host.testingOnlyHandleEvents()
       loaded.isCompleted && storeOf(host).isEmpty && CopyFixtures.phaseOf(dev, crlStoreId).contains(Phase.Lost)
     for
-      _ <- yieldUntil(retired)
+      _ <- yieldUntilLoudly("the failed store to be moved to lost/")(retired)
     yield
       withClue("a store that failed to recover part of its transactions is not served: "):
         storeOf(host) should be (None)
@@ -334,7 +334,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       host.testingOnlyHandleEvents()
       loaded.isCompleted && crl.asked
     for
-      _ <- yieldUntil(reading)
+      _ <- yieldUntilLoudly("the load to read the recovery state")(reading)
       store = storeOf(host).get
       _ = crl.answer.failure(err)
       _ = host.testingOnlyHandleEvents()
@@ -397,7 +397,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
         storeOf(host).exists(_.objectCache.get(oid).nonEmpty)
 
     for
-      _ <- yieldUntil(built)
+      _ <- yieldUntilLoudly("the store to be built")(built)
       // Sent once the store is built, so the transaction starts after the store's load (Frontend.forgetFloorMillis),
       // and while the crl_save.log loads
       _ = host.receiveTransactionMessage(TxPrepare(crlStoreId, net.storeId0, overwriteTxd(other, 1),
@@ -406,7 +406,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       _ = withClue("the prepare is held while the crl_save.log loads: "):
             storeOf(host).exists(_.frontend.transactions.contains(other)) should be (false)
       _ = release.success(())
-      _ <- yieldUntil(handled)
+      _ <- yieldUntilLoudly("the host to handle the prepare")(handled)
       _ <- loaded
     yield
       val store = storeOf(host).get
@@ -435,7 +435,7 @@ class HostCrlSaveLoadSuite extends IntegrationTestSuite with ControlFixture:
       host.testingOnlyHandleEvents()
       loaded.isCompleted && storeOf(host).isDefined
     for
-      _ <- yieldUntil(served)
+      _ <- yieldUntilLoudly("the store to be served")(served)
       _ <- loaded
     yield
       val frontend = storeOf(host).get.frontend

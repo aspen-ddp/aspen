@@ -163,6 +163,11 @@ class StoreTransferManager(port: Int,
     logger.info(s"Awaiting transfer in of store $storeId, transfer $transferUUID")
     reg.promise.future
 
+  /** Whether a receive of `storeId` has started its extractor (tests). A cancel before that finds the store directory
+   *  but no extractor, and both it and the receive then queue the directory's removal */
+  private[transfer] def isExtracting(storeId: StoreId): Boolean =
+    synchronized(registrations.get(storeId).exists(_.extractor.nonEmpty))
+
   def cancelTransferIn(storeId: StoreId, transferUUID: UUID): Future[Unit] =
     val reg = synchronized:
       registrations.get(storeId).filter(r => r.transferUUID == transferUUID && !r.done)

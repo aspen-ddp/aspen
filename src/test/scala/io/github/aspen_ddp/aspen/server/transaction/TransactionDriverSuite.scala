@@ -312,7 +312,7 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
       DataUpdate(otherObj, rev, DataUpdateOperation.Overwrite)))
     val secondary = StoreId(otherPool, 0)
     val messenger = new TMessenger()
-    val finalizer = new TFinalizer()
+    val finalizer = new TFinalizer(false) // Still running: its TxResolved is not replaced by TxFinalized
     val driver = new TTD(secondary, messenger, mkprep(1, 0, 0, txd), finalizer, _ => finalized.trySuccess(()))
     val stores = List(ds0, ds1, ds2, StoreId(otherPool, 0), StoreId(otherPool, 1), StoreId(otherPool, 2))
     (driver, messenger, finalizer, txd, secondary, stores)

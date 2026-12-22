@@ -501,7 +501,8 @@ class StoreTransferManagerSuite extends AnyFunSuite with Matchers with BeforeAnd
     val f = m.beginTransferIn(sid, u, dest, lane)
     val s = connect(m)
     send(s, StoreTransferManager.encodeHeader(sid, u), archive.take(archive.length / 2))
-    eventually { os.exists(dest / sid.directoryName) should be(true) }
+    eventually { m.isExtracting(sid) should be(true) }
+    os.exists(dest / sid.directoryName) should be(true)
 
     val removal = m.cancelTransferIn(sid, u)
     // The attempt fails at once; its directory stays until the lane runs the removal
@@ -526,7 +527,8 @@ class StoreTransferManagerSuite extends AnyFunSuite with Matchers with BeforeAnd
     m.beginTransferIn(sid, u, dest, lane)
     val s = connect(m)
     send(s, StoreTransferManager.encodeHeader(sid, u), archive.take(archive.length / 2))
-    eventually { os.exists(dest / sid.directoryName) should be(true) }
+    eventually { m.isExtracting(sid) should be(true) }
+    os.exists(dest / sid.directoryName) should be(true)
     val removal = m.cancelTransferIn(sid, u)
     isClosedByPeer(s) should be(true)
     eventually { lane.queued should be(1) }

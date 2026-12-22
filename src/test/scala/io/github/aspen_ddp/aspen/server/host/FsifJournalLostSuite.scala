@@ -132,7 +132,7 @@ class FsifJournalLostSuite extends IntegrationTestSuite with CopyHostFixture:
     val asideFirst = lostAside(dev)
     given ExecutionContext = executionContext
     // The failed load shut the CRL it opened: the next scan loads the path once that has ended
-    yieldUntil(host.control.devices.closingCrls.isEmpty).map: _ =>
+    yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty).map: _ =>
       discoverNow(host)
       host.testingOnlyHandleEvents()
       failLostRenames should be(0)
@@ -184,7 +184,7 @@ class FsifJournalLostSuite extends IntegrationTestSuite with CopyHostFixture:
     val phaseFirst = CopyFixtures.phaseOf(dev, s)
     val metaFirst = newestMeta(copy)
     given ExecutionContext = executionContext
-    yieldUntil(host.control.devices.closingCrls.isEmpty).map: _ =>
+    yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty).map: _ =>
       discoverNow(host)
       host.testingOnlyHandleEvents()
       loadedFirst should be(false)
@@ -214,7 +214,7 @@ class FsifJournalLostSuite extends IntegrationTestSuite with CopyHostFixture:
     val loadedFirst = loadedDevices(host).contains(deviceA)
     val metaFirst = newestMeta(copy)
     given ExecutionContext = executionContext
-    yieldUntil(host.control.devices.closingCrls.isEmpty).map: _ =>
+    yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty).map: _ =>
       discoverNow(host)
       host.testingOnlyHandleEvents()
       loadedFirst should be(false)
@@ -288,7 +288,7 @@ class FsifJournalLostSuite extends IntegrationTestSuite with CopyHostFixture:
     given ExecutionContext = executionContext
     (1 to n).foldLeft(Future.successful(List.empty[Boolean])): (acc, i) =>
       acc.flatMap: done =>
-        yieldUntil(host.control.devices.closingCrls.isEmpty).map: _ =>
+        yieldUntilLoudly("the CRL to close")(host.control.devices.closingCrls.isEmpty).map: _ =>
           between(i)
           scanNow(host)
           host.testingOnlyHandleEvents()

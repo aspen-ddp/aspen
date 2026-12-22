@@ -105,7 +105,8 @@ class DurableServiceSuite extends IntegrationTestSuite:
 
   def makeExecutor(hostCount: () => Int = () => 0,
                    hostCountRecheckInterval: Duration = Duration(1, HOURS),
-                   scanInterval: (Duration, Duration) = (Duration(50, MILLISECONDS), Duration(100, MILLISECONDS))
+                   scanInterval: (Duration, Duration) = (Duration(50, MILLISECONDS), Duration(100, MILLISECONDS)),
+                   clusterScanInterval: Duration = Duration(15, SECONDS)
                   ): SimpleDurableServiceExecutor =
     val exec = new SimpleDurableServiceExecutor(
       client, testHostId, client.backgroundTaskManager,
@@ -117,6 +118,7 @@ class DurableServiceSuite extends IntegrationTestSuite:
       maxScanInterval      = scanInterval._2,
       claimDelayPerService = Duration(0, MILLISECONDS),
       hostCount            = hostCount,
+      clusterScanInterval  = clusterScanInterval,
       hostCountRecheckInterval = hostCountRecheckInterval
     )
     executors.add(exec)
@@ -215,7 +217,9 @@ class DurableServiceSuite extends IntegrationTestSuite:
     val reads = new java.util.concurrent.atomic.AtomicInteger(0)
     for
       _  <- registrar.registerService(fixedTypeUUID, svcUUID, Map.empty)
-      exec = makeExecutor(hostCount = () => reads.incrementAndGet(), hostCountRecheckInterval = Duration(10, MILLISECONDS))
+      // Drawn between half a second and 1.5 s out, while the count, and so a re-armed scan's delay, grows every 10 ms
+      exec = makeExecutor(hostCount = () => reads.incrementAndGet(), hostCountRecheckInterval = Duration(10, MILLISECONDS),
+        clusterScanInterval = Duration(1, SECONDS))
       _  <- claimedPromise.future
       vs <- exec.servicesTkvl.get(Key(svcUUID))
     yield

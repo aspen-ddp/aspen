@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.aspen.client.internal.read
 
 import java.util.UUID
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import io.github.aspen_ddp.aspen.client.{DataObjectRangeState, DataObjectRangesState, DataObjectState, KeyValueObjectState, MetadataObjectState, ObjectState, ReadDriverClient, ReadError, ReadTimeout}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.IDA
@@ -8,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse}
 import io.github.aspen_ddp.aspen.common.objects.{ByteRanges, DataObjectPointer, FullObject, KeyRange, KeySet, KeyValueObjectPointer, MetadataOnly, ObjectPointer, ReadError, ReadType}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
-import io.github.aspen_ddp.aspen.common.util.{SlowOp, SlowOpThrottle}
+import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, SlowOp, SlowOpThrottle}
 import scribe.{Level, Logging}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -409,6 +410,10 @@ object BaseReadDriver:
   val HungAfter: FiniteDuration = FiniteDuration(2, SECONDS)
   val MaxResends: Int = 600
 
+  /** Times every noErrorRecoveryReadDriver's resends. One thread for all of them: a full test run makes hundreds of
+    * thousands of reads, and a thread for each slowed every test down */
+  private lazy val resendTimer = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory("test-read-resend"))
+
   /** Settled reads: the first and largest backoff before re-reading a store that answered an awaiting re-read without
     * parking it. The largest is how long a store parks a read, so a store that cannot park is asked no more often than
     * one that can */
@@ -449,18 +454,18 @@ object BaseReadDriver:
       // covers only stores holding a lock known to have committed. Resent on the client's context, so a lockstep
       // network is still driven from the test's thread. A store that stays behind still hangs the read: resending
       // never hides a missed update
-      val myRunnable: Runnable = () =>
-        var count = 0
-        while ! promise.isCompleted && count < MaxResends do
-          Thread.sleep(ResendEvery.toMillis)
-          count += 1
-          if !promise.isCompleted then
-            ec.execute(() => if !promise.isCompleted then sendReadRequests())
+      private def resendAfterDelay(count: Int): Unit =
+        resendTimer.schedule((() => resend(count)): Runnable, ResendEvery.toMillis, MILLISECONDS)
+
+      /** The `count`th resend, on the timer's thread */
+      private def resend(count: Int): Unit =
+        if !promise.isCompleted then
+          ec.execute(() => if !promise.isCompleted then sendReadRequests())
           if count * ResendEvery.toMillis == HungAfter.toMillis then
             logger.warn(s"*** HUNG READ in test $test: ${renderSnapshot(nanoTime())}")
+          if count < MaxResends then
+            resendAfterDelay(count + 1)
 
-      val checkerThread = new Thread(myRunnable, "waitForReadCompleteThread")
-
-      checkerThread.start()
+      resendAfterDelay(1)
 
 

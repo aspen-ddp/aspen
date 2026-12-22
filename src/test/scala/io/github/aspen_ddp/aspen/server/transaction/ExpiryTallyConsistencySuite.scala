@@ -225,13 +225,16 @@ class ExpiryTallyConsistencySuite extends AnyFunSuite with org.scalatest.Paralle
     for c <- vs.find(_._3 == Decision.Commit); x <- vs.find(_._3.isInstanceOf[Decision.Discard]) do
       fail(s"Split decision: Commit with ${w.describe(c._1)} versus ${x._3} with silent ${x._1}")
 
-  test("no two observers decide commit and discard, and none commits over a chosen abort or a possible conflict"):
-    var checked = 0L
-    worlds(configs).foreach: w =>
-      val vs = views(w, forgotten = false)
-      checked += vs.size
-      checkNoSplit(w, vs)
-    info(s"$checked decisions checked")
+  // One test per config, so that they run in parallel
+  configs.foreach: cfg =>
+    test(s"no two observers decide commit and discard, and none commits over a chosen abort or a possible conflict: " +
+        cfg.name):
+      var checked = 0L
+      worlds(List(cfg)).foreach: w =>
+        val vs = views(w, forgotten = false)
+        checked += vs.size
+        checkNoSplit(w, vs)
+      info(s"$checked decisions checked")
 
   /** Stores of `w` that may forget T, up to two, deduplicated by (pool, state): joined and not rebuilt */
   private def forgettable(w: World): List[Set[StoreId]] =

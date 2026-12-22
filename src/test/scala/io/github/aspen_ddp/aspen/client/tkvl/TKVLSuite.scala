@@ -12,7 +12,7 @@ import scala.concurrent.Future
 import scala.util.Success
 import scala.language.implicitConversions
 
-class TKVLSuite extends IntegrationTestSuite {
+class TKVLSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExecution {
   atest("Create new tree") {
     val treeKey = Key(Array[Byte](1))
     val key = Key(Array[Byte](2))

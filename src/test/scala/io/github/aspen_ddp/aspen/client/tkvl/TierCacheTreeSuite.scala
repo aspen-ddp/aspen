@@ -12,7 +12,7 @@ import scala.concurrent.{ExecutionContext, Future}
   * Every tree starts with keys 1 to 30, which gives three tiers for both kinds with room in the rightmost tier-1 node
   * for one more tier-0 split.
   */
-class TierCacheTreeSuite extends TreeKindSuiteBase:
+class TierCacheTreeSuite extends TreeKindSuiteBase with org.scalatest.ParallelTestExecution:
 
   def nodeSize(kind: TreeKind): Int = kind match
     case TreeKind.KeyValueObjects => 400

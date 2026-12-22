@@ -15,7 +15,7 @@ import scala.util.{Failure, Success}
 /** Root manager behavior and the tree-level edge cases that the larger TKVL suites leave out: insert requirements,
   * deletes of absent keys, deletes with requirements, the empty key, and nodes handed out by `getContainingNode`.
   */
-class KVObjectRootManagerSuite extends IntegrationTestSuite:
+class KVObjectRootManagerSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExecution:
 
   private val treeKey = Key(Array[Byte](0))
 

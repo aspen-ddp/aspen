@@ -236,6 +236,18 @@ their clocks synchronized**, with NTP for example. DataStores ignore a transacti
 seconds ahead of their own clock until their clock catches up. A client whose clock is far behind starts transactions
 that are already too old to join.
 
+**The join ceiling.** A store that has just been loaded has to know which transactions it could have taken part in
+before. Judged by its load time alone, that would be every transaction started before the load, including those started
+while its host was down, which it cannot have seen. If the stores of several hosts refused those, the transactions could
+end with an unknown outcome. Each host therefore keeps a **join ceiling**: a timestamp on its disk that it raises every
+250 ms to about 3 seconds ahead of its clock, and never lowers. A store joins only transactions that started before the
+ceiling already on disk. After a restart, the ceiling left by the previous process thus proves that the host's stores
+never joined a transaction started at or after it, so they may safely join those. After an outage of more than about 3
+seconds, that includes every new transaction. Should the host fall behind in raising its ceiling, its stores sit out the
+newest transactions until it catches up. This can delay transactions, but it is never unsafe. The ceiling says nothing
+about a store that arrives from another host. Such a store refuses transactions started up to 10 seconds after its
+arrival instead.
+
 The horizon limits only how long a transaction may take to be *decided*. FinalizationActions may run for longer, and
 DurableTasks, which are sequences of transactions, have no limit at all.
 
@@ -766,6 +778,13 @@ Hosts are designed so that a problem with one device or DataStore stays there. E
 thread at a time and shares no state with the others, so the code that processes transactions needs almost no locks. All
 disk operations run on threads that belong to the device in question. Consequently, a drive that stops responding
 stalls only its own DataStores while the rest of the host carries on.
+
+The host's own periodic work follows the same rule: whatever waits for a disk must not wait on a shared thread. The
+[join ceiling](#the-transaction-horizon) is the main example. It belongs to the host rather than to a device, and each
+time it is raised the host waits for the disk, so this is done on a thread that does nothing else. It is also a polling
+operation in the sense described above: a renewal that comes due while the previous one is still being written is
+skipped. Without these two precautions, a disk slower than the renewal period would let renewals pile up on the threads
+that also complete transactions, whose objects would then stay locked for longer and longer.
 
 In terms of operational safety, Aspen uses a crash-only architecture. There is no clean shutdown 
 process and it’s safe to kill -9 a process at any time.

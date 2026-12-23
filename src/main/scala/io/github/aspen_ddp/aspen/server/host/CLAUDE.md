@@ -644,8 +644,10 @@
   times through `Host.Seams.storeLoadedAt`
 - Join ceiling (`JoinCeiling`, paxos-transactions 10.10): `Host` keeps a durable upper bound on the start of every
   transaction its stores joined. It is one file, `<host-root>/join-ceiling`, written with `DurableFiles`. The bound is
-  renewed once at construction, then every `RenewPeriod` (250 ms) on the host's `ec`, to now + `MaxStartLead` +
-  `Step` (1 s), and only ever rises. Stores join only below the persisted value (`mayJoin`), so a same-host reload
+  renewed once at construction, then every `RenewPeriod` (250 ms), to now + `MaxStartLead` + `Step` (1 s), and only
+  ever rises. The periodic writes run one at a time on a thread of their own (`renewPeriodically`), skipping a renewal
+  due while one is being written: on the host's 3-thread `ec`, fsyncs slower than the period queued without bound and
+  starved the transaction drivers. Stores join only below the persisted value (`mayJoin`), so a same-host reload
   needs a load floor no higher than the ceiling its previous life ran under (`boundAtLoad`). That is the value the
   previous process left (`atStart`) for a store's first load in this process, or the value now for a reload. A failed
   write removes the file and stops gating for the process; an unreadable file bounds nothing. A host with
@@ -693,8 +695,8 @@
   I/O, free space, `CopyLayoutDisk`'s reads), and every `XDisk.op(...)` call must be the argument of a lane helper
   (`submit`, `submitFor`, `laneJob`, `laneFuture`, `onLane`, `writeMarker`, `staging`), directly or as a `({ ...;
   XDisk.op(..) })` block, so a job body never runs on its caller's thread. Its allowlists name a reason each:
-  `JoinCeiling` (host-root persistence on the renew timer) and `StoreTransferManager` (a transfer's own connection
-  thread, its directory removals on its TransferLane). A new disk step goes into a `*Disk` object and is submitted. Lockstep: only management jobs go on the FIFO (with the other posted tasks, so order is the drain's);
+  `JoinCeiling` (host-root persistence on its own renewal thread) and `StoreTransferManager` (a transfer's own
+  connection thread, its directory removals on its TransferLane). A new disk step goes into a `*Disk` object and is submitted. Lockstep: only management jobs go on the FIFO (with the other posted tasks, so order is the drain's);
   data and serial tasks run on real threads. `LockstepThreading.hold(path)` parks the path's later management jobs on a
   side queue and blocks its data and serial tasks, `held(path)` lists the held jobs, `release(path)` queues them again
   in order and frees the threads; `ControlFixture.holdDevice`/`releaseDevice`/`heldJobs` wrap them. The project's

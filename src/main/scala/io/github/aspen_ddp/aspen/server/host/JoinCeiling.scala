@@ -2,9 +2,12 @@ package io.github.aspen_ddp.aspen.server.host
 
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads}
 import io.github.aspen_ddp.aspen.server.{DurableFiles, FileStat}
 import scribe.Logging
 
+import java.util.concurrent.Executors
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try}
 
@@ -29,8 +32,8 @@ import scala.util.{Failure, Success, Try}
   * (a liveness cost only, as for a client clock running fast); one that fails abandons the ceiling: its file is removed
   * and nothing is gated for the rest of the process. Should the removal fail too, the stale ceiling keeps gating.
   *
-  * Thread safety: `renew` runs on a background thread, `boundAtLoad` on the control thread, `mayJoin` on store
-  * executors and the repair scan. The ceiling is a volatile read; the rest is synchronized.
+  * Thread safety: `renew` runs on a thread of its own (`renewPeriodically`), `boundAtLoad` on the control thread,
+  * `mayJoin` on store executors and the repair scan. The ceiling is a volatile read; the rest is synchronized.
   */
 final class JoinCeiling(persistence: Option[JoinCeiling.Persistence],
                         step: FiniteDuration = JoinCeiling.Step,
@@ -75,6 +78,22 @@ final class JoinCeiling(persistence: Option[JoinCeiling.Persistence],
           Try(p.write(next)) match
             case Success(_) => durable = Some(next)
             case Failure(err) => abandon(p, err)
+
+  /** Renews every `period` until the task returned is cancelled, which lets a write under way finish. The writes run on
+    * a thread of their own, one at a time, and a renewal due while one is still being written is skipped: writes slower
+    * than `period` neither queue up nor occupy the threads of `tasks`, which the host's transaction drivers share
+    */
+  def renewPeriodically(tasks: BackgroundTaskManager,
+                        period: FiniteDuration = JoinCeiling.RenewPeriod): BackgroundTaskManager.ScheduledTask =
+    val writer = Executors.newSingleThreadExecutor(DaemonThreads.factory("aspen-join-ceiling"))
+    val writerEc = ExecutionContext.fromExecutorService(writer)
+    val timer = tasks.scheduleNonConcurrentPollingTask("join-ceiling-renewal", period):
+      Future(renew())(using writerEc)
+    new BackgroundTaskManager.ScheduledTask:
+      def cancel(): Unit =
+        timer.cancel()
+        // Not shutdownNow: an interrupt fails the write under way, and a failed write abandons the ceiling
+        writer.shutdown()
 
   private def abandon(p: JoinCeiling.Persistence, err: Throwable): Unit =
     Try(p.remove()) match

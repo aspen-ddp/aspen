@@ -42,7 +42,7 @@ class DeviceIoUsageSuite extends AnyFunSuite with Matchers:
    *  non-goals: a hung host root is a host failure) */
   private val allowed: Map[String, String] = Map(
     "host/JoinCeiling.scala" ->
-      "host-root persistence of <host-root>/join-ceiling, written on the host's renew timer, never on a device")
+      "host-root persistence of <host-root>/join-ceiling, written on its own renewal thread, never on a device")
 
   /** Files whose `*Disk` calls run on threads of their own, never a shared one, with the reason */
   private val syncAllowed: Map[String, String] = Map(

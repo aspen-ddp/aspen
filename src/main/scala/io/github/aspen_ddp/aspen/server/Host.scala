@@ -390,11 +390,8 @@ class Host(val client: AspenClient,
 
   private def transfers = deviceControl.transfers
 
-  // Keeps the join ceiling ahead of what the stores may join. Its write (an fsync) runs on the host's ec, never on a
-  // store's executor or the control thread
-  private val joinCeilingTask = backgroundTasks.schedulePeriodic(JoinCeiling.RenewPeriod) {
-    joinCeiling.renew()
-  }
+  // Keeps the join ceiling ahead of what the stores may join. Its writes (fsyncs) run on a thread of their own
+  private val joinCeilingTask = joinCeiling.renewPeriodically(backgroundTasks)
 
   // One dispatch step that posts each store's heartbeat to its executor
   private val heartbeatTask = backgroundTasks.schedulePeriodic(heartbeatPeriod) {

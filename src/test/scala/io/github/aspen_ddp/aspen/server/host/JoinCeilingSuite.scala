@@ -3,13 +3,22 @@ package io.github.aspen_ddp.aspen.server.host
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
+import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, DaemonThreads}
+import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import java.util.UUID
-import scala.concurrent.duration.{FiniteDuration, MILLISECONDS}
+import java.util.concurrent.{CountDownLatch, Executors}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS}
 
-class JoinCeilingSuite extends AnyFunSuite with Matchers:
+class JoinCeilingSuite extends AnyFunSuite with Matchers with Eventually:
+
+  override given patienceConfig: PatienceConfig =
+    PatienceConfig(timeout = org.scalatest.time.Span(10, org.scalatest.time.Seconds),
+                   interval = org.scalatest.time.Span(5, org.scalatest.time.Millis))
 
   private val lead = TransactionHorizon.MaxStartLead.toMillis
   private val step = FiniteDuration(100, MILLISECONDS)
@@ -108,3 +117,60 @@ class JoinCeilingSuite extends AnyFunSuite with Matchers:
     JoinCeiling.Unbounded.current shouldBe None
     JoinCeiling.Unbounded.mayJoin(Long.MaxValue) shouldBe true
     JoinCeiling.Unbounded.boundAtLoad(storeA) shouldBe None
+
+  /** A device whose first write hangs until `release`, as a slow fsync does. Its clock gives every renewal a later
+    * ceiling to write */
+  private class SlowDevice:
+    val release = new CountDownLatch(1)
+    val started = new AtomicInteger(0)
+    val finished = new AtomicInteger(0)
+    @volatile var value: Option[Long] = None
+    private val clock = new AtomicLong(0)
+    val ceiling = new JoinCeiling(Some(new JoinCeiling.Persistence:
+      def read(): Option[Long] = None
+      def write(ceiling: Long): Unit =
+        started.incrementAndGet()
+        release.await()
+        value = Some(ceiling)
+        finished.incrementAndGet()
+      def remove(): Unit = value = None
+    ), step, () => clock.incrementAndGet())
+
+  /** Runs `fn` with a task manager whose tasks share one thread */
+  private def withSharedThread(fn: BackgroundTaskManager => Unit): Unit =
+    val shared = Executors.newSingleThreadExecutor(DaemonThreads.factory("test-shared"))
+    val tasks = new BackgroundTaskManager(ExecutionContext.fromExecutorService(shared))
+    try fn(tasks)
+    finally
+      tasks.shutdown(Duration.Zero)
+      shared.shutdownNow()
+
+  private val period = FiniteDuration(2, MILLISECONDS)
+
+  test("a renewal slower than its period holds up no other background task, and none queues behind it"):
+    withSharedThread: tasks =>
+      val device = new SlowDevice
+      val renewals = device.ceiling.renewPeriodically(tasks, period)
+      try
+        eventually(device.started.get shouldBe 1)
+        // Ticks of the same period on the shared thread: many renewals have come due since the write began
+        val ticks = new AtomicInteger(0)
+        tasks.schedulePeriodic(period)(ticks.incrementAndGet())
+        eventually(ticks.get should be >= 20)
+        device.started.get shouldBe 1
+        device.release.countDown()
+        eventually(device.finished.get should be >= 3)
+      finally
+        device.release.countDown()
+        renewals.cancel()
+
+  test("cancelling the renewals lets a write under way finish: the ceiling is not abandoned"):
+    withSharedThread: tasks =>
+      val device = new SlowDevice
+      val renewals = device.ceiling.renewPeriodically(tasks, period)
+      eventually(device.started.get shouldBe 1)
+      renewals.cancel()
+      device.release.countDown()
+      eventually(device.finished.get should be >= 1)
+      eventually(device.ceiling.current shouldBe device.value)
+      device.value should not be None

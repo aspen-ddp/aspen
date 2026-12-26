@@ -768,26 +768,38 @@ object DataObjectNodeEncoding extends NodeEncoding with Logging:
       deleteRight().flatMap: more =>
         if more then deleteRights() else Future.unit
 
-    def deleteHead(): Future[Unit] =
+    // Empties and deletes the head. False, leaving it in place, if it has a link: a split of it committed or was first
+    // seen after `deleteRights`, and deleting it would leak the nodes past it. The deletion requires the revision
+    // whose link was checked, so a later split fails it.
+    def deleteHead(): Future[Boolean] =
       client.retryStrategy.retryUntilSuccessful:
         for
           _ <- deleteContents(headPointer)
           onode <- readOptionalNode(headPointer)
-          _ <- onode match
-            case None => Future.unit
+          deleted <- onode match
+            case None => Future.successful(true)
+            case Some(node) if node.link.isDefined => Future.successful(false)
             case Some(node) =>
               val tx = client.newTransaction()
               if node.entries.nonEmpty then
                 tx.abortAndThrow(new Exception("Node is not empty"))
               tx.bumpVersion(node.pointer, node.revision)
               tx.setRefcount(node.pointer, node.refcount, node.refcount.decrement())
-              tx.commit().map(_ => ())
+              tx.commit().map(_ => true)
         yield
-          ()
+          deleted
+
+    def deleteAll(): Future[Unit] =
+      for
+        _ <- deleteRights()
+        deleted <- deleteHead()
+        _ <- if deleted then Future.unit else deleteAll()
+      yield
+        ()
 
     client.retryStrategy.retryUntilSuccessful(readOptionalNode(headPointer)).flatMap:
       case None => Future.unit
-      case Some(_) => deleteRights().flatMap(_ => deleteHead())
+      case Some(_) => deleteAll()
 
   def nodeSizeLimit(ida: IDA, maxSliceSize: Option[Int]): Option[Int] =
     NodeAllocator.nodeSizeLimit(ida, maxSliceSize, TreeKind.DataObjects)

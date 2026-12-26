@@ -499,6 +499,68 @@ class KeyValueListSuite extends IntegrationTestSuite {
     }
   }
 
+  /** Deletes the list from `lptr` on, splitting the node `splitting` by an insert of `newKey` while the callback for the
+    * entry `during` runs. Returns the keys handed to the callback and the node the split added.
+    */
+  private def deleteListSplitting(lptr: KeyValueObjectPointer,
+                                  splitting: KeyValueListPointer,
+                                  during: Key,
+                                  newKey: Key): Future[(Set[Key], KeyValueObjectPointer)] =
+    var visited = Set[Key]()
+    var added: Option[KeyValueObjectPointer] = None
+
+    def readSplitting(): Future[KeyValueListNode] =
+      client.read(splitting.pointer).map(KeyValueListNode(client, splitting, ByteArrayKeyOrdering, _))
+
+    def split(): Future[Unit] =
+      val tx = client.newTransaction()
+      for {
+        pool <- client.getStoragePool(Radicle.poolId)
+        node <- readSplitting()
+        _ = node.tail.isEmpty should be (true)
+        _ <- node.insert(newKey, Value(new Array[Byte](60)), 170, pool.allocator)(using tx)
+        _ <- tx.commit()
+        after <- readSplitting()
+      } yield
+        added = Some(after.tail.get.pointer)
+
+    def deleteKV(k: Key, vs: ValueState): Future[Unit] =
+      visited = visited + k
+      if k == during && added.isEmpty then split() else Future.unit
+
+    KeyValueListNode.deleteList(client, KeyValueListPointer(Key.AbsoluteMinimum, lptr), ByteArrayKeyOrdering,
+      Some(deleteKV)).map(_ => (visited, added.get))
+
+  // The walk of the nodes right of the head finds none left, and only then does the head split: deleting the head
+  // without looking at its link again would leak the new node
+  atest("Delete list deletes the node a split of the head adds after the nodes right of it were deleted") {
+    val key1 = Key(Array[Byte](1))
+    val newKey = Key(Array[Byte](9))
+    for {
+      (lptr, nodes) <- threeNodeList()
+      (visited, added) <- deleteListSplitting(lptr, KeyValueListPointer(Key.AbsoluteMinimum, lptr), key1, newKey)
+      remaining <- Future.sequence((added :: nodes).map(n => client.readOptional(n)))
+    } yield {
+      visited should contain (newKey)
+      remaining.forall(_.isEmpty) should be (true)
+    }
+  }
+
+  // The link the head takes over must be the one the deleted node has at its deletion, not the one it had before it
+  // was emptied
+  atest("Delete list deletes the node a split of a node right of the head adds while that node is emptied") {
+    val key3 = Key(Array[Byte](3))
+    val newKey = Key(Array[Byte](9))
+    for {
+      (lptr, nodes) <- threeNodeList()
+      (visited, added) <- deleteListSplitting(lptr, KeyValueListPointer(key3, nodes.last), key3, newKey)
+      remaining <- Future.sequence((added :: nodes).map(n => client.readOptional(n)))
+    } yield {
+      visited should contain (newKey)
+      remaining.forall(_.isEmpty) should be (true)
+    }
+  }
+
   atest("End split") {
     val key = Key(Array[Byte](1))
     val value = Value(Array.fill[Byte](100)(2))

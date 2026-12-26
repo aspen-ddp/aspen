@@ -1230,6 +1230,9 @@ object KeyValueListNode extends Logging {
     * cannot end the walk early. Only a read that proves a node's deletion (`InvalidObject.provesDeletion`) takes the
     * node to be deleted: any other read failure is retried, since taking such a node to be gone would leak the nodes
     * past it. Nodes are read with `reader` (the client by default), writes go through `client`.
+    *
+    * A node may split while the list is deleted, so the transaction that deletes a node requires the revision its link
+    * was read at: a node right of the head hands that link to the head, and the head is deleted only without one.
     */
   def deleteList(client: AspenClient,
                  nodePointer: KeyValueListPointer,
@@ -1241,9 +1244,7 @@ object KeyValueListNode extends Logging {
     val rd = reader.getOrElse(client)
 
     // Deletes the empty node `ptr`, linking the head past it. False if it is already deleted
-    def deleteNode(ptr: KeyValueListPointer,
-                   head: KeyValueObjectState,
-                   optr: Option[KeyValueListPointer]): Future[Boolean] =
+    def deleteNode(ptr: KeyValueListPointer, head: KeyValueObjectState): Future[Boolean] =
       readProven(rd, ptr.pointer).flatMap:
         case None => Future.successful(false)
         case Some(kvos) =>
@@ -1252,9 +1253,10 @@ object KeyValueListNode extends Logging {
           if kvos.contents.nonEmpty then
             tx.abortAndThrow(new Exception("Node is not empty"))
 
-          val op = optr match
+          // The link of the state deleted, not one read before the node was emptied: it may have split since
+          val op = KeyValueListNode(client, ptr, ordering, kvos).tail match
             case None => DeleteRight()
-            case Some(ptr) => SetRight(ptr.toArray)
+            case Some(next) => SetRight(next.toArray)
 
           // Lock full content to ensure nothing is inserted while we're trying to
           // delete the node
@@ -1276,8 +1278,8 @@ object KeyValueListNode extends Logging {
               case None => Future.successful(false)
               case Some(rptr) =>
                 for
-                  optr <- deleteContents(client, rptr, ordering, odeleteKVPair, reader)
-                  deleted <- deleteNode(rptr, head, optr)
+                  _ <- deleteContents(client, rptr, ordering, odeleteKVPair, reader)
+                  deleted <- deleteNode(rptr, head)
                   _ <- if deleted then Future.unit else headMoved(head)
                 yield
                   true
@@ -1295,28 +1297,39 @@ object KeyValueListNode extends Logging {
       deleteRight().flatMap: more =>
         if more then deleteRights() else Future.unit
 
-    def deleteRootNode(): Future[Unit] =
-      def tryDelete(kvos: KeyValueObjectState): Future[Unit] =
+    // Empties and deletes the head. False, leaving it in place, if it has a link: a split of it committed or was first
+    // seen after `deleteRights`, and deleting it would leak the nodes past it
+    def deleteRootNode(): Future[Boolean] =
+      def tryDelete(kvos: KeyValueObjectState): Future[Boolean] =
         val tx = client.newTransaction()
         if kvos.contents.nonEmpty then
           tx.abortAndThrow(new Exception("Node is not empty"))
         tx.update(kvos.pointer, Some(kvos.revision), Some(FullContentLock(List())), Nil, Nil)
         tx.setRefcount(kvos.pointer, kvos.refcount, kvos.refcount.decrement())
-        tx.commit().map(_ => ())
+        tx.commit().map(_ => true)
 
       client.retryStrategy.retryUntilSuccessful:
         for
           _ <- deleteContents(client, nodePointer, ordering, odeleteKVPair, reader)
           okvos <- readProven(rd, nodePointer.pointer)
-          _ <- okvos match
-            case None => Future.unit
+          deleted <- okvos match
+            case None => Future.successful(true)
+            case Some(kvos) if kvos.right.isDefined => Future.successful(false)
             case Some(kvos) => tryDelete(kvos)
         yield
-          ()
+          deleted
+
+    def deleteAll(): Future[Unit] =
+      for
+        _ <- deleteRights()
+        deleted <- deleteRootNode()
+        _ <- if deleted then Future.unit else deleteAll()
+      yield
+        ()
 
     client.retryStrategy.retryUntilSuccessful(readProven(rd, nodePointer.pointer)).flatMap:
       case None => Future.unit
-      case Some(_) => deleteRights().flatMap(_ => deleteRootNode())
+      case Some(_) => deleteAll()
 
   /** Reads `pointer`, None only when the read proves the object deleted. Every other failure fails the read */
   private def readProven(reader: ObjectReader, pointer: KeyValueObjectPointer)

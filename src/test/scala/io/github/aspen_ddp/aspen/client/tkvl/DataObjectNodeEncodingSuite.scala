@@ -514,6 +514,33 @@ class DataObjectNodeEncodingSuite extends IntegrationTestSuite:
     yield
       assert(err eq stop)
 
+  // The walk of the nodes right of the head finds none, and only then does the head split: deleting the head without
+  // looking at its link again would leak the new node
+  atest("deleteList deletes the node a split of the head adds after the nodes right of it were deleted"):
+    var visited = Set[Key]()
+    var added: Option[ObjectPointer] = None
+    for
+      head <- makeNode(List(key(1) -> vbytes(1, 40), key(2) -> vbytes(2, 40)))
+      alloc <- allocator()
+      split = () =>
+        val tx = client.newTransaction()
+        for
+          node <- readNode(head.pointer)
+          _ <- enc.insert(node, key(3), vbytes(3, 40), 100, alloc,
+            (_, ptr) => { added = Some(ptr); Future.unit }, PutRequirement.Checked)(using tx)
+          _ <- tx.commit()
+        yield ()
+      onEntry = (k: Key, _: Value) =>
+        visited = visited + k
+        if added.isEmpty then split() else Future.unit
+      _ <- enc.deleteList(client, NodeLink(Key.AbsoluteMinimum, head.pointer), ordering, Some(onEntry))
+      oadded <- client.readOptional(added.get.asInstanceOf[DataObjectPointer])
+      ohead <- client.readOptional(head.pointer.asInstanceOf[DataObjectPointer])
+    yield
+      assert(ohead.isEmpty)
+      assert(oadded.isEmpty)
+      assert(visited == Set(key(1), key(2), key(3)))
+
   // ---------------------------------------------------------------------------------------------------------------
   // Same-node guard
 

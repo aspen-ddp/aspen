@@ -5,24 +5,60 @@ Backlog
 
 Off-device CRLs
   - A reasonable host configuration puts the CRLs of HDD devices on an NVMe device, so already-slow media is not
-    written twice. Today a device's CRL is always `<device>/crl` (CrashRecoveryLog.deviceCrlDir); add a per-device
-    location (e.g. a `crl-dir` in the device config, defaulting to the device directory).
-  - Such a device cannot be adopted without a shutdown: its transaction state is not on the drive. The shutdown must
-    write the CRL state onto the device as its final step before `shutdown.state`/`Shutdown`: copy it into a
-    temporary directory on the device (`<device>/crl.incoming-<uuid>`), force the files and the directory, then
-    atomically rename it to `<device>/crl` and force the device directory.
-  - Adoption already requires `<device>/crl` when the device holds stores
-    (docs/superpowers/specs/2026-11-08-unclean-device-adoption-design.md), so a drive pulled before that rename (or
-    without a shutdown) is refused until it returns to its host. The device directory must therefore never carry a
-    stale `crl` from an earlier move: delete it (durably) once the CRL lives elsewhere again.
-  - The lost-CRL rule in DeviceCrlDisk.open (stores but no `<device>/crl`) must check the configured
-    location instead.
-  - An adopting host whose own config puts the device's CRL elsewhere may move it off the device: copy, force, then
-    switch atomically, never leaving two live copies that could both be opened.
-  - A restart on the same host after a shutdown, or a cancelled shutdown, must open whichever copy is current. Decide
-    which copy wins and make the switch a single durable step.
-  - CRL sizing (`crl-num-streams`/`crl-max-file-size-mb`) still travels with the device config, so a moved CRL opens
-    with the same geometry.
+    written at least twice for every transaction.
+    - NVMe media with Power Loss Protection (PLP) offers 10x-50x lower latency fsyncs but are far more expensive than
+      non-PLP drives. So even non-PLP NVMe drives could benefit from off-device CRLs. One or two PLP drives could
+      speed up multiple non-PLP drives at a much lower cost than an all-PLP system.
+    - For spinning disks, non-PLP NVMe drives will likely be sufficient due to the massive performance disparity
+  - The host configuration may specify one or more devices as off-device CRL hosting devices
+    - device creation commands can then specify "off-device" CRL
+    - The CRL device chosen is then the one on the host with the fewest off-device users
+      - On hosts with multiple off-device CRL hosting devices, this should spread load approximately evenly
+  - <device>/crl can specify an "Off-Device" CRL implementation that names the UUID of the device storing its CRL
+    - This needs to be a device on the same host at time of creation
+    - Space must be reserved on the drive such that an off-device CRL implementation can switch to an on-device
+      CRL implementation. A few reasons for why this may be necessary are mentioned later
+    - The device loading process needs to delay loading this disk until the specified device is loaded
+    - If all local disks have been loaded and the specified disk is not found, it may have been physically transferred
+      to another machine, or this disk may have been physically transferred to this host.
+      - In either case, look up the current host for the disk
+        - If this host, the device may be slow to come up. Wait for it and periodically re-check in case the device
+          is in the process of being moved physically
+        - If another host, use a modified store-transfer process to fetch the CRL entries for all stores hosted by
+          the device. Write the CRL state to <device>/crl and flush. Then begin the normal disk adoption process
+          with one extra initial step:
+          - If the current host has off-device CRL devices, choose the one with the fewest users (as in allocation)
+            and load the CRL entries. Update the UUID on the device to point to the new off-device CRL host.
+          - If the current host does not have off-device CRL devices, switch the device to use an on-device CRL
+            implementation.
+            - This will trade speed for availability.
+            - The CRL can be moved back to off-device at a later time
+  - When a host sees that a disk it previously owned has been successfully moved to a new host, purge the CRL
+    entries for the stores held by the device. Successful adoption requires a valid CRL so any state the old
+    host has may be safely discarded
+  - If a device hosting CRL content for other devices is marked as failed, immediately write the CRL content for
+    each non-failed device it supports to the <device>/crl folder and convert it from an off-device CRL implementation
+    to an on-device CRL implementation. Loosing a CRL results in every data store relying on that CRL being lost and
+    in need of rebuild so it is critical that the CRL data be preserved whenever possible.
+  - Similar to the above point, if writes to a CRL device that hosts entries for other devices starts taking a long
+    time or throws errors, the other devices should revert to on-device CRLs to protect against data loss from a
+    potentially failing device.
+
+* When a device is marked as Failed, the host should discard the CRL entries for all stores held by the device
+  - Removes a current leak in CRL content. They would be persisted forever
+  - Storage device entry may need to retain a list of all data stores it held at the time of failure
+  - Need to use caution in race condition of a rebuilt store being migrated back to the host and loaded before
+    the failed device is seen. That could discard live data.
+    - Maybe stores get an epoch?
+      - this might already exist
+
+* May need a sanity check for CRL entries.
+  - They are supposed to be short-lived
+  - Offline periods can last hours but should be rare
+  - Broken FinalizationActions could cause transaction state to be retained forever
+  - May need a periodic check to see if the CRL retains state for data stores that
+    have been moved to another machine
+    - Safety net for bugs in network transfer & physical transfer process
 
 --- Mid Term ---
 

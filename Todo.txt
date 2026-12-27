@@ -2,11 +2,11 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Consider adding a StreamingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
+Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
 The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then
 when a split is needed, the transactions collide with one another badly and increase commit latency until one succeeds.
-In the "Streaming" model, we track which lookups are in-flight to reduce the number of concurrent re-reads of the same
+In the "Batching" model, we track which lookups are in-flight to reduce the number of concurrent re-reads of the same
 node and buffer key/value pairs for writing while a commit is in-flight. All of the pending inserts that were buffered
 while a read or commit is in progress should be batch applied, potentially splitting the node. No optimization should
 be made to reduce contention in the presence of other processes updating the same node, for that we rely on the

@@ -403,6 +403,10 @@ abstract class BaseAspenClient(
   override def prepareRegisterId(namespace: String, name: String, objectId: UUID)(using tx: Transaction): Future[Unit] =
     namespacedRegistry.prepareRegisterObject(namespace, name, objectId)
 
+  override def prepareUnregisterId(namespace: String, name: String, objectId: UUID)
+                                  (using tx: Transaction): Future[Unit] =
+    namespacedRegistry.prepareUnregisterObject(namespace, name, objectId)
+
   override def listRegisteredIds(namespace: String): Future[List[(String, UUID)]] =
     namespacedRegistry.getAllEntries(namespace)
 

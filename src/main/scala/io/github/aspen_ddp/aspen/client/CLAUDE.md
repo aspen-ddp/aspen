@@ -45,6 +45,9 @@
   from the votes and exited before the leader resolved it, and another process looks the name up at once (seen with
   `aspen create-pool` followed by a lookup). A hit costs nothing more; a true miss waits out the lock holders of the
   node its first replies showed
+- `prepareUnregister` (`AspenClient.prepareUnregisterId`) removes a name inside the caller's transaction, only while it
+  holds the expected value: a settled read decides, and the delete (through the ordinary tree) requires the revision
+  read, which is the pin. There is no non-transactional form
 
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to

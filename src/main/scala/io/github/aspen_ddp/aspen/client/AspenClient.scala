@@ -255,7 +255,8 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   // The prepare* forms stage into a caller-supplied transaction so a registration can be made
   // atomic with the allocation of the thing being registered. A name that is already taken
   // surfaces as KeyAlreadyExists from the prepare* forms and as Registry.DuplicateRegistration
-  // from the non-transactional register* forms.
+  // from the non-transactional register* forms. A name is removed only by a prepare* form,
+  // as part of whatever ends the thing it names.
   //
   // The typed getStoragePoolId / listHosts / ... family above is the supported way to reach the
   // namespaces Aspen itself owns; these are the escape hatch for everyone else.
@@ -270,6 +271,14 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   def registerId(namespace: String, name: String, objectId: UUID): Future[Unit]
   def prepareRegisterId(namespace: String, name: String, objectId: UUID)(using tx: Transaction): Future[Unit]
   def listRegisteredIds(namespace: String): Future[List[(String, UUID)]]
+
+  /** Stages the removal of `name`, which must be registered to `objectId`; once the transaction commits the name can
+    * be registered again. Fails with NoSuchElementException if the name is not registered, and with
+    * Registry.OtherRegistration(key, existing) if it names another id; neither stages anything. The registration is
+    * read with a settled read, and the transaction commits only if it is unchanged since; a commit that fails for that,
+    * or a KeyNotAtRevision from this call, is retried in a new transaction
+    */
+  def prepareUnregisterId(namespace: String, name: String, objectId: UUID)(using tx: Transaction): Future[Unit]
 
   private[aspen] def getStoragePoolPointer(poolId: PoolId): Future[KeyValueObjectPointer]
   private[aspen] def getHostPointer(hostId: HostId): Future[KeyValueObjectPointer]

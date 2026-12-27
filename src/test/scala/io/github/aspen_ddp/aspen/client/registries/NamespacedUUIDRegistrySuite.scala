@@ -113,3 +113,66 @@ class NamespacedUUIDRegistrySuite extends IntegrationTestSuite:
             case _ => false
         case _ => false
       .shouldBe(true)
+
+  atest("prepareUnregister removes the name, which can then be registered to another id"):
+    val first = UUID.randomUUID()
+    val second = UUID.randomUUID()
+    // Through the client's public calls, against the radicle's namespaced registry
+    for
+      _ <- client.registerId("storage", "gateway", first)
+      _ <- client.transact(tx => client.prepareUnregisterId("storage", "gateway", first)(using tx))
+      _ <- waitForTransactionsToComplete()
+      gone <- client.getRegisteredId("storage", "gateway").failed
+      _ <- client.registerId("storage", "gateway", second)
+      retrieved <- client.getRegisteredId("storage", "gateway")
+    yield
+      gone shouldBe a [NoSuchElementException]
+      retrieved should be (second)
+
+  atest("prepareUnregister of a name registered to another id fails and leaves it"):
+    val owner = UUID.randomUUID()
+    for
+      registry <- createRegistry()
+      _ <- registry.registerObject("storage", "taken", owner)
+      tx = client.newTransaction()
+      result <- registry.prepareUnregisterObject("storage", "taken", UUID.randomUUID())(using tx).failed
+      retrieved <- registry.getRegisteredObject("storage", "taken")
+    yield
+      result shouldBe a [Registry.OtherRegistration]
+      val other = result.asInstanceOf[Registry.OtherRegistration]
+      other.key should be (NamespacedUUIDRegistry.makeKey("storage", "taken"))
+      NamespacedUUIDRegistry.decodeUUID(other.existing) should be (owner)
+      retrieved should be (owner)
+
+  atest("prepareUnregister of an unknown name fails NoSuchElementException"):
+    for
+      registry <- createRegistry()
+      _ <- registry.registerObject("storage", "known", UUID.randomUUID())
+      tx = client.newTransaction()
+      result <- registry.prepareUnregisterObject("storage", "unknown", UUID.randomUUID())(using tx).failed
+    yield
+      result shouldBe a [NoSuchElementException]
+
+  atest("prepareUnregister pins the node it deletes from"):
+    val objectId = UUID.randomUUID()
+    val key = NamespacedUUIDRegistry.makeKey("storage", "second")
+    for
+      registry <- createRegistry()
+      _ <- registry.registerObject("storage", "first", UUID.randomUUID())
+      _ <- registry.registerObject("storage", "second", objectId)
+      _ <- waitForTransactionsToComplete()
+      audit = new PinAudit(client)
+      _ <- client.transact(tx => registry.prepareUnregisterObject("storage", "second", objectId)(using tx))
+      _ = audit.stop()
+      _ <- waitForTransactionsToComplete()
+      gone <- registry.getRegisteredObject("storage", "second").failed
+    yield
+      gone shouldBe a [NoSuchElementException]
+      audit.unpinned shouldBe empty
+      audit.built.flatMap(_.description.requirements).exists:
+        case kvu: io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate =>
+          kvu.requirements.exists:
+            case io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision(k, _) => k == key
+            case _ => false
+        case _ => false
+      .shouldBe(true)

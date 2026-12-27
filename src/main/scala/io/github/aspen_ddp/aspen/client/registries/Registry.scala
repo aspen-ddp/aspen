@@ -10,6 +10,10 @@ object Registry:
   class DuplicateRegistration(val key: Key, val existing: Value)
     extends Exception(s"Duplicate registration for key $key")
 
+  /** The key is registered to a value other than the one it was to be removed with */
+  class OtherRegistration(val key: Key, val existing: Value)
+    extends Exception(s"Key $key holds another registration")
+
 class Registry(val client: AspenClient,
                containingObjectPtr: KeyValueObjectPointer,
                treeRootKey: Key):
@@ -57,6 +61,23 @@ class Registry(val client: AspenClient,
    */
   def prepareRegister(key: Key, value: Value)(using tx: Transaction): Future[Unit] =
     tkvl.prepareSetPinned(key, value, PutRequirement.MustNotExist)
+
+  /** Stages the removal of the key, which must hold `value`. Fails with NoSuchElementException if no entry holds the
+    * key, and with OtherRegistration if it holds another value; neither stages anything. The entry is read with a
+    * settled read, so both answers reflect every registration committed before the call.
+    *
+    * The delete requires the revision read, which pins the transaction. The commit fails if the entry has changed
+    * since, and the delete itself fails with KeyNotAtRevision, aborting the transaction, if the ordinary read it goes
+    * by does not yet show that revision. The caller retries either way.
+    */
+  def prepareUnregister(key: Key, value: Value)(using tx: Transaction): Future[Unit] =
+    settledTkvl.get(key).flatMap:
+      case None => Future.failed(new NoSuchElementException(key.toString))
+      case Some(vs) =>
+        if java.util.Arrays.equals(vs.value.bytes, value.bytes) then
+          tkvl.prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
+        else
+          Future.failed(Registry.OtherRegistration(key, vs.value))
 
   def register(key: Key, value: Value): Future[Unit] =
     client.retryStrategy.retryUntilSuccessful:

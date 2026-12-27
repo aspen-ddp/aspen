@@ -32,6 +32,10 @@ class NamespacedUUIDRegistry(val client: AspenClient,
   def registerObject(namespace: String, name: String, objectId: UUID): Future[Unit] =
     registry.register(makeKey(namespace, name), encodeUUID(objectId))
 
+  /** Registry.prepareUnregister: the name must be registered to `objectId` */
+  def prepareUnregisterObject(namespace: String, name: String, objectId: UUID)(using tx: Transaction): Future[Unit] =
+    registry.prepareUnregister(makeKey(namespace, name), encodeUUID(objectId))
+
   def getAllEntries(namespace: String): Future[List[(String, UUID)]] =
     val fullPrefix = s"$namespace."
     registry.scan(namespace).map(_.flatMap { (key, value) =>

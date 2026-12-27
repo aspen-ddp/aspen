@@ -67,13 +67,14 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   finalizer creation; so is one whose `execute()` throws (caught in `Finalizer`), so the marker is never orphaned
 - Finalization gates (`server/FinalizationGates`, one set per host in its `RegisteredTransactionFinalizerFactory`):
   at most `finalization-concurrency` (host config, default 16) actions of each class and key that asks
-  (`FinalizationAction.limitKey`: AllocationFinalizationAction, keyed by pool) execute at once on a host; keys keep
+  (`FinalizationAction.limitKey`: AllocationFinalizationAction and DeletionFinalizationAction, keyed by pool) execute at once on a host; keys keep
   finalization's upward dependency (CrlAdmission): an action never waits behind one writing another pool; the rest wait in
   arrival order, holding only their description. Others, the marker and TKVL's actions included, are never gated
   (a tier's split actions insert side by side, `client/tkvl/CLAUDE.md`). An action keeps its place
   until it settles, even when cancelled; one cancelled before its turn never executes. Without them a burst of
-  allocations ran every AllocationFinalizationAction at once, each holding decoded copies of the allocation tree's
-  shared node while the inserts committed one at a time, until the host ran out of heap. Gated actions delay their
+  allocations or deletions ran every action at once, each reading the allocation tree's shared node and holding its
+  own decoded copies of it, until the host ran out of heap (the updates themselves lock only their own keys and do not
+  collide). Gated actions delay their
   finalizer's `complete`, so their transactions hold CRL entries longer: CRL admission is the back-pressure
 - Stall alarm (paxos-transactions 7.7): a committed transaction its driver has not finalized `FinalizationStallAfter`
   (60 s) after resolving it is a stall (`TransactionDriver.finalizationStall`; `Store.stalledFinalizations` is the

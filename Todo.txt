@@ -12,14 +12,15 @@ while a read or commit is in progress should be batch applied, potentially split
 be made to reduce contention in the presence of other processes updating the same node, for that we rely on the
 existing contention model.
 
-A burst of object deletions can fill a host's heap (found 2026-12-26 by lucene-aspen, which frees files in groups of
-up to 64). Each deleted object gets its own DeletionFinalizationAction, and each action reads the whole tier-0 node of
+Make recording object deletions cheaper. A burst of them filled a host's heap (found 2026-12-26 by lucene-aspen, which
+frees files in groups of up to 64) until DeletionFinalizationAction got a limit on how many run at once. Each deleted object gets its own DeletionFinalizationAction, and each action reads the whole tier-0 node of
 the pool's allocation tree (up to 1 MiB, from every store, and again from a store whose reply still holds a lock of a
 committed transaction) to remove one key. The updates themselves do not collide: each requires and locks only its own
 key, and up to 159 transactions were seen holding locks on the node at once. The cost is the reads: they are not
 shared, and each holds its replies and decoded copies while it waits. A 2 GB and a 6 GB host heap both filled within
-minutes. Limiting how many run at once (`FinalizationAction.limitKey`, as AllocationFinalizationAction does) bounds the
-memory but makes no removal cheaper. Potential solutions for that:
+minutes. The limit (`FinalizationAction.limitKey`, as AllocationFinalizationAction has) bounds the memory but makes no
+removal cheaper: lucene-aspen's commits still take about twice as long while files are being freed. Potential
+solutions:
    - Batch removals across finalization actions: gather the pending removals of a pool's tree, whichever transactions
      they belong to, and apply those that share a node in one transaction, with one read of the node. An action
      completes only once the transaction holding its removal has committed. The same would serve

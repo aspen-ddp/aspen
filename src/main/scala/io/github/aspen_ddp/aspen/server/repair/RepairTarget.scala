@@ -37,8 +37,10 @@ trait RepairTarget:
   def isRepairable(storeId: StoreId): Boolean
 
   /** Whether the store holds transaction `txid` live (recovered or active), or may once the CRL state it is loading
-    * is recovered. A UnackedCommits entry for such a transaction is skipped: the store's Tx applies it. Callable
-    * from any thread: it reads `@volatile` snapshots, as `Host.hasTransactions` does
+    * is recovered. A UnackedCommits entry for such a transaction is skipped: the store's Tx applies it, and a
+    * recovered commit vote may have yet to look the entry up. True for a store not loaded at that instant: it may be
+    * served again, and hold the transaction, before the scan acts on the entry. Callable from any thread: it reads
+    * `@volatile` snapshots, as `Host.hasTransactions` does
     */
   def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean
 

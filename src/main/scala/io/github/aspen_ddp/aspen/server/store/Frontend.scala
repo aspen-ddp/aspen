@@ -963,8 +963,13 @@ class Frontend(val storeId: StoreId,
     * horizon of a repair pass of the object. Empty at load too, though the load's floor may admit a transaction started
     * before an install of an earlier life: the install came from other stores' copies, so nothing bounds its timestamp
     * by what this store joined. The entries of the transaction, and of the deletion if the store missed it, cover that:
-    * repair keeps each until no life of the store may join its transaction (RepairTarget.mayJoinTransaction). Not
-    * covered is a store that acknowledges both late, so that neither gets an entry (repair-process 13)
+    * repair keeps each until no life of the store may join its transaction (RepairTarget.mayJoinTransaction).
+    *
+    * Known open problem, older than concurrent repairs (repair-process 14): the store refuses T, a blind Insert of a
+    * key, and X, a later deletion of it, by its load floor; a repair for an older entry installs X's state; the store
+    * is loaded again with a lower floor and applies X (found applied, so not in keyDeletions), then T, and acknowledges
+    * both before their finalizers mark it. The key is back here alone, unrecorded. Possible fix: a non-voter started
+    * before the load plus AcceptorSinceMargin also reports when the object's timestamp is past its start
     */
   private val repairInstalls = scala.collection.mutable.HashMap[ObjectId, HLCTimestamp]()
 

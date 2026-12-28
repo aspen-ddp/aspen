@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
 import io.github.aspen_ddp.aspen.common.objects.ObjectId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
 import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
 
@@ -63,6 +64,14 @@ class HostRepairTargetSuite extends IntegrationTestSuite:
           net.smgr.mayJoinTransaction(storeId, at(-horizon - 1)) shouldBe false
           net.smgr.mayJoinTransaction(storeId, HLCTimestamp.Zero) shouldBe false
       succeed
+
+  // A scan skips an UnackedCommits entry whose transaction the store holds. A store not loaded at that instant may be
+  // served again before the scan acts on the entry, holding a recovered commit vote that has yet to look the entry up
+  test("holdsTransaction is true for a store not loaded, and for a loaded one only if it holds the transaction"):
+    client.read(radicle, "warm up").map: _ =>
+      val txid = TransactionId(new UUID(3, 4))
+      net.smgr.holdsTransaction(StoreId(PoolId.BootstrapPoolId, 0.toByte), txid) shouldBe false
+      net.smgr.holdsTransaction(unhostedStore, txid) shouldBe true
 
   test("a repair snapshot for an unhosted store fails rather than hanging"):
     val p = Promise[RepairSnapshot]()

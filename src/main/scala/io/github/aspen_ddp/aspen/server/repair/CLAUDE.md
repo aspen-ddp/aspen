@@ -77,21 +77,21 @@
   at debug, and neither counts it as repaired nor records it in `completedAt`. An entry rewritten since it was read is
   kept, and its failed delete logged at error, as ever
 - One `StoreRepairer` scan walks the store's ErrorTree range, then its UnackedCommits range (skipping transactions the
-  store holds live). Each chunk of a chunked UnackedCommits entry is repaired as an entry of its own. An entry's
-  object that the same scan's ErrorTree pass completed, with the ErrorTree entry's delete committed, at a
-  `missedTimestamp` at or after the entry's timestamp is complete without another read (`Counts.completedAt`;
-  repair-process 5.3): a silent voter's entry then costs only its delete. A failed delete records nothing: the entry
-  was rewritten, possibly by a mark for a transaction that committed after the read. Both kinds of entry are left for
-  a later pass while the store may still join the entry's transaction (`RepairTarget.mayJoinTransaction`: T's start,
-  which both carry, within the transaction horizon by this host's clock, whether or not the store is loaded or refuses
-  T now: its next load may have a lower floor). Otherwise a replay's Tx created after the `holdsTransaction` check
-  could apply T after the reconcile, and the entry would be deleted under it (repair-process 5.4). The delay is at
-  most the horizon plus `MaxStartLead` (about 22 s). Only the delete waits for an ErrorTree entry: its listed object
-  is reconciled meanwhile (an absent one waits, since its handling may delete the store's copy). A mark moves the
-  entry to the newest miss, so the entry of an object written more often than every 22 s stays joinable while the
-  writes go on, and the store, behind on it, votes abort on each write and is marked again; reconciling lets it catch
-  up, the marks stop, and a later pass deletes the entry. Applied stubs are not repair's: each store expires its own
-  (`server/transaction/CLAUDE.md`, transaction-recovery 5.4)
+  store holds live, and all while it is not loaded). Each chunk of a chunked UnackedCommits entry is repaired as an
+  entry of its own. An entry's object that the same scan's ErrorTree pass completed, with the ErrorTree entry's delete
+  committed, at a `missedTimestamp` at or after the entry's timestamp is complete without another read
+  (`Counts.completedAt`; repair-process 5.3): a silent voter's entry then costs only its delete. A failed delete
+  records nothing: the entry was rewritten, possibly by a mark for a transaction that committed after the read. Both
+  kinds of entry are left for a later pass while the store may still join the entry's transaction
+  (`RepairTarget.mayJoinTransaction`: T's start, which both carry, within the transaction horizon by this host's
+  clock, whether or not the store is loaded or refuses T now: its next load may have a lower floor). Otherwise a
+  replay's Tx created after the `holdsTransaction` check could apply T after the reconcile, and the entry would be
+  deleted under it (repair-process 5.4). The delay is at most the horizon plus `MaxStartLead` (about 22 s). Only the
+  delete waits for an ErrorTree entry: its listed object is reconciled meanwhile (an absent one waits, since its
+  handling may delete the store's copy). A mark moves the entry to the newest miss, so the entry of an object written
+  more often than every 22 s stays joinable while the writes go on, and the store, behind on it, votes abort on each
+  write and is marked again; reconciling lets it catch up, the marks stop, and a later pass deletes the entry. Applied
+  stubs are not repair's: each store expires its own (`server/transaction/CLAUDE.md`, transaction-recovery 5.4)
 - An entry is deleted through its tree (`prepareUpdates`' `deletesAtRevision`, or `deleteIfPresent` singly, under the entry's `KeyRevision`), not
   through the node the walk handed over, so a delete that empties a node registers the join/tail-removal finalization
   actions and the trees shrink as repair drains them. Those actions run in ordinary (tracked) transactions, as the

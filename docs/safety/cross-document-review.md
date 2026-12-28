@@ -120,21 +120,20 @@ The premises other subsystems take from this:
   copy is in `outbound/` (a load retry waits meanwhile), and a load of the file first drops the store, which,
   holding nothing, completes only once every earlier request is durable (crash-recovery-log.md 5.8). Its saves then
   create records.
-* **Repair waits until the store cannot join T.** An entry is kept while T is within the horizon by the
-  host's clock (`RepairTarget.mayJoinTransaction`), whatever the store's own floor, and an UnackedCommits entry is left
-  alone also while the store holds a Tx for T or is loading its CRL (`Frontend.mayHoldTransaction`), so no Tx can apply
-  T after a reconcile and have its entry deleted under it. A Tx
-  finalized while its commit is held has left `transactions` (`Frontend.finalizationDeferred`), so
-  `mayHoldTransaction` is false for it, and a reloaded store's floor covers it; repair still cannot lose its update. A
-  commit held for its turn is in `heldCommits`, part of `hasPendingCommit`, and a commit waiting in lock order is in
-  `lockOrderWaiters`, each under every object it changes wherever the locks or commits it waits for lie, so those
-  objects are unsettled (`Frontend.settledForRepair`) and no reconcile installs or completes there until it has
-  applied. A committed non-voter waiting for object data it adopted from a late client prepare to be saved
-  (`Tx.commitAwaitsData`, `adoptedDataUnsaved`), which `TxFinalized` can also defer, is in `adoptedDataSaves` under
-  every object it changes from the save's issue until the save completes and the commit has applied or taken one of
-  the other two holds (`Tx.saveAdoptedData`, `Frontend.adoptedDataSaved`), so its objects are unsettled meanwhile
-  too. A recovered vote with a restored resolution is safe either way: its kept CRL state applies it again after a
-  reload without the entry.
+* **Repair waits until the store cannot join T.** An entry is kept while T is within the horizon by the host's clock
+  (`RepairTarget.mayJoinTransaction`), whatever the store's own floor, and an UnackedCommits entry is left alone also
+  while the store holds a Tx for T, is loading its CRL or is not loaded (`StoreRouter.holdsTransaction`), so no Tx can
+  apply T after a reconcile and have its entry deleted under it. A Tx finalized while its commit is held has left
+  `transactions` (`Frontend.finalizationDeferred`), so `mayHoldTransaction` is false for it, and a reloaded store's
+  floor covers it; repair still cannot lose its update. A commit held for its turn is in `heldCommits`, part of
+  `hasPendingCommit`, and a commit waiting in lock order is in `lockOrderWaiters`, each under every object it changes
+  wherever the locks or commits it waits for lie, so those objects are unsettled (`Frontend.settledForRepair`) and no
+  reconcile installs or completes there until it has applied. A committed non-voter waiting for object data it adopted
+  from a late client prepare to be saved (`Tx.commitAwaitsData`, `adoptedDataUnsaved`), which `TxFinalized` can also
+  defer, is in `adoptedDataSaves` under every object it changes from the save's issue until the save completes and the
+  commit has applied or taken one of the other two holds (`Tx.saveAdoptedData`, `Frontend.adoptedDataSaved`), so its
+  objects are unsettled meanwhile too. A recovered vote with a restored resolution is safe either way: its kept CRL
+  state applies it again after a reload without the entry.
 * **Kept state after finalization is concluded only with T decided.** `Frontend.concludeTransactionState` with
   `keepAdmission` (a replay's Tx is live) replaces or deletes the CRL record that live Tx shares, so its later
   promises and accepts are acknowledged unwritten (C9). It runs only for a finalized T (after its backend commits),

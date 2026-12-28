@@ -539,7 +539,9 @@ class Host(val client: AspenClient,
   def receiveHostMessage(msg: HostMessage): Unit =
     post(HostMsg(msg))
 
-  /** Called from the repair scan's thread: reads the router's concurrent map and the store's volatile snapshots */
+  /** Called from the repair scan's thread: reads the router's concurrent map and the store's volatile snapshots. True
+    * for a store not loaded, which may hold it once loaded
+    */
   def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean =
     deviceControl.router.holdsTransaction(storeId, txid)
 

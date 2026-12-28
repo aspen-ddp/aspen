@@ -571,14 +571,14 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
   /** A UnackedCommits entry: the store cast a commit vote on transaction T and had not acknowledged applying it when
     * T was finalized, so it may be owed T. The entry names every object of the store that T changes, traced or
     * traceless; it may also be left over after the store applied T late, and reconciling such objects is a no-op.
-    * Skipped while the store holds T live: its Tx applies T (recovery). Also skipped while T started within the
-    * transaction horizon (RepairTarget.mayJoinTransaction): a replay may still create a Tx for T there, if only after
-    * the store's next load, and apply it late, after a reconcile, so the entry must outlive that window. Otherwise each
-    * object is reconciled, or, when the allocation tree does not list it, handled by repairAbsent. As for errorTree
-    * entries, that needs the entry to be older than `policy.minErrorEntryAgeForDeletion`: an allocation's
-    * RefcountUpdate is traceless, so a store that missed it gets an entry before AllocationFinalizationAction records
-    * the allocation, and an object absent from the allocation tree meanwhile is live. A younger one is left for a
-    * later pass. The entry is deleted once every object is complete.
+    * Skipped while the store holds T live, or is not loaded and so may hold it: its Tx applies T (recovery). Also
+    * skipped while T started within the transaction horizon (RepairTarget.mayJoinTransaction): a replay may still
+    * create a Tx for T there, if only after the store's next load, and apply it late, after a reconcile, so the entry
+    * must outlive that window. Otherwise each object is reconciled, or, when the allocation tree does not list it,
+    * handled by repairAbsent. As for errorTree entries, that needs the entry to be older than
+    * `policy.minErrorEntryAgeForDeletion`: an allocation's RefcountUpdate is traceless, so a store that missed it gets
+    * an entry before AllocationFinalizationAction records the allocation, and an object absent from the allocation tree
+    * meanwhile is live. A younger one is left for a later pass. The entry is deleted once every object is complete.
     *
     * An object this scan's errorTree pass already completed, its entry's delete committed, at a missedTimestamp at or
     * after the entry's is complete without another read (repair-process 5.3): the store's copy matched a read that
@@ -596,7 +596,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     counts.control.sawEntry()
     val txid = UnackedCommitEntry.decodeTransactionId(key)
     if target.holdsTransaction(storeId, txid) then
-      logger.debug(s"Skipping UnackedCommits entry of $txid on $storeId: the store holds it live")
+      logger.debug(s"Skipping UnackedCommits entry of $txid on $storeId: the store holds it live, or is not loaded")
       counts.deferred.incrementAndGet()
       Future.successful(true)
     else

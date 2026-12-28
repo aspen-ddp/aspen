@@ -337,11 +337,12 @@ class StoreRouter(ctx: DeviceControl) extends Logging:
    *  work or device here. Control thread */
   def isOffline(storeId: StoreId): Boolean = ctx.copyRegistry.silence(storeId).isInstanceOf[Silence.Silent]
 
-  /** Callable from any thread (the repair scan): Store.holdsTransaction reads volatile snapshots. False for a store not
-    * loaded here, whose repair fails with StoreNotHosted anyway
+  /** Whether store `storeId` holds transaction `txid`, or may. True for a store not loaded here: it may be served again
+    * at once, holding the transaction from its CRL state. Callable from any thread (the repair scan):
+    * Store.holdsTransaction reads volatile snapshots
     */
   def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean =
-    Option(stores.get(storeId)).exists(_.store.holdsTransaction(txid))
+    Option(stores.get(storeId)).forall(_.store.holdsTransaction(txid))
 
   /** Whether store `storeId` may join a transaction started at `start` now or in any later life on this host: it
     * started within the horizon. By age alone, loaded or not. A loaded store may refuse the transaction now, by its

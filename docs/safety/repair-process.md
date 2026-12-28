@@ -381,7 +381,7 @@ recorded as completed.
 ```
 if abandoned: passed over; return
 unackedSeen += 1; txid = decodeTransactionId(key)
-if target.holdsTransaction(store, txid): deferred += 1; return     -- live Tx, or the store is still loading its CRL
+if target.holdsTransaction(store, txid): deferred += 1; return     -- live Tx, or store loading its CRL or not loaded
 entry = decode(value)
 if target.mayJoinTransaction(store, entry.timestamp): deferred += 1; return                  -- 5.4
 state.unackedLap.touch(the entry's deferral keys)
@@ -406,9 +406,10 @@ get past it. For the same reason it counts as handled from its first repair on. 
 under way leaves it alone.
 
 `holdsTransaction` is `Frontend.mayHoldTransaction` (`awaitingCrl || transactions.contains(txid)`), read from the scan
-thread through `@volatile` fields (`StoreRouter.holdsTransaction`). While the store holds T, its Tx applies T itself
-(through the entry when it names the store's incarnation). Each chunk of a chunked entry is repaired and deleted as an
-entry of its own; all are skipped while the store holds T.
+thread through `@volatile` fields (`StoreRouter.holdsTransaction`). A store not loaded at that instant counts as holding
+T: it may be served again before the scan acts on the entry, with a recovered commit vote on T that has yet to look the
+entry up. While the store holds T, its Tx applies T itself (through the entry when it names the store's incarnation).
+Each chunk of a chunked entry is repaired and deleted as an entry of its own; all are skipped while the store holds T.
 
 The phase-A shortcut: phase A records each object it completed with the entry's `missedTimestamp`
 (`Counts.recordCompleted`); phase B treats an object recorded at or after the UnackedCommits entry's timestamp as
@@ -836,7 +837,7 @@ deleted. A listed occupant is logged as an error and left.
 | M8 | DataObject data only when revisions differ, the read is not older than the store, and the store's revision still equals the snapshot's | `Reconcile.planData` | Installing an older revision over a newer one (revisions are transaction ids, so no ABA) |
 | M9 | A copy is never created without its refcount, never while the object level is locked, never if the store deleted it after the snapshot | `Reconcile.plan`, `planData`, `planKeyValue` | Resurrecting a deleted slice |
 | M10 | No repair write for an object being deleted on the store; `repairDelete` refused while the object is in use | `Frontend.reconcileForRepair`, `deleteObjectForRepair` | Writing after a deletion; a delete racing a read, commit or transaction |
-| M11 | Skip an UnackedCommits entry while the store holds T (or is loading its CRL) | `Frontend.mayHoldTransaction` | Repair racing the Tx that applies T; deleting an entry a recovered vote still needs to look up |
+| M11 | Skip an UnackedCommits entry while the store holds T, is loading its CRL, or is not loaded | `Frontend.mayHoldTransaction`, `StoreRouter.holdsTransaction` | Repair racing the Tx that applies T; deleting an entry a recovered vote still needs to look up |
 | M12 | Leave entries while their transaction is within the horizon, so that the store, as loaded now or later, may still join it | `RepairTarget.mayJoinTransaction` | A replay's Tx applying T after the reconcile and the entry being deleted under it |
 | M13 | Compare-and-delete on the entry's revision, in a batch too; every mark rewrites an ErrorTree entry (a repeated one for an UnackedCommits entry names the same transaction and leaves it) | `deleteEntriesIfUnchanged`, `deleteEntryIfUnchanged`, `MissedUpdateMarker.writeBatch` | Dropping an entry a mark rewrote after the read, older marks included |
 | M14 | Completion requires the read to be at least as new as the entry's timestamp | `repairUpdate` | Dropping an entry when the read cannot reflect the miss |
@@ -1239,7 +1240,7 @@ consumed. The work is three tests per deletion on a store never rebuilt.
 | E8 | An entry is removed only after every object it names was reconciled completely (or was completed by phase A of the same scan at a timestamp at least the entry's), or was proven deleted and dropped. | 5.2, 5.3, 5.7, M17, M22 |
 | E9 | An entry is removed only if it has not been rewritten since its repair was given it, and only after the fence, checked before its batch and before a failed batch's single deletes, found that the store's pool entry names this host and device. | M13, M18 |
 | E10 | An entry whose repair fails, is deferred, is stale or is given up stays. | 5.2, 5.3, 5.7 |
-| E11 | An UnackedCommits entry is not acted on while the store holds T or is loading its CRL; no entry is deleted while the store, in this life or a later one, may still join its transaction, which its age decides (5.4). | M11, M12 |
+| E11 | An UnackedCommits entry is not acted on while the store holds T, is loading its CRL or is not loaded; no entry is deleted while the store, in this life or a later one, may still join its transaction, which its age decides (5.4). | M11, M12 |
 | E12 | Repair proofs never create entries; entry deletes create entries only one level closer to the bootstrap pool. | M20 |
 | E13 | A complete result implies a read at least as new as the entry's timestamp. | M14 |
 | E14 | Missing or failed metadata, policy or limits never stops a scan. | `RepairService.refreshPolicies`, `refreshLimits` |
@@ -1382,16 +1383,6 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
   metadata pool a store whose transactions keep aborting leaves up to one more read running every
   `SuspectLookupTimeout` (15 s), until the tree is readable again. An `allocationTree.get` whose repair was
   given up at its `RepairDeadline` keeps running too, one more each time the entry is tried again.
-- **A blind Insert let in by a lower load floor, over a deletion repair installed** (5.4, `Frontend.repairInstalls`):
-  what a store remembers of its repairs' installs is lost at a load. Suppose a store missed T, which blindly Inserts a
-  key, and X, which later deleted it under a required revision. Its load floor refuses both, a repair for an older
-  entry of the object installs X's state, and the entry is deleted. The store is then loaded again with a floor low
-  enough to admit both, and late client prepares for both reach it. X is found applied and T writes the key back,
-  neither is reported, and the store acknowledges both before their finalizers mark it. It then holds the key alone
-  and unrecorded. This needs a load of the store within 10 s of its arrival from another host and another within about
-  8 s of that one, the two applies in that order, and both prepares that late yet acknowledged within `errorTimeout`.
-  A deletion the store itself applied is no such case: its start is below every later load floor, and so is every
-  transaction started before it.
 - **An empty node at a boundary**: the trees belong to the pool, so the deleters of two stores can race on the node
   that holds the boundary between their key ranges and leave it empty with no removal started. It costs one node.
   Readers step over it, and it is removed when a later entry in its range is deleted. A delete given up at its
@@ -1417,5 +1408,26 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
 
 ## 14. Open weaknesses
 
-None open. The last one, hot nodes of the bootstrap pool's own trees, is closed: the sweep proves under a write hold
-(10.1).
+One known problem is open. It is not an accepted limitation. It predates the concurrent repairs and the suspects (4.5,
+5.6), and was found by reading, not reproduced.
+
+- **A blind Insert let in by a lower load floor, over a deletion that repair installed** (5.4,
+  `Frontend.repairInstalls`): what a store remembers of its repairs' installs is lost at a load. T blindly Inserts key
+  K, and X, under a required revision, later deletes K. Both commit without store S. Then:
+  1. S arrives from another host and loads within 10 s of that, so its load floor is the load plus 10 s. It refuses T
+     and X.
+  2. A repair for an older entry of the object installs X's state, without K, and deletes that entry.
+  3. S is loaded again within about 8 s of the first load. Its floor is now at or below T's start, and
+     `repairInstalls` is empty.
+  4. Late client prepares for X and T reach S, in that order. X is found already applied, so no key deletion is
+     recorded. T, a non-voter, writes K back, and nothing tells its Tx of the install. S acknowledges both without an
+     error.
+  5. Both acknowledgements come before the finalizers mark S (`errorTimeout`), so neither transaction gets an entry. S
+     alone holds K, and nothing records it.
+
+  If either acknowledgement comes too late, that transaction's entry covers the case (5.4). A deletion S itself applied
+  is no such case: its start is below every later load floor, and so is every transaction started before it. Possible
+  fix: report a non-voter's blind Insert of an absent key also when the object's timestamp is past T's start and T
+  started before the load plus 10 s, as is done for a recovered commit vote (`Tx.blindReinsertObjects`).
+
+An earlier one, hot nodes of the bootstrap pool's own trees, is closed: the sweep proves under a write hold (10.1).

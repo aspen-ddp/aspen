@@ -105,10 +105,12 @@ Suspects are taken in arrival order. **Each store has at most one lookup outstan
    at once over all its stores. No entry, a failure or a timeout: start the cooldown.
 2. Entry found: the store's next lookup may start, and this suspect waits for a repair permit (section 6).
 3. It goes through the scan's own ErrorTree-entry repair (`repairErrorEntry`'s body): the ownership fence,
-   `mayJoinTransaction` (reconcile now, keep the entry), write holds, `repairAbsent` and its age gate, `DeferralState`,
-   and the guarded entry delete. One difference: a suspect asks the store to wait for the object to settle
-   (`RepairSnapshot.awaitSettle`, at most about 1 s) on its first pass, where the scan does so only after 3 stale
-   passes. A suspect is by definition being written, so its copy is often busy.
+   `mayJoinTransaction` (reconcile now, keep the entry; it holds until the entry's transaction is past the horizon,
+   whatever the store's load floor and whether or not it is loaded: decided during implementation, 2026-12-28), write
+   holds, `repairAbsent` and its age gate, `DeferralState`, and the guarded entry delete. One difference: a suspect
+   asks the store to wait for the object to settle (`RepairSnapshot.awaitSettle`, at most about 1 s) on its first
+   pass, where the scan does so only after 3 stale passes. A suspect is by definition being written, so its copy is
+   often busy.
 4. Release the permit, start the cooldown.
 
 A suspect whose store has left this host since does not queue its entry's delete, even if the store has returned
@@ -141,8 +143,10 @@ record. So each store has a set of claimed objects, shared by its scan, its susp
 - an UnackedCommits object, or a sweep's node, whose object is claimed waits for the claim. No one holds one claim
   while waiting for another, so this cannot deadlock. A permit is not held while waiting.
 
-Claims keep work from being wasted; safety does not rest on them (reconciles are checked against their snapshot, entry
-deletes against the entry's revision).
+Claims keep work from being wasted. Installs and deletes do not rest on them for safety (reconciles are checked against
+their snapshot, entry deletes against the entry's revision), but the narrowing of a pass to the keys an earlier one
+deferred does: it is right only because the passes of an entry run one at a time (repair-process 8.1; decided during
+implementation, 2026-12-28).
 
 ### 5.3 Deleting entries in batches
 

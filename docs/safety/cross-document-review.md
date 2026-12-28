@@ -120,9 +120,10 @@ The premises other subsystems take from this:
   copy is in `outbound/` (a load retry waits meanwhile), and a load of the file first drops the store, which,
   holding nothing, completes only once every earlier request is durable (crash-recovery-log.md 5.8). Its saves then
   create records.
-* **Repair waits until the store cannot join T.** An entry is left alone while T's start is at or above the store's
-  forget floor (`RepairTarget.mayJoinTransaction`) and while the store holds a Tx for T or is loading its CRL
-  (`Frontend.mayHoldTransaction`), so no Tx can apply T after a reconcile and have its entry deleted under it. A Tx
+* **Repair waits until the store cannot join T.** An entry is kept while T is within the horizon by the
+  host's clock (`RepairTarget.mayJoinTransaction`), whatever the store's own floor, and an UnackedCommits entry is left
+  alone also while the store holds a Tx for T or is loading its CRL (`Frontend.mayHoldTransaction`), so no Tx can apply
+  T after a reconcile and have its entry deleted under it. A Tx
   finalized while its commit is held has left `transactions` (`Frontend.finalizationDeferred`), so
   `mayHoldTransaction` is false for it, and a reloaded store's floor covers it; repair still cannot lose its update. A
   commit held for its turn is in `heldCommits`, part of `hasPendingCommit`, and a commit waiting in lock order is in
@@ -144,24 +145,27 @@ The premises other subsystems take from this:
 
 ### 2.2 Store identity: restarts, transfers, adoption, rebuild
 
-* Every restart, adoption, transfer-in and same-host reopen builds a new Frontend, whose load floor (load plus `MaxStartLead`, the
-  host's join ceiling, or the arrival margin of `AcceptorSinceMargin` after a move between hosts) covers every T the
-  store may have joined and forgotten in its previous life. `StoreLoader.ArrivedAtFile` is written durably before a
-  moved store can load. The new load floor may sit below the old Frontend's floor (an arrival margin just past, a
-  stalled ceiling renewal), which is sound: it bounds every T the previous life joined, and the old Frontend refused
-  everything below its own floor, so it joined nothing in the gap; repair's `mayJoinTransaction` consumes only entries
-  of transactions the store joined. Every in-memory store state (`failedCommits`, inherited-vote progress) is lost
-  with the Frontend; only what the CRL state, the save file and the copy's phase (its directory) carry survives.
-  A same-host reopen of a store that served (a cancelled shutdown's close and the reconcile's `Load`, an abandoned
-  transfer out's reinstatement, `StoreTransfersOut.reinstateAbandonedOut`, a transfer between two devices of the
-  host) also keeps what the host holds by `StoreId`, which outlives the instance: the status cache, the repair
-  service's state and its requests, which `StoreRouter` routes by `StoreId` when each step is posted, and the
-  admission charges retained for the store. A `ClosePurpose.Reload` close is not one of these: it closes only a store
-  that never recovered (a failed `loadStore`, a failed save-file removal), so it leaves no Tx and no cache entry of its
-  own. A repair snapshot carries the instance that took it (`RepairSnapshot.takenBy`), so one taken before a reopen
-  ends no inherited-growth guard of the next instance (repair-process.md 10.3). A cached non-finalized commit written
-  by the earlier instance's Tx is never self-relayed to the new one for its own driver's prepare (a same-host
-  driver's prepare, transaction-recovery.md 4.2). Every other host-side request answers through `Frontend.post` on the instance that
+* Every restart, adoption, transfer-in and same-host reopen builds a new Frontend, whose load floor (load plus
+  `MaxStartLead`, the host's join ceiling, or the arrival margin of `AcceptorSinceMargin` after a move between hosts)
+  covers every T the store may have joined and forgotten in its previous life. `StoreLoader.ArrivedAtFile` is written
+  durably before a moved store can load. The new load floor may sit below the old Frontend's floor (an arrival margin
+  just past, a stalled ceiling renewal), which is sound: it bounds every T the previous life joined, and the old
+  Frontend refused everything below its own floor, so it joined nothing in the gap. A transaction in the gap, which
+  the old Frontend refused, may be joined by the new one. Repair therefore does not go by the floor of the store as
+  loaded: it keeps an entry until its transaction is past the horizon, and so below every later life's floor, on this
+  host by the same clock and on another by the arrival margin (repair-process.md 5.4). Every in-memory store
+  state (`failedCommits`, inherited-vote progress) is lost with the Frontend; only what the CRL state, the save file
+  and the copy's phase (its directory) carry survives. A same-host reopen of a store that served (a cancelled
+  shutdown's close and the reconcile's `Load`, an abandoned transfer out's reinstatement,
+  `StoreTransfersOut.reinstateAbandonedOut`, a transfer between two devices of the host) also keeps what the host
+  holds by `StoreId`, which outlives the instance: the status cache, the repair service's state and its requests,
+  which `StoreRouter` routes by `StoreId` when each step is posted, and the admission charges retained for the store.
+  A `ClosePurpose.Reload` close is not one of these: it closes only a store that never recovered (a failed
+  `loadStore`, a failed save-file removal), so it leaves no Tx and no cache entry of its own. A repair snapshot
+  carries the instance that took it (`RepairSnapshot.takenBy`), so one taken before a reopen ends no inherited-growth
+  guard of the next instance (repair-process.md 10.3). A cached non-finalized commit written by the earlier instance's
+  Tx is never self-relayed to the new one for its own driver's prepare (a same-host driver's prepare,
+  transaction-recovery.md 4.2). Every other host-side request answers through `Frontend.post` on the instance that
   asked, and the CRL state the new instance recovers stands for the earlier one as a crash's would.
   `StoreRouter.install` over a still-installed store, with no close, is reachable only in tests
   (`TestNetwork.restartStore`): a production load needs the store's executor slot, which a served or closing instance
@@ -587,7 +591,7 @@ Every clock comparison that crosses subsystems, and what bounds it:
 | Inherited-vote gate (`inheritedVotesAfter`: pass start + horizon + 20 s) | rebuilding host against every voter's host | the lead plus one skew, and a second skew |
 | Expiry (`Frontend.pastExpiry`, freeze) | each store's own clock | stores freeze at different moments under skew; the 8 s margin covers the inter-host skew, so an expiry commit exists only past the horizon on every clock (late condition 1). A backward step after a freeze thaws the Tx, breaking the tally's "reported states are final" premise (accepted, paxos-transactions.md) |
 | Repair age gate (60 s) | repairing host's HLC against the marker's start | paces only; the read decides a deletion |
-| Repair `mayJoinTransaction` | the store's own floor | same host |
+| Repair `mayJoinTransaction` (`now - horizon`) | the host's wall clock, the one its stores' floors use, against T's start | same host: as the forget floor's time leg. After a move to another host: inter-host skew below 30 s (the horizon plus the arrival margin) |
 | Repair completion gate | object timestamps, no clock | object timestamps never decrease; a timestamp past T's start does not show T was applied, so the gate relies on T's commit voters applying T before any later write over its locks (2.3) |
 | Rebuild pending-allocation coverage | none | the checkpointed union of listed allocations |
 

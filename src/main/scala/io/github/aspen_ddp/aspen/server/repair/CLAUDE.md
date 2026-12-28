@@ -42,9 +42,11 @@
   counted deferred and left; an UnackedCommits entry's object and a sweep's node wait for the claim. A queued claim or
   permit cannot be withdrawn, so a cancelled scan waits for it and gives it back unused
 - `StoreRepairState` (claims, the UnackedCommits entries under way, one `EntryDeleter` and one `Lap` per tree) is kept
-  per store by `RepairService`, created and dropped with the store's `DeferralState`, so a store that leaves and returns starts both laps at the
-  beginning. One `RepairPermits` serves the whole host (`HostRepairLimits.maxConcurrentRepairs`, 16). `RepairService`
-  never calls permits or claims while holding its own lock
+  per store by `RepairService`, created and dropped with the store's `DeferralState`. A tick (`selectDue`) that finds
+  the store gone drops them, so it returns to new claims and to laps at the beginning; one that leaves and returns
+  between two ticks keeps them all, narrowings included, which stay right even over a copy rebuilt meanwhile
+  (repair-process 8.1). One `RepairPermits` serves the whole host (`HostRepairLimits.maxConcurrentRepairs`, 16).
+  `RepairService` never calls permits or claims while holding its own lock
 - Each object's repair is given up after `StoreRepairer.RepairDeadline` (60 s), counted from when it holds its claim
   and permit: a warning, both released, the entry deferred. The abandoned work may still finish. Its reconcile is
   checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a

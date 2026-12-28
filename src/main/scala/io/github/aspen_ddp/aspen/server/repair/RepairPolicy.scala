@@ -49,7 +49,7 @@ case class RepairPolicy(scanIntervalFloor: Duration,
 
 object RepairPolicy:
 
-  /** About 5 minutes of deferral at the 30 s scan floor, while the store's entries fit in one scan: a scan passes over
+  /** About 5 minutes of deferral at the 30 s scan floor, while the store's entries fit in one scan: the scan reaches
     * an entry once a lap (Lap)
     */
   val DefaultProofAfterDeferrals: Int = 10

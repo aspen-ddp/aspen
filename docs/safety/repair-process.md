@@ -269,9 +269,10 @@ passed over. A reconcile in flight at the cancel still records its result, which
   names this host and the device the store is loaded from here (`RepairTarget.localDevice`, from
   `HostStoreView.storeDevices`). Each batch of entry deletes re-checks it, sharing one read for `OwnershipRecheck`
   (1 s). A failed check leaves the batch's entries and abandons the rest of the scan. A suspect's repair has a fence of
-  its own, checked at its start and before its delete in the same way. So a superseded copy (left on a device declared
-  failed, or on another device of the same host) never consumes entries the current copy needs. The bootstrap sweep
-  checks once at its start; it deletes nothing.
+  its own, checked at its start and before its delete in the same way. A batch asks the fence of its first entry: if
+  that is a suspect's, a failed check abandons the suspect's repair, and the scan learns of it at its own next check.
+  So a superseded copy (left on a device declared failed, or on another device of the same host) never consumes
+  entries the current copy needs. The bootstrap sweep checks once at its start; it deletes nothing.
 - **Departure**: the walk checks `abandoned` (cancelled, fence lost, or `!isRepairable`) before it reads a node and
   before it starts an entry, and a repair checks it again before it asks for a permit and once it holds one. A suspect's
   repair also stops for good once the store's kept state (4.1) has been dropped, even if the store has returned. The
@@ -338,8 +339,10 @@ A part whose walk read the tree but reached no entry starts its next part at the
 past the scan's deadline. The unreadable node may stay so for long, and the entries before it must not wait for it. A
 part that reached an entry keeps the position, even if no permit was free for it, and so does one that never read.
 
-Each tree has a share of every scan because ObjectIds are random: under a steady load new ErrorTree entries keep landing
-ahead of the walk, and without `ErrorTreeShare` the UnackedCommits entries might wait until the load stops.
+Each tree normally has a share of every scan because ObjectIds are random: under a steady load new ErrorTree entries
+keep landing ahead of the walk, and without `ErrorTreeShare` the UnackedCommits entries might wait until the load
+stops. The share stops only new entries: ErrorTree work still running at 60 s, such as a repair whose
+`allocationTree.get` hangs, is waited for and can use up the rest of the scan (13).
 
 ### 5.2 ErrorTree entry (phase A): `repairErrorEntry`
 
@@ -427,28 +430,41 @@ else: S cannot join T any more (5.4), so no Tx of S looks it up.
 ### 5.4 Waiting until the store can no longer join the transaction
 
 Both kinds of entry are left for a later pass while `RepairTarget.mayJoinTransaction(store, start)` holds: the entry's
-transaction started at or above the store's forget floor (`StoreRouter.mayJoinTransaction` =
-`!Frontend.belowForgetFloor(start)`). The floor (`Frontend.forgetFloorMillis`) is the latest of `now - horizon`
-(`TransactionHorizon.Horizon`, 20 s), the store's load floor and the status cache's eviction watermark. The load floor
-(`loadFloorMillis`) is the load plus `MaxStartLead`, or the join ceiling the store's previous life on this host ran
-under when lower (`JoinCeiling.boundAtLoad`), and at least an arrival from another host plus
-`RebuildingStore.AcceptorSinceMargin` (10 s); a load within that margin of the arrival uses the load plus the margin.
-At or above the floor, a replayed prepare could still create a Tx for T at the store after the scan's
-`holdsTransaction` check, apply T after the reconcile, and the entry would be deleted under that apply. Below it the
-store refuses every prepare for a transaction it does not hold (`Frontend.receivePrepare`, `refusePrepare`), and a
-store never rejoins a transaction it forgot. The one Tx created below the floor is a rebuilt store's muted Tx for a
-transaction started before its acceptor (`acceptorSince`, `Frontend.createTx`): it takes no part and applies nothing
-(`Tx.muted`), at most proving the commit to its driver, and it is forgotten once its objects load unless proven
-committed (`Frontend.forgetMuted`); while it exists, `holdsTransaction` skips the UnackedCommits entry. The wait is at most the horizon plus `MaxStartLead` (2 s) plus clock skew (the margin is
-shorter than the horizon). For an ErrorTree entry the check uses
-`missedTimestamp`, the newest merged miss; older merged misses started earlier and are below the floor too.
-Only the entry's delete waits: its listed object is still reconciled while the store may join. A reconcile is safe at
-any time (installing committed state is what every pass does, and the bootstrap sweep reconciles with no such gate);
-what the floor protects is the entry outliving a late apply, and the entry is kept. Without this, an object written
-more often than the floor's lag keeps its entry joinable for as long as the writes go on (every mark moves
-`missedTimestamp` forward) while the store, behind on the object, votes abort on each write: margin lost to
-asynchrony alone. An object the AllocationTree does not list still waits whole, since its handling may delete the
-store's copy.
+transaction T started within the horizon (`TransactionHorizon.Horizon`, 20 s) before now, by this host's wall clock
+(`StoreRouter.mayJoinTransaction`). Until then a replayed prepare could still create a Tx for T at the store after the
+scan's `holdsTransaction` check, apply T after the reconcile, and the entry would be deleted under that apply.
+
+T's age alone decides, whether or not the store is loaded or would refuse T now. A store refuses every prepare for a
+transaction it does not hold that started below its forget floor (`Frontend.receivePrepare`, `refusePrepare`). The
+floor (`Frontend.forgetFloorMillis`) is the latest of `now - horizon`, the store's load floor and the status cache's
+eviction watermark. The load floor (`loadFloorMillis`) is the load plus `MaxStartLead`, or the join ceiling the store's
+previous life on this host ran under when lower (`JoinCeiling.boundAtLoad`), and at least an arrival from another host
+plus `RebuildingStore.AcceptorSinceMargin` (10 s); a load within that margin of the arrival uses the load plus the
+margin. So the load floor can drop when the store is loaded again on this host: a load 9 s after an arrival gives a
+floor 19 s after it, one 5 s later may give a floor 16 s after it. A transaction the first life refused can be joined
+by the second. The age is what no later life forgets:
+
+- **On this host**, every life's floor is at least `now - horizon`, by the same clock and the same horizon, and that
+  only rises (a clock stepped back aside, as for the forget floor itself). A start below it at the check is below the
+  floor of the store as loaded then and after every later load.
+- **On another host**, the store arrives after the check, and its floor there is at least the arrival plus 10 s by
+  that host's clock. T started more than 20 s before the check, so it is below that floor unless the two clocks differ
+  by 30 s, far more than the 8 s of skew the arrival margin allows for.
+
+The one Tx created below the floor is a rebuilt store's muted Tx for a transaction started before its acceptor
+(`acceptorSince`, `Frontend.createTx`): it takes no part and applies nothing (`Tx.muted`), at most proving the commit
+to its driver, and it is forgotten once its objects load unless proven committed (`Frontend.forgetMuted`); while it
+exists, `holdsTransaction` skips the UnackedCommits entry.
+
+The wait is at most the horizon plus `MaxStartLead` (2 s) plus clock skew (the margin is shorter than the horizon).
+For an ErrorTree entry the check uses `missedTimestamp`, the newest merged miss; older merged misses started earlier
+and are past the horizon too. Only the entry's delete waits: its listed object is still reconciled while the store may
+join. A reconcile is safe at any time (installing committed state is what every pass does, and the bootstrap sweep
+reconciles with no such gate); what the wait protects is the entry outliving a late apply, and the entry is kept.
+Without this, an object written more often than once a horizon keeps its entry joinable for as long as the writes go
+on (every mark moves `missedTimestamp` forward) while the store, behind on the object, votes abort on each write:
+margin lost to asynchrony alone. An object the AllocationTree does not list still waits whole, since its handling may
+delete the store's copy.
 
 ### 5.5 Entry deletion and its guard
 
@@ -520,8 +536,10 @@ leaves the entry to the scan.
 
 Two things could lose an entry: deleting it without a complete repair, or deleting it when it records a later miss
 than the repair covered. Every delete, a scan's or a suspect's, follows a complete result of its own pass (E8) and
-requires the revision that pass was given (E9). A mark written after that revision moves it, so the delete fails. That
-leaves these cases:
+requires the revision that pass was given (E9). A mark written on an ErrorTree entry after that revision moves it, so
+the delete fails. A repeated mark leaves a held UnackedCommits entry as it is (`MissedUpdateMarker`), and need not
+move it: it names the same transaction, which committed before the entry was first written and so before the repair's
+read. That leaves these cases:
 
 - **Batched deletes.** A batch requires every entry's own revision and commits whole or not at all, so it deletes no
   entry that a single delete would have left. An entry counts as deleted only once its transaction committed, so
@@ -536,10 +554,10 @@ leaves these cases:
   still at the revision whose repair was complete, so the delete is right whenever it lands. Its caller treats the entry
   as still there, which costs at most another pass.
 - **An entry running on after its scan was cancelled.** Nothing it relies on expires. An UnackedCommits entry's
-  transaction was below the forget floor, so the store cannot join it (5.4; across a reopen, cross-document-review.md
-  2.2), and the store did not hold it. What its scan's `completedAt` says of an object stays true, since the argument
-  of 5.3 does not depend on when phase B looks. Only that scan's phase A writes to it, and that had ended. The fence
-  and the revision guard its delete, and a later scan leaves it alone (`unackedUnderWay`).
+  transaction was past the horizon, so no life of the store can join it (5.4), and the store did not hold it. What its
+  scan's `completedAt` says of an object stays true, since the argument of 5.3 does not depend on when phase B looks.
+  Only that scan's phase A writes to it, and that had ended. The fence and the revision guard its delete, and a later
+  scan leaves it alone (`unackedUnderWay`).
 - **Resumed laps.** A lap's position decides only which entries are looked at and when. No entry is removed for being
   before it or not found by a walk. A lost or reset position costs a walk over entries already handled. A cancelled
   scan moves only its own part, which the next part no longer looks at, so it cannot carry the lap past entries it did
@@ -548,12 +566,21 @@ leaves these cases:
 - **Suspects beside scans.** Both use the same repair, under one claim per object, and one deleter. If a suspect
   deletes an entry a scan has read, the scan's delete finds it gone and records nothing, so phase B reads the object
   again. If a scan holds an older `ValueState` of an entry than a suspect repaired, its delete fails on the revision.
-- **A store that leaves and returns.** Its entries stay. New kept state (4.1) shares no claims, laps, deleters or
-  deferral records with the old, so an old repair and a new one can run at once; each is guarded by its snapshot, and
-  neither narrows the other. A step of an old repair that reaches a store no longer here fails (4.4). An old scan's
-  delete may still commit: the fence found the store owned here, and the repair was complete, its backend write
-  included, so a copy that moved carries the repaired state, and a rebuild that began since reads the object after the
-  missed transaction committed (E1).
+- **A store that leaves and returns.** Its entries stay. If a tick (`RepairService.selectDue`) finds it gone, its kept
+  state (4.1) is dropped and it returns to a new one, which shares no claims, laps, deleters or deferral records with
+  the old. An old repair and a new one can then run at once; each is guarded by its snapshot, and neither narrows the
+  other. If it returns between two ticks it keeps its kept state, so its repairs go on under the same claims and laps,
+  as if it had not left; 8.1 says why a kept narrowing is still right. A step of an old repair that reaches a store no
+  longer here fails (4.4).
+- **A delete that lands after the store left.** The fence found the store owned here, and the repair was complete, its
+  backend write included, so a copy that moved carries the repaired state. A rebuild needs the entry no more, even one
+  that began before the delete landed, or that was paused and resumes from its checkpoint. The entry, at the revision
+  deleted, was observed by its repair while the old copy was served here, and a rebuild reads nothing until that copy
+  is out of service. Every transaction the entry records had committed by then, so every read of the rebuild reflects
+  it (E1), those before a pause included. A checkpoint of an earlier Rebuilding episode, whose reads might be older, is
+  discarded (`RebuildingStore.walkPass`). A mark for a later transaction moves the revision, and the delete fails.
+  This rests on a copy being out of service before its successor is built, with the exceptions accepted in
+  [cross-document-review.md](cross-document-review.md) 2.2.
 
 ---
 
@@ -810,8 +837,8 @@ deleted. A listed occupant is logged as an error and left.
 | M9 | A copy is never created without its refcount, never while the object level is locked, never if the store deleted it after the snapshot | `Reconcile.plan`, `planData`, `planKeyValue` | Resurrecting a deleted slice |
 | M10 | No repair write for an object being deleted on the store; `repairDelete` refused while the object is in use | `Frontend.reconcileForRepair`, `deleteObjectForRepair` | Writing after a deletion; a delete racing a read, commit or transaction |
 | M11 | Skip an UnackedCommits entry while the store holds T (or is loading its CRL) | `Frontend.mayHoldTransaction` | Repair racing the Tx that applies T; deleting an entry a recovered vote still needs to look up |
-| M12 | Leave entries while the store may still join their transaction | `RepairTarget.mayJoinTransaction` | A replay's Tx applying T after the reconcile and the entry being deleted under it |
-| M13 | Compare-and-delete on the entry's revision, in a batch too; every mark rewrites the entry | `deleteEntriesIfUnchanged`, `deleteEntryIfUnchanged`, `MissedUpdateMarker.writeBatch` | Dropping an entry a mark rewrote after the read, older marks included |
+| M12 | Leave entries while their transaction is within the horizon, so that the store, as loaded now or later, may still join it | `RepairTarget.mayJoinTransaction` | A replay's Tx applying T after the reconcile and the entry being deleted under it |
+| M13 | Compare-and-delete on the entry's revision, in a batch too; every mark rewrites an ErrorTree entry (a repeated one for an UnackedCommits entry names the same transaction and leaves it) | `deleteEntriesIfUnchanged`, `deleteEntryIfUnchanged`, `MissedUpdateMarker.writeBatch` | Dropping an entry a mark rewrote after the read, older marks included |
 | M14 | Completion requires the read to be at least as new as the entry's timestamp | `repairUpdate` | Dropping an entry when the read cannot reflect the miss |
 | M15 | Proof transactions for locked parts: in the same pass under a write hold (M21), else after `proofAfterDeferrals` passes | `RepairProofs.proveHeld`, `prove` | Waiting forever on a hot lock |
 | M16 | Parking a persistently stale repair until the object settles, until a complete pass; stale passes keep the lock-deferral count | `Frontend.parkRepair`, `DeferralState.record`/`recordStale` | Retrying forever an object always busy at install, or alternating busy and locked |
@@ -854,11 +881,18 @@ when the store leaves the repairable set (`server/repair/DeferralState.scala`). 
 - **A narrowed pass leaves out no miss.** A pass is narrowed only if it observed the entry at the same revision as the
   pass that recorded the narrowing, and that pass had settled everything else recorded by that revision. This holds
   although repairs run side by side: the passes of an entry run one at a time, each observing and recording under its
-  object's claim; a repair given up records nothing more, and that is so before its claim is released; and a store
-  that returns has a new `DeferralState` with new claims (4.1). A lap may end while a suspect's pass runs, and prune
+  object's claim; a repair given up records nothing more, and that is so before its claim is released. A
+  store that leaves and returns is covered below. A lap may end while a suspect's pass runs, and prune
   the entry's record if the entry was missing from the tree when the lap's walk came by (an earlier pass's delete had
   landed), or if the pass began just as the lap ended. What the pass then records has no revision beside it. A missing
   revision therefore counts as a changed one, and the next pass reconciles the whole object.
+- **A store that leaves and returns** has a new `DeferralState` with new claims if a tick found it gone, and nothing is
+  narrowed. If it returns between two ticks it keeps both (4.1), so its passes still run one at a time. Then either the
+  same copy is back, holding what the earlier pass settled, or a copy rebuilt in between. For the rebuilt one, the pass
+  that recorded the narrowing observed the entry's revision while the old copy was served here, before the rebuild read
+  anything, so every read of the rebuild reflects all that the entry records at that revision (5.7, a delete that lands
+  after the store left). A later mark moves the revision and ends the narrowing. A kept UnackedCommits narrowing holds
+  for the same reason, as its entry only ever names one transaction.
 - An UnackedCommits entry needs no revision: it is never rewritten in place, and one written again under the same key
   names the same transaction and so the same miss. A sweep's passes are never narrowed. Pruning either beside a
   running pass loses only counts.
@@ -867,7 +901,7 @@ when the store leaves the repairable set (`server/repair/DeferralState.scala`). 
   attempt that completes the object therefore forgets the entry and counts nothing; only a failed attempt (an
   exceptional case: too few stores answered, the drain or a read timed out, the proof aborted) leaves a lock-deferred
   pass counted toward `proofAfterDeferrals`. With holds in place the count is the fallback, not the normal path.
-- The scan passes over an entry once a lap, so while a lap takes several scans the counts grow once a lap, not once a
+- The scan reaches an entry once a lap, so while a lap takes several scans the counts grow once a lap, not once a
   scan. A suspect's passes count too.
 
 ### 8.2 Parking (persistently stale objects)
@@ -1205,7 +1239,7 @@ consumed. The work is three tests per deletion on a store never rebuilt.
 | E8 | An entry is removed only after every object it names was reconciled completely (or was completed by phase A of the same scan at a timestamp at least the entry's), or was proven deleted and dropped. | 5.2, 5.3, 5.7, M17, M22 |
 | E9 | An entry is removed only if it has not been rewritten since its repair was given it, and only after the fence, checked before its batch and before a failed batch's single deletes, found that the store's pool entry names this host and device. | M13, M18 |
 | E10 | An entry whose repair fails, is deferred, is stale or is given up stays. | 5.2, 5.3, 5.7 |
-| E11 | An UnackedCommits entry is not acted on while the store holds T or is loading its CRL; no entry is deleted while the store may still join its transaction (5.4). | M11, M12 |
+| E11 | An UnackedCommits entry is not acted on while the store holds T or is loading its CRL; no entry is deleted while the store, in this life or a later one, may still join its transaction, which its age decides (5.4). | M11, M12 |
 | E12 | Repair proofs never create entries; entry deletes create entries only one level closer to the bootstrap pool. | M20 |
 | E13 | A complete result implies a read at least as new as the entry's timestamp. | M14 |
 | E14 | Missing or failed metadata, policy or limits never stops a scan. | `RepairService.refreshPolicies`, `refreshLimits` |
@@ -1311,9 +1345,10 @@ such a read fails with `ReadTimeout` and stops its driver (`ReadManager.read`, `
 deadline also covers resolving the pool's IDA when it is not cached, `BaseAspenClient.resolveIdaWithin`), and the
 entry is deferred as for an `InvalidObject` short of a deletion proof (`repairListed`; `repairAbsent` defers on any
 failure of its deciding read that proves nothing; a timeout of its follow-up `repairUpdate` fails the callback,
-logged, with the same effect). Each stuck object so costs one bounded wait of one slot and one permit per lap, and
-leaves no read behind. The other slots go on meanwhile, and a scan that runs out of time on stuck objects resumes
-after them, so they keep no later entry waiting for good. Tree reads are not timed: 12.7.
+logged, with the same effect). Each stuck object so costs one or two bounded waits of one slot and one permit per pass
+(`repairAbsent` may read twice), and leaves no read behind. The scan makes one pass over it a lap; as a suspect it may
+be tried again after each cooldown. The other slots go on meanwhile, and a scan that runs out of time on stuck objects
+resumes after them, so they keep no later entry waiting for good. Tree reads are not timed: 12.7.
 
 ### 12.9 More scenarios
 
@@ -1328,7 +1363,7 @@ after them, so they keep no later entry waiting for good. Tree reads are not tim
 | FSIF has no free extent at install | `backend.repair` fails; the entry stays. |
 | A proof aborts every time | Under a hold a proof contends only with an admitted writer arriving late, a writer at a store that did not open the hold, a recovered Tx, or another repairer's proof (8.4); each aborted held proof leaves the held reconcile's result, and the pass is counted (8.1). At `proofAfterDeferrals`, `prove` returns nothing and the pass's result stands; each later pass retries. A lock held at every attempt starves the part. |
 | The repairer dies, or loses its messages, mid-hold | Each store's hold expires within its limit plus a heartbeat (about 3 s); the held writers then vote as they would have. The entry stays for the next pass. |
-| Clock skew | The age gate uses this host's HLC against the marker's; `mayJoinTransaction` uses this host's wall clock against T's start. Laps, deadlines and cooldowns use no clock of another host. The reconcile guards use revisions and transaction ids. |
+| Clock skew | The age gate uses this host's HLC against the marker's; `mayJoinTransaction` uses this host's wall clock, the one its stores' forget floors use, against T's start, and across a move relies on two hosts' clocks differing by less than 30 s (5.4). Laps, deadlines and cooldowns use no clock of another host. The reconcile guards use revisions and transaction ids. |
 
 ---
 
@@ -1336,14 +1371,27 @@ after them, so they keep no later entry waiting for good. Tree reads are not tim
 
 - **Bootstrap tree sweep staleness window** (10.1): a missed untracked write to the bootstrap pool's own trees stays
   unhealed until the store's next sweep, about one `bootstrapSweepInterval` (60 s) plus a tick.
-- **Many unreadable objects** (12.8): each holds a slot of its scan and one of the host's permits for
-  `ObjectReadTimeout` once a lap, which slows the other repairs of the host.
+- **Many unreadable objects** (12.8): each holds a slot of its scan and one of the host's permits for one or two
+  `ObjectReadTimeout`s a pass, once a lap and, for a suspect, again after each cooldown, which slows the other repairs
+  of the host.
 - **A hung ErrorTree read uses up its scan** (12.7): while an ErrorTree node in a store's range stays unreadable, the
   store's UnackedCommits entries are not repaired. Such a node is a metadata object below its read threshold, and both
-  trees are in the same pool.
+  trees are in the same pool. ErrorTree work still running when the ErrorTree's share ends does the same to one scan: a
+  repair whose `allocationTree.get` hangs is waited for until its `RepairDeadline`.
 - **Tree reads of timed-out lookups keep running** (12.7): a tree read has no timeout, so during an outage of the
   metadata pool a store whose transactions keep aborting leaves up to one more read running every
-  `SuspectLookupTimeout` (15 s), until the tree is readable again.
+  `SuspectLookupTimeout` (15 s), until the tree is readable again. An `allocationTree.get` whose repair was
+  given up at its `RepairDeadline` keeps running too, one more each time the entry is tried again.
+- **A blind Insert let in by a lower load floor, over a deletion repair installed** (5.4, `Frontend.repairInstalls`):
+  what a store remembers of its repairs' installs is lost at a load. Suppose a store missed T, which blindly Inserts a
+  key, and X, which later deleted it under a required revision. Its load floor refuses both, a repair for an older
+  entry of the object installs X's state, and the entry is deleted. The store is then loaded again with a floor low
+  enough to admit both, and late client prepares for both reach it. X is found applied and T writes the key back,
+  neither is reported, and the store acknowledges both before their finalizers mark it. It then holds the key alone
+  and unrecorded. This needs a load of the store within 10 s of its arrival from another host and another within about
+  8 s of that one, the two applies in that order, and both prepares that late yet acknowledged within `errorTimeout`.
+  A deletion the store itself applied is no such case: its start is below every later load floor, and so is every
+  transaction started before it.
 - **An empty node at a boundary**: the trees belong to the pool, so the deleters of two stores can race on the node
   that holds the boundary between their key ranges and leave it empty with no removal started. It costs one node.
   Readers step over it, and it is removed when a later entry in its range is deleted. A delete given up at its

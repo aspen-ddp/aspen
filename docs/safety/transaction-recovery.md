@@ -433,8 +433,9 @@ entry)", charged to `CrlAdmission` and carrying T's start (crash-recovery-log.md
   a late commit applies T through the entry, which is the update the store lacks. Its vote has held its locks since,
   so its apply is a live voter's; a blind Insert of a key whose later deletion repair installed there is applied and
   reported, so the store is marked (transaction-requirements.md 9.4). A replay that voted abort applies nothing, and the entry's
-  reconcile installs T; repair leaves the entry until the store can no longer join T
-  (`RepairTarget.mayJoinTransaction`).
+  reconcile installs T; repair keeps the entry until T is past the horizon by the host's clock,
+  so that no later life of the store, whose load floor may be lower than this one's, can join T
+  (`RepairTarget.mayJoinTransaction`, repair-process.md 5.4).
 
 ## 6. Expiry (situation 8)
 

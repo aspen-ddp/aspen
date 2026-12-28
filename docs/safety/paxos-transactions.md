@@ -1132,10 +1132,39 @@ its driver the Tx's own resolution, unless a driver of the store already holds t
 (`Frontend.onKnownCommitHeld` -> `Store.finalizeHeldCommit` -> `finalizeExpiryCommit`), and that driver finalizes T;
 its `TxFinalized` ends T at every holder. Safe: the Tx's resolution is a real outcome, and finalization actions are
 idempotent and at-least-once. Not gated on the Tx being idle, since the other holders' outcome-less takeover drivers
-keep it busy: a deciding driver still alive and stalled gains a duplicate finalizer per holder, and a finalization
-whose `TxFinalized` was lost here runs again (with marks and entries for stores that forgot T, the cost of repair
-passes), only on this path. HorizonIntegrationSuite "a committed transaction whose driver dies mid-finalization past
-expiry is finalized by its holders".
+keep it busy. A finalization whose `TxFinalized` was lost here runs again (with marks and entries for stores that
+forgot T, the cost of repair passes), only on this path. HorizonIntegrationSuite "a committed transaction whose driver
+dies mid-finalization past expiry is finalized by its holders".
+
+*A live finalizer is left to finish.* A finalization can outlast expiry with its driver alive (a bulk delete's
+deletions wait their turn). `TxHeartbeat.finalizing` says that its sender resolved T committed, has not finalized it,
+and no finalizer of its has failed. A holder that heard one, from a store of any pool, within `Frontend.driverSilence`
+(`Host.txHeartbeatTimeout`, 5 s) does not call `onKnownCommitHeld` (`Tx.finalizerAlive`). Nothing else in expiry
+depends on the flag: the freeze, the queries, every `ExpiryTally` rule. Safe: it only delays a takeover that no
+argument needs at any given moment, and changes no vote, outcome or discard.
+- Its driver dies: the heartbeats stop, and a holder takes over at the first round to end more than 5 s later. Rounds
+  are at most 8 heartbeats apart, so within about 14 s.
+- Its finalizer fails: the flag is off from the first failure, and the holders finalize T as above, one each.
+- Its finalizer hangs without failing: no other store finalizes T while its host lives. It is alarmed
+  (`FINALIZATION STALLED`). Accepted (section 12).
+
+*A finalizer that takes over asks before it marks.* The stores may have acknowledged T long ago, to another driver, so
+the marker of a finalizer started by `finalizeExpiryCommit` (a held commit, or one decided by expiry) could take every
+store as having missed T. Its driver therefore sends a `TxPrepare` to every data store it has no `TxCommitted` from
+(`TransactionDriver.requestAcknowledgements`), and the marker counts the answers that arrive within its `errorTimeout`
+(2 s). A store that applied T and holds it answers `TxCommitted`, frozen or not; one still applying T answers when done;
+one that forgot T and has its outcome cached as finalized relays it, and the driver finalizes late, writing nothing; one
+that forgot T altogether, missed it or is down does not answer, and is marked. Safe:
+- only a store's own `TxCommitted` clears it, under the rules a first driver uses;
+- the prepare cannot change the outcome: the driver is resolved and proposes nothing more, a frozen acceptor promises
+  nothing, and no store below its floor joins T;
+- the late relay comes only from a real `TxFinalized` or late outcome, so another finalizer completed every action;
+- a lost prepare or a late answer costs a needless mark, never a missing one, so it is sent once.
+
+HorizonIntegrationSuite "a commit whose live driver finalizes slowly past expiry is finalized by no other store until it
+dies", "a takeover past expiry marks a store that missed the transaction", "a live driver whose finalizers fail does not
+keep the other holders from finalizing past expiry" and "a commit decided by expiry marks only the store that missed the
+transaction".
 
 *Drivers and the client past expiry.* A driver past the horizon plus the margin with no outcome is stopped and removed
 once its store holds no Tx for T (`Store.removeExpiredDrivers`); one with an outcome keeps finalizing.
@@ -1288,6 +1317,8 @@ transaction eventually resolves without operator action given a healthy quorum.
   committed Tx waiting in lock order (9.1) waits as long as those locks (for good behind an undecidable holder); new
   votes colliding with it wait at most `Tx.CollisionWait`, then vote abort.
 * **Finalization stalls.** A finalizer failing on every attempt keeps its transaction unfinalized (alarmed after 60 s).
+  One that hangs without failing does too, while its host lives: its driver says it is finalizing, so past expiry no
+  other holder takes over (10.10).
 * **`lastProposer` redirect.** A client retransmit can redirect a store's `TxCommitted` to a dead leader; the store
   then gets an extra ErrorTree mark and repair (10.1).
 * **Re-adoption inside the horizon.** If `t` commit voters per object all miss `TxFinalized` (lost messages, or

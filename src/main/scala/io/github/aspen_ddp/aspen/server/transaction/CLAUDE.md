@@ -299,9 +299,14 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   answer no takeover driver's Paxos, and once the caches forget T no relay tells it either. Unless a driver of its
   store holds the outcome, the store's driver takes the Tx's own resolution and finalizes T
   (`Frontend.onKnownCommitHeld` -> `Store.finalizeHeldCommit` -> `finalizeExpiryCommit`). Not gated on idleness:
-  outcome-less takeover drivers keep every holder busy. A live stalled driver so gains duplicate finalizers, and a
-  finalization whose TxFinalized was lost runs again: idempotent actions, rare path. HorizonIntegrationSuite "a
+  outcome-less takeover drivers keep every holder busy. Not called while a driver was heard within `driverSilence` (5 s)
+  to say it is finalizing T (`TxHeartbeat.finalizing`, `Tx.finalizerAlive`): a slow finalization (a bulk delete's) is
+  left to it, a dead one is taken over within about 14 s, a failed one clears the flag, and a hung one is only alarmed.
+  A finalization whose TxFinalized was lost runs again: idempotent actions, rare path. HorizonIntegrationSuite "a
   committed transaction whose driver dies mid-finalization past expiry is finalized by its holders"
+- A finalizer started by `finalizeExpiryCommit` did not hear the `TxCommitted`s sent to earlier drivers, so its driver
+  asks every store it has none from (`TransactionDriver.requestAcknowledgements`, one `TxPrepare` each); without it the
+  marker would mark every store. A lost answer costs a needless mark, never a missing one
 - `Discard`: an abort voter, a Tx with no vote, a prover or a muted Tx is discarded at once. A commit voter
   (`needsUnackedCheck`, which covers expiring Txs too) first looks up its entry: none found by a lookup started after
   the decision discards it; one found applies T and concludes it as a late commit; a failed lookup keeps it holding and

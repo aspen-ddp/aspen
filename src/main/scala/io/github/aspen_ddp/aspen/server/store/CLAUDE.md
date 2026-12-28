@@ -254,8 +254,8 @@
   (`ExpiryTally`): adopt an outcome, decide commit (resolve it at every store, apply it, and have the store's driver
   finalize it: `onExpiryCommit`), keep holding, or discard (`expireTransaction`: locks and objects released, CRL
   state deleted, status cache untouched; a commit vote only once a later UnackedCommits lookup finds no entry; a
-  resolved Tx concludes as finalized; a known commit whose whole round held is finalized by the store's driver:
-  `onKnownCommitHeld`). Then
+  resolved Tx concludes as finalized; a known commit whose whole round held is finalized by the store's driver,
+  unless a live driver says it is finalizing it: `onKnownCommitHeld`, `Tx.finalizerAlive`). Then
   `removeExpiredDrivers` stops each driver past the horizon with no outcome whose store holds no Tx for it. Store
   takes `heartbeatPeriod` and a `wallClockMillis` test seam for this
 

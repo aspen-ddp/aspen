@@ -150,6 +150,10 @@ not refreshed by client prepares (otherwise a transaction whose leader is offlin
 learn-only drivers' prepares and heartbeats (otherwise a secondary-pool driver would keep primary stores from taking
 over), nor by `TxCommitted` or status requests. A new or recovered `Tx` starts with `lastEvent = now`.
 
+A heartbeat also says whether its driver is finalizing T (`TxHeartbeat.finalizing`: resolved committed, not finalized,
+no finalizer failed). `Tx.receiveHeartbeat` notes when it last heard so, from a store of any pool, a learn-only driver's
+included since that finalizes too. It is no driver activity in the sense above; only expiry reads it (section 6).
+
 Suppression of duplicate recovery drivers is probabilistic: the first recovery driver's prepares refresh the other
 stores' idle timers, so usually one emerges. If several start, Paxos arbitrates (4.3); each that learns commit runs
 its own finalizer (4.4).
@@ -317,11 +321,13 @@ the client.
   or at once if nothing needed committing, and again on every later prepare. The last proposer is the sender of the
   latest prepare it saw (initially the designated leader); a `TxResolved` does not change it, so a store that never
   got the finalizing driver's prepare acknowledges another driver, and the finalizing one marks it (an extra repair
-  pass). Its `objectCommitErrors` are the objects uncommittable at apply time (not those a recovered commit vote
-  takes as applied), plus each object on which it applies a blind Insert of a key absent before the apply where a
-  later deletion of the key may already have applied (7.4), plus those whose backend commit failed; a store that
-  applies nothing (it holds an applied stub, its entry is not owed to it, or it is a recovered Tx that did not vote
-  commit, `Tx.doCommit`) reports every object it changes.
+  pass). A driver given a commit past expiry asks for the acknowledgements it has not had
+  (`TransactionDriver.requestAcknowledgements`, section 6), so it marks only stores that do not answer in time. Its
+  `objectCommitErrors` are the objects uncommittable at apply time (not those a recovered commit vote takes as
+  applied), plus each object on which it applies a blind Insert of a key absent before the apply where a later
+  deletion of the key may already have applied (7.4), plus those whose backend commit failed; a store that applies
+  nothing (it holds an applied stub, its entry is not owed to it, or it is a recovered Tx that did not vote commit,
+  `Tx.doCommit`) reports every object it changes.
 * `commitVoters(voters, incarnations)`: `voters` is `Some(set)` if the prepare replies of this driver's current round
   (`peerDispositions`, reset by `nextRound`) hold commit votes reaching the write threshold for every referenced
   object (`countedCommitVoters`), else `None` (the outcome came from another
@@ -464,6 +470,14 @@ Mechanism and proofs: paxos-transactions.md (transaction horizon), `server/trans
   the deciding store resolves T at every store and its driver finalizes it, so its marks repair the stores that never
   applied it), holds, or discards. A Tx that knows its outcome concludes once more than `w - t` primary stores are
   non-holders (`Tx.concludeKnownOutcome`); one that does not holds while a store is silent.
+* A Tx that knows T committed and whose whole round held has its store finalize T, since the driver may be dead
+  (`Frontend.onKnownCommitHeld` -> `Store.finalizeHeldCommit`), unless a driver said within `txHeartbeatTimeout` that it
+  is finalizing T (`Tx.finalizerAlive`). So a slow finalization is left to its driver; a dead one is taken over within
+  about 14 s (5 s of silence, a round of up to 8 heartbeats, and a heartbeat), a failing one as before. One that hangs
+  without failing is not taken over while its host lives (section 11).
+* A driver that finalizes past expiry, for either reason, first asks every store it has no `TxCommitted` from
+  (`TransactionDriver.requestAcknowledgements`), so the marker does not take a store that acknowledged T to an earlier
+  driver as having missed it. The argument is in paxos-transactions.md 10.10.
 * A discard of a commit vote (`needsUnackedCheck`) first waits for an UnackedCommits lookup started after the
   decision: no entry discards it, an entry applies T as a late commit (own or unknown incarnation) or concludes it
   with nothing applied (another incarnation), a failed lookup keeps it holding. Discarding releases locks and objects,
@@ -815,7 +829,8 @@ lookup that finds no entry.
   heard of is never started (a client crash before any prepare arrives: nothing committed). Past the horizon a Tx
   that cannot learn its outcome ends by expiry, or holds if undecidable. A Tx that knows T committed but whose peers
   still hold it past expiry cannot rely on a takeover driver (frozen peers answer no Paxos, the caches may have
-  forgotten T): its store finalizes T itself once a whole expiry round holds (paxos-transactions.md 10.10).
+  forgotten T): its store finalizes T itself once a whole expiry round holds and no driver has said for
+  `txHeartbeatTimeout` that it is finalizing T (paxos-transactions.md 10.10).
 * **Vote persistence.** A counted commit vote is in the voter's CRL until the voter learns the outcome, its backend
   commits succeed, or the voter is rebuilt. It survives host and store
   restarts and is relocked on load before any new transaction can touch the same objects. A state kept past
@@ -896,7 +911,10 @@ Notation: L = designated leader store/driver; S = a participant store; D2 = a re
 * **Finalization action that keeps failing or retrying**: the finalizer is restarted with backoff, the driver keeps
   heartbeating, stores keep T's Tx, CRL state and admission (locks were released on apply). The marker runs in
   parallel with it, so missed stores are marked during the stall. A host lacking an action's type stalls T, alarmed,
-  until a driver that has the type finalizes it (mixed-version support is in Backlog.txt).
+  until a driver that has the type finalizes it (mixed-version support is in Backlog.txt). Past expiry its heartbeats no
+  longer say it is finalizing, so the other holders finalize T.
+* **Finalization slower than expiry** (deletions waiting their turn in a bulk delete): the heartbeats say it is
+  finalizing, so no holder starts a second one, which would repeat its work.
 * **Marker write that cannot succeed** (metadata pool without a write quorum): retried with backoff; finalization and
   forgetting wait, alarmed after 60 s. A permanent failure restarts the finalizer.
 
@@ -933,6 +951,8 @@ Notation: L = designated leader store/driver; S = a participant store; D2 = a re
   missed stores unrepaired.
 * An action failing on every attempt (a deterministic bug, a type no host can load) stalls its transaction for good,
   alarmed.
+* A finalizer that hangs without failing keeps its transaction unfinalized while its host lives, alarmed the same way:
+  its driver's heartbeats say it is finalizing, so no other store takes over past expiry (section 6).
 * Every unacknowledged counted voter gets one UnackedCommits entry per transaction (one per silent store when the
   voters are unknown), costing a marker batch slot, a tracked delete at repair, and a stub until the horizon plus the
   margin.

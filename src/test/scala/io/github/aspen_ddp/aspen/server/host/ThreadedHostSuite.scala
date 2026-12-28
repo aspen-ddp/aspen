@@ -22,8 +22,12 @@ class ThreadedHostSuite extends IntegrationTestSuite:
 
   /** The client records its own outcomes, as a production client does. It learns a commit from the stores' votes,
    *  before they apply it, so a read straight after one can find the commit's locks on the old revision: only a client
-   *  that knows the commit re-reads those stores (awaitCommit) rather than returning the old revision */
-  override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
+   *  that knows the commit re-reads those stores (awaitCommit) rather than returning the old revision.
+   *
+   *  A store that lags here misses overwrites for good, as nothing repairs it, so its marks are dropped: writing them
+   *  could keep the test waiting for ever (HostOptions.recordMissedUpdates) */
+  override def testHostOptions: TestNetwork.HostOptions =
+    super.testHostOptions.copy(clientStatusCache = true, recordMissedUpdates = false)
 
   private val Objects = 20
   private val WritesPerObject = 10

@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMess
 import io.github.aspen_ddp.aspen.client.internal.read.BaseReadDriver
 import io.github.aspen_ddp.aspen.client.ReadDriverClient
 import io.github.aspen_ddp.aspen.client.internal.transaction.{ClientOutcome, ClientTransactionDriver,
-  MissedUpdateFinalizationAction}
+  MissedUpdateFinalizationAction, MissedUpdateMarker}
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.TransactionData
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
@@ -184,6 +184,13 @@ object TestNetwork {
                                  * (Host.Seams.suspectRepairs). Off by default: a test that makes a copy stale expects it,
                                  * and its ErrorTree entry, to stay so until the test repairs it */
                                suspectRepairs: Boolean = false,
+                               /** Missed-update marks are written, as in production. False: they are dropped, for a
+                                 * host on real threads under a test that waits for its transactions to finish. A store
+                                 * thread that lags there really misses updates, those of the ErrorTree's own nodes
+                                 * included, and nothing in this network repairs it. Once two stores have each missed a
+                                 * different write of one node, no mark that needs both keys gets its votes: the marker
+                                 * retries it for good, and the transactions it marks never finalize */
+                               recordMissedUpdates: Boolean = true,
                                /** The hosts' wall clock (Host.Seams.wallClockMillis). The client's transactions start by
                                  * the real one all the same (HLCTimestamp.now) */
                                wallClockMillis: () => Long = () => System.currentTimeMillis())
@@ -245,6 +252,17 @@ object TestNetwork {
     /** Where missed-update marks wait their errorTimeout (MissedUpdateFinalizationAction.execute), if not on the
       * client's own timer: TestNetwork.marksAfterSteps */
     @volatile var markTimers: Option[ManualTimers] = None
+
+    /** Whether missed-update marks are written (HostOptions.recordMissedUpdates). Set before the first mark */
+    @volatile var recordMissedUpdates: Boolean = true
+
+    override private[aspen] lazy val missedUpdateMarker: MissedUpdateMarker =
+      if recordMissedUpdates then
+        new MissedUpdateMarker(this)
+      else
+        new MissedUpdateMarker(this):
+          override def mark(updates: List[MissedUpdateMarker.MissedUpdate],
+                            unacked: List[MissedUpdateMarker.MissedUnackedCommit]): Future[Unit] = Future.unit
 
     override lazy val backgroundTaskManager: BackgroundTaskManager = new BackgroundTaskManager(executionContext):
       override def schedule(delay: Duration)(fn: => Unit): BackgroundTaskManager.ScheduledTask =
@@ -664,6 +682,7 @@ class TestNetwork(executionContext: ExecutionContext,
     clientDriverFactory,
     if hostOptions.clientStatusCache then new TransactionStatusCache() else TransactionStatusCache.NoCache,
     hostOptions.clientSlowOps)
+  client.recordMissedUpdates = hostOptions.recordMissedUpdates
   FinalizerFactory.client = client
 
   /** The CRL of every store the bootstrap host loads */

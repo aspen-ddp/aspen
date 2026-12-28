@@ -306,6 +306,31 @@ class RepairServiceSuite extends IntegrationTestSuite:
       svc.cancel()
       bgTasks.shutdown(FiniteDuration(2, SECONDS))
 
+  test("a store whose scan was held up by entries of earlier scans is due again at the floor, not at the next tick"):
+    val clock = AtomicLong(0L)
+    @volatile var next = ScanResult.Empty
+    val svc = new RepairService(client, HostId.BootstrapHostId,
+                                new FixedTarget { override def repairableStoreIds: List[StoreId] = List(metadataStore) },
+                                BackgroundTaskManager.NoBackgroundTaskManager, () => clock.get):
+      override protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
+        Future.successful(next)
+    val floor = RepairPolicy.Default.scanIntervalFloor
+    def scanned(at: Long, result: ScanResult): Future[ScanState] =
+      clock.set(at)
+      next = result
+      svc.sweep().map(_ => svc.testingOnlyScanStates(metadataStore))
+    for
+      _ <- scanned(0L, ScanResult.Empty)
+      quiet <- scanned(60_000L, ScanResult.Empty)
+      heldUp <- scanned(1_000_000L, ScanResult(0, 0, 0, heldUp = true))
+      both <- scanned(2_000_000L, ScanResult(1, 1, 0, cutOff = true, heldUp = true))
+    yield
+      quiet.currentInterval shouldBe floor * 2
+      heldUp.currentInterval shouldBe floor
+      heldUp.nextDue should be >= 1_000_000L + floor.toMillis * 3 / 4
+      withClue("its errorTree entries, cut off by time, are gone on with at once: "):
+        both.nextDue shouldBe 2_000_000L
+
   /** One store whose scans hang until their deadline, having seen entries when `sawEntries` */
   private class TimingOutService(clock: AtomicLong, bgTasks: BackgroundTaskManager, sawEntries: Boolean)
     extends RepairService(client, HostId.BootstrapHostId,

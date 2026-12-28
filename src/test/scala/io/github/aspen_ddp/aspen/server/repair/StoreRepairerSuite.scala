@@ -3253,6 +3253,79 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       leftAfter shouldBe empty
       target.repairs shouldBe List(objects.head.id, other.id, objects.last.id)
 
+  /** Repairs of objects in `hung` stay open until the test ends them */
+  private class HungTarget(held: HeldRepairs) extends RecordingTarget(List(storeId)):
+    @volatile var hung: Set[ObjectId] = Set()
+    override def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                           p: Promise[ReconcileResult]): Unit =
+      val done = Promise[ReconcileResult]()
+      super.reconcile(sid, snapshot, os, done)
+      val id = os.pointer.id
+      p.completeWith((if hung.contains(id) then held.hold(id) else Future.unit).flatMap(_ => done.future))
+
+  test("while as many UnackedCommits entries of earlier scans as a scan repairs at once run on, a scan starts none"):
+    val held = HeldRepairs()
+    val target = HungTarget(held)
+    val repairer = StoreRepairer(client, target)
+    val control = ScanControl()
+    val state = newState()
+    val deferral = DeferralState()
+    def soon[T](what: String)(f: Future[T]): Future[T] = within(FiniteDuration(10, SECONDS), what)(f)
+    for
+      hung <- allocateObjects(8)
+      others <- allocateObjects(3)
+      _ = target.hung = hung.map(_.id).toSet
+      _ <- Future.traverse(hung.zipWithIndex)((ptr, i) => seedUnackedEntry(i + 1, List(ptr)))
+      first = repairer.scan(storeId, RepairPolicy.Default, deferral, control, state)
+      _ <- held.begun(8)
+      _ = control.cancel()
+      later <- Future.traverse(others.zipWithIndex)((ptr, i) => seedUnackedEntry(i + 20, List(ptr)))
+      errors <- objectsWithEntries(1)
+      second <- soon("the scan held up")(repairer.scan(storeId, RepairPolicy.Default, deferral, state = state))
+      startedMeanwhile = target.repairs.toSet -- hung.map(_.id)
+      third <- soon("the next scan held up")(repairer.scan(storeId, RepairPolicy.Default, deferral, state = state))
+      _ = held.endAll()
+      _ <- first
+      left <- unackedEntries(0)
+      fourth <- soon("the scan that goes on")(repairer.scan(storeId, RepairPolicy.Default, deferral, state = state))
+      leftAfter <- unackedEntries(0)
+    yield
+      withClue("the errorTree part goes on: "):
+        startedMeanwhile shouldBe Set(errors.head.id)
+        second shouldBe ScanResult(seen = 1, repaired = 1, deferred = 0, heldUp = true)
+      third shouldBe ScanResult(seen = 0, repaired = 0, deferred = 0, heldUp = true)
+      withClue("so that the store is not taken for a quiet one: ")(third.foundEntries shouldBe true)
+      left.toSet shouldBe later.toSet
+      fourth shouldBe ScanResult(seen = 0, repaired = 3, deferred = 0, unackedSeen = 3)
+      leftAfter shouldBe empty
+
+  test("a scan's own UnackedCommits entries, or fewer of earlier scans, do not hold it up"):
+    val held = HeldRepairs()
+    val target = HungTarget(held)
+    val repairer = StoreRepairer(client, target)
+    val control = ScanControl()
+    val state = newState()
+    for
+      objects <- allocateObjects(17)
+      _ = target.hung = objects.map(_.id).toSet
+      _ <- Future.traverse(objects.take(7).zipWithIndex)((ptr, i) => seedUnackedEntry(i + 1, List(ptr)))
+      first = repairer.scan(storeId, RepairPolicy.Default, control = control, state = state)
+      _ <- held.begun(7)
+      _ = control.cancel()
+      _ <- Future.traverse(objects.drop(7).zipWithIndex)((ptr, i) => seedUnackedEntry(i + 20, List(ptr)))
+      second = repairer.scan(storeId, RepairPolicy.Default, state = state)
+      _ <- within(FiniteDuration(10, SECONDS), "8 entries more")(held.begun(15))
+      // The first scan's 7, then the first of the second's
+      _ = (1 to 8).foreach(_ => held.endOne())
+      _ <- within(FiniteDuration(10, SECONDS), "one entry in the place of the second scan's first")(held.begun(16))
+      _ = held.endOne()
+      _ <- within(FiniteDuration(10, SECONDS), "the last entry")(held.begun(17))
+      _ = held.endAll()
+      _ <- first
+      result <- second
+    yield
+      result shouldBe ScanResult(seen = 0, repaired = 10, deferred = 0, unackedSeen = 10)
+
   test("a store that is not repairable for a moment does not end its lap, and its next scan resumes"):
     // It is repairable again by the time the walk asks next
     val target = new RecordingTarget(List(storeId), duringRepair = _ => Future.unit):

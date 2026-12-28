@@ -225,7 +225,7 @@ afresh (above), and both its laps start at the beginning.
 | Outcome | Next interval |
 |---------|---------------|
 | Cut off after seeing an entry: a part's walk stopped by the ErrorTree share (5.1), or the scan timed out | none: due at the next tick, to go on where it stopped |
-| Any other scan that saw an entry in either tree (repaired, deferred or skipped) | floor |
+| Any other scan that saw an entry in either tree (repaired, deferred or skipped), or whose UnackedCommits part was held up by entries of earlier scans (5.3) | floor |
 | Clean scan, or a failed one, or one timed out before seeing any entry | `min(2 * current, cap)`, at least floor |
 
 The next due time is `now + interval` jittered by +/-25 %. After a cut-off scan the current interval is the floor. A
@@ -309,8 +309,9 @@ scan(store, policy, deferral, control, state):          -- StoreRepairer.scan
   pool = client.getStoragePool(store.poolId)
   walk(pool.errorTree, state.errorLap, timeUp = 60 s of the scan have passed)(repairErrorEntry)     -- phase A
   walk(pool.unackedCommitsTree, state.unackedLap, timeUp = never)(repairUnackedEntry)               -- phase B
-  return ScanResult(seen, repaired, deferred, unackedSeen, cutOff)
-walk(tree, lap, timeUp)(repair):
+  return ScanResult(seen, repaired, deferred, unackedSeen, cutOff, heldUp)
+walk(tree, lap, timeUp)(repair):                        -- phase B: also stopped while 8 or more entries of earlier
+                                                        -- scans are under way (5.3): heldUp = true
   if control.cancelled: return
   part = lap.start()                                    -- where the part before it stopped
   tree.foreachInRange(max([poolIndex], part.from), [poolIndex+1], stopWhen = timeUp || abandoned):
@@ -404,6 +405,13 @@ cancelled. Only the store leaving stops it. Its objects go one at a time, so an 
 reads time out, may need longer than a scan has. If each scan stopped it and the next resumed at it, the lap would never
 get past it. For the same reason it counts as handled from its first repair on. A later scan that reaches it while it is
 under way leaves it alone.
+
+Such entries must not pile up scan after scan. While 8 or more entries of earlier scans are under way
+(`StoreRepairState.unackedOfEarlierScans`), a scan starts no further one. Its phase B ends there, as if cut off: the lap
+does not end, and the next part starts at the entry not begun. A scan's own entries do not count, so a store has at most
+15 under way: 7 of earlier scans and 8 of the present one. The next scan comes after the floor interval (4.2), not at
+the next tick as after a part cut off by time, since the entries in the way may hang for long: each object of theirs may
+take up to `RepairDeadline` once it has its claim and permit.
 
 `holdsTransaction` is `Frontend.mayHoldTransaction` (`awaitingCrl || transactions.contains(txid)`), read from the scan
 thread through `@volatile` fields (`StoreRouter.holdsTransaction`). A store not loaded at that instant counts as holding
@@ -558,7 +566,7 @@ read. That leaves these cases:
   transaction was past the horizon, so no life of the store can join it (5.4), and the store did not hold it. What its
   scan's `completedAt` says of an object stays true, since the argument of 5.3 does not depend on when phase B looks.
   Only that scan's phase A writes to it, and that had ended. The fence and the revision guard its delete, and a later
-  scan leaves it alone (`unackedUnderWay`).
+  scan leaves it alone (`unackedUnderWay`), and starts none of its own while too many run on (5.3).
 - **Resumed laps.** A lap's position decides only which entries are looked at and when. No entry is removed for being
   before it or not found by a walk. A lost or reset position costs a walk over entries already handled. A cancelled
   scan moves only its own part, which the next part no longer looks at, so it cannot carry the lap past entries it did
@@ -1386,6 +1394,9 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
   store's UnackedCommits entries are not repaired. Such a node is a metadata object below its read threshold, and both
   trees are in the same pool. ErrorTree work still running when the ErrorTree's share ends does the same to one scan: a
   repair whose `allocationTree.get` hangs is waited for until its `RepairDeadline`.
+- **Hung UnackedCommits entries hold up the others of their store** (5.3): while 8 entries of earlier scans are under
+  way, the store's other UnackedCommits entries wait. Each object is given up at its `RepairDeadline`, so an entry with
+  many objects that all hang takes that long for each. The ErrorTree entries are repaired meanwhile.
 - **Tree reads of timed-out lookups keep running** (12.7): a tree read has no timeout, so during an outage of the
   metadata pool a store whose transactions keep aborting leaves up to one more read running every
   `SuspectLookupTimeout` (15 s), until the tree is readable again. An `allocationTree.get` whose repair was

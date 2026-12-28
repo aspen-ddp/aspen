@@ -191,6 +191,10 @@ the lap its entry was last seen in, and only entries with something to remember 
 - Once the repair of an UnackedCommits entry's first object has started, the entry counts as handled in its lap and
   runs to its end even if its scan is cancelled. Otherwise an entry too slow for one scan would be resumed at for
   good, and the lap would never get past it (decided during implementation, 2026-12-28).
+- While `MaxEntriesPerScan` or more UnackedCommits entries of earlier scans still run, a scan starts no further one:
+  its part ends there, the next starts at the entry not begun, and the store is due again after the floor interval, not
+  at the next tick. Otherwise entries that hang would pile up over many scans (decided during implementation,
+  2026-12-28).
 - A part that is cut off reads no further nodes: `foreachInRange` gets the `stopWhen` that `foreach` already has.
 - `completedAt` is not carried from scan to scan. That costs an extra read, never a wrong delete.
 - Losing a position (restart, store moved) only starts a new lap.
@@ -198,7 +202,7 @@ the lap its entry was last seen in, and only entries with something to remember 
   30 s. That is only the fallback: a write hold normally completes a locked object in its first pass, and a suspect's
   passes count too.
 
-After a cut-off part that had seen entries, the store is due at the next tick, with no jittered 30 s interval added. Other
+After a part cut off by time that had seen entries, the store is due at the next tick, with no jittered 30 s interval added. Other
 pacing is unchanged.
 
 ### 5.5 A repair that hangs

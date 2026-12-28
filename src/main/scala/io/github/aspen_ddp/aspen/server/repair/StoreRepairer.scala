@@ -34,9 +34,13 @@ import scala.util.Try
   * @param deferred entries of either tree left for a later pass
   * @param unackedSeen UnackedCommits entries seen
   * @param cutOff the walk of a tree saw entries and then stopped before the last, because its time was up
+  * @param heldUp the walk of the UnackedCommits entries stopped before the last, or never started, because too many
+  *               entries of earlier scans are still under way
   */
-case class ScanResult(seen: Int, repaired: Int, deferred: Int, unackedSeen: Int = 0, cutOff: Boolean = false):
-  def foundEntries: Boolean = seen > 0 || unackedSeen > 0
+case class ScanResult(seen: Int, repaired: Int, deferred: Int, unackedSeen: Int = 0, cutOff: Boolean = false,
+                      heldUp: Boolean = false):
+  /** Whether the store has entries left or had some. One held up has, even if the scan came to none */
+  def foundEntries: Boolean = seen > 0 || unackedSeen > 0 || heldUp
 
 object ScanResult:
   val Empty: ScanResult = ScanResult(0, 0, 0)
@@ -175,7 +179,10 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     /** The walk of a tree saw entries and stopped, out of time, before the last */
     @volatile var cutOff = false
 
-    def result: ScanResult = ScanResult(seen.get, repaired.get, deferred.get, unackedSeen.get, cutOff)
+    /** The UnackedCommits walk stopped for the entries of earlier scans still under way */
+    @volatile var heldUp = false
+
+    def result: ScanResult = ScanResult(seen.get, repaired.get, deferred.get, unackedSeen.get, cutOff, heldUp)
 
   /** Scans the store once, repairing up to `maxEntriesPerScan` entries at a time. All work on ErrorTree entries, their
     * deletes included, has ended before the UnackedCommits entries are walked, and all of the scan's work has settled
@@ -185,6 +192,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * and drops from `deferral` the tree's records whose entries were not seen in the lap. The ErrorTree walk stops at
     * `ErrorTreeShare`, so the UnackedCommits entries get their turn in every scan. A tree read that fails fails the
     * scan. The lap then goes on where this walk stopped, or at the beginning if the walk had reached no entry.
+    *
+    * No UnackedCommits entry is started while `maxEntriesPerScan` or more of earlier scans run on: entries that hang
+    * would otherwise pile up, scan after scan. The walk ends there, and the lap goes on at the entry not begun.
     *
     * `control` cancels it (RepairService, on its deadline): a cancelled scan starts no further
     * entry and leaves `deferral` unpruned, so the next scan may share it. A UnackedCommits entry under way
@@ -206,8 +216,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
 
     // One part of the tree's lap. The walk goes on as soon as an entry's repair has started. The entry keeps its slot
     // until its delete settles. `repair` is whether the entry was handled, false if it was passed over
-    // (repairErrorEntry). It may tell the part so earlier
-    def walk(tree: TieredKeyValueList, lap: Lap, deferrals: Byte, timeUp: () => Boolean)
+    // (repairErrorEntry). It may tell the part so earlier. `heldUp` is whether earlier scans' entries leave no room for
+    // more: the part then stops as it does when its time is up
+    def walk(tree: TieredKeyValueList, lap: Lap, deferrals: Byte, timeUp: () => Boolean, heldUp: Lap.Part => Boolean)
             (repair: (Key, ValueState, Lap.Part) => Future[Boolean]): Future[Unit] =
       // A cancelled scan starts no part and ends no lap: the store's next scan may be in the middle of the lap
       if control.cancelled then
@@ -220,7 +231,14 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         @volatile var stopped = false
 
         def stop(): Boolean =
-          if !stopped && (timeUp() || abandoned(storeId, counts)) then stopped = true
+          if !stopped then
+            if timeUp() || abandoned(storeId, counts) then
+              stopped = true
+            else if heldUp(part) then
+              logger.info(s"Repair scan of $storeId starts no further UnackedCommits entry: too many of earlier " +
+                          s"scans are still under way")
+              counts.heldUp = true
+              stopped = true
           stopped
 
         def repairEntry(key: Key, value: ValueState): Future[Unit] =
@@ -265,10 +283,12 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         for
           pool <- client.getStoragePool(storeId.poolId)
           _ <- walk(pool.errorTree, state.errorLap, ErrorTreeDeferrals,
-                    timeUp = () => clock() - started >= ErrorTreeShare.toMillis): (key, value, _) =>
+                    timeUp = () => clock() - started >= ErrorTreeShare.toMillis,
+                    heldUp = _ => false): (key, value, _) =>
                  repairErrorEntry(pool, storeId, policy, deferral, counts, state)(key, value)
           _ <- walk(pool.unackedCommitsTree, state.unackedLap, UnackedDeferrals,
-                    timeUp = () => false): (key, value, part) =>
+                    timeUp = () => false,
+                    heldUp = state.unackedOfEarlierScans(_) >= maxEntriesPerScan): (key, value, part) =>
                  repairUnackedEntry(pool, storeId, policy, deferral, counts, state, part)(key, value)
         yield
           counts.result
@@ -642,7 +662,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     def start(): Unit =
       if !started then
         started = true
-        state.unackedUnderWay.add(key)
+        state.unackedUnderWay.put(key, part)
         part.done(key)
 
     def stopped(): Boolean = if started then gone(storeId, counts.fence) else abandoned(storeId, counts)
@@ -685,7 +705,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         counts.deferred.incrementAndGet()
         Future.successful(handled(outcome, deleted = false, counts))
 
-    if state.unackedUnderWay.contains(key) then
+    if state.unackedUnderWay.containsKey(key) then
       logger.debug(s"Deferring UnackedCommits entry of $txid on $storeId: an earlier scan is still repairing it")
       counts.deferred.incrementAndGet()
       Future.successful(true)

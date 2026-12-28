@@ -34,7 +34,11 @@
   then on runs to its end, delete included, even after its scan is cancelled; only the store leaving stops it
   (`repairUnackedObjects`). Its objects go one at a time, so a large or slow entry may not fit in a scan, and resuming at
   it each time would pin the lap there. A later scan that reaches an entry still under way
-  (`StoreRepairState.unackedUnderWay`) counts it deferred and goes on
+  (`StoreRepairState.unackedUnderWay`) counts it deferred and goes on. While `maxEntriesPerScan` (8) or more of earlier
+  scans are under way, a scan starts none (`heldUp` in `walk`), or hung ones would pile up scan after scan: at most 15
+  run at once per store. Its part ends there, without ending the lap, and the next starts at the entry not begun.
+  `ScanResult.heldUp` counts as having found entries, so the store is due after the pool's floor interval, not at the
+  next tick as a scan cut off by time is
 - The ErrorTree part starts no entry once `StoreRepairer.ErrorTreeShare` (60 s) of the scan has passed, waits for those
   under way, and leaves the rest of the scan to the UnackedCommits part: new ErrorTree entries keep landing ahead of the
   walk under load. A scan that saw entries in a part cut off by its share or by the scan's deadline

@@ -21,9 +21,15 @@ final class StoreRepairState(deadlines: RepairDeadlines)(using ec: ExecutionCont
     * than the store's own entries
     */
   val errorLap: Lap = Lap(Key.AbsoluteMinimum)
-  /** The UnackedCommits entries whose objects a scan is repairing. Such an entry runs on after its scan's deadline,
-    * so a later scan may reach it, and leaves it alone
+  /** The UnackedCommits entries whose objects a scan is repairing, each with that scan's part of the lap. Such an entry
+    * runs on after its scan's deadline, so a later scan may reach it, and leaves it alone
     */
-  val unackedUnderWay: java.util.Set[Key] = ConcurrentHashMap.newKeySet[Key]()
+  val unackedUnderWay: ConcurrentHashMap[Key, Lap.Part] = ConcurrentHashMap()
   /** Where the walk of the store's UnackedCommits entries is */
   val unackedLap: Lap = Lap(Key.AbsoluteMinimum)
+
+  /** How many of `unackedUnderWay` scans before that of `part` have started. Few enough to count each time, as no scan
+    * starts any while there are StoreRepairer.MaxEntriesPerScan of them
+    */
+  def unackedOfEarlierScans(part: Lap.Part): Int =
+    unackedUnderWay.values.stream.filter(_ ne part).count.toInt

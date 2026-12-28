@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.server.transaction
 import scala.concurrent.ExecutionContext.Implicits.global
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TxAccept, TxAcceptResponse, TxFinalized, TxMessage, TxPrepare, TxPrepareResponse, TxResolved}
+import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TxAccept, TxAcceptResponse, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxPrepareResponse, TxResolved}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId, ObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.paxos.ProposalId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -398,6 +398,32 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     driver.heartbeat()
     assert(messenger.messages.size == txd.allDataStores.size)
     assert(messenger.messages.forall(_.isInstanceOf[io.github.aspen_ddp.aspen.common.network.TxHeartbeat]))
+  }
+
+  test("a heartbeat says finalizing only while a resolved commit is being finalized without a failure") {
+    val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
+    val messenger = new TMessenger()
+    val tasks = new StepTasks
+    val factory = new StepFactory()
+    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), factory, _ => (), tasks, ExecutionContext.parasitic)
+    tasks.tasks = Nil
+    driver.heartbeat() // The first tick sends none
+
+    def finalizing(): List[Boolean] =
+      messenger.clear()
+      driver.heartbeat()
+      messenger.messages.collect { case h: TxHeartbeat => h.finalizing }
+
+    finalizing() should be (List(false, false, false))
+    commitBy(driver, txd)
+    finalizing() should be (List(true, true, true))
+
+    // From its first failure on another holder may take over: this host may lack an action's type
+    factory.created.head.done.failure(new Exception("gave up"))
+    finalizing() should be (List(false, false, false))
+    tasks.runAll()
+    factory.created.size should be (2)
+    finalizing() should be (List(false, false, false))
   }
 
   // The heartbeat snapshots finalized, the outcome and late under the driver's lock: onFinalized writes finalized before

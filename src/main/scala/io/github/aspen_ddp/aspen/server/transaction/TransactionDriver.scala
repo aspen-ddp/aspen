@@ -325,20 +325,26 @@ abstract class TransactionDriver(
 
   /** A driver's first tick sends no TxHeartbeat, so transactions that finish within a heartbeat period send none. The
     * stores' silence is then at most two periods, well inside `Host.txHeartbeatTimeout`.
+    *
+    * `finalizing` keeps the other holders from finalizing T themselves past expiry (Frontend.expiryHeartbeat). It ends
+    * for good with the first finalizer failure, so a driver whose actions cannot succeed here (its host may lack an
+    * action's type) holds no other one back
     */
   def heartbeat(): Unit = {
     // One snapshot under the lock, sent outside it: onFinalized, on another thread, writes `finalized` before the
     // outcome, so unlocked reads could send TxFinalized(committed = false) for a committed transaction
-    val (isFinalized, committed, isLate, due, owedNow) = synchronized {
+    val (isFinalized, committed, isLate, due, owedNow, finalizing) = synchronized {
       val d = heartbeatDue
       heartbeatDue = true
-      (finalized, resolvedValue, late, d, owed)
+      (finalized, resolvedValue, late, d, owed,
+        resolved && resolvedValue && !finalized && finalizerRunner.failureCount == 0)
     }
     if (isFinalized)
       messenger.sendTransactionMessages(allDataStores.map(toStoreId =>
         TxFinalized(toStoreId, storeId, txd.transactionId, committed, isLate, owedNow, txd.startTimestamp)))
     else if (due)
-      messenger.sendTransactionMessages(allDataStores.map(toStoreId => TxHeartbeat(toStoreId, storeId, txd.transactionId)))
+      messenger.sendTransactionMessages(allDataStores.map(toStoreId =>
+        TxHeartbeat(toStoreId, storeId, txd.transactionId, finalizing)))
   }
 
   // Must be called outside a syncrhonized block. Doing so avoids a race condition within the unit test

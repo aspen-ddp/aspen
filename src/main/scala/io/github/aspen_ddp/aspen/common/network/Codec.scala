@@ -697,11 +697,12 @@ object Codec extends Logging:
     codec.TxHeartbeat(
       to = Some(encode(o.to)),
       from = Some(encode(o.from)),
-      transactionUuid = Some(encodeUUID(o.transactionId.uuid))
+      transactionUuid = Some(encodeUUID(o.transactionId.uuid)),
+      finalizing = o.finalizing
     )
 
   def decode(m: codec.TxHeartbeat): TxHeartbeat =
-    TxHeartbeat(decode(m.to.get), decode(m.from.get), TransactionId(decodeUUID(m.transactionUuid.get)))
+    TxHeartbeat(decode(m.to.get), decode(m.from.get), TransactionId(decodeUUID(m.transactionUuid.get)), m.finalizing)
 
 
   def encode(o: TxStatusRequest): codec.TxStatusRequest =

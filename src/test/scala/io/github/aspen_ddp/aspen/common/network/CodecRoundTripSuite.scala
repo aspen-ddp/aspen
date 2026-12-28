@@ -392,9 +392,9 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     Codec.decode(Codec.encode(original)) shouldBe original
 
   test("TxHeartbeat round-trip"):
-    val original = TxHeartbeat(storeId(1), storeId(2), TransactionId(uuid(3)))
-    val decoded = Codec.decode(Codec.encode(original))
-    decoded shouldBe original
+    for finalizing <- List(true, false) do
+      val original = TxHeartbeat(storeId(1), storeId(2), TransactionId(uuid(3)), finalizing)
+      Codec.decode(Codec.encode(original)) shouldBe original
 
   test("TxStatusRequest round-trip"):
     val original = TxStatusRequest(storeId(1), storeId(2), TransactionId(uuid(3)), uuid(4),

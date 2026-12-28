@@ -68,7 +68,7 @@ class QuicNetLivenessSuite extends AnyFunSuite with Matchers with BeforeAndAfter
     ReadResponse(to, from, readUUID, HLCTimestamp(1000L), Left(ReadError.ObjectNotFound))
 
   private def txHeartbeat(to: StoreId, from: StoreId): TxHeartbeat =
-    TxHeartbeat(to, from, TransactionId(UUID.randomUUID()))
+    TxHeartbeat(to, from, TransactionId(UUID.randomUUID()), finalizing = false)
 
   /** Stream-sized, so delivery is reliable */
   private def bigMsg(to: StoreId): TxPrepare = dataMsg(to, 2000)

@@ -296,6 +296,7 @@ message TxHeartbeat {
   StoreId to = 1;
   StoreId from = 2;
   UUID transaction_uuid = 3;
+  bool finalizing = 4;
 }
 
 message TxStatusRequest {

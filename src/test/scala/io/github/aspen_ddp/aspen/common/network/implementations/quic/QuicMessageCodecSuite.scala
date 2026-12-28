@@ -88,7 +88,7 @@ class QuicMessageCodecSuite extends AnyFunSuite with Matchers with BeforeAndAfte
     TxCommitted(storeId(1), storeId(2), TransactionId(uuid(3)), List(ObjectId(uuid(4))), keptForReplay = true),
     TxFinalized(storeId(1), storeId(2), TransactionId(uuid(3)), committed = true, late = false, owed = Set(),
       startTimestamp = HLCTimestamp(0x123456789abcL)),
-    TxHeartbeat(storeId(1), storeId(2), TransactionId(uuid(3))),
+    TxHeartbeat(storeId(1), storeId(2), TransactionId(uuid(3)), finalizing = true),
     TxStatusRequest(storeId(1), storeId(2), TransactionId(uuid(3)), uuid(4), HLCTimestamp(123456789L)),
     TxStatusResponse(storeId(1), storeId(2), TransactionId(uuid(3)), uuid(4),
       Some(TxStatusResponse.TxStatus(TransactionStatus.Committed, finalized = true, late = false, holdsAcceptorState = true))),

@@ -55,7 +55,7 @@ class QuicNetRoutingSuite extends AnyFunSuite with Matchers with BeforeAndAfterA
     ReadResponse(to, from, readUUID, HLCTimestamp(1000L), Left(ReadError.ObjectNotFound))
 
   private def txHeartbeat(to: StoreId, from: StoreId): TxHeartbeat =
-    TxHeartbeat(to, from, TransactionId(UUID.randomUUID()))
+    TxHeartbeat(to, from, TransactionId(UUID.randomUUID()), finalizing = false)
 
   private def prepare(to: StoreId, from: StoreId, updates: List[ObjectUpdate]): TxPrepare =
     val p = ptr

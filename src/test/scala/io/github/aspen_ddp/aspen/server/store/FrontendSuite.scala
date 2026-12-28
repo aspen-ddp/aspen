@@ -451,10 +451,10 @@ class FrontendSuite extends AnyFunSuite with Matchers {
 
     Thread.sleep(5)
     frontend.receiveTransactionMessage(mkPrepare(txd, fromClient = false).copy(from = learnOnly))
-    frontend.receiveTransactionMessage(TxHeartbeat(storeId, learnOnly, txid1))
+    frontend.receiveTransactionMessage(TxHeartbeat(storeId, learnOnly, txid1, finalizing = false))
     tx.lastEventTime shouldBe firstEvent
 
-    frontend.receiveTransactionMessage(TxHeartbeat(storeId, StoreId(poolId, 1), txid1))
+    frontend.receiveTransactionMessage(TxHeartbeat(storeId, StoreId(poolId, 1), txid1, finalizing = false))
     tx.lastEventTime should be > firstEvent
   }
 

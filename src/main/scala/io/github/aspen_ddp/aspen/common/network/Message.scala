@@ -427,8 +427,11 @@ final case class TxFinalized(
 final case class TxHeartbeat(
                               to: StoreId,
                               from: StoreId,
-                              transactionId: TransactionId) extends TxMessage:
-  override def toString: String = f"TxHeartbeat to $to from $from tx $transactionId"
+                              transactionId: TransactionId,
+                              // The sending driver resolved the transaction committed and is running its finalization
+                              // actions, none of which has failed: past expiry no other store needs to finalize it
+                              finalizing: Boolean) extends TxMessage:
+  override def toString: String = f"TxHeartbeat to $to from $from tx $transactionId finalizing $finalizing"
 
 final case class TxStatusRequest(
                                   to: StoreId,

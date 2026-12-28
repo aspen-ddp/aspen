@@ -1,17 +1,20 @@
 package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, runBoundedParallel}
 import scribe.Logging
 
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.{Duration, FiniteDuration, HOURS, SECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.Random
+import scala.util.control.NonFatal
 
 case class ScanTimedOut(storeId: StoreId, after: Duration)
   extends Exception(s"Repair scan of $storeId did not complete within $after")
@@ -47,7 +50,10 @@ class RepairService(client: AspenClient,
   @volatile private var limits: HostRepairLimits = HostRepairLimits.Default
 
   /** Shared by all of the host's repairs. Never called while holding this object's lock */
-  private val permits = RepairPermits(() => limits.maxConcurrentRepairs)
+  private[repair] val permits = RepairPermits(() => limits.maxConcurrentRepairs)
+
+  /** Shared by the lookups of all stores' suspects. They hold no object, so they take no permit to repair */
+  private val suspectLookups = RepairPermits(() => SuspectRepairs.MaxSuspectLookups)
 
   /** Deadlines whose timers are cancelled when their step completes */
   private[repair] val deadlines: RepairDeadlines = new RepairDeadlines:
@@ -62,9 +68,9 @@ class RepairService(client: AspenClient,
   /** Each bootstrap store's next bootstrap tree sweep, monotonic-clock milliseconds */
   private var sweepDue: Map[StoreId, Long] = Map()
   /** What each store's repairs keep across its scans, dropped with its ScanState when it leaves. Its next scan here
-    * then starts both trees at the beginning
+    * then starts both trees at the beginning. Lock-free, as `suspect` reads and adds to it on the stores' executors
     */
-  private var kept: Map[StoreId, Kept] = Map()
+  private val kept = TrieMap[StoreId, Kept]()
   private var policyCache: Map[PoolId, RepairPolicy] = Map()
 
   private val sweepTask = backgroundTasks.scheduleNonConcurrentPollingTask(
@@ -89,24 +95,49 @@ class RepairService(client: AspenClient,
   /** Overridable so the sweep deadline can be tested without waiting for it. */
   protected def sweepDeadline: FiniteDuration = SweepDeadline
 
+  /** Reports an object that made a transaction abort on the store, whose copy of it may so be behind. If the object
+    * has an ErrorTree entry against the store it is repaired at once, out of the scan's order (SuspectRepairs). Ignored
+    * for a store that is not repairable here.
+    *
+    * Called on the stores' executors, for a hot object many times a second: it takes constant time and no lock, does no
+    * I/O and never throws
+    */
+  def suspect(storeId: StoreId, objectId: ObjectId): Unit =
+    try
+      if target.isRepairable(storeId) then keptOf(storeId).suspects.report(objectId)
+    catch
+      case NonFatal(err) => logger.debug(s"Ignoring suspect $objectId on $storeId: $err")
+
+  /** Overridable so tests can count and hang lookups */
+  protected def lookUpSuspect(storeId: StoreId, objectId: ObjectId): Future[Option[(Key, ValueState)]] =
+    repairer.lookupEntry(storeId, objectId)
+
+  /** What one store's repairs keep in memory from scan to scan, and its suspects */
+  private final class Kept(storeId: StoreId):
+    val deferral: DeferralState = DeferralState()
+    val repair: StoreRepairState = StoreRepairState(deadlines)
+    /** They stop for good once this is dropped, even if the store returns */
+    val suspects: SuspectRepairs =
+      SuspectRepairs(storeId, SuspectSet(clock), suspectLookups, deadlines,
+        stopped = () => !kept.get(storeId).contains(this) || !target.isRepairable(storeId),
+        lookUp = lookUpSuspect(storeId, _),
+        repair = (key, value) =>
+          repairer.repairSuspect(storeId, key, value, policyOf(storeId.poolId), deferral, repair))
+
   /** Created on first use */
-  private def keptOf(storeId: StoreId): Kept = synchronized {
-    kept.get(storeId) match
-      case Some(k) => k
-      case None =>
-        val k = Kept(DeferralState(), StoreRepairState(deadlines))
-        kept += storeId -> k
-        k
-  }
+  private def keptOf(storeId: StoreId): Kept = kept.getOrElseUpdate(storeId, Kept(storeId))
 
   /** The store's DeferralState */
   protected def deferralOf(storeId: StoreId): DeferralState = keptOf(storeId).deferral
 
   private[repair] def testingOnlyDeferrals: Map[StoreId, DeferralState] =
-    synchronized { kept }.view.mapValues(_.deferral).toMap
+    kept.view.mapValues(_.deferral).toMap
 
   private[repair] def testingOnlyRepairStates: Map[StoreId, StoreRepairState] =
-    synchronized { kept }.view.mapValues(_.repair).toMap
+    kept.view.mapValues(_.repair).toMap
+
+  private[repair] def testingOnlySuspects: Map[StoreId, SuspectSet] =
+    kept.view.mapValues(_.suspects.suspects).toMap
 
   /** Overridable so the deadline can be tested without waiting for it. */
   protected def scanDeadline: FiniteDuration = ScanDeadline
@@ -210,7 +241,7 @@ class RepairService(client: AspenClient,
     val live = repairable.toSet
     scanStates = scanStates.filter((storeId, _) => live.contains(storeId))
     sweepDue = sweepDue.filter((storeId, _) => live.contains(storeId))
-    kept = kept.filter((storeId, _) => live.contains(storeId))
+    kept.filterInPlace((storeId, _) => live.contains(storeId))
 
     repairable.flatMap: storeId =>
       val scan = scanStates.get(storeId) match
@@ -298,9 +329,6 @@ object RepairService:
 
   /** A store with an entry scan, a bootstrap tree sweep, or both due on this tick */
   private case class Due(storeId: StoreId, scan: Boolean, sweep: Boolean)
-
-  /** What one store's repairs keep in memory from scan to scan */
-  private case class Kept(deferral: DeferralState, repair: StoreRepairState)
 
   /** schedulePeriodic fixes its period at construction and pool policies differ, so the tick is
     * a constant rather than a per-pool value. A pool whose floor is set below this is rounded up

@@ -1,7 +1,8 @@
 ### Repair
 - Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`,
   `Lap.scala` (where each tree's walk is), `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
-  `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`
+  `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`,
+  `SuspectSet.scala`, `SuspectRepairs.scala` (repairs out of the scan's order)
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
 - Repair reconciles exactly (`server.store.Reconcile`): it snapshots the store's copy, reads the object, then
@@ -49,6 +50,23 @@
   checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a late
   record could narrow the next pass of an entry rewritten since to too few keys. For the same reason
   `observeEntry` runs only under the claim
+- Suspects: `RepairService.suspect(storeId, objectId)` reports an object that made transactions abort on the store. If it
+  has an ErrorTree entry it is repaired at once, without a tick or a scan slot. Hot healthy objects are reported about a
+  thousand times a second on the stores' executors, so a report takes constant time, never takes the service's monitor
+  (`kept` is a lock-free map for this), does no I/O and never throws. Cost follows distinct objects, never reports:
+  `SuspectSet` (one per store, 1,024 objects) ignores an object from its report until 10 s after its handling settled,
+  whatever came of it, and drops reports when full
+- `SuspectRepairs` (one per store) has a single drain loop: one lookup outstanding per store, 16 per host (a
+  second `RepairPermits`, taken as a scan's, since suspects may hold only half), each given up after
+  `SuspectLookupTimeout` (15 s), its late answer ignored. The next lookup starts once the last has answered, whatever
+  the repairs are doing. The loop clears `draining` and then looks at the queue again, or a report could be lost
+- An entry found goes through `StoreRepairer.repairSuspect`: ownership fence, then `repairEntryObject`, which is the
+  scan's own repair of an ErrorTree entry (claim, permit, repair, delete with the store's `errorDeleter`). It differs
+  only in taking a suspect's permit and in `settleFirst`, which sets `awaitSettle` on every pass. A claimed object is
+  left to its cooldown. It uses the cached policy, touches `errorLap` (so its deferral record outlives the lap), and
+  records in no scan's `Counts`: `completedAt` holds only what that scan's own pass completed
+- A store's suspects are dropped with its `StoreRepairState`. A drain loop still running then passes over what is left
+  (`Kept`'s `stopped` compares itself with the store's current one), also if the store has returned meanwhile
 - One `StoreRepairer` scan walks the store's ErrorTree range, then its UnackedCommits range (skipping transactions
   the store holds live). Each chunk of a chunked UnackedCommits entry is repaired as an entry of its own. An entry's
   object that the same scan's ErrorTree pass completed, with the ErrorTree entry's delete committed, at a

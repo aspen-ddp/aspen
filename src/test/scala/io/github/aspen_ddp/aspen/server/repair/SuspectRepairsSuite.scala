@@ -658,4 +658,22 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       deleted shouldBe false
       kept shouldBe true
       deferral.staleCount(entryKey) shouldBe 1
-      state.errorLap.finish() shouldBe Set(entryKey)
+      deferral.endLap(StoreRepairer.ErrorTreeDeferrals)
+      deferral.staleCount(entryKey) shouldBe 1
+
+  test("a suspect whose object is claimed keeps its entry's deferral record through the lap it was seen in"):
+    val deferral = DeferralState()
+    val state = StoreRepairState(RepairDeadlines(client))
+    for
+      ids <- objectsWithEntries(1)
+      entryKey = StoreRepairer.errorDeferralKey(MissedUpdateMarker.errorKey(storeId, ids.head))
+      _ = deferral.recordStale(entryKey, complete.copy(stale = true))
+      _ = deferral.endLap(StoreRepairer.ErrorTreeDeferrals)
+      _ = state.claims.tryClaim(ids.head) should not be empty
+      deleted <- repair(StoreRepairer(client, Target()), ids.head, deferral, state)
+    yield
+      deleted shouldBe false
+      deferral.endLap(StoreRepairer.ErrorTreeDeferrals)
+      deferral.staleCount(entryKey) shouldBe 1
+      deferral.endLap(StoreRepairer.ErrorTreeDeferrals)
+      deferral.staleCount(entryKey) shouldBe 0

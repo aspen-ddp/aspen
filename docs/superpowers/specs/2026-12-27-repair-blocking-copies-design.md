@@ -143,10 +143,9 @@ record. So each store has a set of claimed objects, shared by its scan, its susp
 - an UnackedCommits object, or a sweep's node, whose object is claimed waits for the claim. No one holds one claim
   while waiting for another, so this cannot deadlock. A permit is not held while waiting.
 
-Claims keep work from being wasted. Installs and deletes do not rest on them for safety (reconciles are checked against
-their snapshot, entry deletes against the entry's revision), but the narrowing of a pass to the keys an earlier one
-deferred does: it is right only because the passes of an entry run one at a time (repair-process 8.1; decided during
-implementation, 2026-12-28).
+Claims keep work from being wasted. Nothing rests on them for safety: reconciles are checked against their snapshot,
+entry deletes against the entry's revision, and the narrowing of a pass to the keys an earlier one deferred carries the
+entry's revision (5.4, repair-process 8.1; decided during implementation, 2026-12-28).
 
 ### 5.3 Deleting entries in batches
 
@@ -171,7 +170,9 @@ step over it, and it is removed when a later entry in its range is deleted.
 ### 5.4 Resuming
 
 The two trees are walked in laps of their own. The repair service keeps in memory, per store and tree, the key to resume
-at and the deferral keys touched so far in the lap.
+at. It keeps no set of the entries seen in a lap, which would grow with the backlog: a deferral record is stamped with
+the lap its entry was last seen in, and only entries with something to remember have one (decided during implementation,
+2026-12-28).
 
 - **Each tree gets a share of every scan.** The ErrorTree part starts no new entry once `ErrorTreeShare` (60 s) of the
   90 s has passed; the UnackedCommits part then runs in what is left. ObjectIds are random, so under a steady load new
@@ -179,8 +180,10 @@ at and the deferral keys touched so far in the lap.
   load stops.
 - A part cut off by its share or by `ScanDeadline` records the lowest key it had not finished handling. Completed,
   deferred and failed all count as handled. That tree's next part starts there.
-- A part that reaches the end of its range finishes that tree's lap: the tree's deferral keys not touched in the lap
-  (by the scan or a suspect) are pruned, and its next part starts at the beginning.
+- A part that reaches the end of its range finishes that tree's lap: the tree's deferral records whose entries were not seen
+  in the lap (by the scan or a suspect) are dropped, and its next part starts at the beginning. This may happen while a
+  pass runs. It costs at most counts: the narrowing of a pass to the keys an earlier one deferred carries the entry's
+  revision, and is used only by a pass given the same (decided during implementation, 2026-12-28).
 - A part that fails (a tree read failed) keeps the position it had reached, and the store backs off as now.
 - A part that ends without its walk having reached any entry, because its tree read failed or hung, starts its next part
   at the beginning, so that an unreadable node does not keep the entries before it waiting (decided during

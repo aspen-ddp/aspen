@@ -7,9 +7,9 @@ import scala.collection.mutable
 import scala.concurrent.{Future, Promise}
 
 /** The objects of one store that a repair is working on. Two repairs of one object at one store
-  * would displace each other and share a deferral record, so each takes the object's claim first.
-  * Their reconciles are safe without it, but DeferralState relies on it: its narrowing of an entry's next pass
-  * holds only while the entry's passes run one at a time (repair-process 8.1).
+  * would displace each other and mix the counts of a shared deferral record, so each takes the object's claim first.
+  * Nothing is unsafe without it: reconciles are checked against their snapshot, and DeferralState narrows a pass by
+  * its entry's revision (repair-process 8.1).
   *
   * Safe from any thread.
   */

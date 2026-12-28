@@ -16,7 +16,6 @@ final class Lap(min: Key):
 
   /** The latest part. None before the lap's first */
   private var latest: Option[Lap.Part] = None
-  private var touched: Set[Key] = Set()
 
   /** The lap's next part. The parts before it move the lap no more, whatever work of theirs is still to end */
   def start(): Lap.Part = synchronized:
@@ -24,17 +23,11 @@ final class Lap(min: Key):
     latest = Some(part)
     part
 
-  /** Records the deferral keys of an entry seen in this lap, whether by the walk or out of its order */
-  def touch(keys: Iterable[Key]): Unit = synchronized { touched ++= keys }
+  /** Ends the lap: the next part starts at `min` */
+  def finish(): Unit = synchronized { latest = None }
 
-  /** Ends the lap: the next part starts at `min`. Returns the keys touched in it. One touched at the same time is
-    * either among them or belongs to the next lap
-    */
-  def finish(): Set[Key] = synchronized:
-    val keys = touched
-    touched = Set()
-    latest = None
-    keys
+  /** How many entries its latest part has begun and not done */
+  private[repair] def size: Int = synchronized(latest.fold(0)(_.size))
 
 object Lap:
 
@@ -64,6 +57,8 @@ object Lap:
       * need start at it
       */
     def done(key: Key): Unit = synchronized { open -= key }
+
+    private[Lap] def size: Int = synchronized(open.size)
 
     /** Where the part after this one starts: the lowest key begun and not done, else just after the last one done, else
       * `from`. None, for the lap's `min`, if the walk has read the tree and reached no entry: its read failed, or hangs

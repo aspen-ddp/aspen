@@ -287,8 +287,9 @@ Every repair of an object, by a scan, a suspect or the bootstrap sweep, goes thr
 1. **Claim** (`ObjectClaims`, one set per store): one repair of an object at a store at a time. An ErrorTree entry whose
    object is claimed is left, by a scan counted deferred, by a suspect to its cooldown. An UnackedCommits object and a
    sweep's node wait for the claim. No one waits for a claim while holding a permit or another claim, so claims cannot
-   deadlock. Two reconciles of one object are safe without it (each is checked against its snapshot, 7), but the
-   narrowing of `DeferralState` relies on the passes of an entry running one at a time (8.1).
+   deadlock. Safety does not rest on it: two reconciles of one object are each checked against their snapshot (7), and
+   `DeferralState` narrows a pass by the entry's revision (8.1). It keeps them from displacing each other, and from
+   mixing their counts.
 2. **Permit** (`RepairPermits`, one set per host): a repair can hold whole copies of an object in memory. A free permit
    goes to a waiting suspect first, but suspects hold at most half of them (at least one), so scans go on. With a limit
    of 1 the two alternate while both wait.
@@ -317,7 +318,8 @@ walk(tree, lap, timeUp)(repair):
   wait until every slot is free                         -- also when a tree read failed
   if stopped by time and the part saw an entry: cutOff = true
   if the walk reached the end, nothing was passed over and !control.cancelled:
-      deferral.retain(lap.finish(), this tree)          -- 8.1; the next part starts at the beginning
+      lap.finish()                                      -- the next part starts at the beginning
+      deferral.endLap(this tree)                        -- drops records of entries not seen in the lap (8.1)
 ```
 
 An entry holds its slot until its delete has settled. So all of phase A's work, deletes included, has ended before phase
@@ -349,11 +351,10 @@ stops. The share stops only new entries: ErrorTree work still running at 60 s, s
 ```
 if abandoned: passed over; return
 seen += 1; decode objectId, (missedTs, type, storePointer); entryKey = errorDeferralKey(key)
-state.errorLap.touch(entryKey)                                                         -- 8.1
+deferral.seen(entryKey)                                                                -- 8.1
 mayJoin = target.mayJoinTransaction(store, missedTs)                                   -- 5.4
 if objectId is claimed: deferred += 1; return                                          -- 4.5
-under the claim and a permit, for at most RepairDeadline:
-  deferral.observeEntry(entryKey, value.revision)                                      -- 8.1
+under the claim and a permit, for at most RepairDeadline:     -- deferral reads and writes at value.revision (8.1)
   alloc = pool.allocationTree.get(objectId)
   listed:              done = repairListed(store, pointer(alloc), missedTs, entryKey)  -- 6, 9.2
   absent, mayJoin:     done = false
@@ -380,11 +381,10 @@ recorded as completed.
 
 ```
 if abandoned: passed over; return
-unackedSeen += 1; txid = decodeTransactionId(key)
+unackedSeen += 1; txid = decodeTransactionId(key); entry = decode(value)
+deferral.seen(each of the entry's deferral keys)                   -- 8.1
 if target.holdsTransaction(store, txid): deferred += 1; return     -- live Tx, or store loading its CRL or not loaded
-entry = decode(value)
 if target.mayJoinTransaction(store, entry.timestamp): deferred += 1; return                  -- 5.4
-state.unackedLap.touch(the entry's deferral keys)
 if key in state.unackedUnderWay: deferred += 1; return               -- an earlier scan is still repairing it
 for each ptr in entry.objects, one at a time:
     if counts.completedAt(ptr.id) >= entry.timestamp: complete           -- phase A completed it this scan
@@ -549,8 +549,8 @@ read. That leaves these cases:
   UnackedCommits entry. The abandoned work may still install: it is checked against its own snapshot as any reconcile
   (E3), beside a later pass too, where whichever installs second finds the copy changed and is stale on those parts.
   It may still drop a slice: only on a proven deletion, which stays true. It records nothing more in `DeferralState`
-  (`EntryDeferral.giveUp`, called before the claim is released). It may read a narrowing that a later pass recorded,
-  which limits only what it installs.
+  (`EntryDeferral.giveUp`, called before the claim is released). It may read a narrowing that a later pass of the
+  same entry revision recorded, which limits only what it installs.
 - **A delete given up at its deadline.** It may commit later, even beside another delete. The entry it then removes is
   still at the revision whose repair was complete, so the delete is right whenever it lands. Its caller treats the entry
   as still there, which costs at most another pass.
@@ -562,8 +562,8 @@ read. That leaves these cases:
 - **Resumed laps.** A lap's position decides only which entries are looked at and when. No entry is removed for being
   before it or not found by a walk. A lost or reset position costs a walk over entries already handled. A cancelled
   scan moves only its own part, which the next part no longer looks at, so it cannot carry the lap past entries it did
-  not handle. The end of a lap also prunes `DeferralState`, perhaps while a pass runs; 8.1 says why that narrows no
-  later pass wrongly.
+  not handle. The end of a lap also drops records of `DeferralState`, perhaps while a pass runs; 8.1 says why that
+  narrows no later pass wrongly.
 - **Suspects beside scans.** Both use the same repair, under one claim per object, and one deleter. If a suspect
   deletes an entry a scan has read, the scan's delete finds it gone and records nothing, so phase B reads the object
   again. If a scan holds an older `ValueState` of an entry than a suspect repaired, its delete fails on the revision.
@@ -708,13 +708,14 @@ store holds the key at the snapshot's revision and the read lacks it, so the sto
 applied there would have removed it, and one it cannot apply fails, Q8), and D's mark of the store exists or follows.
 Written before the whole-object pass that narrowed this one read the entry, it set that pass's `minTimestamp` to at
 least D's start, and that pass, not stale, raised the store's timestamp to a read at least that new. Written between
-the passes, it moved the entry's revision, and `DeferralState.observeEntry` made this pass whole-object. Written after
+the passes, it moved the entry's revision, and this pass is whole-object (`DeferralState.deferredKeys`). Written after
 the entry's delete, it is a fresh entry, repaired whole-object from a read reflecting D, which removes a key written
 back meanwhile. A narrowed pass that changes nothing needs no such argument: it records the entry's minimum timestamp,
-the same for every pass of the entry, and D's start is at most that. A pass given up at its deadline may read the
-narrowing of a later one (5.7), so D's mark may come after the revision it observed. It deletes no entry, so that
-mark's entry is still there or a later pass completed it, having begun whole-object at that revision. Such a pass
-recorded D's start or later, and the latest record stands (`Frontend.recordRepairInstall`).
+the same for every pass of the entry, and D's start is at most that. A pass may hold the entry at an older revision
+than D's mark, as a scan that read it earlier or a pass given up at its deadline, and use a narrowing recorded at that
+one. It deletes no entry, so that mark's entry is still there or a later pass completed it, having begun whole-object
+at the mark's revision. Such a pass recorded D's start or later, and the latest record stands
+(`Frontend.recordRepairInstall`).
 
 ### 6.3 `Reconcile.plan`
 
@@ -799,7 +800,7 @@ read includes the miss. The gate does not show that the read reflects every merg
 read following each miss's commit. Two transactions on one object can commit in the opposite order of their starts
 (Q6: a `RefcountUpdate` and a key-level `KeyValueUpdate` check no object timestamp), so a miss older than the held one
 can commit after the read. Its mark is written after its commit and moves the entry's revision (section 3, step 6),
-so the entry's delete fails (12.4) and the next pass, seeing the new revision (`DeferralState.observeEntry`),
+so the entry's delete fails (12.4) and the next pass, given the new revision (`DeferralState.deferredKeys`),
 reconciles the whole object from a later read.
 
 ### 6.5 A foreign occupant of the slot
@@ -848,7 +849,7 @@ deleted. A listed occupant is logged as an error and left.
 | M19 | A failed backend write restores the pre-repair state (or discards a new copy) and keeps the entry | `Frontend.repairWriteComplete` | Dropping an entry when the install did not reach disk; memory left ahead of the backend |
 | M20 | Proofs run untracked and replay-safe; entry deletes run tracked except in the bootstrap pool's own trees | `AspenClient.newRepairTransaction`; `limitTracking` | Entry feedback loops |
 | M21 | Write hold: the object's stores withhold the votes of new writers (no locks taken), admit the writers in flight, report them drained; the proofs are exempt | `Frontend.writeHeld`, `WriteHolds`; `StoreRepairer.heldAttempt` (8.4) | A proof losing the lock race against a hot object's writers, so a busy object stays behind pass after pass |
-| M22 | One pass of an entry at a time (its object's claim); a repair given up at its deadline records nothing more; a narrowing is used only at the entry revision it was recorded at, a missing revision counting as another | `ObjectClaims`; `EntryDeferral.giveUp`; `DeferralState.observeEntry` | Passes of scans, suspects and earlier scans narrowing one another, so that an entry is deleted with keys of a later miss left out (8.1) |
+| M22 | A narrowing carries the entry revision of the pass that recorded it, and is used only by a pass given the same; besides, one pass of an entry runs at a time (its object's claim), and one given up at its deadline records nothing more | `DeferralState.deferredKeys`; `ObjectClaims`; `EntryDeferral.giveUp` | Passes of scans, suspects and earlier scans narrowing one another, so that an entry is deleted with keys of a later miss left out (8.1) |
 
 ---
 
@@ -870,30 +871,36 @@ when the store leaves the repairable set (`server/repair/DeferralState.scala`). 
   once parking (8.2) has started for an entry it continues until a complete pass. A parked pass that meets a lock is
   then followed by another parked pass, not by a stale one, and an object busy at every unparked install reaches a
   proof in about `ParkAfterStalePasses + proofAfterDeferrals` passes.
-- `retain`, at the end of a tree's lap (5.1), forgets that tree's entry keys not touched in the lap, by a scan or a
-  suspect (`Lap.touch`); the other tree's and the sweep's are kept.
+- Only an entry with a count or a narrowing has a record, so the memory used follows the entries that keep being
+  deferred by a lock or stale, not the backlog.
+- Each record is stamped with the current lap of its tree when its entry is seen (`seen`: by a walk, whatever then
+  comes of the entry, or as a suspect) and whenever a pass writes it. `endLap`, at the end of a tree's lap (5.1), drops
+  the tree's records not stamped in that lap, since their entries are gone; the other tree's and the sweep's are kept.
   `retainSweep` (a complete sweep walk) prunes sweep keys. A host restart forgets everything; the next pass reconciles
-  whole objects and restarts the counts. An ErrorTree deferral key is the entry's key alone, so its counts survive a
-  rewrite of the entry: every mark rewrites it (section 3, step 6), and a store marked again between passes, as a
-  commit error on a hot key marks it, still reaches a proof or parking. `observeEntry` records the revision each pass
-  reads the entry at; when it has moved, it drops only the `only` narrowing, since the later mark may name a miss of
-  keys the last pass did not defer, and the next pass reconciles the whole object. A proof is safe at any pass, so a
-  count carried over a rewrite costs nothing in correctness.
-- **A narrowed pass leaves out no miss.** A pass is narrowed only if it observed the entry at the same revision as the
-  pass that recorded the narrowing, and that pass had settled everything else recorded by that revision. This holds
-  although repairs run side by side: the passes of an entry run one at a time, each observing and recording under its
-  object's claim; a repair given up records nothing more, and that is so before its claim is released. A
-  store that leaves and returns is covered below. A lap may end while a suspect's pass runs, and prune
-  the entry's record if the entry was missing from the tree when the lap's walk came by (an earlier pass's delete had
-  landed), or if the pass began just as the lap ended. What the pass then records has no revision beside it. A missing
-  revision therefore counts as a changed one, and the next pass reconciles the whole object.
+  whole objects and restarts the counts.
+- An ErrorTree deferral key is the entry's key alone, so its counts survive a rewrite of the entry: every mark rewrites
+  it (section 3, step 6), and a store marked again between passes, as a commit error on a hot key marks it, still
+  reaches a proof or parking. A proof is safe at any pass, so a count carried over a rewrite costs nothing in
+  correctness. The `only` narrowing does not survive: it carries the revision of the entry that its pass was given, and
+  `deferredKeys` returns it only to a pass given the same, since a later mark may name a miss of keys the last pass did
+  not defer. The next pass then reconciles the whole object.
+- **A narrowed pass leaves out no miss.** A narrowing recorded at revision R comes from a pass that was given the entry
+  at R, and so read the object after every miss the entry records at R had committed. That pass was whole, or itself
+  narrowed at R, and left nothing undone but the deferred keys. So whichever pass at R uses it, and whatever ran in
+  between, everything else the entry records at R is settled. This does not depend on how passes of scans and suspects
+  are ordered, on the record being there throughout, or on which `ValueState` is the newer: a scan still holding the
+  entry at R while a suspect was given R' neither uses a narrowing of R' nor leaves one for it.
+- **A lap may end while a pass runs**, and drop the entry's record: the entry was missing from the tree when the lap's
+  walk came by (an earlier pass's delete had landed), or the pass began before the lap did. A record dropped before the
+  pass reads its narrowing makes the pass whole-object. One dropped later costs the counts so far; what the pass then
+  records carries its own revision, as ever.
 - **A store that leaves and returns** has a new `DeferralState` with new claims if a tick found it gone, and nothing is
-  narrowed. If it returns between two ticks it keeps both (4.1), so its passes still run one at a time. Then either the
-  same copy is back, holding what the earlier pass settled, or a copy rebuilt in between. For the rebuilt one, the pass
-  that recorded the narrowing observed the entry's revision while the old copy was served here, before the rebuild read
-  anything, so every read of the rebuild reflects all that the entry records at that revision (5.7, a delete that lands
-  after the store left). A later mark moves the revision and ends the narrowing. A kept UnackedCommits narrowing holds
-  for the same reason, as its entry only ever names one transaction.
+  narrowed. If it returns between two ticks it keeps both (4.1). Then either the same copy is back, holding what the
+  earlier pass settled, or a copy rebuilt in between. For the rebuilt one, the pass that recorded the narrowing was
+  given the entry's revision while the old copy was served here, before the rebuild read anything, so every read of the
+  rebuild reflects all that the entry records at that revision (5.7, a delete that lands after the store left). A later
+  mark moves the revision and ends the narrowing. A kept UnackedCommits narrowing holds for the same reason, as its
+  entry only ever names one transaction.
 - An UnackedCommits entry needs no revision: it is never rewritten in place, and one written again under the same key
   names the same transaction and so the same miss. A sweep's passes are never narrowed. Pruning either beside a
   running pass loses only counts.

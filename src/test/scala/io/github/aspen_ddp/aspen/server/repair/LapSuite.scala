@@ -49,16 +49,14 @@ class LapSuite extends AnyFunSuite with Matchers:
       part.reached()
       part.begin(key(n))
     part.done(key(1))
-    lap.touch(List(key(1), key(2)))
     lap
 
-  test("after a part whose walk reached no entry, however it ended, the next starts at the beginning of the same lap"):
+  test("after a part whose walk reached no entry, however it ended, the next starts at the beginning"):
     val lap = lapAtKey2()
     val part = lap.start()
     part.from shouldBe key(2)
     part.walking()
     lap.start().from shouldBe min
-    lap.finish() shouldBe Set(key(1), key(2))
 
   test("a part whose walk reached an entry keeps the position, even if it began none"):
     val lap = lapAtKey2()
@@ -109,24 +107,12 @@ class LapSuite extends AnyFunSuite with Matchers:
     old.begin(key(6))
     lap.start().from shouldBe key(3)
 
-  test("finish takes the keys touched since the last one"):
+  test("a lap holds only the keys begun and not done, and none once it has ended"):
     val lap = Lap(min)
-    lap.touch(List(key(1), key(2)))
-    lap.start()
-    lap.touch(List(key(3)))
-    lap.finish() shouldBe Set(key(1), key(2), key(3))
-    lap.touch(List(key(4)))
-    lap.finish() shouldBe Set(key(4))
-    lap.finish() shouldBe empty
-
-  test("a key touched while laps end belongs to exactly one of them"):
-    val lap = Lap(min)
-    val keys = (0 until 20000).map(n => Key(n.toLong))
-    val touching = new Thread(() => keys.foreach(k => lap.touch(List(k))))
-    touching.start()
-    var laps = List[Set[Key]]()
-    while touching.isAlive do laps = lap.finish() :: laps
-    touching.join()
-    laps = lap.finish() :: laps
-    laps.map(_.size).sum shouldBe keys.size
-    laps.flatten.toSet shouldBe keys.toSet
+    val part = lap.start()
+    (1 to 100).foreach: n =>
+      part.begin(key(n))
+      if n > 2 then part.done(key(n - 2))
+    lap.size shouldBe 2
+    lap.finish()
+    lap.size shouldBe 0

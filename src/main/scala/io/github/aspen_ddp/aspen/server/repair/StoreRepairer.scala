@@ -182,9 +182,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * when its result completes. `state` holds what the scan shares with the store's other repairs.
     *
     * Each tree is walked from where its Lap stands in `state`. A walk that reaches the last entry ends that tree's lap,
-    * and prunes from `deferral` the tree's records not touched in the lap. The ErrorTree walk stops at `ErrorTreeShare`,
-    * so the UnackedCommits entries get their turn in every scan. A tree read that fails fails the scan. The lap then
-    * goes on where this walk stopped, or at the beginning if the walk had reached no entry.
+    * and drops from `deferral` the tree's records whose entries were not seen in the lap. The ErrorTree walk stops at
+    * `ErrorTreeShare`, so the UnackedCommits entries get their turn in every scan. A tree read that fails fails the
+    * scan. The lap then goes on where this walk stopped, or at the beginning if the walk had reached no entry.
     *
     * `control` cancels it (RepairService, on its deadline): a cancelled scan starts no further
     * entry and leaves `deferral` unpruned, so the next scan may share it. A UnackedCommits entry under way
@@ -254,7 +254,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
             if stopped then
               if sawEntry && (control.cancelled || timeUp()) then counts.cutOff = true
             else if !control.cancelled then
-              deferral.retain(lap.finish(), deferrals)
+              lap.finish()
+              deferral.endLap(deferrals)
 
     fence.stillOwned().flatMap: owned =>
       if !owned then
@@ -310,7 +311,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
           nodes.incrementAndGet()
           val key = sweepDeferralKey(pointer.id)
           synchronized { sweepKeys += key }
-          val record = EntryDeferral(deferral, key)
+          val record = EntryDeferral(deferral, key, revision = None)
           state.claims.claim(pointer.id)
             .flatMap: claim =>
               repairClaimed(claim, s"repair of node ${pointer.id} on $storeId", record, stopped):
@@ -496,7 +497,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     import entry.{key, objectId, value}
     val errorEntry = entry.recorded
     val entryKey = errorDeferralKey(key)
-    state.errorLap.touch(List(entryKey))
+    deferral.seen(entryKey)
 
     // As for UnackedCommits entries: a replay may still create a Tx for the missed transaction here and apply
     // it after this entry's reconcile, so the entry must stay (repair-process 5.4). The object is reconciled
@@ -506,12 +507,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     // any time (the bootstrap sweep has no such gate); only the delete waits. An object the allocation tree
     // does not list waits too: its handling may delete the store's copy
     val mayJoin = target.mayJoinTransaction(storeId, errorEntry.missedTimestamp)
-    val record = EntryDeferral(deferral, entryKey)
+    val record = EntryDeferral(deferral, entryKey, Some(value.revision))
 
     def repairObject(): Future[Boolean] =
-      // Only under the claim: a repair of the entry's previous revision could otherwise still record its result after
-      // this, and narrow the next pass to the keys it deferred
-      record.observeEntry(value.revision)
       pool.allocationTree.get(Key(objectId.toBytes)).flatMap:
         case Some(allocation) =>
           repairListed(storeId, ObjectPointer(allocation.value.bytes), errorEntry.missedTimestamp, policy, record,
@@ -595,21 +593,22 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     counts.unackedSeen.incrementAndGet()
     counts.control.sawEntry()
     val txid = UnackedCommitEntry.decodeTransactionId(key)
+    val entry = UnackedCommitEntry.decode(value.value.bytes)
+    // Whatever comes of the entry now
+    entry.objects.foreach(ptr => deferral.seen(unackedDeferralKey(key, ptr.id)))
     if target.holdsTransaction(storeId, txid) then
       logger.debug(s"Skipping UnackedCommits entry of $txid on $storeId: the store holds it live, or is not loaded")
       counts.deferred.incrementAndGet()
       Future.successful(true)
+    else if target.mayJoinTransaction(storeId, entry.timestamp) then
+      // A replay may still create a Tx for T here, after the holdsTransaction check above, and apply T late
+      // through this entry once its reconcile is done: deleting the entry then would leave that apply
+      // unrepaired (repair-process 5.4). Past the horizon no new Tx for T can appear
+      logger.debug(s"Deferring UnackedCommits entry of $txid on $storeId: the store may still join it")
+      counts.deferred.incrementAndGet()
+      Future.successful(true)
     else
-      val entry = UnackedCommitEntry.decode(value.value.bytes)
-      if target.mayJoinTransaction(storeId, entry.timestamp) then
-        // A replay may still create a Tx for T here, after the holdsTransaction check above, and apply T late
-        // through this entry once its reconcile is done: deleting the entry then would leave that apply
-        // unrepaired (repair-process 5.4). Past the horizon no new Tx for T can appear
-        logger.debug(s"Deferring UnackedCommits entry of $txid on $storeId: the store may still join it")
-        counts.deferred.incrementAndGet()
-        Future.successful(true)
-      else
-        repairUnackedObjects(pool, storeId, policy, deferral, counts, state, part, key, value, txid, entry)
+      repairUnackedObjects(pool, storeId, policy, deferral, counts, state, part, key, value, txid, entry)
 
   /** The objects of a UnackedCommits entry the scan may act on (repairUnackedEntry), then the entry itself.
     *
@@ -626,7 +625,6 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
                                    txid: TransactionId,
                                    entry: UnackedCommitEntry): Future[Boolean] =
     val entryKeys = entry.objects.map(ptr => ptr -> unackedDeferralKey(key, ptr.id))
-    state.unackedLap.touch(entryKeys.map(_._2))
 
     def repairObject(ptr: ObjectPointer, record: EntryDeferral): Future[Boolean] =
       pool.allocationTree.get(Key(ptr.id.toBytes)).flatMap:
@@ -662,7 +660,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         else if stopped() then
           Future.successful(Outcome.PassedOver)
         else
-          val record = EntryDeferral(deferral, entryKey)
+          val record = EntryDeferral(deferral, entryKey, revision = None)
           state.claims.claim(ptr.id)
             .flatMap: claim =>
               repairClaimed(claim, s"repair of ${ptr.id} on $storeId", record, stopped):
@@ -1183,7 +1181,7 @@ object StoreRepairer:
   private val SweepDeferrals: Byte = 2
 
   /** The DeferralState key of an errorTree entry: the entry's key alone. A store that misses another update rewrites
-    * the entry; its counts carry over, and only the next pass's narrowing is dropped (DeferralState.observeEntry)
+    * the entry; its counts carry over, and only its narrowing of the next pass does not (DeferralState)
     */
   private[repair] def errorDeferralKey(entryKey: Key): Key =
     Key(ErrorTreeDeferrals +: entryKey.bytes)

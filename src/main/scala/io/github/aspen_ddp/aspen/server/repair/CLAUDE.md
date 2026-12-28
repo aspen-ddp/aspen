@@ -21,8 +21,10 @@
   is a part of the lap: it starts at the lowest entry the part before it began and did not handle, else just after the
   last one handled. Handled is any entry whose work has ended: completed, deferred, skipped as claimed, failed,
   malformed, or given up at its deadline. An entry passed over (scan cancelled, store not repairable or not owned) is
-  not, and its walk never counts as having reached the end. A walk that reaches the end finishes the lap: `retain`
-  prunes that tree's deferral records not touched in the lap, and the next part starts at the beginning. A failed tree
+  not, and its walk never counts as having reached the end. A walk that reaches the end finishes the lap:
+  `DeferralState.endLap` drops that tree's deferral records whose entries were not seen in it, and the next part starts
+  at the beginning. Neither `Lap` nor `DeferralState` may hold anything per entry passed: a backlog can be millions of
+  entries. A failed tree
   read fails the scan and keeps the position, and a scan cut off keeps it too. But after a part whose walk read the
   tree and reached no entry (its read failed, or hung past the scan's deadline) the next one starts at the beginning, so
   an unreadable node does not keep the entries before it waiting. A part that reached an entry keeps the position even
@@ -49,9 +51,14 @@
   `RepairService` never calls permits or claims while holding its own lock
 - Each object's repair is given up after `StoreRepairer.RepairDeadline` (60 s), counted from when it holds its claim
   and permit: a warning, both released, the entry deferred. The abandoned work may still finish. Its reconcile is
-  checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a
-  late record could narrow the next pass of an entry rewritten since to too few keys (repair-process 8.1). For the
-  same reason `observeEntry` runs only under the claim
+  checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`),
+  where its counts would mix with a later repair's
+- `DeferralState` narrows an entry's next pass to the keys the last one deferred, and each narrowing carries the
+  revision of the entry its pass was given: `deferredKeys` returns it only to a pass given the same (a rewritten entry
+  may name a miss of other keys). `EntryDeferral` passes the revision; None for UnackedCommits entries and sweep nodes.
+  Records exist only for entries with a count or a narrowing, stamped with their tree's lap when seen (`seen`, by a walk
+  or a suspect, before anything decides what comes of the entry) or written. A lap that ends during a pass can cost
+  counts, never narrow wrongly (repair-process 8.1)
 - Suspects: `RepairService.suspect(storeId, objectId)` reports an object that made transactions abort on the store. The
   stores' abort votes call it (`server/transaction/CLAUDE.md`, Lifecycle) through `Frontend.onSuspect`, `Store` and the
   volatile `DeviceControl.onSuspect`, which `Host` sets once the service exists; `Host.Seams.suspectRepairs` = false
@@ -68,7 +75,7 @@
 - An entry found goes through `StoreRepairer.repairSuspect`: ownership fence, then `repairEntryObject`, which is the
   scan's own repair of an ErrorTree entry (claim, permit, repair, delete with the store's `errorDeleter`). It differs
   only in taking a suspect's permit and in `settleFirst`, which sets `awaitSettle` on every pass. A claimed object is
-  left to its cooldown. It uses the cached policy, touches `errorLap` (so its deferral record outlives the lap), and
+  left to its cooldown. It uses the cached policy, marks the entry's deferral record as seen in the lap, and
   records in no scan's `Counts`: `completedAt` holds only what that scan's own pass completed
 - A store's suspects are dropped with its `StoreRepairState`. A drain loop still running then passes over what is left
   (`Kept`'s `stopped` compares itself with the store's current one), also if the store has returned meanwhile. So does a
@@ -112,11 +119,11 @@
   part (`behindOnDeferred`; a store current on a hot node must not hold it) gets the held attempt (a hot bootstrap-pool
   object makes its ErrorTree node hot, and the hold keeps marker writes off it), never the counted proof, which would
   collide with marker traffic; always over the whole node (never only the keys a lock deferred: a later missed untracked
-  write records nothing), keyed `sweepDeferralKey` (prefix 2, left alone by `DeferralState.retain`; pruned by `retainSweep`
+  write records nothing), keyed `sweepDeferralKey` (prefix 2, left alone by `DeferralState.endLap`; pruned by `retainSweep`
   after a complete walk). It creates and deletes no entries; an unreadable node counts as incomplete.
   `SweepResult.needsAnotherPass` is true when anything was reconciled or left incomplete, or a walk missed nodes
 - A scan or sweep cut off by its deadline (`ScanTimedOut`, `SweepTimedOut`) has its `ScanControl` cancelled: it starts
-  no further entry or node (an UnackedCommits entry under way runs on), and skips `retain`/`retainSweep`, so the
+  no further entry or node (an UnackedCommits entry under way runs on), and skips `endLap`/`retainSweep`, so the
   store keeps its DeferralState (repair-process 8.1). A timed-out scan counts as having found entries if it had seen any
   (`ScanControl.sawEntries`): its backlog is resumed at the next tick, while a scan that reached no entry backs off
   (repair-process 4.2). A reconcile in flight at the cancel still records, which can bring a proof one pass early
@@ -166,8 +173,7 @@
   either count: a stale pass neither counts toward nor resets the lock-deferral count, and a lock-deferred pass keeps
   the stale count, so parking continues once started. A hot object alternating busy and locked passes so reaches a proof
   (repair-process 8.1). An ErrorTree entry's deferral key (`errorDeferralKey`) is its tree key alone, so both counts
-  survive the entry's rewrite by a later mark; `DeferralState.observeEntry` drops only the next pass's narrowing to the
-  deferred keys when the entry's revision has moved, or none is recorded (a lap's end may prune it during a pass). The bootstrap sweep (`mayCountProofs` false) runs no counted proof,
+  survive the entry's rewrite by a later mark, while its narrowing does not. The bootstrap sweep (`mayCountProofs` false) runs no counted proof,
   parks only inside a held attempt (its `awaitSettle`), counts no stale passes, and never narrows to deferred keys;
   `DeferralState.record` still counts its lock-deferred passes per node (`sweepDeferralKey`), a count nothing reads,
   pruned by `retainSweep`

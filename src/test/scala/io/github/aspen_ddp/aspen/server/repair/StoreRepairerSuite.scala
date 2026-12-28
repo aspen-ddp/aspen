@@ -1940,16 +1940,13 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       val key = StoreRepairer.errorDeferralKey(Key(Array[Byte](2, 9)))
       val r1 = ObjectRevision(TransactionId(new UUID(1, 1)))
       val r2 = ObjectRevision(TransactionId(new UUID(2, 2)))
-      deferral.observeEntry(key, r1)
-      deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 1
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false), Some(r1)) shouldBe 1
       deferral.recordStale(key, ReconcileResult(Set(), false, stale = true)) shouldBe 1
-      deferral.observeEntry(key, r1)
-      deferral.deferredKeys(key) shouldBe Some(Set(k0))
-      deferral.observeEntry(key, r2)
+      deferral.deferredKeys(key, Some(r1)) shouldBe Some(Set(k0))
       withClue("the rewrite may name other keys, so the next pass reconciles the whole object: "):
-        deferral.deferredKeys(key) shouldBe None
+        deferral.deferredKeys(key, Some(r2)) shouldBe None
       deferral.staleCount(key) shouldBe 1
-      deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 2
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false), Some(r2)) shouldBe 2
       deferral.clear(key)
       deferral.size shouldBe 0
       deferral.staleCount(key) shouldBe 0
@@ -1960,15 +1957,13 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       val key = StoreRepairer.errorDeferralKey(Key(Array[Byte](2, 9)))
       val r1 = ObjectRevision(TransactionId(new UUID(1, 1)))
       val r2 = ObjectRevision(TransactionId(new UUID(2, 2)))
-      deferral.observeEntry(key, r1)
-      deferral.retain(Set(), StoreRepairer.ErrorTreeDeferrals)
-      deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 1
-      deferral.observeEntry(key, r2)
-      deferral.deferredKeys(key) shouldBe None
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false), Some(r1)) shouldBe 1
+      (1 to 2).foreach(_ => deferral.endLap(StoreRepairer.ErrorTreeDeferrals))
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false), Some(r1)) shouldBe 1
+      deferral.deferredKeys(key, Some(r2)) shouldBe None
       withClue("a pass at the revision observed before keeps the narrowing: "):
-        deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 2
-        deferral.observeEntry(key, r2)
-        deferral.deferredKeys(key) shouldBe Some(Set(k0))
+        deferral.record(key, ReconcileResult(Set(k0), false, stale = false), Some(r2)) shouldBe 2
+        deferral.deferredKeys(key, Some(r2)) shouldBe Some(Set(k0))
 
   test("an entry rewritten after its record was pruned during a suspect's pass is repaired whole"):
     // The suspect's pass defers k2. While it runs, its entry is deleted and a whole lap passes without it, which prunes
@@ -2712,6 +2707,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       claimed = ptrs.head.id
       entryKey = StoreRepairer.errorDeferralKey(buildErrorKey(0.toByte, claimed))
       _ = deferral.record(entryKey, ReconcileResult(Set(k0), false, false))
+      _ = deferral.endLap(StoreRepairer.ErrorTreeDeferrals)
       claim = state.claims.tryClaim(claimed).get
       first <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
       kept <- errorEntryExists(claimed)
@@ -2729,6 +2725,32 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       second.repaired shouldBe 1
       keptAfter shouldBe false
 
+  test("a UnackedCommits entry the store holds live, or may still join, keeps its deferral record through a lap"):
+    @volatile var holds, joins = false
+    val target = new RecordingTarget(List(storeId)):
+      override def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = holds
+      override def mayJoinTransaction(sid: StoreId, start: HLCTimestamp): Boolean = joins
+    val repairer = StoreRepairer(client, target)
+    val deferral = DeferralState()
+    val state = newState()
+    for
+      ptr <- allocateObjectPointer()
+      key <- seedUnackedEntry(1, List(ptr))
+      record = StoreRepairer.unackedDeferralKey(key, ptr.id)
+      _ = deferral.record(record, ReconcileResult(Set(k0), false, false))
+      _ = deferral.endLap(StoreRepairer.UnackedDeferrals)
+      _ = holds = true
+      _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+      whileHeld = deferral.deferredKeys(record)
+      _ = holds = false
+      _ = joins = true
+      _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+      whileJoinable = deferral.deferredKeys(record)
+    yield
+      whileHeld shouldBe Some(Set(k0))
+      whileJoinable shouldBe Some(Set(k0))
+      target.repairs shouldBe empty
+
   test("a claimed entry rewritten meanwhile still has its next pass reconcile the whole object"):
     // The claim's holder is repairing the entry's previous revision, and records what it deferred after the skip
     @volatile var only: List[Option[Set[Key]]] = Nil
@@ -2745,10 +2767,9 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       id = ptrs.head.id
       entryKey = StoreRepairer.errorDeferralKey(buildErrorKey(0.toByte, id))
       previous = ObjectRevision(TransactionId(new UUID(3, 3)))
-      _ = deferral.observeEntry(entryKey, previous)
       claim = state.claims.tryClaim(id).get
       _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
-      _ = deferral.record(entryKey, ReconcileResult(Set(k0), false, false))
+      _ = deferral.record(entryKey, ReconcileResult(Set(k0), false, false), Some(previous))
       _ = claim.release()
       _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
     yield
@@ -2987,7 +3008,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     Future.successful:
       val state = DeferralState()
       val key = Key(Array[Byte](1))
-      val record = EntryDeferral(state, key)
+      val record = EntryDeferral(state, key, None)
       val deferred = ReconcileResult(Set(k0), false, false)
       record.record(deferred) shouldBe 1
       record.giveUp()
@@ -2995,7 +3016,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       a[RepairGivenUp] should be thrownBy record.recordStale(deferred.copy(stale = true))
       a[RepairGivenUp] should be thrownBy record.clear()
       state.deferredKeys(key) shouldBe Some(Set(k0))
-      EntryDeferral(state, key).record(deferred) shouldBe 2
+      EntryDeferral(state, key, None).record(deferred) shouldBe 2
 
   // ---- Laps: a scan resumes where the last one stopped ----------------------------------------------------------
 
@@ -3211,6 +3232,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       key <- seedUnackedEntry(9, objects)
       record = StoreRepairer.unackedDeferralKey(key, objects.last.id)
       _ = deferral.record(record, ReconcileResult(Set(k0), false, false))
+      _ = deferral.endLap(StoreRepairer.UnackedDeferrals)
       first = repairer.scan(storeId, RepairPolicy.Default, deferral, control, state)
       _ <- held.begun(1)
       _ = control.cancel()
@@ -3356,7 +3378,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       results.map(_._1.unackedSeen) shouldBe List(1, 1, 1)
       withClue("errorTree entries were left every time: ")(results.map(_._2).min should be > 0)
 
-  test("deferral records outlive a cut-off errorTree part, and only its lap's end prunes those not touched in it"):
+  test("deferral records outlive a cut-off errorTree part, and only its lap's end drops those not seen in it"):
     val clock = java.util.concurrent.atomic.AtomicLong(0L)
     val target = StaleTarget: _ =>
       clock.addAndGet(StoreRepairer.ErrorTreeShare.toMillis / 2)
@@ -3369,6 +3391,8 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     val sweptNode = StoreRepairer.sweepDeferralKey(ObjectId(new UUID(9, 9)))
     List(goneError, goneUnacked, sweptNode).foreach(deferral.record(_, ReconcileResult(Set(k0), false, false)))
     def kept(key: Key): Boolean = deferral.deferredKeys(key).isDefined
+    // They were recorded in a lap before the one the scans make
+    List(StoreRepairer.ErrorTreeDeferrals, StoreRepairer.UnackedDeferrals).foreach(deferral.endLap)
     for
       ptrs <- objectsWithEntries(3)
       ids = inWalkOrder(ptrs)
@@ -3382,8 +3406,31 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       first shouldBe ScanResult(seen = 2, repaired = 1, deferred = 1, cutOff = true)
       withClue("only the UnackedCommits lap ended: ")(afterFirst shouldBe (true, false, true, 1))
       second shouldBe ScanResult(seen = 1, repaired = 1, deferred = 0)
-      withClue("the entry touched in the lap's first part keeps its count: "):
+      withClue("the entry seen in the lap's first part keeps its count: "):
         afterSecond shouldBe (false, true, 1)
+
+  test("a lap over many entries holds none of those passed, and leaves nothing behind"):
+    val state = newState()
+    val deferral = DeferralState()
+    @volatile var most = 0
+    def held: Int = state.errorLap.size + state.unackedLap.size + deferral.size
+    val target = RecordingTarget(List(storeId), duringRepair = _ =>
+      synchronized { most = math.max(most, held) }
+      Future.unit)
+    // Too recent to be repaired, as the allocation tree does not list their objects: deferred, with nothing to remember
+    val absent = List.fill(20)(ObjectId(UUID.randomUUID()))
+    for
+      ptrs <- objectsWithEntries(20)
+      _ <- seedErrorEntries(absent.map(id => buildErrorKey(0.toByte, id) -> buildErrorValue(HLCTimestamp.Zero, Array[Byte](1))))
+      other <- allocateObjectPointer()
+      _ <- seedUnackedEntries(20, List(other))
+      result <- StoreRepairer(client, target).scan(storeId, RepairPolicy.Default, deferral, state = state)
+    yield
+      result shouldBe ScanResult(seen = 40, repaired = 40, deferred = 20, unackedSeen = 20)
+      withClue("no more than the entries under way: ")(most should be <= StoreRepairer.MaxEntriesPerScan)
+      state.errorLap.size shouldBe 0
+      state.unackedLap.size shouldBe 0
+      deferral.size shouldBe 0
 
   test("the end of the errorTree lap leaves the deferral records of a cut-off UnackedCommits part"):
     val control = ScanControl()
@@ -3394,6 +3441,8 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     val goneError = StoreRepairer.errorDeferralKey(Key(Array[Byte](0, 9)))
     val goneUnacked = StoreRepairer.unackedDeferralKey(Key(Array[Byte](0, 9)), ObjectId(new UUID(9, 9)))
     List(goneError, goneUnacked).foreach(deferral.record(_, ReconcileResult(Set(k0), false, false)))
+    // They were recorded in a lap before the one the scan makes
+    List(StoreRepairer.ErrorTreeDeferrals, StoreRepairer.UnackedDeferrals).foreach(deferral.endLap)
     for
       ptr <- allocateObjectPointer()
       _ <- seedUnackedEntries(2, List(ptr))

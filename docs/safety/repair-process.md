@@ -409,7 +409,7 @@ under way leaves it alone.
 Such entries must not pile up scan after scan. While 8 or more entries of earlier scans are under way
 (`StoreRepairState.unackedOfEarlierScans`), a scan starts no further one. Its phase B ends there, as if cut off: the lap
 does not end, and the next part starts at the entry not begun. A scan's own entries do not count, so a store has at most
-15 under way: 7 of earlier scans and 8 of the present one. The next scan comes after the floor interval (4.2), not at
+15 under way while it keeps its state (4.1): 7 of earlier scans and 8 of the present one. The next scan comes after the floor interval (4.2), not at
 the next tick as after a part cut off by time, since the entries in the way may hang for long: each object of theirs may
 take up to `RepairDeadline` once it has its claim and permit.
 
@@ -899,7 +899,7 @@ when the store leaves the repairable set (`server/repair/DeferralState.scala`). 
   are ordered, on the record being there throughout, or on which `ValueState` is the newer: a scan still holding the
   entry at R while a suspect was given R' neither uses a narrowing of R' nor leaves one for it.
 - **A lap may end while a pass runs**, and drop the entry's record: the entry was missing from the tree when the lap's
-  walk came by (an earlier pass's delete had landed), or the pass began before the lap did. A record dropped before the
+  walk came by (an earlier pass's delete had landed), and the pass began before the lap did. A record dropped before the
   pass reads its narrowing makes the pass whole-object. One dropped later costs the counts so far; what the pass then
   records carries its own revision, as ever.
 - **A store that leaves and returns** has a new `DeferralState` with new claims if a tick found it gone, and nothing is

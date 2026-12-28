@@ -1435,8 +1435,11 @@ One known problem is open. It is not an accepted limitation. It predates the con
   1. S arrives from another host and loads within 10 s of that, so its load floor is the load plus 10 s. It refuses T
      and X.
   2. A repair for an older entry of the object installs X's state, without K, and deletes that entry.
-  3. S is loaded again within about 8 s of the first load. Its floor is now at or below T's start, and
-     `repairInstalls` is empty.
+  3. S is loaded again within about 8 s of the first load, but more than 10 s after its arrival: within that margin its
+     floor would only rise. Its floor is now at or below T's start, and `repairInstalls` is empty. That
+     floor is this load plus `MaxStartLead` (2 s), or the join ceiling S's first life ran under when lower (5.4), which
+     is about 3 s past that life's end. T committed before that end, so its start must lead S's clock by about 2 s or
+     more: its client's clock runs that far ahead. A smaller lead is enough only if the ceiling's renewal had stalled.
   4. Late client prepares for X and T reach S, in that order. X is found already applied, so no key deletion is
      recorded. T, a non-voter, writes K back, and nothing tells its Tx of the install. S acknowledges both without an
      error.

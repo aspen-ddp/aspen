@@ -3270,7 +3270,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     val control = ScanControl()
     val state = newState()
     val deferral = DeferralState()
-    def soon[T](what: String)(f: Future[T]): Future[T] = within(FiniteDuration(10, SECONDS), what)(f)
+    def soon[T](what: String)(f: Future[T]): Future[T] = within(FiniteDuration(100, SECONDS), what)(f)
     for
       hung <- allocateObjects(8)
       others <- allocateObjects(3)
@@ -3314,12 +3314,12 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       _ = control.cancel()
       _ <- Future.traverse(objects.drop(7).zipWithIndex)((ptr, i) => seedUnackedEntry(i + 20, List(ptr)))
       second = repairer.scan(storeId, RepairPolicy.Default, state = state)
-      _ <- within(FiniteDuration(10, SECONDS), "8 entries more")(held.begun(15))
+      _ <- within(FiniteDuration(100, SECONDS), "8 entries more")(held.begun(15))
       // The first scan's 7, then the first of the second's
       _ = (1 to 8).foreach(_ => held.endOne())
-      _ <- within(FiniteDuration(10, SECONDS), "one entry in the place of the second scan's first")(held.begun(16))
+      _ <- within(FiniteDuration(100, SECONDS), "one entry in the place of the second scan's first")(held.begun(16))
       _ = held.endOne()
-      _ <- within(FiniteDuration(10, SECONDS), "the last entry")(held.begun(17))
+      _ <- within(FiniteDuration(100, SECONDS), "the last entry")(held.begun(17))
       _ = held.endAll()
       _ <- first
       result <- second

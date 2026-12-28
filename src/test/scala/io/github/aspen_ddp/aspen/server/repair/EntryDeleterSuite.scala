@@ -22,7 +22,7 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
     * happened when it returns. Every batch and single delete stays open until the test completes it, unless
     * `onBatch` or `onSingle` is replaced.
     */
-  private class Script(maxPerBatch: Int = 64):
+  private class Script(maxPerBatch: Int = EntryDeleter.MaxDeletesPerBatch):
     val deadlines = ManualDeadlines()
     private val deleter = EntryDeleter(deadlines, maxPerBatch)(using ExecutionContext.parasitic)
 

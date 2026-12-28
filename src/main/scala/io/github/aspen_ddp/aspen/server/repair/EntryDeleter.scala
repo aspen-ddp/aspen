@@ -21,7 +21,8 @@ import scala.util.{Failure, Success}
   *
   * Safe from any thread.
   */
-final class EntryDeleter(deadlines: RepairDeadlines, maxPerBatch: Int = 64)(using ec: ExecutionContext) extends Logging:
+final class EntryDeleter(deadlines: RepairDeadlines, maxPerBatch: Int = EntryDeleter.MaxDeletesPerBatch)
+                        (using ec: ExecutionContext) extends Logging:
 
   import EntryDeleter.Entry
   import StoreRepairer.RepairDeadline
@@ -114,6 +115,9 @@ final class EntryDeleter(deadlines: RepairDeadlines, maxPerBatch: Int = 64)(usin
     Future.delegate(deadlines.within(RepairDeadline, what)(f))
 
 object EntryDeleter:
+
+  /** How many entries one transaction deletes at most */
+  val MaxDeletesPerBatch: Int = 64
 
   /** A queued delete. `deleted` is what the caller of `delete` waits for */
   private final class Entry(val key: Key, val revision: ObjectRevision,

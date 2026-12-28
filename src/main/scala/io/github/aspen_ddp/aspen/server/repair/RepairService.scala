@@ -67,8 +67,9 @@ class RepairService(client: AspenClient,
   private var scanStates: Map[StoreId, ScanState] = Map()
   /** Each bootstrap store's next bootstrap tree sweep, monotonic-clock milliseconds */
   private var sweepDue: Map[StoreId, Long] = Map()
-  /** What each store's repairs keep across its scans, dropped with its ScanState when it leaves. Its next scan here
-    * then starts both trees at the beginning. Lock-free, as `suspect` reads and adds to it on the stores' executors
+  /** What each store's repairs keep across its scans, dropped with its ScanState at the tick that finds the store gone
+    * (selectDue). Its next scan here then starts both trees at the beginning. One that leaves and returns between two
+    * ticks keeps it. Lock-free, as `suspect` reads and adds to it on the stores' executors
     */
   private val kept = TrieMap[StoreId, Kept]()
   private var policyCache: Map[PoolId, RepairPolicy] = Map()

@@ -153,9 +153,10 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
           wasOwned = true
         else if !isLost then
           isLost = true
-          // The scan's first check warns on its own
+          // What comes of the first check is logged by the scan, or with the suspect's result
           if wasOwned then
-            logger.warn(s"Abandoning repair scan of $storeId: its pool no longer records it on this host and device")
+            logger.warn(s"Abandoning a repair scan or suspect's repair on $storeId: its pool no longer records it on " +
+                        "this host and device")
         owned
 
   private final class Counts(val fence: OwnershipFence, val control: ScanControl):

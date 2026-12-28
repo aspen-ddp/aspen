@@ -110,7 +110,7 @@
   `MissedUpdateFinalizationAction.limitTracking(storeId.poolId, tx)` turning tracking off only for the bootstrap
   pool's own trees (an entry about P lives one level closer to the bootstrap pool, so the chain ends).
   `newRepairTransaction` is for repair proofs only
-- `EntryDeleter` (one per store and tree) deletes queued entries in batches of up to 64
+- `EntryDeleter` (one per store and tree) deletes queued entries in batches of up to `MaxDeletesPerBatch` (64)
   (`StoreRepairer.deleteEntriesIfUnchanged`), one transaction outstanding at a time: concurrent deletes of a node's last
   keys would each see the other's key and leave the node empty. Ownership is checked before each batch. A failed batch is
   retried entry by entry (`deleteEntryIfUnchanged`), after another ownership check. Each step is given up after

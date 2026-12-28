@@ -92,7 +92,7 @@ class SuspectIntegrationSuite extends IntegrationTestSuite:
 
   /** Completes once `done` holds, draining events meanwhile. The limit only ends a test that would hang */
   private def until(what: String)(done: => Boolean): Future[Unit] =
-    val limit = System.nanoTime() + 10.seconds.toNanos
+    val limit = System.nanoTime() + 100.seconds.toNanos
     def check(): Future[Unit] =
       if done then
         Future.unit

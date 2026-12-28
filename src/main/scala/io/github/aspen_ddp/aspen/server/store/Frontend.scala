@@ -968,7 +968,10 @@ class Frontend(val storeId: StoreId,
     * Known open problem, older than concurrent repairs (repair-process 14): the store refuses T, a blind Insert of a
     * key, and X, a later deletion of it, by its load floor; a repair for an older entry installs X's state; the store
     * is loaded again with a lower floor and applies X (found applied, so not in keyDeletions), then T, and acknowledges
-    * both before their finalizers mark it. The key is back here alone, unrecorded. Possible fix: a non-voter started
+    * both before their finalizers mark it. The key is back here alone, unrecorded. It also needs that load to be past
+    * the arrival's AcceptorSinceMargin (within it the floor only rises), and T's start to be at or above its floor
+    * though T committed before it: T's start must lead this host's clock by about MaxStartLead (2 s) or more, by skew,
+    * or by less if the join ceiling's renewal had stalled. Possible fix: a non-voter started
     * before the load plus AcceptorSinceMargin also reports when the object's timestamp is past its start
     */
   private val repairInstalls = scala.collection.mutable.HashMap[ObjectId, HLCTimestamp]()

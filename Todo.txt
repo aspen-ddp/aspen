@@ -7,28 +7,17 @@ choose a segment at random to allocate from. This should reduce the contention f
 operations. A single transaction allocating multiple objects from the same FSIF pool should re-use the chosen segment
 bitmap unless insufficient space is available. This reduces the chance for conflict and reduces reads.
 
-Soon: record missed updates sooner, so that copies that block transactions are repaired within about 30 s. A store that
-votes abort because its copy is behind now has the object repaired at once, out of the scan's order (suspects,
-repair-process 5.6), but only once the object has an ErrorTree entry, and under load the entry is written late.
+Consider: shorten the last failing stretches of clean-up transactions under a bulk delete. The target was that no
+transaction, retried promptly, keeps failing for more than about 30 s.
    - Measured 2026-12-28 with amoebas3's bulk delete of 80,000 S3 objects (three hosts in one machine, one pool of
-     width 3 and write threshold 2). The longest a clean-up transaction kept failing, though retried promptly: 81, 47
-     and 59 s in three runs, with 10, 4 and 14 transactions failing for over 30 s. Before the suspects: 1,213 s and 312
-     s in two runs
-   - Cause seen in the second run: MissedUpdateMarker writes one transaction at a time per pool, of at most 256
-     entries, and its queue peaked at 10,000 to 38,000 entries per host in every run, before and after the suspects.
-     Node 712d754f was behind on one store for 94 s, while the other two mostly had lock collisions, before it was
-     repaired
-   - Not the only cause: in the third run the queue was short during the longest failures, and all three stores refused
-     the transactions about equally. That is contention, which no repair helps
-   - Not known: how much of the queue is missed deletions (the next item), which block nothing
-   Potential solutions:
-   - Write the marks of objects that abort transactions first, or updates before deletions
-   - Repair a suspect that has no entry: reconciling is safe at any time, but most suspects are not behind at all, so
-     each would cost an object read
-   - Fewer needless marks (the next item)
+     width 3 and write threshold 2), three runs each. Longest stretch 33, 36 and 39 s, with 1, 3 and 6 transactions
+     over 30 s. Before false missed-update marks were stopped: 81, 47 and 59 s, with 10, 4 and 14
+   - The marker's queue is no longer the cause: it peaked at 16 to 401 entries per host (before: 12,000 to 38,000)
+   - Not known: what the remaining stretches wait for. Contention is a guess: in an earlier run all three stores
+     refused such transactions about equally, which no repair helps. The retry backoff (5, 10, 20 s) is part of each
    To reproduce: amoebas3's `scripts/bench.sh bulk-delete --keys 80000 --concurrency 1 --repeat 1 --duration 180s`,
-   with BenchSettings.phaseBound raised from 15 to 75 minutes. Logs of seven runs and the scripts that read them:
-   .superpowers/sdd/bulk-delete-runs-2026-12-28/ (not in git)
+   with BenchSettings.phaseBound raised from 15 to 75 minutes. Logs and the scripts that read them (not in git):
+   .superpowers/sdd/bulk-delete-runs-2026-12-28/ (before) and .superpowers/sdd/false-marks-runs-2026-12-28/ (after)
 
 Fix: a store can keep a key that a committed transaction deleted (found 2026-12-28 by reading, not reproduced; older
 than the suspects). It takes two loads of the store soon after its arrival on a host, then late client prepares: a
@@ -38,17 +27,6 @@ Nothing records it, so nothing repairs it. The steps and a possible fix: docs/sa
 Bound the tree reads of repair while a metadata pool cannot be read (found 2026-12-28 by reading). A suspect's lookup
 is given up after 15 s and a scan after 90 s, but the reads they started keep running, so they add up for as long as
 the outage lasts. A read timeout on the tree reads (withReadTimeout) may be enough.
-
-Investigate: why bulk deletes leave so many missed deletions (found 2026-12-27 by amoebas3, deleting 80,000 S3 objects in
-bulk on three real hosts, one pool of width 3 and write threshold 2). Nearly every ErrorTree entry was a missed deletion:
-4,100 to 4,600 per store in the first run, beside 200 to 300 updates, and about 14,000 beside 6,000 in the second. Each
-costs a repair, and they are most of the backlog that live objects' repairs wait behind.
-   - A guess, not confirmed: stores that did not answer within MissedUpdateFinalizationAction.errorTimeout (2 s)
-   - Not known: whether the stores had applied the deletions by the time repair reached them (late answers, so needless
-     entries) or had really missed them
-   - Logs of both runs: ../amoebas3/target/bulk-delete-stall/ (not in git; the second run's in rerun/). To reproduce:
-     amoebas3's `scripts/bench.sh bulk-delete --keys 80000 --concurrency 1 --repeat 1 --duration 180s`, with
-     BenchSettings.phaseBound raised from 15 to 75 minutes
 
 Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
@@ -116,12 +94,18 @@ Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-
      DeviceReconciler.scheduleDeviceRecheck fires (e.g. reconcileStores' `skipped` path, or one of StoreTransfers'
      callers), and the test's ManualControlScheduler never runs it. Not reproduced: the first test passed 20/20 run
      alone, and the suite passed 6/6 with others, both under load
-   - QuicNetLivenessSuite "keepalive datagrams are not dispatched" (once): c.net.connectionCount 0 at the end. The
+   - QuicNetLivenessSuite "keepalive datagrams are not dispatched" (twice): c.net.connectionCount 0 at the end. The
      test runs a 600 ms idle timeout (LoadProbe-scaled) with keepalives every 300 ms, so a stall a little over 300 ms
      closes the quiet client's connection. Unconfirmed: the instrumentation records the JVM's longest stall
    - QuicConnectionSuite "a write queued on a stream is released when closing the connection fails before Netty closes
      the streams" (once, line 499, pendingStreamBytes 0). Not reproduced: 30/30 at a 10% quota and 30/30 with
      MaxDirectMemorySize=96m beside QuicEndToEndSuite. No change made
+   - RebuiltVoterLockIntegrationSuite "a rebuilt voter admits no growth of a KeyValue object ... until repaired" (once,
+     2026-12-28): "Never happened: the rebuilt store holds T's inherited vote" after 30 s; its growth scan had probably
+     not finished. Not reproduced: 14/14 under load, also on the code before that day's changes. Cause unknown
+   - ThreadedHungDeviceSuite may be able to hang as ThreadedHostSuite did (fixed 2026-12-28, by
+     TestNetwork.HostOptions.recordMissedUpdates): it too runs stores on real threads, writes missed-update marks and
+     repairs nothing. Not seen; found by reading
 
    Instrumentation to re-add when resuming (removed before committing; none of it may be committed):
    - main, DeviceReconciler: a `@volatile var recheckDbg: List[String] = Nil`, and in scheduleDeviceRecheck, inside the

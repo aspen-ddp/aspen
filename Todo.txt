@@ -2,6 +2,11 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
+Split the FSIF allocation bitmap object into a configurable number of segment bitmaps, default to 25. When allocating,
+choose a segment at random to allocate from. This should reduce the contention for concurrent allocate/delete
+operations. A single transaction allocating multiple objects from the same FSIF pool should re-use the chosen segment
+bitmap unless insufficient space is available. This reduces the chance for conflict and reduces reads.
+
 Soon: record missed updates sooner, so that copies that block transactions are repaired within about 30 s. A store that
 votes abort because its copy is behind now has the object repaired at once, out of the scan's order (suspects,
 repair-process 5.6), but only once the object has an ErrorTree entry, and under load the entry is written late.

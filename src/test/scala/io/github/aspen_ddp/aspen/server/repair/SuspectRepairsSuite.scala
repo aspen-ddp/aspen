@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.server.repair
 
-import io.github.aspen_ddp.aspen.IntegrationTestSuite
+import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LogCapture}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, TestTransactions, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
@@ -455,6 +455,59 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       svc.testingOnlySuspects shouldBe empty
       svc.testingOnlyRepairStates shouldBe empty
 
+  test("a report never waits for the service's monitor"):
+    val svc = Service(Target())
+    val reporting = Thread(() => svc.suspect(storeId, oid(1)))
+    // The first report also creates the store's state
+    svc.synchronized:
+      reporting.start()
+      reporting.join(10_000)
+      reporting.isAlive shouldBe false
+    svc.handled(1).map(_ => svc.lookups shouldBe Vector(oid(1)))
+
+  /** The store leaves, a tick notices, and it returns */
+  private def leaveAndReturn(svc: Service, target: Target): Future[Unit] =
+    target.hosted = Set()
+    svc.sweep().map(_ => target.hosted = Set(storeId))
+
+  test("a suspect waiting for a permit while its store leaves and returns is not repaired, and frees what it took"):
+    val target = Target()
+    val svc = Service(target)
+    val taken = List.fill(16)(svc.permits.acquire(suspect = false))
+    for
+      ids <- objectsWithEntries(1)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- until("the wait for a permit")(svc.permits.testingOnlyWaiting == 1)
+      old = svc.testingOnlySuspects(storeId)
+      state = svc.testingOnlyRepairStates(storeId)
+      _ <- leaveAndReturn(svc, target)
+      held <- Future.sequence(taken)
+      _ = held.foreach(_.release())
+      _ <- until("the old work")(old.testingOnlyCooling == 1)
+      kept <- entryExists(ids.head)
+    yield
+      target.snapshots shouldBe empty
+      target.reconciles shouldBe empty
+      kept shouldBe true
+      List.fill(16)(svc.permits.acquire(suspect = false)).forall(_.isCompleted) shouldBe true
+      state.claims.tryClaim(ids.head) should not be empty
+
+  test("a suspect under repair while its store leaves and returns keeps its entry"):
+    val held = HeldRepairs()
+    val target = Target((id, _) => held.hold(id).map(_ => complete))
+    val svc = Service(target)
+    for
+      ids <- objectsWithEntries(1)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- begun(held, 1)
+      old = svc.testingOnlySuspects(storeId)
+      _ <- leaveAndReturn(svc, target)
+      _ = held.endOne()
+      _ <- until("the old work")(old.testingOnlyCooling == 1)
+      kept <- entryExists(ids.head)
+    yield
+      kept shouldBe true
+
   test("a store that leaves drops its suspects, and their work under way brings no state back"):
     val target = Target()
     val lookup, letGo = Promise[Unit]()
@@ -509,8 +562,29 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
     for
       entry <- repairer.lookupEntry(storeId, id)
       (key, value) = entry.get
-      deleted <- repairer.repairSuspect(storeId, key, value, RepairPolicy.Default, deferral, state)
+      deleted <- repairer.repairSuspect(storeId, key, value, RepairPolicy.Default, deferral, state,
+                                        stopped = () => false)
     yield deleted
+
+  test("the log names a suspect by its object, and a malformed entry by its key"):
+    val lines = java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val handler = new scribe.handler.LogHandler:
+      def log(record: scribe.LogRecord): Unit =
+        if record.level == scribe.Level.Info then lines.add(record.logOutput.plainText)
+    val repairer = StoreRepairer(client, Target())
+    val badKey = Key(Array[Byte](0, 1, 2, 3))
+    LogCapture.duringFuture(classOf[StoreRepairer].getName, handler):
+      for
+        ids <- objectsWithEntries(1)
+        entry <- repairer.lookupEntry(storeId, ids.head)
+        _ <- repair(repairer, ids.head)
+        malformed <- repairer.repairSuspect(storeId, badKey, entry.get._2, RepairPolicy.Default, DeferralState(),
+                       StoreRepairState(RepairDeadlines(client)), stopped = () => false).failed
+      yield
+        malformed shouldBe a [java.nio.BufferUnderflowException]
+        def logged(what: String) = lines.toArray(Array[String]()).count(l => l.contains("suspect") && l.contains(what))
+        logged(ids.head.uuid.toString) shouldBe 1
+        logged(badKey.toString) shouldBe 1
 
   test("a store whose pool records it on another device repairs no suspect"):
     val target = Target()

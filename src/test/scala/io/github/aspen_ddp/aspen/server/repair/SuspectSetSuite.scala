@@ -86,29 +86,57 @@ class SuspectSetSuite extends AnyFunSuite with Matchers:
       now += 10_000L
     set.testingOnlyCooling should be <= 2
 
+  /** Runs `work` on 8 threads at once, each with its own number, and returns their results */
+  private def onThreads[T](work: Int => T): List[T] =
+    val pool = Executors.newFixedThreadPool(8)
+    val barrier = CyclicBarrier(8)
+    val each = List.tabulate[Callable[T]](8)(i => () => { barrier.await(); work(i) })
+    try pool.invokeAll(each.asJava).asScala.toList.map(_.get)
+    finally pool.shutdown()
+
+  test("concurrent reports of 2,400 distinct objects never exceed 1,024, and leave an exact count"):
+    @volatile var now = 0L
+    val set = SuspectSet(() => now)
+
+    /** Each thread reports 300 objects of its own, starting from `first` */
+    def reportAll(first: Int): (Int, Int) =
+      val results = onThreads: i =>
+        (0 until 300).map(n => (set.report(oid(first + 300 * i + n)), set.size))
+      .flatten
+      (results.count(_._1), results.map(_._2).max)
+
+    reportAll(0) shouldBe (1024, 1024)
+    set.size shouldBe 1024
+    val taken = Iterator.continually(set.next()).takeWhile(_.isDefined).flatten.toList
+    taken.distinct.size shouldBe 1024
+    taken.foreach(set.finished)
+    now = 10_000L
+    withClue("with expired cooldowns removed at the same time: "):
+      val (added, largest) = reportAll(10_000)
+      largest should be <= 1024
+      // Every old cooldown and its place is gone once enough reports have come
+      (0 until 1024).foreach(_ => set.report(taken.head))
+      Iterator.continually(set.next()).takeWhile(_.isDefined).size shouldBe set.size
+      added should be > 0
+
+  test("concurrent reports of the same 500 objects count each once"):
+    val set = SuspectSet(() => 0L)
+    onThreads(_ => (0 until 500).count(n => set.report(oid(n)))).sum shouldBe 500
+    set.size shouldBe 500
+
   test("1,000 reports of one object from several threads add it once"):
     @volatile var now = 0L
     val set = SuspectSet(() => now)
-    val threads = 8
-    val pool = Executors.newFixedThreadPool(threads)
 
     /** How many of 1,000 simultaneous reports added the object */
-    def reportAll(): Int =
-      val barrier = CyclicBarrier(threads)
-      val each: Callable[Int] = () =>
-        barrier.await()
-        (0 until 1000 / threads).count(_ => set.report(oid(1)))
-      pool.invokeAll(List.fill(threads)(each).asJava).asScala.map(_.get).sum
+    def reportAll(): Int = onThreads(_ => (0 until 125).count(_ => set.report(oid(1)))).sum
 
-    try
-      reportAll() shouldBe 1
-      set.next() shouldBe Some(oid(1))
-      set.next() shouldBe None
-      reportAll() shouldBe 0
-      set.finished(oid(1))
-      reportAll() shouldBe 0
-      now = 10_000L
-      reportAll() shouldBe 1
-      set.size shouldBe 1
-    finally
-      pool.shutdown()
+    reportAll() shouldBe 1
+    set.next() shouldBe Some(oid(1))
+    set.next() shouldBe None
+    reportAll() shouldBe 0
+    set.finished(oid(1))
+    reportAll() shouldBe 0
+    now = 10_000L
+    reportAll() shouldBe 1
+    set.size shouldBe 1

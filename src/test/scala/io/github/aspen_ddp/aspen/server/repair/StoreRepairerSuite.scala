@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
-import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
+import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LogCapture, PinAudit}
 import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadLocks, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, UnackedCommitEntry}
 import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.{MissedUnackedCommit, MissedUpdate}
@@ -2745,6 +2745,49 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     yield
       result shouldBe ScanResult(seen = 3, repaired = 0, deferred = 3)
       left.size shouldBe 3
+
+  test("an entry deleted since the scan read it is no error, one rewritten is, and neither counts as repaired"):
+    @volatile var gone, rewritten: Option[ObjectId] = None
+    def deleteEntry(id: ObjectId): Future[Unit] =
+      val tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      errorTree.flatMap(_.delete(buildErrorKey(0.toByte, id))(using tx)).flatMap(_ => tx.commit()).map(_ => ())
+    // Each changes once, while the scan's repair of its object is under way
+    val target = RecordingTarget(List(storeId), duringRepair = id =>
+      if gone.contains(id) then
+        gone = None
+        deleteEntry(id)
+      else if rewritten.contains(id) then
+        rewritten = None
+        seedErrorEntry(id, Array[Byte](2))
+      else
+        Future.unit)
+    val errors = java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val handler = new scribe.handler.LogHandler:
+      def log(record: scribe.LogRecord): Unit =
+        if record.level == scribe.Level.Error then errors.add(record.logOutput.plainText)
+    // One entry at a time, so the two changes of the tree do not collide
+    val repairer = StoreRepairer(client, target, maxEntriesPerScan = 1)
+    val scanned = LogCapture.duringFuture(classOf[StoreRepairer].getName, handler):
+      for
+        ptrs <- objectsWithEntries(2)
+        _ <- seedUnackedEntries(1, ptrs)
+        _ = gone = Some(ptrs.head.id)
+        _ = rewritten = Some(ptrs(1).id)
+        result <- repairer.scan(storeId, RepairPolicy.Default)
+      yield (ptrs.map(_.id), result)
+    for
+      (ids, result) <- scanned
+      kept <- Future.sequence(ids.map(errorEntryExists))
+    yield
+      def errorsOf(id: ObjectId) =
+        errors.toArray(Array[String]()).count(_.contains(buildErrorKey(0.toByte, id).toString))
+      errorsOf(ids.head) shouldBe 0
+      errorsOf(ids(1)) shouldBe 1
+      kept shouldBe List(false, true)
+      withClue("only the UnackedCommits entry is repaired: "):
+        result shouldBe ScanResult(seen = 2, repaired = 1, deferred = 0, unackedSeen = 1)
+      withClue("neither object stands as completed, so that entry reconciles both again: "):
+        ids.map(id => target.repairs.count(_ == id)) shouldBe List(2, 2)
 
   test("a malformed entry and one whose repair throws leave the other entries of the scan repaired"):
     @volatile var throwing: Option[ObjectId] = None

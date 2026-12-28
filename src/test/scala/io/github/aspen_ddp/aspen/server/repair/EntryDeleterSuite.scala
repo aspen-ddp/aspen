@@ -281,6 +281,29 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
       // One batch of one, then five single deletes. The refused batch is aborted before its commit
       deletes shouldBe 6
 
+  atest("an entry already gone fails with RepairEntryGone, one rewritten does not, and the rest of the batch goes"):
+    val keys = (0 until 4).map(treeKey)
+    val r = repairer()
+    for
+      tree <- errorTree
+      _ <- put(tree, keys, 10)
+      es <- scanned(tree, keys)
+      _ <- put(tree, keys.slice(2, 3), 11)
+      _ <- r.deleteEntryIfUnchanged(PoolId.BootstrapPoolId, tree, es(1)._2, keys(1))
+      _ <- waitForTransactionsToComplete()
+      goneSingly <- r.deleteEntryIfUnchanged(PoolId.BootstrapPoolId, tree, es(1)._2, keys(1)).failed
+      rewrittenSingly <- r.deleteEntryIfUnchanged(PoolId.BootstrapPoolId, tree, es(2)._2, keys(2)).failed
+      results <- Future.sequence(deleteAll(r, tree, es).map(_.transform(Success(_))))
+      left <- Future.sequence(keys.map(tree.get))
+    yield
+      goneSingly shouldBe RepairEntryGone(keys(1))
+      rewrittenSingly should not be a [RepairEntryGone]
+      results(0) shouldBe Success(true)
+      results(1).failed.get shouldBe RepairEntryGone(keys(1))
+      results(2).failed.get should not be a [RepairEntryGone]
+      results(3) shouldBe Success(true)
+      left.map(_.isDefined) shouldBe Vector(false, false, true, false)
+
   atest("a batch about another pool is tracked, and one in the bootstrap pool's own trees is not"):
     val keys = (0 until 4).map(treeKey)
     var tracked: Vector[(PoolId, Boolean)] = Vector.empty

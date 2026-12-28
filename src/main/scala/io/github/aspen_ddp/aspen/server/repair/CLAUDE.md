@@ -66,7 +66,11 @@
   left to its cooldown. It uses the cached policy, touches `errorLap` (so its deferral record outlives the lap), and
   records in no scan's `Counts`: `completedAt` holds only what that scan's own pass completed
 - A store's suspects are dropped with its `StoreRepairState`. A drain loop still running then passes over what is left
-  (`Kept`'s `stopped` compares itself with the store's current one), also if the store has returned meanwhile
+  (`Kept`'s `stopped` compares itself with the store's current one), also if the store has returned meanwhile. So does a
+  suspect that waits for its permit, and one whose repair has begun does not queue its entry's delete
+- A suspect may delete an entry that a scan has already read. The scan then finds it gone (`RepairEntryGone`), logs that
+  at debug, and neither counts it as repaired nor records it in `completedAt`. An entry rewritten since it was read is
+  kept, and its failed delete logged at error, as ever
 - One `StoreRepairer` scan walks the store's ErrorTree range, then its UnackedCommits range (skipping transactions
   the store holds live). Each chunk of a chunked UnackedCommits entry is repaired as an entry of its own. An entry's
   object that the same scan's ErrorTree pass completed, with the ErrorTree entry's delete committed, at a

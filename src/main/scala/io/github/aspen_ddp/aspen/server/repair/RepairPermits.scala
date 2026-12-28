@@ -40,6 +40,9 @@ final class RepairPermits(limit: () => Int):
   /** Gives waiting requests the permits that a raised limit has made free. */
   def limitChanged(): Unit = grantWaiting()
 
+  /** How many requests wait for a permit */
+  private[repair] def testingOnlyWaiting: Int = synchronized(waitingSuspects.size + waitingScans.size)
+
   private def release(suspect: Boolean): Unit =
     synchronized:
       if suspect then

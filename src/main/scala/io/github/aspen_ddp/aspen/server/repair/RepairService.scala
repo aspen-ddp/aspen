@@ -119,10 +119,13 @@ class RepairService(client: AspenClient,
     /** They stop for good once this is dropped, even if the store returns */
     val suspects: SuspectRepairs =
       SuspectRepairs(storeId, SuspectSet(clock), suspectLookups, deadlines,
-        stopped = () => !kept.get(storeId).contains(this) || !target.isRepairable(storeId),
+        stopped = () => stopped,
         lookUp = lookUpSuspect(storeId, _),
         repair = (key, value) =>
-          repairer.repairSuspect(storeId, key, value, policyOf(storeId.poolId), deferral, repair))
+          repairer.repairSuspect(storeId, key, value, policyOf(storeId.poolId), deferral, repair, () => stopped))
+
+    /** Whether the store has left since this was made, or is not repairable now */
+    private def stopped: Boolean = !kept.get(storeId).contains(this) || !target.isRepairable(storeId)
 
   /** Created on first use */
   private def keptOf(storeId: StoreId): Kept = kept.getOrElseUpdate(storeId, Kept(storeId))

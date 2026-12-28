@@ -70,14 +70,17 @@
   has an ErrorTree entry it is repaired at once, without a tick or a scan slot. Hot healthy objects are reported about a
   thousand times a second on the stores' executors, so a report takes constant time, never takes the service's monitor
   (`kept` is a lock-free map for this), does no I/O and never throws. Cost follows distinct objects, never reports:
-  `SuspectSet` (one per store, 1,024 objects) ignores an object from its report until 10 s after its handling settled,
-  whatever came of it, and drops reports when full
+  `SuspectSet` (one per store, 1,024 objects) ignores an object from its report until 10 s after its repair ended (claim
+  and permit released), whatever came of it, and drops reports when full. The entry's delete may still wait then, for
+  minutes on a busy tree, so the object may be repaired again meanwhile. That is safe (repair-process 5.7). Do not make
+  the handling wait for the delete: reports of a copy behind again would be ignored for as long
 - `SuspectRepairs` (one per store) has a single drain loop: one lookup outstanding per store, 16 per host (a
   second `RepairPermits`, taken as a scan's, since suspects may hold only half), each given up after
   `SuspectLookupTimeout` (15 s), its late answer ignored. The next lookup starts once the last has answered, whatever
   the repairs are doing. The loop clears `draining` and then looks at the queue again, or a report could be lost
 - An entry found goes through `StoreRepairer.repairSuspect`: ownership fence, then `repairEntryObject`, which is the
-  scan's own repair of an ErrorTree entry (claim, permit, repair, delete with the store's `errorDeleter`). It differs
+  scan's own repair of an ErrorTree entry (claim, permit, repair, delete with the store's `errorDeleter`). Its outer
+  future completes once the repair has ended, the inner one, and the log line, once the delete has settled. It differs
   only in taking a suspect's permit and in `settleFirst`, which sets `awaitSettle` on every pass. A claimed object is
   left to its cooldown. It uses the cached policy, marks the entry's deferral record as seen in the lap, and
   records in no scan's `Counts`: `completedAt` holds only what that scan's own pass completed
@@ -111,11 +114,17 @@
   pool's own trees (an entry about P lives one level closer to the bootstrap pool, so the chain ends).
   `newRepairTransaction` is for repair proofs only
 - `EntryDeleter` (one per store and tree) deletes queued entries in batches of up to `MaxDeletesPerBatch` (64)
-  (`StoreRepairer.deleteEntriesIfUnchanged`), one transaction outstanding at a time: concurrent deletes of a node's last
-  keys would each see the other's key and leave the node empty. Ownership is checked before each batch. A failed batch is
-  retried entry by entry (`deleteEntryIfUnchanged`), after another ownership check. Each step is given up after
-  `StoreRepairer.RepairDeadline` (60 s): its unsettled entries then fail with `RepairTimedOut`, without single deletes,
-  and the next batch runs. The abandoned delete may still commit, which the entries' revisions make safe
+  (`StoreRepairer.deleteEntriesIfUnchanged`), one transaction outstanding at a time: concurrent deletes of a node's
+  last keys would each see the other's key and leave the node empty. Ownership is checked before each batch. A batch
+  that fails with `KeyNotAtRevision` holds entries rewritten or gone since their repair, as most do on a busy tree: one
+  lookup (`entryRevisions`) finds them, they fail, and the rest go as a batch again. After `MaxBatchAttempts` (3)
+  batches, or any other failure, the entries left go singly (`deleteEntryIfUnchanged`), after another ownership check.
+  The lookup only decides what is left out; the guard is each delete's own revision. At most one delete per key waits:
+  a request at the same revision shares it, one at another revision takes its place and the earlier caller gets false.
+  A delete under way is never shared, as it may have committed before the later repair's read
+  (`Counts.recordCompleted`). Each step is given up after `StoreRepairer.RepairDeadline` (60 s): its unsettled entries
+  then fail with `RepairTimedOut`, without single deletes, and the next batch runs. The abandoned delete may still
+  commit, which the entries' revisions make safe
 - `StoreRepairer.sweepBootstrapTrees` reconciles one bootstrap store's copy of every node (all tiers,
   `TieredKeyValueList.foreachNode`) of the bootstrap pool's own errorTree and unackedCommitsTree, whose writes run
   untracked so a miss leaves no entry. Each node goes through `repairUpdate` with no minimum timestamp,

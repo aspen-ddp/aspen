@@ -85,7 +85,7 @@ One per store, in the repair service, holding at most `MaxSuspects` (1,024) obje
 | absent | adds it as waiting |
 | waiting for its lookup | ignored |
 | being looked up or repaired | ignored |
-| cooling down (`SuspectCooldown`, 10 s, from the end of its handling) | ignored |
+| cooling down (`SuspectCooldown`, 10 s, from the end of its repair) | ignored |
 
 - 1,000 simultaneous aborts on one object therefore cost 1,000 map checks and one lookup.
 - An ignored abort is not remembered. A really blocked object keeps aborting, so it is reported again.
@@ -111,7 +111,9 @@ Suspects are taken in arrival order. **Each store has at most one lookup outstan
    asks the store to wait for the object to settle (`RepairSnapshot.awaitSettle`, at most about 1 s) on its first
    pass, where the scan does so only after 3 stale passes. A suspect is by definition being written, so its copy is
    often busy.
-4. Release the permit, start the cooldown.
+4. Release the permit, queue the entry's delete, start the cooldown. The handling ends with the repair, not with the
+   delete, which on a busy tree may wait for minutes: a copy that falls behind again meanwhile must be looked up again.
+   The log line with the result waits for the delete (decided during implementation, 2026-12-28).
 
 A suspect whose store has left this host since does not queue its entry's delete, even if the store has returned
 (decided during implementation, 2026-12-28).
@@ -157,10 +159,17 @@ at a time**. Repaired entries queue; each transaction takes up to `MaxDeletesPer
 `TieredKeyValueList.prepareUpdates(deletesAtRevision = ...)`, which requires each entry's scanned revision and removes
 emptied nodes. It checks the ownership fence first, and applies `limitTracking` as now.
 
-If a batch fails, each of its entries is deleted on its own, one after another, by today's `deleteEntryIfUnchanged`:
-one rewritten entry must not keep the others. An entry whose own delete fails stays, as today. A batch that times out
-fails its entries instead of deleting them singly, because a single delete could overlap the hung batch, which may
-still commit (decided during implementation, 2026-12-28). An entry counts as repaired, and is recorded in
+If a batch fails with `KeyNotAtRevision`, some of its entries were rewritten by a newer mark or are gone. On a busy tree
+that is most batches. One lookup of the batch's keys finds them, they fail, and the rest go as a batch again. After 3
+batches (`MaxBatchAttempts`) the entries left go singly (decided during implementation, 2026-12-28).
+
+At most one delete per key waits. A later request at the same revision shares it. One at another revision takes its
+place, and the earlier caller's delete settles as not done (decided during implementation, 2026-12-28).
+
+If a batch fails in any other way, each of its entries is deleted on its own, one after another, by today's
+`deleteEntryIfUnchanged`: one entry must not keep the others. An entry whose own delete fails stays, as today. A batch
+that times out fails its entries instead of deleting them singly, because a single delete could overlap the hung batch,
+which may still commit (decided during implementation, 2026-12-28). An entry counts as repaired, and is recorded in
 `completedAt`, only once its delete has committed.
 
 One case remains, as today: the trees belong to the pool, so deleters of two stores can race on a node that holds the
@@ -233,6 +242,7 @@ far smaller, and an operator can lower it.
 | `MaxEntriesPerScan` | 8 |
 | `ErrorTreeShare` of a scan | 60 s |
 | `MaxDeletesPerBatch` | 64 |
+| `MaxBatchAttempts` | 3 |
 | `RepairDeadline` | 60 s |
 | `maxConcurrentRepairs` per host | 16 (configurable) |
 

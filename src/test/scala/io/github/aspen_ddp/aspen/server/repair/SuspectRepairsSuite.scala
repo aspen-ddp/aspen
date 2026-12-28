@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer,
-                                                 ObjectType, Value}
+                                                 ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
@@ -78,9 +78,18 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
 
     def coolingAt(sid: StoreId): Int = testingOnlySuspects.get(sid).map(_.testingOnlyCooling).getOrElse(0)
 
-    /** Completes once the handling of `n` suspects of the store has ended, with none reported again since */
+    /** Completes once the handling of `n` suspects of the store has ended, with none reported again since. Deletes of
+      * their entries may still wait
+      */
     def handled(n: Int, sid: StoreId = storeId): Future[Unit] =
       until(s"$n suspects of $sid to be handled")(coolingAt(sid) == n)
+
+    /** `handled`, and no entry delete waits or runs any more: each is queued before its suspect's handling ends */
+    def settled(n: Int): Future[Unit] =
+      for
+        _ <- handled(n)
+        _ <- until("the entry deletes")(testingOnlyRepairStates(storeId).errorDeleter.testingOnlyIdle)
+      yield ()
 
     override protected def lookUpSuspect(sid: StoreId, id: ObjectId): Future[Option[(Key, ValueState)]] =
       synchronized { lookups = lookups :+ id }
@@ -235,7 +244,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ <- roundTrips()
       before = (svc.lookups, timers.pending)
       _ = timers.fire()
-      _ <- svc.handled(2)
+      _ <- svc.settled(2)
       _ = letGo.success(())
       _ <- roundTrips()
       kept <- entryExists(stuck)
@@ -260,7 +269,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
               else if id == oid(2) then throw RuntimeException("threw")
               else Future.unit)
       _ = List(oid(1), oid(2), oid(3), good).foreach(svc.suspect(storeId, _))
-      _ <- svc.handled(4)
+      _ <- svc.settled(4)
       malformedKept <- entryExists(oid(3))
       goodKept <- entryExists(good)
     yield
@@ -296,7 +305,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
     for
       ids <- objectsWithEntries(2)
       _ = svc.suspect(storeId, ids.head)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(ids.head)
       otherKept <- entryExists(ids(1))
     yield
@@ -318,7 +327,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       tick = svc.sweep()
       _ <- until("4 scans")(scanning.get == 4)
       _ = svc.suspect(storeId, ids.head)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(ids.head)
       stillHeld = scanning.get
       _ = letGo.success(ScanResult.Empty)
@@ -336,20 +345,91 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ = svc.suspect(storeId, oid(1))
       _ <- begun(held, 8)
       _ <- until("the lookups")(svc.lookups.size == 11)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       _ <- roundTrips()
       started = held.started.size
       _ = held.endAll()
       _ <- begun(held, 10)
       _ = held.endAll()
-      _ <- svc.handled(11)
+      _ <- svc.settled(11)
       left <- Future.sequence(ids.map(entryExists))
     yield
       started shouldBe 8
       held.mostAtOnce shouldBe 8
       left should not contain true
 
-  test("a suspect's handling lasts until its repair and its entry's delete have settled"):
+  /** Occupies the store's ErrorTree deleter until the result is completed: the deletes queued meanwhile wait */
+  private def holdDeletes(svc: Service): Promise[Unit] =
+    val held = Promise[Unit]()
+    svc.deferrals(storeId)
+    svc.testingOnlyRepairStates(storeId).errorDeleter.delete(Key(Array[Byte](0)), ObjectRevision.Null,
+      () => Future.successful(true), _ => held.future, (_, _) => Future.unit, _ => Future.successful(Map()))
+    held
+
+  test("a suspect is looked up again after its cooldown though its entry's delete never settles"):
+    val target = Target()
+    val svc = Service(target)
+    holdDeletes(svc)
+    for
+      ids <- objectsWithEntries(1)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- svc.handled(1)
+      _ = svc.clock.set(9_999L)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- roundTrips()
+      early = svc.lookups.size
+      _ = svc.clock.set(10_000L)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- until("the second repair")(target.reconciles.size == 2)
+      _ <- svc.handled(1)
+      kept <- entryExists(ids.head)
+    yield
+      early shouldBe 1
+      svc.lookups shouldBe Vector(ids.head, ids.head)
+      kept shouldBe true
+
+  test("a waiting delete of a suspect's entry leaves the entry once a newer mark has rewritten it"):
+    val svc = Service(Target())
+    val deletes = holdDeletes(svc)
+    for
+      ids <- objectsWithEntries(1)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- svc.handled(1)
+      _ <- mark(ids)
+      _ = deletes.success(())
+      _ <- svc.settled(1)
+      kept <- entryExists(ids.head)
+      _ = svc.clock.set(10_000L)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- until("the second lookup")(svc.lookups.size == 2)
+      _ <- svc.settled(1)
+      keptAfter <- entryExists(ids.head)
+    yield
+      kept shouldBe true
+      keptAfter shouldBe false
+
+  test("a second repair, of the rewritten entry, replaces the waiting delete of the first"):
+    val target = Target()
+    val svc = Service(target)
+    val deletes = holdDeletes(svc)
+    for
+      ids <- objectsWithEntries(1)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- svc.handled(1)
+      _ <- mark(ids)
+      _ = svc.clock.set(10_000L)
+      _ = svc.suspect(storeId, ids.head)
+      _ <- until("the second repair")(target.reconciles.size == 2)
+      _ <- svc.handled(1)
+      before <- entryExists(ids.head)
+      _ = deletes.success(())
+      _ <- svc.settled(1)
+      kept <- entryExists(ids.head)
+    yield
+      before shouldBe true
+      kept shouldBe false
+
+  test("a suspect's handling lasts until its repair has ended"):
     val held = HeldRepairs()
     val svc = Service(Target((id, _) => held.hold(id).map(_ => complete)))
     for
@@ -360,7 +440,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ = svc.suspect(storeId, ids.head)
       cooling = svc.coolingAt(storeId)
       _ = held.endOne()
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(ids.head)
       _ = svc.clock.set(109_999L)
       _ = svc.suspect(storeId, ids.head)
@@ -382,13 +462,13 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ = svc.deferrals(storeId)
       claim = svc.testingOnlyRepairStates(storeId).claims.tryClaim(ids.head).get
       _ = svc.suspect(storeId, ids.head)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(ids.head)
       _ = claim.release()
       _ = svc.clock.set(10_000L)
       _ = svc.suspect(storeId, ids.head)
       _ <- until("the entry's repair")(target.reconciles.size == 1)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       keptAfter <- entryExists(ids.head)
     yield
       kept shouldBe true
@@ -400,7 +480,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
     for
       ids <- objectsWithEntries(1)
       _ = svc.suspect(storeId, ids.head)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(ids.head)
     yield
       target.reconciles shouldBe Vector(ids.head -> true)
@@ -413,7 +493,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
     for
       ids <- objectsWithEntries(1)
       _ = svc.suspect(storeId, ids.head)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(ids.head)
     yield
       target.reconciles.map(_._1) shouldBe Vector(ids.head)
@@ -425,7 +505,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
     for
       _ <- mark(List(oid(1)))
       _ = svc.suspect(storeId, oid(1))
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       tooYoung = target.deletions
       _ <- svc.sweep()
       _ = svc.clock.set(60_000L)
@@ -433,7 +513,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ <- svc.sweep()
       _ = svc.suspect(storeId, oid(1))
       _ <- until("the deletion")(target.deletions.nonEmpty)
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       kept <- entryExists(oid(1))
     yield
       tooYoung shouldBe empty
@@ -501,9 +581,10 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ = svc.suspect(storeId, ids.head)
       _ <- begun(held, 1)
       old = svc.testingOnlySuspects(storeId)
+      deleter = svc.testingOnlyRepairStates(storeId).errorDeleter
       _ <- leaveAndReturn(svc, target)
       _ = held.endOne()
-      _ <- until("the old work")(old.testingOnlyCooling == 1)
+      _ <- until("the old work")(old.testingOnlyCooling == 1 && deleter.testingOnlyIdle)
       kept <- entryExists(ids.head)
     yield
       kept shouldBe true
@@ -544,7 +625,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       _ <- svc.sweep()
       _ = target.hosted = Set(storeId)
       _ = svc.suspect(storeId, ids(1))
-      _ <- svc.handled(1)
+      _ <- svc.settled(1)
       _ = letGo.success(())
       _ <- until("the old work")(old.testingOnlyCooling == 2)
       firstKept <- entryExists(ids.head)
@@ -563,7 +644,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
       entry <- repairer.lookupEntry(storeId, id)
       (key, value) = entry.get
       deleted <- repairer.repairSuspect(storeId, key, value, RepairPolicy.Default, deferral, state,
-                                        stopped = () => false)
+                                        stopped = () => false).flatten
     yield deleted
 
   test("the log names a suspect by its object, and a malformed entry by its key"):
@@ -579,7 +660,7 @@ class SuspectRepairsSuite extends IntegrationTestSuite with org.scalatest.Parall
         entry <- repairer.lookupEntry(storeId, ids.head)
         _ <- repair(repairer, ids.head)
         malformed <- repairer.repairSuspect(storeId, badKey, entry.get._2, RepairPolicy.Default, DeferralState(),
-                       StoreRepairState(RepairDeadlines(client)), stopped = () => false).failed
+                       StoreRepairState(RepairDeadlines(client)), stopped = () => false).flatten.failed
       yield
         malformed shouldBe a [java.nio.BufferUnderflowException]
         def logged(what: String) = lines.toArray(Array[String]()).count(l => l.contains("suspect") && l.contains(what))

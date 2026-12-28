@@ -15,18 +15,20 @@ import scala.util.Success
   *
   * One drain loop per store takes the suspects in the order they were reported. It runs only while there are any, and
   * has one lookup outstanding at a time. It goes on to the next lookup as soon as one has ended, without waiting for
-  * the repair of an entry found, which has its own limits (RepairPermits). A suspect's cooldown starts once all of its
-  * handling has settled, the delete of its entry included, whatever came of it.
+  * the repair of an entry found, which has its own limits (RepairPermits). A suspect's cooldown starts once its
+  * repair has ended, whatever came of it. The delete of its entry may still wait then, for minutes on a busy tree. If
+  * the copy falls behind again meanwhile, the object must not wait for that delete to be looked up again.
   *
   * @param lookups limits the lookups of all of the host's stores
   * @param stopped whether the store has left this host: suspects whose repair has not begun by then are passed over
-  * @param repair repairs an entry found, and deletes it. Its outcome is not looked at
+  * @param repair repairs the object of an entry found, and has the entry deleted. It completes once the repair has
+  *   ended and the delete is queued. Its outcome is not looked at
   */
 final class SuspectRepairs(storeId: StoreId, val suspects: SuspectSet, lookups: RepairPermits,
                            deadlines: RepairDeadlines,
                            stopped: () => Boolean,
                            lookUp: ObjectId => Future[Option[(Key, ValueState)]],
-                           repair: (Key, ValueState) => Future[Boolean])
+                           repair: (Key, ValueState) => Future[Any])
                           (using ec: ExecutionContext) extends Logging:
 
   import SuspectRepairs.*

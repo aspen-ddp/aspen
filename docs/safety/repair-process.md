@@ -251,8 +251,8 @@ Sweep intervals are jittered the same way; like the floor, one below the tick ac
 | Objects repaired at once per host | 16 by default, over scans, suspects and sweeps (4.5) | `RepairPermits`; `HostRepairLimits.maxConcurrentRepairs` |
 | One object's repair; each step of an entry delete | given up after 60 s | `StoreRepairer.RepairDeadline`, `RepairDeadlines` |
 | One object read | 15 s (12.8) | `StoreRepairer.ObjectReadTimeout` |
-| Entry deletes per store and tree | one transaction outstanding, of up to 64 entries (5.5) | `EntryDeleter` |
-| Suspects per store | 1,024 objects; an object is ignored until 10 s after its last handling ended | `SuspectSet` |
+| Entry deletes per store and tree | one transaction outstanding, of up to 64 entries; at most one delete waiting per entry key; at most 3 batches before the entries left go singly (5.5) | `EntryDeleter` |
+| Suspects per store | 1,024 objects; an object is ignored until 10 s after its last handling ended, which is when its repair has, not its entry's delete (5.6) | `SuspectSet` |
 | Suspect lookups | one outstanding per store, 16 per host, each given up after 15 s | `SuspectRepairs` |
 | A failing entry callback | logged at error by the walk, which continues | `TierEngine.walk` |
 
@@ -484,11 +484,29 @@ re-checks the fence (4.4), then runs `StoreRepairer.deleteEntriesIfUnchanged`: a
 `deletesAtRevision`), each under the requirement `KeyRevision(key, entryRevision)`, the revision its repair was given.
 It deletes every one of them or none. The `KeyRevision`s are also the transaction's pin.
 
-If the batch fails, one rewritten entry may be the cause. After another fence check its entries are deleted one after
-another, each in a transaction of its own (`deleteEntryIfUnchanged`, under the same requirement), and each settles by
-its own outcome. If a step (fence check, batch or single delete) times out after `RepairDeadline`, every entry of the
-batch not yet settled fails, without single deletes: the hung transaction may still commit, and they would collide
-with it. Those entries count as still there, and the next batch runs.
+One entry rewritten or gone since its repair fails the whole batch with `KeyNotAtRevision`, and on a busy tree most
+batches hold some. The deleter then looks up the revision each of the batch's keys is held at now
+(`StoreRepairer.entryRevisions`), fails the entries rewritten (`KeyNotAtRevision`) or gone (`RepairEntryGone`), and
+after another fence check deletes the rest as a batch again. The lookup only decides what is left out. A wrong answer
+deletes nothing: an entry left out stays for a later pass, and one left in is still deleted only at its own revision.
+
+After `EntryDeleter.MaxBatchAttempts` (3) batches, or if a batch or the lookup fails in any other way, the entries left
+are deleted one after another, after another fence check, each in a transaction of its own (`deleteEntryIfUnchanged`,
+under the same requirement), and each settles by its own outcome. If a step (fence check, batch, lookup or single
+delete) times out after `RepairDeadline`, every entry of the batch not yet settled fails, without single deletes: the
+hung transaction may still commit, and they would collide with it. Those entries count as still there, and the next
+batch runs.
+
+**One waiting delete per key.** An object may be repaired again while its entry's delete waits (5.6), so a key may be
+requested twice.
+- At the same revision the requests share the waiting delete and its outcome. The delete starts after both requests, so
+  after both repairs, and a commit shows that the entry was at that revision until then. So for each caller no mark was
+  written between its repair's read and the delete, which is all that `recordCompleted` (5.3) needs. A delete already
+  under way is not shared: it may have committed before the later repair read the object.
+- At another revision the later request takes the waiting one's place in the queue, and the earlier caller's delete
+  settles as not done. At most one of the two could have succeeded, as the entry is at one revision. Revisions have no
+  order, so a scan that read the entry before it was rewritten can displace the request at the live revision. Then the
+  delete fails, and the entry stays for a later pass.
 
 One at a time matters for the trees' shape, not for safety: two concurrent deletes that take a node's last two keys each
 still see the other's key, so neither would start the removal of the emptied node. Deleting through the tree, not the
@@ -528,9 +546,13 @@ Neither is remembered: an object that really blocks transactions goes on abortin
 for each suspect in order of report, one lookup at a time:
   (key, value) = errorTree.get(errorKey(store, id))       -- one of 16 lookups per host, given up after 15 s
   start the next lookup, and meanwhile:
-  if an entry was found: repairSuspect(store, key, value) -- fence, then repairEntryObject (5.2), delete included
-  then: cooldown of 10 s
+  if an entry was found: repairSuspect(store, key, value) -- fence, then repairEntryObject (5.2), delete queued
+  once the repair has ended (claim and permit released): cooldown of 10 s
 ```
+
+The handling does not wait for the entry's delete (decided during implementation, 2026-12-28), which on a busy tree can
+wait for minutes. The store may miss a newer write meanwhile and block transactions again, and reports of the object
+must then count. So the object may be repaired again while its first delete waits: 5.7 says why that delete stays right.
 
 A lookup is a partial read of one key and holds no object, so it takes no repair permit, and slow repairs do not hold
 up lookups. `repairSuspect` is the scan's own repair of an ErrorTree entry, with three differences: it takes a
@@ -553,6 +575,14 @@ read. That leaves these cases:
 - **Batched deletes.** A batch requires every entry's own revision and commits whole or not at all, so it deletes no
   entry that a single delete would have left. An entry counts as deleted only once its transaction committed, so
   `recordCompleted` (5.3) keeps its meaning.
+- **A repair while an earlier one's delete waits.** A suspect may be repaired again before its entry's delete has run
+  (5.6), as a scan may repair an entry whose delete was given up. The waiting delete stays right. It was queued after a
+  complete repair at revision R, and so removes only an entry whose every recorded miss that repair settled. Nothing
+  later undoes this: the copy never goes back to an older state, and the second repair is checked against its own
+  snapshot (E3). If the store misses a newer write, its mark moves the entry from R and the delete fails, or finds the
+  entry deleted and writes a fresh one (12.4). If the second repair is given R too and does not complete, the entry may
+  still go: what that repair left undone is no miss recorded at R, but a lock or a busy copy it met, or a newer write
+  whose own mark is still to come. A narrowing it leaves carries R, which no later entry has (8.1).
 - **A repair given up at its deadline.** Its caller gets no result, so it deletes no entry and completes no
   UnackedCommits entry. The abandoned work may still install: it is checked against its own snapshot as any reconcile
   (E3), beside a later pass too, where whichever installs second finds the copy changed and is stale on those parts.

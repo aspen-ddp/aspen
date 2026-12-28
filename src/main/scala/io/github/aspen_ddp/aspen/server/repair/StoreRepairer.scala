@@ -24,7 +24,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration, NANOSECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 
 /** What one store's scan found. `seen` and `unackedSeen` drive pacing: any entry at all, repaired, deferred or
   * skipped, means the store is not quiet and should be scanned again at the floor.
@@ -418,7 +418,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
                                  tree: TieredKeyValueList, revision: ObjectRevision, key: Key): Future[Boolean] =
     deleter.delete(key, revision, () => fence.stillOwned(),
         entries => deleteEntriesIfUnchanged(storeId.poolId, tree, entries),
-        (k, r) => deleteEntryIfUnchanged(storeId.poolId, tree, r, k))
+        (k, r) => deleteEntryIfUnchanged(storeId.poolId, tree, r, k),
+        keys => entryRevisions(tree, keys))
       .recover:
         case err: RepairTimedOut =>
           logger.warn(s"Gave up the delete of repair entry $key on $storeId: $err")
@@ -453,19 +454,19 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     counts.control.sawEntry()
     val entry = ErrorTreeEntry(key, value)
     repairEntryObject(pool, storeId, entry, policy, deferral, state, counts.fence,
-                      stopped = () => abandoned(storeId, counts), suspect = false).map:
+                      stopped = () => abandoned(storeId, counts), suspect = false).flatMap:
       case None =>
         counts.deferred.incrementAndGet()
-        true
-      case Some(repaired) =>
+        Future.successful(true)
+      case Some(repaired) => repaired.deleted.map: deleted =>
         // Only a committed delete lets the UnackedCommits pass skip the object. A delete that fails its revision
         // found the entry rewritten, possibly by a mark for a transaction that committed after this pass's read
-        if repaired.deleted then
+        if deleted then
           counts.recordCompleted(entry.objectId, entry.recorded.missedTimestamp)
           counts.repaired.incrementAndGet()
         else
           counts.deferred.incrementAndGet()
-        handled(repaired.outcome, repaired.deleted, counts)
+        handled(repaired.outcome, deleted, counts)
 
   /** The ErrorTree entry of the object against the store, with its key, or None */
   def lookupEntry(storeId: StoreId, id: ObjectId): Future[Option[(Key, ValueState)]] =
@@ -481,10 +482,12 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * @param stopped whether the caller has dropped the store's state. Asked, with the store's own checks, until the
     *   repair starts and again before the entry's delete is queued. A store that left may be repairable here again by
     *   then, with new state that this repair does not share
-    * @return whether the entry was deleted. Fails as an entry of a scan does, leaving the entry
+    * @return completes once the repair has ended, its claim and permit released, and the entry's delete is queued, if
+    *   it is to be deleted. The inner future is whether the entry was deleted. Either fails as an entry of a scan does,
+    *   leaving the entry
     */
   def repairSuspect(storeId: StoreId, key: Key, value: ValueState, policy: RepairPolicy, deferral: DeferralState,
-                    state: StoreRepairState, stopped: () => Boolean): Future[Boolean] =
+                    state: StoreRepairState, stopped: () => Boolean): Future[Future[Boolean]] =
     val fence = OwnershipFence(storeId)
 
     // Bounded, as neither read has a limit of its own
@@ -493,24 +496,34 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         fence.stillOwned().flatMap: owned =>
           if owned then client.getStoragePool(storeId.poolId).map(Some(_)) else Future.successful(None)
 
-    val result = Future.delegate:
+    def left(why: String): Future[(Boolean, String)] = Future.successful((false, s"left: $why"))
+
+    def log(what: String): Unit =
+      val named = Try(decodeObjectId(key)).fold(_ => s"entry $key", _.toString)
+      logger.info(s"Repair of suspect $named on $storeId: $what")
+
+    val repaired = Future.delegate:
       val entry = ErrorTreeEntry(key, value)
       ownedPool.flatMap:
-        case None => Future.successful((false, "left: its pool records the store on another host or device"))
+        case None => Future.successful(left("its pool records the store on another host or device"))
         case Some(pool) =>
           repairEntryObject(pool, storeId, entry, policy, deferral, state, fence,
                             stopped = () => stopped() || gone(storeId, fence), suspect = true).map:
-            case None => (false, "left: another repair of its object is under way")
-            case Some(repaired) => (repaired.deleted, repaired.describe)
+            case None => left("another repair of its object is under way")
+            case Some(repair) => repair.deleted.map(deleted => (deleted, repair.describe(deleted)))
 
-    result.transform: ended =>
-      val what = ended.fold(err => s"failed: $err", _._2)
-      val named = Try(decodeObjectId(key)).fold(_ => s"entry $key", _.toString)
-      logger.info(s"Repair of suspect $named on $storeId: $what")
-      ended.map(_._1)
+    def logged(result: Try[(Boolean, String)]): Try[Boolean] =
+      log(result.fold(err => s"failed: $err", _._2))
+      result.map(_._1)
 
-  /** Repairs the object of an ErrorTree entry and deletes the entry, for a scan or a suspect. None, having done
-    * nothing, if another repair has claimed the object. `stopped` is as for repairClaimed
+    repaired.transform:
+      case Failure(err) => logged(Failure(err)).map(Future.successful)
+      // Logged once it is known what became of the entry, which may be long after the repair
+      case Success(settling) => Success(settling.transform(logged))
+
+  /** Repairs the object of an ErrorTree entry and queues the entry's delete, for a scan or a suspect. Completes once
+    * the repair has ended, while the delete may still wait. None, having done nothing, if another repair has claimed
+    * the object. `stopped` is as for repairClaimed
     */
   private def repairEntryObject(pool: StoragePool, storeId: StoreId, entry: ErrorTreeEntry, policy: RepairPolicy,
                                 deferral: DeferralState, state: StoreRepairState, fence: OwnershipFence,
@@ -564,10 +577,10 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         Future.successful(None)
 
       case Some(claim) =>
-        for
-          outcome <- repairClaimed(claim, s"repair of $objectId on $storeId", record, stopped, suspect):
-                       repairObject()
-          deleted <-
+        val repaired = repairClaimed(claim, s"repair of $objectId on $storeId", record, stopped, suspect):
+          repairObject()
+        repaired.map: outcome =>
+          val deleted =
             if mayJoin then
               logger.debug(s"Keeping error entry of $objectId on $storeId: the store may still join its transaction")
               Future.successful(false)
@@ -578,7 +591,6 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
               deleteIfStillOwned(storeId, fence, state.errorDeleter, pool.errorTree, value.revision, key)
             else
               Future.successful(false)
-        yield
           Some(EntryRepair(outcome, deleted))
 
   /** Whether an entry whose repair ended with `outcome` was handled (repairErrorEntry). One whose delete the lost
@@ -1050,6 +1062,10 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       testingOnlyBeforeEntryDelete(entryPool, tx)
       tx.commit().map(_ => ())
 
+  /** The revision each of `keys` is held at in `tree`, without those it does not hold */
+  private[repair] def entryRevisions(tree: TieredKeyValueList, keys: List[Key]): Future[Map[Key, ObjectRevision]] =
+    Future.traverse(keys)(key => tree.get(key).map(_.map(key -> _.revision))).map(_.flatten.toMap)
+
 /** The delete of a repaired entry found it gone from its tree: another repair of its object deleted it first */
 private[repair] final case class RepairEntryGone(key: Key) extends Exception(s"repair entry $key is already gone")
 
@@ -1075,9 +1091,9 @@ object StoreRepairer:
     val recorded: MissedUpdateFinalizationAction.ErrorEntry =
       MissedUpdateFinalizationAction.decodeErrorEntry(value.value)
 
-  /** What came of an ErrorTree entry's repair: its object's, and whether the entry was then deleted */
-  private final case class EntryRepair(outcome: Outcome[Boolean], deleted: Boolean):
-    def describe: String = outcome match
+  /** What came of the repair of an ErrorTree entry's object, and whether the entry is then deleted */
+  private final case class EntryRepair(outcome: Outcome[Boolean], deleted: Future[Boolean]):
+    def describe(deleted: Boolean): String = outcome match
       case Outcome.Ended(true) if deleted => "complete, and the entry deleted"
       case Outcome.Ended(true) => "complete, but the entry kept"
       case Outcome.Ended(false) => "not complete, so the entry kept"

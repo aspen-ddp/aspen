@@ -1995,7 +1995,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       (key, value) = found.get
       _ = target.lockedKeys += kvPtr.id -> Set(k2)
       _ = hold.set(true)
-      suspect = repairer.repairSuspect(sid(2), key, value, RepairPolicy.Default, deferral, state, () => false)
+      suspect = repairer.repairSuspect(sid(2), key, value, RepairPolicy.Default, deferral, state, () => false).flatten
       _ <- pump(reached.future, deadline())
       // As by an earlier pass, whose delete was still queued when this one took the claim
       tree <- errorTree

@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -19,8 +19,8 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
   private type Entry = (Key, ObjectRevision)
 
   /** A deleter over a scripted store. It runs on the calling thread, so what a call or a completed promise causes has
-    * happened when it returns. Every batch and single delete stays open until the test completes it, unless
-    * `onBatch` or `onSingle` is replaced.
+    * happened when it returns. Every batch, single delete and lookup stays open until the test completes it, unless
+    * `onBatch`, `onSingle` or `onLookup` is replaced.
     */
   private class Script(maxPerBatch: Int = EntryDeleter.MaxDeletesPerBatch):
     val deadlines = ManualDeadlines()
@@ -30,15 +30,22 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
     var batches: Vector[(List[Entry], Promise[Unit])] = Vector.empty
     var singles: Vector[(Entry, Promise[Unit])] = Vector.empty
 
+    var lookups: Vector[(List[Key], Promise[Map[Key, ObjectRevision]])] = Vector.empty
+
     var onOwned: () => Future[Boolean] = () => Future.successful(true)
     var onBatch: Promise[Unit] => Future[Unit] = _.future
     var onSingle: Promise[Unit] => Future[Unit] = _.future
+    var onLookup: List[Key] => Option[Future[Map[Key, ObjectRevision]]] = _ => None
 
     def delete(e: Entry): Future[Boolean] =
       deleter.delete(e._1, e._2,
         () => { ownershipChecks += 1; onOwned() },
         es => { val p = Promise[Unit](); batches = batches :+ (es, p); onBatch(p) },
-        (k, r) => { val p = Promise[Unit](); singles = singles :+ ((k, r), p); onSingle(p) })
+        (k, r) => { val p = Promise[Unit](); singles = singles :+ ((k, r), p); onSingle(p) },
+        ks =>
+          val p = Promise[Map[Key, ObjectRevision]]()
+          lookups = lookups :+ (ks, p)
+          onLookup(ks).getOrElse(p.future))
 
     def batchSizes: Vector[Int] = batches.map(_._1.size)
 
@@ -61,6 +68,12 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
 
   private def allTimedOut(fs: Seq[Future[Boolean]]): Assertion =
     fs.map(_.value).collect { case Some(Failure(_: RepairTimedOut)) => () }.size shouldBe fs.size
+
+  /** Entry `i` at a revision other than that of `entries` */
+  private def rewritten(i: Int): Entry = Key(i) -> ObjectRevision(TransactionId(new UUID(2, i)))
+
+  private def refuse(batch: (List[Entry], Promise[Unit])): Unit =
+    batch._2.failure(KeyNotAtRevision(batch._1.head._1, batch._1.head._2))
 
   /** A delete after everything the test did still gets its turn, so the deleter is not stuck */
   private def stillWorks(s: Script): Assertion =
@@ -173,6 +186,150 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
     s.singles shouldBe empty
     stillWorks(s)
 
+  // ---- Rewritten and vanished entries ----
+
+  test("a batch refused for stale entries goes again without them, and nothing is deleted singly"):
+    val s = Script()
+    val fs = s.queueBehindOpenBatch(8)
+    val es = entries(9)
+    s.batches(0)._2.success(())
+    refuse(s.batches(1))
+    s.lookups.map(_._1) shouldBe Vector(es.tail.map(_._1).toList)
+    fs.tail.exists(_.isCompleted) shouldBe false
+    // 2 and 5 were rewritten, and 7 is gone
+    s.lookups(0)._2.success((es.toMap ++ List(rewritten(2), rewritten(5))) - Key(7))
+    fs(2).value shouldBe Some(Failure(KeyNotAtRevision(Key(2), es(2)._2)))
+    fs(5).value shouldBe Some(Failure(KeyNotAtRevision(Key(5), es(5)._2)))
+    fs(7).value shouldBe Some(Failure(RepairEntryGone(Key(7))))
+    s.batches.size shouldBe 3
+    s.batches(2)._1 shouldBe List(1, 3, 4, 6, 8).map(es)
+    s.ownershipChecks shouldBe 3
+    s.batches(2)._2.success(())
+    allAre(List(1, 3, 4, 6, 8).map(fs), true)
+    s.singles shouldBe empty
+    stillWorks(s)
+
+  test("a refused batch of stale entries alone ends with its lookup"):
+    val s = Script()
+    val fs = s.queueBehindOpenBatch(1)
+    s.batches(0)._2.success(())
+    refuse(s.batches(1))
+    s.lookups(0)._2.success(Map())
+    allFailWith(fs.tail, RepairEntryGone(Key(1)))
+    s.batches.size shouldBe 2
+    s.singles shouldBe empty
+    stillWorks(s)
+
+  test("entries rewritten again between attempts go singly after MaxBatchAttempts batches"):
+    val s = Script()
+    val n = EntryDeleter.MaxBatchAttempts
+    val fs = s.queueBehindOpenBatch(n + 1)
+    val es = entries(n + 2)
+    var held = es.toMap
+    s.onLookup = _ => Some(Future.successful(held))
+    s.batches(0)._2.success(())
+    // Each attempt but the last leaves out the one entry rewritten before it
+    for attempt <- 1 to n do
+      held = held + rewritten(attempt)
+      s.batchSizes.last shouldBe n + 2 - attempt
+      refuse(s.batches.last)
+    s.batches.size shouldBe n + 1
+    s.lookups.size shouldBe n - 1
+    for i <- 1 until n do fs(i).value shouldBe Some(Failure(KeyNotAtRevision(Key(i), es(i)._2)))
+    s.singles.map(_._1) shouldBe Vector(es(n))
+    s.singles(0)._2.failure(boom)
+    s.singles(1)._2.success(())
+    allFailWith(List(fs(n)), boom)
+    allAre(List(fs(n + 1)), true)
+    stillWorks(s)
+
+  test("a lookup that never answers gives up its batch, and the next batch runs"):
+    val s = Script(maxPerBatch = 3)
+    val fs = s.queueBehindOpenBatch(4)
+    s.batches(0)._2.success(())
+    refuse(s.batches(1))
+    s.lookups.size shouldBe 1
+    s.deadlines.limits.distinct shouldBe List(StoreRepairer.RepairDeadline)
+    s.deadlines.expire()
+    allTimedOut(fs.slice(1, 4))
+    s.batchSizes shouldBe Vector(1, 3, 1)
+    // Its late answer starts nothing
+    s.lookups(0)._2.success(entries(5).toMap)
+    s.batchSizes shouldBe Vector(1, 3, 1)
+    s.singles shouldBe empty
+    s.batches(2)._2.success(())
+    allAre(fs.drop(4), true)
+
+  test("a lookup that fails or throws leaves its batch to single deletes"):
+    for lookup <- List[() => Future[Map[Key, ObjectRevision]]](() => Future.failed(boom), () => throw boom) do
+      val s = Script()
+      val fs = s.queueBehindOpenBatch(2)
+      s.onLookup = _ => Some(lookup())
+      s.onSingle = _ => Future.unit
+      s.batches(0)._2.success(())
+      refuse(s.batches(1))
+      s.lookups.size shouldBe 1
+      allAre(fs, true)
+      s.singles.map(_._1) shouldBe entries(3).tail
+      stillWorks(s)
+    succeed
+
+  test("a store owned elsewhere by the time its stale entries are known deletes nothing more"):
+    val s = Script()
+    val fs = s.queueBehindOpenBatch(2)
+    s.batches(0)._2.success(())
+    refuse(s.batches(1))
+    s.onOwned = () => Future.successful(false)
+    s.lookups(0)._2.success(entries(3).toMap - Key(1))
+    allFailWith(fs.slice(1, 2), RepairEntryGone(Key(1)))
+    allAre(fs.drop(2), false)
+    s.batches.size shouldBe 2
+    s.singles shouldBe empty
+    stillWorks(s)
+
+  // ---- One waiting delete per key ----
+
+  test("a newer request for a waiting key takes its place, and the older settles as not deleted"):
+    val s = Script()
+    val fs = s.queueBehindOpenBatch(3)
+    val newer = s.delete(rewritten(1))
+    allAre(fs.slice(1, 2), false)
+    newer.isCompleted shouldBe false
+    s.batches(0)._2.success(())
+    s.batches(1)._1 shouldBe List(rewritten(1), entries(4)(2), entries(4)(3))
+    s.batches(1)._2.success(())
+    allAre(newer +: fs.drop(2), true)
+    s.batches.size shouldBe 2
+    stillWorks(s)
+
+  test("requests for a waiting key at the same revision share its delete and its outcome"):
+    for outcome <- List(Success(()), Failure(boom)) do
+      val s = Script()
+      val fs = s.queueBehindOpenBatch(1)
+      val again = s.delete(entries(2)(1))
+      s.onSingle = _ => Future.failed(boom)
+      s.batches(0)._2.success(())
+      s.batches(1)._1 shouldBe List(entries(2)(1))
+      List(fs(1), again).exists(_.isCompleted) shouldBe false
+      s.batches(1)._2.complete(outcome)
+      s.batches.size shouldBe 2
+      if outcome.isSuccess then allAre(List(fs(1), again), true) else allFailWith(List(fs(1), again), boom)
+      stillWorks(s)
+    succeed
+
+  test("a request for a key whose delete is under way waits for a delete of its own"):
+    // The delete under way may have committed before the new request's repair read the object
+    val s = Script()
+    val fs = s.queueBehindOpenBatch(0)
+    val again = s.delete(entries(1).head)
+    s.batches(0)._2.success(())
+    allAre(fs, true)
+    again.isCompleted shouldBe false
+    refuse(s.batches(1))
+    s.lookups(0)._2.success(Map())
+    allFailWith(List(again), RepairEntryGone(Key(0)))
+    stillWorks(s)
+
   // ---- Deadlines ----
 
   test("a batch that never completes is given up after RepairDeadline, and the next batch runs"):
@@ -247,7 +404,8 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
     es.map: (key, revision) =>
       deleter.delete(key, revision, () => Future.successful(true),
         repairer.deleteEntriesIfUnchanged(entryPool, tree, _),
-        (k, r) => repairer.deleteEntryIfUnchanged(entryPool, tree, r, k))
+        (k, r) => repairer.deleteEntryIfUnchanged(entryPool, tree, r, k),
+        repairer.entryRevisions(tree, _))
 
   private def repairer(seam: (PoolId, Transaction) => Unit = (_, _) => ()): StoreRepairer =
     StoreRepairer(client, NoStores, testingOnlyBeforeEntryDelete = seam)
@@ -272,14 +430,14 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
       _ <- put(tree, keys, 10)
       es <- scanned(tree, keys)
       _ <- put(tree, keys.slice(3, 4), 11)
-      // The first entry goes alone, the other five together, then singly
+      // The first entry goes alone, the other five together, then those of them not rewritten
       results <- Future.sequence(deleteAll(repairer((_, _) => deletes += 1), tree, es).map(_.transform(Success(_))))
       left <- Future.sequence(keys.map(tree.get))
     yield
       results.map(_.toOption) shouldBe Vector(Some(true), Some(true), Some(true), None, Some(true), Some(true))
       left.map(_.isDefined) shouldBe Vector(false, false, false, true, false, false)
-      // One batch of one, then five single deletes. The refused batch is aborted before its commit
-      deletes shouldBe 6
+      // One batch of one, then one of four. The refused batch is aborted before its commit
+      deletes shouldBe 2
 
   atest("an entry already gone fails with RepairEntryGone, one rewritten does not, and the rest of the batch goes"):
     val keys = (0 until 4).map(treeKey)

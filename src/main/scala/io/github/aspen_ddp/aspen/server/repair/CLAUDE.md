@@ -1,6 +1,7 @@
 ### Repair
 - Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`,
-  `EntryDeleter.scala` (batched entry deletes), `RepairDeadlines.scala`
+  `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
+  `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
 - Repair reconciles exactly (`server.store.Reconcile`): it snapshots the store's copy, reads the object, then
@@ -10,6 +11,24 @@
   read with a differing revision is stale, so the entry stays: repair-process 6.3). Keys
   and object-level parts a read reports locked (`ReadLocks`) are deferred; nothing is written while the object has a
   commit in flight
+- A scan repairs up to `StoreRepairer.MaxEntriesPerScan` (8) entries at once. The walk goes on once an entry has a slot
+  (`EntrySlots`), and the entry holds the slot until its delete settles. All ErrorTree work, deletes included, ends
+  before the UnackedCommits walk starts (`Counts.completedAt` relies on it), and the scan completes only once all its
+  work has settled. A failing entry is logged and kept, and the others go on. An abandoned scan's walk reads no further
+  node (`foreachInRange`'s `stopWhen`)
+- Order for each object (`StoreRepairer.repairClaimed`): claim, permit, repair, release both, then queue the entry's
+  delete. Never wait for a claim while holding a permit or another claim. An ErrorTree entry whose object is claimed is
+  counted deferred and left; an UnackedCommits entry's object and a sweep's node wait for the claim. A queued claim or
+  permit cannot be withdrawn, so a cancelled scan waits for it and gives it back unused
+- `StoreRepairState` (claims, one `EntryDeleter` per tree) is kept per store by `RepairService`, created and dropped
+  with the store's `DeferralState`. One `RepairPermits` serves the whole host
+  (`HostRepairLimits.maxConcurrentRepairs`, 16). `RepairService` never calls permits or claims while holding its own
+  lock
+- Each object's repair is given up after `StoreRepairer.RepairDeadline` (60 s), counted from when it holds its claim
+  and permit: a warning, both released, the entry deferred. The abandoned work may still finish. Its reconcile is
+  checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a late
+  record could narrow the next pass of an entry rewritten since to too few keys. For the same reason
+  `observeEntry` runs only under the claim
 - One `StoreRepairer` scan walks the store's ErrorTree range, then its UnackedCommits range (skipping transactions
   the store holds live). Each chunk of a chunked UnackedCommits entry is repaired as an entry of its own. An entry's
   object that the same scan's ErrorTree pass completed, with the ErrorTree entry's delete committed, at a
@@ -25,14 +44,14 @@
   more often than every 22 s stays joinable while the writes go on, and the store, behind on it, votes abort on each
   write and is marked again; reconciling lets it catch up, the marks stop, and a later pass deletes the entry.
   Applied stubs are not repair's: each store expires its own (`server/transaction/CLAUDE.md`, transaction-recovery 5.4)
-- An entry is deleted through its tree (`TieredKeyValueList.deleteIfPresent`, under the entry's `KeyRevision`), not
+- An entry is deleted through its tree (`prepareUpdates`' `deletesAtRevision`, or `deleteIfPresent` singly, under the entry's `KeyRevision`), not
   through the node the walk handed over, so a delete that empties a node registers the join/tail-removal finalization
   actions and the trees shrink as repair drains them. Those actions run in ordinary (tracked) transactions, as the
   splits of errorTree inserts already do; the entry delete itself is tracked too, with
   `MissedUpdateFinalizationAction.limitTracking(storeId.poolId, tx)` turning tracking off only for the bootstrap
   pool's own trees (an entry about P lives one level closer to the bootstrap pool, so the chain ends).
   `newRepairTransaction` is for repair proofs only
-- `EntryDeleter` (one per store and tree; the scan does not use it yet) deletes queued entries in batches of up to 64
+- `EntryDeleter` (one per store and tree) deletes queued entries in batches of up to 64
   (`StoreRepairer.deleteEntriesIfUnchanged`), one transaction outstanding at a time: concurrent deletes of a node's last
   keys would each see the other's key and leave the node empty. Ownership is checked before each batch. A failed batch is
   retried entry by entry (`deleteEntryIfUnchanged`), after another ownership check. Each step is given up after
@@ -138,8 +157,8 @@
 - Repair fence: a repair scan runs only while the store's pool entry names both this host and the device the store
   is loaded from here (`RepairTarget.localDevice`, from `HostStoreView.storeDevices`; a store with no device here is
   not owned), so a superseded copy, even one on another device of the same host, never consumes the current copy's
-  entries. Each entry delete re-checks it first: one cached ownership read per scan, redone when older than
-  `StoreRepairer.OwnershipRecheck` (1 s, constructor seam `ownershipRecheck`). A check that fails leaves that entry and
+  entries. Each batch of entry deletes re-checks it first: one cached ownership read per scan, redone when older than
+  `StoreRepairer.OwnershipRecheck` (1 s, constructor seam `ownershipRecheck`). A check that fails leaves its batch and
   abandons the rest of the scan. The bootstrap sweep checks only at its start (it deletes nothing)
 - A rebuilt store's inherited-growth scan (`StoreRepairer.inheritedGrowthScan`, run by the Host for the store's first
   held-vote round, `server/store/CLAUDE.md` Inherited growth): marks the given KeyValue objects the allocation tree

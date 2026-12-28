@@ -726,9 +726,16 @@ class TKVLSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExec
       _ = visits = Nil
       _ <- tree.foreachFrom(Key(5), record, stopWhen = () => visits.size >= 2)
       fromVisits = visits.reverse
+      (_, fullRangeReads) <- net.countReads(tree.foreachInRange(Key(1), Key(9), (_, _, _) => Future.unit))
+      _ = visits = Nil
+      (_, stoppedRangeReads) <- net.countReads(tree.foreachInRange(Key(1), Key(9), record,
+                                                                   stopWhen = () => visits.size >= 3))
+      rangeVisits = visits.reverse
     yield
       numTiers should be >= 1
       fromVisits should be (List(Key(5), Key(6)))
+      rangeVisits should be (List(Key(1), Key(2), Key(3)))
+      fullRangeReads.values.sum - stoppedRangeReads.values.sum should be >= 5
       // Each node holds one key at the default value size: the stopped walk reads its three
       // nodes (and the upper tiers above them) and none of the five beyond.
       stoppedReads.values.sum should be < fullReads.values.sum

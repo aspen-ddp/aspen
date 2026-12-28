@@ -111,3 +111,30 @@ final class DeferralState:
 
 object DeferralState:
   private final case class Deferral(count: Int, only: Option[Set[Key]])
+
+/** One repair's use of its entry's record in `state`. A repair given up at its deadline may still finish, while a later
+  * repair of the same entry runs, and what it then recorded could narrow the later one's next pass to too few keys. So
+  * once `giveUp` has returned, each change fails with RepairGivenUp instead, which also ends the repair there.
+  * Safe to call from any thread.
+  */
+private[repair] final class EntryDeferral(state: DeferralState, entryKey: Key):
+  private var givenUp = false
+
+  def giveUp(): Unit = synchronized { givenUp = true }
+
+  def staleCount: Int = state.staleCount(entryKey)
+  def deferredKeys: Option[Set[Key]] = state.deferredKeys(entryKey)
+
+  def observeEntry(revision: ObjectRevision): Unit = change(state.observeEntry(entryKey, revision))
+  def record(result: ReconcileResult): Int = change(state.record(entryKey, result))
+  def afterProof(result: ReconcileResult): Unit = change(state.afterProof(entryKey, result))
+  def recordStale(result: ReconcileResult): Int = change(state.recordStale(entryKey, result))
+  def clear(): Unit = change(state.clear(entryKey))
+
+  private def change[T](f: => T): T = synchronized:
+    if givenUp then throw RepairGivenUp(entryKey)
+    f
+
+/** A repair went on after it was given up at its deadline. No one waits for it any more */
+private[repair] final case class RepairGivenUp(entryKey: Key)
+  extends Exception(s"the repair recorded under $entryKey was given up at its deadline")

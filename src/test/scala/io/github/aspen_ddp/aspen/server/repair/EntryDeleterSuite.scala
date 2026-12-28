@@ -18,27 +18,6 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
 
   private type Entry = (Key, ObjectRevision)
 
-  /** Deadlines that pass only when the test says so */
-  private class ManualDeadlines extends RepairDeadlines:
-    private var pending: List[() => Unit] = Nil
-    var limits: List[FiniteDuration] = Nil
-
-    def within[T](limit: FiniteDuration, what: String)(f: => Future[T]): Future[T] =
-      val p = Promise[T]()
-      synchronized:
-        limits = limit :: limits
-        pending = (() => { p.tryFailure(RepairTimedOut(what, limit)); () }) :: pending
-      f.onComplete(p.tryComplete)(using ExecutionContext.parasitic)
-      p.future
-
-    /** Passes the deadline of everything not yet complete */
-    def expire(): Unit =
-      val expiring = synchronized:
-        val all = pending
-        pending = Nil
-        all
-      expiring.foreach(_())
-
   /** A deleter over a scripted store. It runs on the calling thread, so what a call or a completed promise causes has
     * happened when it returns. Every batch and single delete stays open until the test completes it, unless
     * `onBatch` or `onSingle` is replaced.

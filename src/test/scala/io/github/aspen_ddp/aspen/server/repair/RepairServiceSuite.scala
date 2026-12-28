@@ -2,8 +2,8 @@ package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.ObjectState as ClientObjectState
-import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.objects.{ObjectId, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
@@ -42,6 +42,8 @@ class RepairServiceSuite extends IntegrationTestSuite:
     val inFlight = AtomicInteger(0)
     val maxInFlight = AtomicInteger(0)
     val scanned = AtomicInteger(0)
+
+    def touch(storeId: StoreId): DeferralState = deferralOf(storeId)
 
     override protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
       if failFor.contains(storeId) then
@@ -176,6 +178,104 @@ class RepairServiceSuite extends IntegrationTestSuite:
       kept.size shouldBe 2
       kept.distinct.size shouldBe 1
       svc.testingOnlyDeferrals.keySet should not contain first
+      svc.testingOnlyRepairStates.keySet shouldBe svc.testingOnlyDeferrals.keySet
+
+  test("a store's repair state is shared by its scans"):
+    Future.successful:
+      val svc = CountingService(AtomicLong(0L), None)
+      svc.touch(storeIds.head)
+      val first = svc.testingOnlyRepairStates(storeIds.head)
+      svc.touch(storeIds.head)
+      svc.testingOnlyRepairStates shouldBe Map(storeIds.head -> first)
+
+  test("the repairs of all of a host's stores share its limit, and a raised limit admits more at once"):
+    // Every store's scan is replaced by its bootstrap sweep, which repairs one node at a time
+    val clock = AtomicLong(0L)
+    val ends = Promise[Unit]()
+    @volatile var limit = 1
+    var begun = 0
+    var waiting = Map[Int, Promise[Unit]]()
+    val counts = new Object
+
+    /** Completes once `n` repairs have begun */
+    def begunCount(n: Int): Future[Unit] = counts.synchronized:
+      if begun >= n then
+        Future.unit
+      else
+        val p = Promise[Unit]()
+        waiting += n -> p
+        p.future
+
+    val target = new FixedTarget:
+      override def repairableStoreIds: List[StoreId] = storeIds.take(3)
+      override def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                             p: Promise[ReconcileResult]): Unit =
+        val reached = counts.synchronized:
+          begun += 1
+          waiting.get(begun)
+        reached.foreach(_.success(()))
+        p.completeWith(ends.future.map(_ => ReconcileResult(Set(), false, false)))
+      override def localDevice(sid: StoreId): Option[StorageDeviceId] =
+        net.smgr.localDevice(sid)
+
+    val svc = new RepairService(client, HostId.BootstrapHostId, target,
+                                BackgroundTaskManager.NoBackgroundTaskManager, () => clock.get):
+      override protected def readLimits(): Future[HostRepairLimits] =
+        Future.successful(HostRepairLimits(maxConcurrentStoreScans = 3, maxConcurrentRepairs = limit))
+      override protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
+        Future.successful(ScanResult.Empty)
+    val tx = client.newRepairTransaction()
+    tx.replaySafe("test")
+    for
+      // Give the errorTree a node to sweep
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      _ <- pool.errorTree.set(Key(Array[Byte](9)), Value(Array[Byte](9)))(using tx)
+      _ <- tx.commit()
+      _ <- net.waitForTransactionsToComplete()
+      _ <- svc.sweep()
+      _ = clock.set(60_000L)
+      sweeping = svc.sweep()
+      _ <- begunCount(1)
+      // A round trip, in which another store's repair would have begun
+      _ <- pool.errorTree.get(Key(Array[Byte](9)))
+      begunAtLimit1 = counts.synchronized(begun)
+      _ = limit = 3
+      // Reads the raised limit. The stores are still due, so its own sweeps of them wait for the claims
+      again = svc.sweep()
+      _ <- begunCount(3)
+      _ = ends.success(())
+      _ <- sweeping
+      _ <- again
+    yield
+      begunAtLimit1 shouldBe 1
+
+  test("the deadlines given to repairs fail a step with RepairTimedOut, and cancel the timer of one that completes"):
+    class Timers extends BackgroundTaskManager(executionContext):
+      var scheduled: Vector[(Duration, () => Unit)] = Vector()
+      var cancelled = 0
+      override def schedule(delay: Duration)(fn: => Unit): BackgroundTaskManager.ScheduledTask =
+        scheduled = scheduled :+ (delay, () => fn)
+        () => cancelled += 1
+    val timers = Timers()
+    val svc = new RepairService(client, HostId.BootstrapHostId, FixedTarget(), timers, () => 0L)
+    svc.cancel()
+    val limit = FiniteDuration(60, SECONDS)
+    val done = svc.deadlines.within(limit, "done")(Future.successful(1))
+    val threw = svc.deadlines.within(limit, "threw")(throw RuntimeException("boom"))
+    for
+      result <- done
+      failure <- threw.failed
+      cancelledTimers = timers.cancelled
+      hung = svc.deadlines.within(limit, "hung")(Promise[Unit]().future)
+      _ = timers.scheduled.last._2()
+      timedOut <- hung.failed
+    yield
+      timers.shutdown(FiniteDuration(2, SECONDS))
+      result shouldBe 1
+      failure.getMessage shouldBe "boom"
+      cancelledTimers shouldBe 2
+      timers.scheduled.map(_._1) shouldBe Vector(limit, limit, limit)
+      timedOut shouldBe RepairTimedOut("hung", limit)
 
   test("a scan that never completes does not wedge the sweep"):
     val clock = AtomicLong(0L)

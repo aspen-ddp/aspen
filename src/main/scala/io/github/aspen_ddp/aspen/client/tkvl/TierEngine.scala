@@ -130,8 +130,11 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * holds nothing in range and neither does anything to its right, so the walk ends without reading it.
     * See `foreach`.
     */
-  def foreachInRange(minKey: Key, maxKey: Key, fn: (ListNode, Key, Value) => Future[Unit]): Future[Unit] =
-    walk(minKey, "foreachInRange", (k, o) => o.compare(k, maxKey) < 0, (m, o) => o.compare(maxKey, m) <= 0, fn)
+  def foreachInRange(minKey: Key, maxKey: Key,
+                     fn: (ListNode, Key, Value) => Future[Unit],
+                     stopWhen: () => Boolean = () => false): Future[Unit] =
+    walk(minKey, "foreachInRange", (k, o) => o.compare(k, maxKey) < 0, (m, o) => o.compare(maxKey, m) <= 0, fn,
+      stopWhen)
 
   /** Shared body of the entry walks. Descends to the tier-0 node holding `minKey` and walks right from it, handing
     * `fn` each entry at or above `minKey` for which `below` holds. The walk ends at the end of the tier or before

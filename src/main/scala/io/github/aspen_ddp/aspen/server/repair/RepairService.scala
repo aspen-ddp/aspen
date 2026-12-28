@@ -43,16 +43,26 @@ class RepairService(client: AspenClient,
 
   import RepairService.*
 
-  private val repairer = StoreRepairer(client, target, Some(hostId))
+  /** Read under the lock of `permits` as well, so it needs none of its own */
+  @volatile private var limits: HostRepairLimits = HostRepairLimits.Default
+
+  /** Shared by all of the host's repairs. Never called while holding this object's lock */
+  private val permits = RepairPermits(() => limits.maxConcurrentRepairs)
+
+  /** Deadlines whose timers are cancelled when their step completes */
+  private[repair] val deadlines: RepairDeadlines = new RepairDeadlines:
+    def within[T](limit: FiniteDuration, what: String)(f: => Future[T]): Future[T] =
+      withDeadline(limit, RepairTimedOut(what, limit))(Future.delegate(f))
+
+  private val repairer = StoreRepairer(client, target, Some(hostId), permits = permits, deadlines = Some(deadlines))
   private val rand = Random()
 
   private var scanStates: Map[StoreId, ScanState] = Map()
   /** Each bootstrap store's next bootstrap tree sweep, monotonic-clock milliseconds */
   private var sweepDue: Map[StoreId, Long] = Map()
-  /** Each store's lock deferrals, kept across its scans and dropped with its ScanState when it leaves */
-  private var deferrals: Map[StoreId, DeferralState] = Map()
+  /** What each store's repairs keep across its scans, dropped with its ScanState when it leaves */
+  private var kept: Map[StoreId, Kept] = Map()
   private var policyCache: Map[PoolId, RepairPolicy] = Map()
-  private var limits: HostRepairLimits = HostRepairLimits.Default
 
   private val sweepTask = backgroundTasks.scheduleNonConcurrentPollingTask(
     "repair-sweep", TickPeriod, callNow = false, stallAfter = StallAfter)(sweep())
@@ -63,28 +73,37 @@ class RepairService(client: AspenClient,
     * passes
     */
   protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
-    repairer.scan(storeId, policy, deferralOf(storeId), control)
+    val k = keptOf(storeId)
+    repairer.scan(storeId, policy, k.deferral, control, k.repair)
 
   /** Overridable like scanStore. Sweeps the bootstrap pool's tree nodes. A sweep that skipped nodes because the store
     * stopped being repairable here reports needsAnotherPass = true: the store may be repairable again at the next tick.
     */
   protected def sweepStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[SweepResult] =
-    repairer.sweepBootstrapTrees(storeId, policy, deferralOf(storeId), control)
+    val k = keptOf(storeId)
+    repairer.sweepBootstrapTrees(storeId, policy, k.deferral, control, k.repair)
 
   /** Overridable so the sweep deadline can be tested without waiting for it. */
   protected def sweepDeadline: FiniteDuration = SweepDeadline
 
-  /** The store's DeferralState, created on first use */
-  protected def deferralOf(storeId: StoreId): DeferralState = synchronized {
-    deferrals.get(storeId) match
-      case Some(d) => d
+  /** Created on first use */
+  private def keptOf(storeId: StoreId): Kept = synchronized {
+    kept.get(storeId) match
+      case Some(k) => k
       case None =>
-        val d = DeferralState()
-        deferrals += storeId -> d
-        d
+        val k = Kept(DeferralState(), StoreRepairState(deadlines))
+        kept += storeId -> k
+        k
   }
 
-  private[repair] def testingOnlyDeferrals: Map[StoreId, DeferralState] = synchronized { deferrals }
+  /** The store's DeferralState */
+  protected def deferralOf(storeId: StoreId): DeferralState = keptOf(storeId).deferral
+
+  private[repair] def testingOnlyDeferrals: Map[StoreId, DeferralState] =
+    synchronized { kept }.view.mapValues(_.deferral).toMap
+
+  private[repair] def testingOnlyRepairStates: Map[StoreId, StoreRepairState] =
+    synchronized { kept }.view.mapValues(_.repair).toMap
 
   /** Overridable so the deadline can be tested without waiting for it. */
   protected def scanDeadline: FiniteDuration = ScanDeadline
@@ -140,10 +159,8 @@ class RepairService(client: AspenClient,
       _ <- refreshLimits()
       due = selectDue(repairable, now)
       _ <- refreshPolicies(due.map(_.storeId.poolId).distinct)
-      _ <- runBoundedParallel(due, limitOf.maxConcurrentStoreScans)(scanOne)
+      _ <- runBoundedParallel(due, limits.maxConcurrentStoreScans)(scanOne)
     yield ()
-
-  private def limitOf: HostRepairLimits = synchronized { limits }
 
   private def policyOf(poolId: PoolId): RepairPolicy =
     synchronized { policyCache.getOrElse(poolId, RepairPolicy.Default) }
@@ -153,7 +170,7 @@ class RepairService(client: AspenClient,
     * last-known-good policy, or the default if it never had one.
     */
   private def refreshPolicies(pools: List[PoolId]): Future[Unit] =
-    val f = runBoundedParallel(pools, limitOf.maxConcurrentStoreScans): poolId =>
+    val f = runBoundedParallel(pools, limits.maxConcurrentStoreScans): poolId =>
       val fp = Future.unit.flatMap(_ =>
         withDeadline(metadataDeadline,
                      MetadataReadTimedOut(s"policy of pool $poolId", metadataDeadline)):
@@ -173,11 +190,11 @@ class RepairService(client: AspenClient,
                    MetadataReadTimedOut(s"limits of host $hostId", metadataDeadline)):
         readLimits()
     ).map: l =>
-      synchronized:
-        limits = l
+      limits = l
+      permits.limitChanged()
     fl.recover:
       case t: Throwable =>
-        logger.debug(s"Repair limits read failed for host $hostId; keeping ${limitOf}: $t")
+        logger.debug(s"Repair limits read failed for host $hostId; keeping $limits: $t")
 
   /** Drops states for departed stores, admits new ones, and returns the stores with a scan or a bootstrap tree sweep
     * due.
@@ -190,7 +207,7 @@ class RepairService(client: AspenClient,
     val live = repairable.toSet
     scanStates = scanStates.filter((storeId, _) => live.contains(storeId))
     sweepDue = sweepDue.filter((storeId, _) => live.contains(storeId))
-    deferrals = deferrals.filter((storeId, _) => live.contains(storeId))
+    kept = kept.filter((storeId, _) => live.contains(storeId))
 
     repairable.flatMap: storeId =>
       val scan = scanStates.get(storeId) match
@@ -277,6 +294,9 @@ object RepairService:
 
   /** A store with an entry scan, a bootstrap tree sweep, or both due on this tick */
   private case class Due(storeId: StoreId, scan: Boolean, sweep: Boolean)
+
+  /** What one store's repairs keep in memory from scan to scan */
+  private case class Kept(deferral: DeferralState, repair: StoreRepairState)
 
   /** schedulePeriodic fixes its period at construction and pool policies differ, so the tick is
     * a constant rather than a per-pool value. A pool whose floor is set below this is rounded up

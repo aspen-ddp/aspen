@@ -281,6 +281,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     // The objects in the order the walk reaches them: the pool moves the store before the second's install
     @volatile var reconciled = List[ObjectId]()
     val repairer = StoreRepairer(client, target, Some(HostId.BootstrapHostId), ownershipRecheck = Duration.Zero,
+      maxEntriesPerScan = 1,
       testingOnlyBeforeReconcile = (_, ptr) =>
         reconciled = reconciled :+ ptr.id
         if reconciled.size == 2 then
@@ -1291,11 +1292,11 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       remaining shouldBe List(UnackedCommitEntry.key(sid(2), txid))
 
   test("a scan cancelled part way starts no further entry and keeps the store's deferral state (repair F9)"):
-    // Two objects, each with an entry. The first reconcile cancels the scan: the second entry is left untouched, and
+    // Two objects, each with an entry, repaired one at a time. The first reconcile cancels the scan: the second entry is left untouched, and
     // the cancelled scan does not prune the deferral state by the few entries it saw
     val control = ScanControl()
     @volatile var reconciled = List[ObjectId]()
-    val repairer = StoreRepairer(client, SeamTarget(), testingOnlyBeforeReconcile = (s, ptr) =>
+    val repairer = StoreRepairer(client, SeamTarget(), maxEntriesPerScan = 1, testingOnlyBeforeReconcile = (s, ptr) =>
       if s == sid(2) then
         synchronized { reconciled = ptr.id :: reconciled }
         control.cancel()
@@ -2414,7 +2415,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     yield
       seededTier should be >= 1
       present should not contain true
-      target.deletions.map(_._1) shouldBe objectIds
+      target.deletions.map(_._1) should contain theSameElementsAs objectIds
       tier shouldBe 0
 
   test("repair proofs of a key and of a DataObject's object level are marked replay-safe"):
@@ -2460,6 +2461,424 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       proven shouldBe true
       audit.unpinned shouldBe empty
       audit.replaySafeWith("repair proof changes nothing").size shouldBe 1
+
+  // ---- Several entries at once -----------------------------------------------------------------------------------
+
+  /** Repairs that stay open until the test ends them */
+  private class HeldRepairs:
+    private var open: Map[ObjectId, Promise[Unit]] = Map()
+    private var waiting: List[(Int, Promise[Unit])] = Nil
+    private var most = 0
+    private var starts: Vector[ObjectId] = Vector()
+
+    /** For RecordingTarget.duringRepair */
+    def hold(id: ObjectId): Future[Unit] =
+      val p = Promise[Unit]()
+      val reached = synchronized:
+        starts = starts :+ id
+        open = open.updated(id, p)
+        most = math.max(most, open.size)
+        val (ready, rest) = waiting.partition(_._1 <= starts.size)
+        waiting = rest
+        ready
+      reached.foreach(_._2.success(()))
+      p.future
+
+    /** Completes once `n` repairs have begun in all */
+    def begun(n: Int): Future[Unit] = synchronized:
+      if starts.size >= n then
+        Future.unit
+      else
+        val p = Promise[Unit]()
+        waiting = (n, p) :: waiting
+        p.future
+
+    def started: Vector[ObjectId] = synchronized(starts)
+    def inFlight: Int = synchronized(open.size)
+    def mostAtOnce: Int = synchronized(most)
+
+    /** Ends the repair begun first of those open */
+    def endOne(): Unit =
+      val p = synchronized:
+        val id = starts.find(open.contains).get
+        val held = open(id)
+        open -= id
+        held
+      p.success(())
+
+    def endAll(): Unit = while inFlight > 0 do endOne()
+
+  /** Allocates `n` objects, each with an ErrorTree entry against store 0 */
+  private def objectsWithEntries(n: Int): Future[List[KeyValueObjectPointer]] =
+    for
+      ptrs <- client.transactUntilSuccessful: tx =>
+                given Transaction = tx
+                tx.replaySafe("test")
+                client.getStoragePool(PoolId.BootstrapPoolId).flatMap: pool =>
+                  val allocator = new PoolObjectAllocator(client, pool)
+                  (1 to n).foldLeft(Future.successful(List[KeyValueObjectPointer]())): (f, _) =>
+                    f.flatMap: ptrs =>
+                      allocator.allocateKeyValueObject(Map(Key(Array[Byte](9)) -> Value(Array[Byte](9)))).map(_ :: ptrs)
+      _ <- net.waitForTransactionsToComplete()
+      _ <- seedErrorEntries(ptrs.map(ptr =>
+             buildErrorKey(0.toByte, ptr.id) -> buildErrorValue(HLCTimestamp.Zero, Array[Byte](1))))
+    yield ptrs
+
+  private def seedErrorEntries(entries: List[(Key, Value)]): Future[Unit] =
+    for
+      tree <- errorTree
+      tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      _ <- tree.prepareUpdates(entries.map((k, v) => TKVLInsert(k, v)), Nil)(using tx)
+      _ <- tx.commit()
+      _ <- net.waitForTransactionsToComplete()
+    yield ()
+
+  /** UnackedCommits entries of store 0, each naming `objects` */
+  private def seedUnackedEntries(n: Int, objects: List[ObjectPointer]): Future[List[TransactionId]] =
+    val txids = List.fill(n)(TransactionId(UUID.randomUUID()))
+    val entries = txids.map(txid =>
+      MissedUnackedCommit(storeId, txid, UnackedCommitEntry(HLCTimestamp.Zero, None, objects)))
+    for
+      _ <- client.missedUpdateMarker.mark(Nil, entries)
+      _ <- net.waitForTransactionsToComplete()
+    yield txids
+
+  private def newState(): StoreRepairState = StoreRepairState(RepairDeadlines(client))
+
+  /** Takes every one of `permits`, which has `limit`, so fails if any is still held */
+  private def allFree(permits: RepairPermits, limit: Int): org.scalatest.Assertion =
+    List.fill(limit)(permits.acquire(suspect = false)).forall(_.isCompleted) shouldBe true
+
+  test("a scan repairs 8 entries at once, and each completion admits one more"):
+    val held = HeldRepairs()
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId), duringRepair = held.hold))
+    for
+      ptrs <- objectsWithEntries(20)
+      scan = repairer.scan(storeId, RepairPolicy.Default)
+      _ <- (8 until 20).foldLeft(held.begun(8)): (f, n) =>
+             // Round trips, in which a further entry would have begun
+             f.flatMap(_ => errorEntries(0)).flatMap(_ => errorEntries(0)).flatMap: _ =>
+               held.started.size shouldBe n
+               held.inFlight shouldBe 8
+               held.endOne()
+               held.begun(n + 1)
+      _ = scan.isCompleted shouldBe false
+      _ = held.endAll()
+      result <- scan
+      left <- errorEntries(0)
+    yield
+      held.mostAtOnce shouldBe 8
+      held.started.toSet shouldBe ptrs.map(_.id).toSet
+      result shouldBe ScanResult(seen = 20, repaired = 20, deferred = 0)
+      left shouldBe empty
+
+  test("a scan cancelled with repairs under way starts no more, and ends once they have settled"):
+    val held = HeldRepairs()
+    val control = ScanControl()
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId), duringRepair = held.hold))
+    for
+      _ <- objectsWithEntries(20)
+      scan = repairer.scan(storeId, RepairPolicy.Default, DeferralState(), control)
+      _ <- held.begun(8)
+      _ = control.cancel()
+      _ = (1 to 7).foreach(_ => held.endOne())
+      // A round trip, in which a scan that did not wait for the eighth would have ended
+      _ <- errorEntries(0)
+      endedEarly = scan.isCompleted
+      _ = held.endOne()
+      result <- scan
+      left <- errorEntries(0)
+    yield
+      endedEarly shouldBe false
+      result shouldBe ScanResult(seen = 8, repaired = 8, deferred = 0)
+      held.started.size shouldBe 8
+      left.size shouldBe 12
+
+  test("no UnackedCommits entry is touched until the last errorTree entry's delete has settled"):
+    val deleting, letGo = Promise[Unit]()
+    val touchedEarly = new AtomicBoolean(false)
+    val touched = new AtomicBoolean(false)
+    // Holds back the outcome of the errorTree deletes, which have committed by then
+    val deadlines = new RepairDeadlines:
+      def within[T](limit: FiniteDuration, what: String)(f: => Future[T]): Future[T] =
+        if what.startsWith("delete of") && !letGo.isCompleted then
+          f.flatMap: result =>
+            deleting.trySuccess(())
+            letGo.future.map(_ => result)
+        else
+          f
+    val target = new RecordingTarget(List(storeId)):
+      override def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean =
+        touched.set(true)
+        if !letGo.isCompleted then touchedEarly.set(true)
+        false
+    val repairer = StoreRepairer(client, target, deadlines = Some(deadlines))
+    for
+      ptrs <- objectsWithEntries(3)
+      _ <- seedUnackedEntries(1, ptrs)
+      scan = repairer.scan(storeId, RepairPolicy.Default)
+      _ <- deleting.future
+      // Round trips, in which a scan that did not wait would have reached the entry
+      _ <- unackedEntries(0)
+      _ <- unackedEntries(0)
+      _ = letGo.success(())
+      result <- scan
+      left <- unackedEntries(0)
+    yield
+      touchedEarly.get shouldBe false
+      touched.get shouldBe true
+      withClue("each object was repaired once, by its errorTree entry: "):
+        target.repairs.toSet shouldBe ptrs.map(_.id).toSet
+        target.repairs.size shouldBe 3
+      result shouldBe ScanResult(seen = 3, repaired = 4, deferred = 0, unackedSeen = 1)
+      left shouldBe empty
+
+  test("an errorTree entry whose object is claimed is skipped, counted deferred, and stays"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val state = newState()
+    val deferral = DeferralState()
+    for
+      ptrs <- objectsWithEntries(2)
+      claimed = ptrs.head.id
+      entryKey = StoreRepairer.errorDeferralKey(buildErrorKey(0.toByte, claimed))
+      _ = deferral.record(entryKey, ReconcileResult(Set(k0), false, false))
+      claim = state.claims.tryClaim(claimed).get
+      first <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+      kept <- errorEntryExists(claimed)
+      repairedFirst = target.repairs
+      deferralsKept = deferral.deferredKeys(entryKey)
+      _ = claim.release()
+      second <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+      keptAfter <- errorEntryExists(claimed)
+    yield
+      first shouldBe ScanResult(seen = 2, repaired = 1, deferred = 1)
+      kept shouldBe true
+      repairedFirst shouldBe List(ptrs(1).id)
+      withClue("the scan saw the entry, so it does not forget its deferrals: "):
+        deferralsKept shouldBe Some(Set(k0))
+      second.repaired shouldBe 1
+      keptAfter shouldBe false
+
+  test("a claimed entry rewritten meanwhile still has its next pass reconcile the whole object"):
+    // The claim's holder is repairing the entry's previous revision, and records what it deferred after the skip
+    @volatile var only: List[Option[Set[Key]]] = Nil
+    val recording = new RecordingTarget(List(storeId)):
+      override def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                             p: Promise[ReconcileResult]): Unit =
+        synchronized { only = snapshot.only :: only }
+        super.reconcile(sid, snapshot, os, p)
+    val repairer = StoreRepairer(client, recording)
+    val state = newState()
+    val deferral = DeferralState()
+    for
+      ptrs <- objectsWithEntries(1)
+      id = ptrs.head.id
+      entryKey = StoreRepairer.errorDeferralKey(buildErrorKey(0.toByte, id))
+      previous = ObjectRevision(TransactionId(new UUID(3, 3)))
+      _ = deferral.observeEntry(entryKey, previous)
+      claim = state.claims.tryClaim(id).get
+      _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+      _ = deferral.record(entryKey, ReconcileResult(Set(k0), false, false))
+      _ = claim.release()
+      _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+    yield
+      only shouldBe List(None)
+
+  test("two UnackedCommits entries naming one object reconcile it one after the other, and both complete"):
+    val held = HeldRepairs()
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId), duringRepair = held.hold))
+    for
+      ptr <- allocateObjectPointer()
+      _ <- seedUnackedEntries(2, List(ptr))
+      scan = repairer.scan(storeId, RepairPolicy.Default)
+      _ <- held.begun(1)
+      // Round trips, in which the other entry would have begun its own reconcile
+      _ <- unackedEntries(0)
+      _ <- unackedEntries(0)
+      begunTogether = held.started.size
+      _ = held.endOne()
+      _ <- held.begun(2)
+      _ = held.endOne()
+      result <- scan
+      left <- unackedEntries(0)
+    yield
+      begunTogether shouldBe 1
+      held.started shouldBe Vector(ptr.id, ptr.id)
+      result shouldBe ScanResult(seen = 0, repaired = 2, deferred = 0, unackedSeen = 2)
+      left shouldBe empty
+
+  test("a sweep waits for a claimed node, then reconciles it"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val state = newState()
+    for
+      _ <- objectsWithEntries(1)
+      nodes <- errorTree.flatMap(treeNodes)
+      node = nodes.head._2.id
+      claim = state.claims.tryClaim(node).get
+      swept = repairer.sweepBootstrapTrees(storeId, RepairPolicy.Default, DeferralState(), state = state)
+      // Round trips, in which a sweep that did not wait would have gone on
+      _ <- errorEntries(0)
+      _ <- errorEntries(0)
+      before = target.repairs
+      _ = claim.release()
+      result <- swept
+    yield
+      before shouldBe empty
+      target.repairs should contain (node)
+      result.incomplete shouldBe 0
+      withClue("the sweep gave the claim back: "):
+        state.claims.tryClaim(node) should not be empty
+
+  test("a repair past its deadline frees its permit and claim, and its late end changes nothing"):
+    val begun, release = Promise[Unit]()
+    val target = new RecordingTarget(List(storeId)):
+      override def reconcile(sid: StoreId, snapshot: RepairSnapshot, os: ClientObjectState,
+                             p: Promise[ReconcileResult]): Unit =
+        begun.trySuccess(())
+        p.completeWith(release.future.map(_ => ReconcileResult(Set(), false, false)))
+    val deadlines = ManualDeadlines()
+    val permits = RepairPermits(() => 1)
+    val state = newState()
+    val deferral = DeferralState()
+    val repairer = StoreRepairer(client, target, permits = permits, deadlines = Some(deadlines))
+    for
+      ptrs <- objectsWithEntries(1)
+      id = ptrs.head.id
+      entryKey = StoreRepairer.errorDeferralKey(buildErrorKey(0.toByte, id))
+      _ = deferral.record(entryKey, ReconcileResult(Set(k0), true, false))
+      control = ScanControl()
+      scan = repairer.scan(storeId, RepairPolicy.Default, deferral, control, state)
+      _ <- begun.future
+      _ = deadlines.expire()
+      result <- scan
+      kept <- errorEntryExists(id)
+      claimFree = state.claims.tryClaim(id)
+      permitFree = permits.acquire(suspect = false).isCompleted
+      deletesBefore = deadlines.steps.size
+      _ = release.success(())
+      late <- deadlines.steps.last.transform(scala.util.Success(_))
+      keptAfterLateEnd <- errorEntryExists(id)
+    yield
+      deadlines.limits shouldBe List(StoreRepairer.RepairDeadline)
+      result shouldBe ScanResult(seen = 1, repaired = 0, deferred = 1)
+      kept shouldBe true
+      claimFree should not be empty
+      permitFree shouldBe true
+      withClue("the late end stops at the deferral record, and deletes nothing: "):
+        late shouldBe scala.util.Failure(RepairGivenUp(entryKey))
+        deferral.size shouldBe 1
+        deadlines.steps.size shouldBe deletesBefore
+        keptAfterLateEnd shouldBe true
+
+  test("a delete past its deadline leaves its entry counted as deferred, and the scan ends"):
+    val deadlines = new RepairDeadlines:
+      def within[T](limit: FiniteDuration, what: String)(f: => Future[T]): Future[T] =
+        if what.startsWith("delete of") then Future.failed(RepairTimedOut(what, limit)) else f
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), deadlines = Some(deadlines))
+    for
+      _ <- objectsWithEntries(3)
+      result <- repairer.scan(storeId, RepairPolicy.Default)
+      left <- errorEntries(0)
+    yield
+      result shouldBe ScanResult(seen = 3, repaired = 0, deferred = 3)
+      left.size shouldBe 3
+
+  test("a malformed entry and one whose repair throws leave the other entries of the scan repaired"):
+    @volatile var throwing: Option[ObjectId] = None
+    val target = new RecordingTarget(List(storeId)):
+      override def snapshot(sid: StoreId, pointer: ObjectPointer, p: Promise[RepairSnapshot]): Unit =
+        if throwing.contains(pointer.id) then throw new Exception("snapshot threw")
+        super.snapshot(sid, pointer, p)
+    val permits = RepairPermits(() => 16)
+    val state = newState()
+    val repairer = StoreRepairer(client, target, permits = permits)
+    val malformed = Key(Array[Byte](0, 1, 2, 3, 4))
+    for
+      ptrs <- objectsWithEntries(20)
+      _ = throwing = Some(ptrs(10).id)
+      _ <- seedErrorEntries(List(malformed -> Value(Array[Byte]())))
+      result <- repairer.scan(storeId, RepairPolicy.Default, DeferralState(), state = state)
+      left <- errorEntries(0)
+    yield
+      result.seen shouldBe 21
+      result.repaired shouldBe 19
+      left.toSet shouldBe Set(malformed, buildErrorKey(0.toByte, ptrs(10).id))
+      ptrs.forall(ptr => state.claims.tryClaim(ptr.id).isDefined) shouldBe true
+      allFree(permits, 16)
+
+  test("a scan cancelled while its entry waits for a permit gives the permit back and repairs nothing"):
+    // `limit` is read at each grant decision, so its next reading after the test took the permit is the scan's request
+    val taken = new AtomicBoolean(false)
+    val asked = Promise[Unit]()
+    val permits = RepairPermits: () =>
+      if taken.get then asked.trySuccess(())
+      1
+    val target = RecordingTarget(List(storeId))
+    val control = ScanControl()
+    val state = newState()
+    for
+      ptrs <- objectsWithEntries(1)
+      permit <- permits.acquire(suspect = false)
+      _ = taken.set(true)
+      scan = StoreRepairer(client, target, permits = permits)
+               .scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      _ <- asked.future
+      _ = control.cancel()
+      _ = permit.release()
+      result <- scan
+      kept <- errorEntryExists(ptrs.head.id)
+    yield
+      result.repaired shouldBe 0
+      target.repairs shouldBe empty
+      kept shouldBe true
+      state.claims.tryClaim(ptrs.head.id) should not be empty
+      allFree(permits, 1)
+
+  test("a scan cancelled while its entry waits for a claim gives the claim back and repairs nothing"):
+    val seen = Promise[Unit]()
+    val target = new RecordingTarget(List(storeId)):
+      override def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean =
+        seen.trySuccess(())
+        false
+    val permits = RepairPermits(() => 1)
+    val control = ScanControl()
+    val state = newState()
+    for
+      ptr <- allocateObjectPointer()
+      _ <- seedUnackedEntries(1, List(ptr))
+      claim = state.claims.tryClaim(ptr.id).get
+      scan = StoreRepairer(client, target, permits = permits)
+               .scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      _ <- seen.future
+      // Waiting for a claim takes no permit
+      permitFree = permits.acquire(suspect = false)
+      _ = permitFree.isCompleted shouldBe true
+      _ = permitFree.foreach(_.release())
+      _ = control.cancel()
+      _ = claim.release()
+      result <- scan
+      left <- unackedEntries(0)
+    yield
+      result.repaired shouldBe 0
+      target.repairs shouldBe empty
+      left.size shouldBe 1
+      state.claims.tryClaim(ptr.id) should not be empty
+
+  test("a repair given up records nothing more"):
+    Future.successful:
+      val state = DeferralState()
+      val key = Key(Array[Byte](1))
+      val record = EntryDeferral(state, key)
+      val deferred = ReconcileResult(Set(k0), false, false)
+      record.record(deferred) shouldBe 1
+      record.giveUp()
+      a[RepairGivenUp] should be thrownBy record.record(deferred)
+      a[RepairGivenUp] should be thrownBy record.recordStale(deferred.copy(stale = true))
+      a[RepairGivenUp] should be thrownBy record.clear()
+      state.deferredKeys(key) shouldBe Some(Set(k0))
+      EntryDeferral(state, key).record(deferred) shouldBe 2
 
   // ---- The bootstrap tree sweep ---------------------------------------------------------------------------------
   //

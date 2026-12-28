@@ -301,11 +301,12 @@ class TieredKeyValueList(val client: AspenClient,
               stopWhen: () => Boolean = () => false): Future[Unit] =
     engine.foreach(withValueState(fn), stopWhen)
 
-  /** Visit every entry in `[minKey, maxKey)`, in ascending key order. */
+  /** Visit every entry in `[minKey, maxKey)`, in ascending key order. `stopWhen` is as for `foreach`. */
   def foreachInRange(minKey: Key,
                      maxKey: Key,
-                     fn: (KeyValueListNode, Key, ValueState) => Future[Unit]): Future[Unit] =
-    engine.foreachInRange(minKey, maxKey, withValueState(fn))
+                     fn: (KeyValueListNode, Key, ValueState) => Future[Unit],
+                     stopWhen: () => Boolean = () => false): Future[Unit] =
+    engine.foreachInRange(minKey, maxKey, withValueState(fn), stopWhen)
 
   /** Visit every entry at or above `minKey`, in ascending key order. The open-ended
    *  counterpart to foreachInRange, used to resume an interrupted walk from a checkpointed

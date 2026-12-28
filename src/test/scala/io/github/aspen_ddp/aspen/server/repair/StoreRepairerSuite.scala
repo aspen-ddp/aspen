@@ -1913,6 +1913,75 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       deferral.size shouldBe 0
       deferral.staleCount(key) shouldBe 0
 
+  test("a record pruned during a pass does not let that pass narrow the next one of a rewritten entry"):
+    Future.successful:
+      val deferral = DeferralState()
+      val key = StoreRepairer.errorDeferralKey(Key(Array[Byte](2, 9)))
+      val r1 = ObjectRevision(TransactionId(new UUID(1, 1)))
+      val r2 = ObjectRevision(TransactionId(new UUID(2, 2)))
+      deferral.observeEntry(key, r1)
+      deferral.retain(Set(), StoreRepairer.ErrorTreeDeferrals)
+      deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 1
+      deferral.observeEntry(key, r2)
+      deferral.deferredKeys(key) shouldBe None
+      withClue("a pass at the revision observed before keeps the narrowing: "):
+        deferral.record(key, ReconcileResult(Set(k0), false, stale = false)) shouldBe 2
+        deferral.observeEntry(key, r2)
+        deferral.deferredKeys(key) shouldBe Some(Set(k0))
+
+  test("an entry rewritten after its record was pruned during a suspect's pass is repaired whole"):
+    // The suspect's pass defers k2. While it runs, its entry is deleted and a whole lap passes without it, which prunes
+    // its record. The entry written next is for a miss of k1, which a pass of k2 alone would leave unrepaired
+    val target = SeamTarget()
+    val reached = Promise[Unit]()
+    val letGo = Promise[Unit]()
+    val hold = java.util.concurrent.atomic.AtomicBoolean(false)
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled,
+      testingOnlyBeforeReconcile = (s, _) =>
+        if s == sid(2) && hold.compareAndSet(true, false) then
+          reached.success(())
+          letGo.future
+        else
+          Future.unit)
+    val deferral = DeferralState()
+    val state = newState()
+    def scan(): Future[ScanResult] =
+      for
+        _ <- settle()
+        result <- pump(repairer.scan(sid(2), RepairPolicy.Default, deferral, state = state), deadline())
+        _ <- settle()
+      yield result
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1)),
+                                  k2 -> Value(Array[Byte](2))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Delete(k2))))
+      found <- pump(repairer.lookupEntry(sid(2), kvPtr.id), deadline())
+      (key, value) = found.get
+      _ = target.lockedKeys += kvPtr.id -> Set(k2)
+      _ = hold.set(true)
+      suspect = repairer.repairSuspect(sid(2), key, value, RepairPolicy.Default, deferral, state, () => false)
+      _ <- pump(reached.future, deadline())
+      // As by an earlier pass, whose delete was still queued when this one took the claim
+      tree <- errorTree
+      _ <- pump(repairer.deleteEntryIfUnchanged(PoolId.BootstrapPoolId, tree, value.revision, key), deadline())
+      // The first ends the lap that saw the suspect, the second one that did not
+      _ <- scan()
+      _ <- scan()
+      _ = letGo.success(())
+      _ <- pump(suspect, deadline())
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ = target.lockedKeys = Map()
+      before <- errorEntries(2)
+      behind = storeKeys(2, kvPtr)
+      _ <- scan()
+      after <- errorEntries(2)
+    yield
+      before should contain (key)
+      behind shouldBe Set(k0, k1, k2)
+      withClue("the store has caught up, and only so may the entry be gone: "):
+        storeKeys(2, kvPtr) shouldBe Set(k0)
+        after should not contain key
+
   test("an aborted proof leaves the key deferred for a later pass"):
     // On the proof's pass, k2 is written between the read and the proof: the proof requires k2 absent, as the read
     // saw it, and aborts

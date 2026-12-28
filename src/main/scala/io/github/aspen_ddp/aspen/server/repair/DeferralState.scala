@@ -26,10 +26,16 @@ final class DeferralState:
 
   /** Records the revision of the entry a pass is about to reconcile for. A rewritten entry (a later mark) may name a
     * miss of keys the last pass did not defer, so the next pass reconciles the whole object; the counts are kept, since
-    * marks of a hot object would otherwise keep it from ever reaching a proof or parking
+    * marks of a hot object would otherwise keep it from ever reaching a proof or parking.
+    *
+    * So a pass is narrowed (`deferredKeys`) only if it observed the same revision as the pass that recorded the
+    * narrowing. A missing revision therefore counts as a changed one: `retain` may prune the entry's records while a
+    * pass of it runs, and what that pass then records has no revision beside it. This rests on the passes of an entry
+    * running one at a time, as they do under its object's claim (ObjectClaims), and on a repair given up recording
+    * nothing more (EntryDeferral)
     */
   def observeEntry(entryKey: Key, revision: ObjectRevision): Unit = synchronized:
-    if revisions.get(entryKey).exists(_ != revision) then
+    if !revisions.get(entryKey).contains(revision) then
       entries.get(entryKey).foreach(d => entries += entryKey -> d.copy(only = None))
     revisions += entryKey -> revision
 

@@ -164,7 +164,7 @@
   the stale count, so parking continues once started. A hot object alternating busy and locked passes so reaches a proof
   (repair-process 8.1). An ErrorTree entry's deferral key (`errorDeferralKey`) is its tree key alone, so both counts
   survive the entry's rewrite by a later mark; `DeferralState.observeEntry` drops only the next pass's narrowing to the
-  deferred keys when the entry's revision has moved. The bootstrap sweep (`mayCountProofs` false) runs no counted proof,
+  deferred keys when the entry's revision has moved, or none is recorded (a lap's end may prune it during a pass). The bootstrap sweep (`mayCountProofs` false) runs no counted proof,
   parks only inside a held attempt (its `awaitSettle`), counts no stale passes, and never narrows to deferred keys;
   `DeferralState.record` still counts its lock-deferred passes per node (`sweepDeferralKey`), a count nothing reads,
   pruned by `retainSweep`

@@ -1095,7 +1095,8 @@ object StoreRepairer:
   private final case class EntryRepair(outcome: Outcome[Boolean], deleted: Future[Boolean]):
     def describe(deleted: Boolean): String = outcome match
       case Outcome.Ended(true) if deleted => "complete, and the entry deleted"
-      case Outcome.Ended(true) => "complete, but the entry kept"
+      // Displaced by a later request, given up, or never queued: the entry may still go, by another delete or a late one
+      case Outcome.Ended(true) => "complete, but the entry may remain"
       case Outcome.Ended(false) => "not complete, so the entry kept"
       case Outcome.GivenUp => s"given up after $RepairDeadline"
       case Outcome.PassedOver => "left: the store is no longer repairable here"

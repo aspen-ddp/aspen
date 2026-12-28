@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadL
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, UnackedCommitEntry}
 import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.{MissedUnackedCommit, MissedUpdate}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
-import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer, ObjectId,
                                            ObjectPointer, ObjectRefcount, ObjectRevision, Value}
@@ -2017,6 +2017,62 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       withClue("the store has caught up, and only so may the entry be gone: "):
         storeKeys(2, kvPtr) shouldBe Set(k0)
         after should not contain key
+
+  test("an entry rewritten while an earlier repair's delete waits is repaired whole, and that delete leaves it"):
+    // The first repair completes and its delete waits. The second, of the same revision, defers k2 and so narrows the
+    // next pass to it. The mark written then is for a miss of k1, which a pass of k2 alone would leave unrepaired
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
+    val deferral = DeferralState()
+    val state = newState()
+    val earlierBatch = Promise[Unit]()
+    state.errorDeleter.delete(Key(Array[Byte](0)), ObjectRevision.Null, () => Future.successful(true),
+      _ => earlierBatch.future, (_, _) => Future.unit, _ => Future.successful(Map()))
+    /** Repairs the entry as it now is. Completes with its revision and whether it is then deleted */
+    def repair(id: ObjectId): Future[(ObjectRevision, Future[Boolean])] =
+      for
+        found <- pump(repairer.lookupEntry(sid(2), id), deadline())
+        (key, value) = found.get
+        deleted <- pump(repairer.repairSuspect(sid(2), key, value, RepairPolicy.Default, deferral, state, () => false),
+                        deadline())
+      yield (value.revision, deleted)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0)), k1 -> Value(Array[Byte](1)),
+                                  k2 -> Value(Array[Byte](2))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Delete(k2))))
+      entryKey = MissedUpdateMarker.errorKey(sid(2), kvPtr.id)
+      (r1, firstDelete) <- repair(kvPtr.id)
+      afterFirst = storeKeys(2, kvPtr)
+      _ = target.lockedKeys += kvPtr.id -> Set(k2)
+      (r1Again, secondDelete) <- repair(kvPtr.id)
+      secondDeleted <- pump(secondDelete, deadline())
+      narrowed = deferral.deferredKeys(StoreRepairer.errorDeferralKey(entryKey), Some(r1))
+      firstWaits = !firstDelete.isCompleted
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Delete(k1))))
+      _ = target.lockedKeys = Map()
+      _ = earlierBatch.success(())
+      firstFailure <- pump(firstDelete.failed, deadline())
+      afterFirstDelete <- errorEntries(2)
+      behind = storeKeys(2, kvPtr)
+      (r2, thirdDelete) <- repair(kvPtr.id)
+      thirdDeleted <- pump(thirdDelete, deadline())
+      afterThird <- errorEntries(2)
+    yield
+      withClue("the first repair completed, and its delete still waited once the second had ended incomplete: "):
+        afterFirst shouldBe Set(k0, k1)
+        r1Again shouldBe r1
+        secondDeleted shouldBe false
+        narrowed shouldBe Some(Set(k2))
+        firstWaits shouldBe true
+      withClue("the mark rewrote the entry, and the waiting delete left it: "):
+        r2 should not be r1
+        firstFailure shouldBe KeyNotAtRevision(entryKey, r1)
+        afterFirstDelete should contain (entryKey)
+        behind shouldBe Set(k0, k1)
+      withClue("the store has caught up, and only so may the entry be gone: "):
+        storeKeys(2, kvPtr) shouldBe Set(k0)
+        thirdDeleted shouldBe true
+        afterThird should not contain entryKey
 
   test("an aborted proof leaves the key deferred for a later pass"):
     // On the proof's pass, k2 is written between the read and the proof: the proof requires k2 absent, as the read

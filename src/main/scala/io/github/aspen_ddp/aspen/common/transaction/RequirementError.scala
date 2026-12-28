@@ -13,6 +13,14 @@ object RequirementError:
       true
     case _ => false
 
+  /** True for an error that can mean that the store's copy of the object is behind: a stale one, or a missing object,
+    * whose allocation the store may have missed. Usually it means contention, or that the object is deleted. The store
+    * reports the object to its host, which looks for an ErrorTree entry to repair (`RepairService.suspect`)
+    */
+  def mayBeBehind(e: RequirementError): Boolean = e match
+    case _: MissingObject => true
+    case _ => stale(e)
+
 case class TransactionCollision(txid: TransactionId) extends RequirementError
 
 case class LocalTimeError() extends RequirementError

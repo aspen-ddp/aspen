@@ -8,12 +8,12 @@ import java.util.concurrent.LinkedBlockingQueue
 import io.github.aspen_ddp.aspen.common.ida.{AppendDelta, Replication, XorRegion}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, SizeLimits}
 import io.github.aspen_ddp.aspen.common.network.{ClientId, ClientResponse, HeldVote, ReadResponse, TransactionVote, TxAccept, TxAcceptResponse, TxCommitted, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxPrepareResponse, TxResolved, TxStatusRequest, TxStatusResponse}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, FullObject, Insert, Key, KeySet, KeyValueOperation, KeyValueObjectPointer, Metadata, MetadataOnly, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, ReadError, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, FullObject, Insert, Key, KeySet, KeyValueOperation, KeyValueObjectPointer, Metadata, MetadataOnly, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, ReadError, Value}
 import io.github.aspen_ddp.aspen.common.paxos.ProposalId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.{ReadState, StoreId, StoreIncarnation}
 import io.github.aspen_ddp.aspen.common.paxos.PersistentState
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, KeyValueUpdate, ObjectUpdate, RefcountUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus, SharedKeyGuard}
+import io.github.aspen_ddp.aspen.common.transaction.{CarriedRevisions, ContentMismatch, KeyExistenceError, MissingObject, RefcountMismatch, RequirementError, RevisionMismatch, SliceSizeExceeded, WithinRangeError, DataUpdate, DataUpdateOperation, KeyValueUpdate, ObjectUpdate, RefcountUpdate, ExclusiveRevisionLock, SharedRevisionLock, VersionBump, TransactionCollision, TransactionDescription, TransactionDisposition, TransactionId, TransactionObjectRequirement, TransactionRequirement, TransactionStatus, SharedKeyGuard}
 import io.github.aspen_ddp.aspen.TempDirManager
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrlAdmission, StoreRecoveryState,
   TransactionRecoveryState}
@@ -8519,5 +8519,156 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       clock.now += Frontend.ParkedReadWait.toMillis
       frontend.expireParkedReads()
       readResponses(net) shouldBe Nil
+  }
+
+  // ---- Suspects: the objects an abort vote reports to the host (onSuspect) ----
+
+  /** A Frontend over the populated `backend`, with the suspects it has reported so far, oldest first */
+  private def withSuspects(backend: MapBackend = new MapBackend(storeId), maxSliceSize: Option[Long] = None,
+                           missingDataWait: Duration = Frontend.MissingDataWait)
+                          (f: (Frontend, TestNet, () => List[ObjectId]) => Unit): Unit =
+    var suspects = List[ObjectId]()
+    populate(backend)
+    val net = new TestNet
+    val frontend = new Frontend(storeId, backend, new HostObjectCache(1024 * 1024).forStore(storeId), net, new TestCrl,
+      new TransactionStatusCache(), maxSliceSize, missingDataWait, loadedAt = FrontendSuite.longLoaded,
+      onSuspect = oid => suspects = suspects :+ oid)
+    backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
+    f(frontend, net, () => suspects)
+
+  /** What the store finds wrong with `reqs`, checked against its populated objects */
+  private def errorsOf(reqs: List[TransactionRequirement], maxSliceSize: Option[Long] = None)
+      : Map[ObjectId, RequirementError] =
+    val backend = new MapBackend(storeId)
+    populate(backend)
+    val updates = reqs.collect { case r: DataUpdate => r.objectPointer.id -> DataBuffer(Array[Byte](1)) }.toMap
+    val (errors, others) = RequirementsChecker.check(txid1, mktxd().startTimestamp, reqs, backend.m, updates,
+      maxSliceSize, carryProofs = CarriedRevisions.Proofs.of(reqs))
+    others shouldBe Nil
+    errors
+
+  private val staleRev = ObjectRevision(TransactionId(new UUID(0, 90)))
+  private val staleOverwrite = DataUpdate(op1, staleRev, DataUpdateOperation.Overwrite)
+  private def kvRequires(kr: KeyValueUpdate.KeyRequirement): KeyValueUpdate = KeyValueUpdate(kvPtr, None, None, List(kr))
+
+  for (error, requirement) <- List(
+    RevisionMismatch() -> staleOverwrite,
+    RefcountMismatch() -> RefcountUpdate(op1, ObjectRefcount(5, 1), ObjectRefcount(6, 2)),
+    ContentMismatch() -> KeyValueUpdate(kvPtr, None,
+      Some(KeyValueUpdate.FullContentLock(List(KeyValueUpdate.KeyRevision(k(1), rev0)))), Nil),
+    KeyExistenceError() -> kvRequires(KeyValueUpdate.Exists(k(9))),
+    WithinRangeError() -> kvRequires(KeyValueUpdate.WithinRange(Key(Array[Byte]()), ByteArrayKeyOrdering)),
+    MissingObject() -> overwrite(DataObjectPointer(ObjectId(new UUID(0, 91)), poolId, Array[Byte]())))
+  do
+    test(s"an abort vote for $error reports its object, once") {
+      val oid = requirement.objectPointer.id
+      // Beside an object with nothing wrong, which is not reported
+      val reqs = List(requirement, ExclusiveRevisionLock(DataObjectPointer(fenceOid, poolId, Array[Byte]()), rev0))
+      errorsOf(reqs) shouldBe Map(oid -> error)
+      withSuspects(): (frontend, net, suspects) =>
+        val txd = lockTxd(txid1, reqs)
+        prepare(frontend, net, txd).disposition shouldBe TransactionDisposition.VoteAbort
+        suspects() shouldBe List(oid)
+        // A retransmitted prepare is answered with the vote already given
+        prepare(frontend, net, txd).disposition shouldBe TransactionDisposition.VoteAbort
+        suspects() shouldBe List(oid)
+    }
+
+  test("an abort vote reports each object that may be behind, and not one that only collides") {
+    withSuspects(): (frontend, net, suspects) =>
+      val fence = DataObjectPointer(fenceOid, poolId, Array[Byte]())
+      prepare(frontend, net, lockTxd(txid2, List(overwrite(fence)))).disposition shouldBe
+        TransactionDisposition.VoteCommit
+      val r = prepare(frontend, net, lockTxd(txid1,
+        List(staleOverwrite, kvRequires(KeyValueUpdate.Exists(k(9))), overwrite(fence))))
+      r.disposition shouldBe TransactionDisposition.VoteAbort
+      r.collisions shouldBe List(txid2)
+      suspects().sortBy(_.uuid) shouldBe List(oid1, oid2)
+  }
+
+  test("commit votes, collisions and slices too large report no suspect") {
+    withSuspects(maxSliceSize = Some(0L)): (frontend, net, suspects) =>
+      prepare(frontend, net, lockTxd(txid1, List(VersionBump(op1, rev0)))).disposition shouldBe
+        TransactionDisposition.VoteCommit
+      val collided = prepare(frontend, net, lockTxd(txid2, List(VersionBump(op1, rev0))))
+      collided.disposition shouldBe TransactionDisposition.VoteAbort
+      collided.collisions shouldBe List(txid1)
+
+      val tooLarge = List(overwrite(DataObjectPointer(fenceOid, poolId, Array[Byte]())))
+      errorsOf(tooLarge, Some(0L)) shouldBe Map(fenceOid -> SliceSizeExceeded(1, 0))
+      prepare(frontend, net, lockTxd(TransactionId(new UUID(0, 92)), tooLarge)).disposition shouldBe
+        TransactionDisposition.VoteAbort
+      suspects() shouldBe Nil
+  }
+
+  test("a transaction waiting out a collision reports its object only once it votes abort") {
+    withSuspects(): (frontend, net, suspects) =>
+      prepare(frontend, net, lockTxd(txid1, List(overwrite(op1)))).disposition shouldBe
+        TransactionDisposition.VoteCommit
+      sendPrepare(frontend, lockTxd(txid2, List(overwriteAfter(txid1))))
+      prepareResponses(net, txid2) shouldBe Nil
+      suspects() shouldBe Nil
+
+      // The holder's revision, which txid2 requires, never comes
+      resolve(frontend, net, txid1, committed = false)
+      prepareResponses(net, txid2).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
+      suspects() shouldBe List(oid1)
+  }
+
+  test("an abort vote given without checking the requirements reports no suspect: the outcome is known") {
+    val backend = new DeferredCommitBackend
+    backend.deferReads = true
+    withSuspects(backend): (frontend, net, suspects) =>
+      sendPrepare(frontend, lockTxd(txid1, List(staleOverwrite)))
+      resolve(frontend, net, txid1, committed = false)
+      backend.deliverReads()
+      frontend.transactions(txid1).vote shouldBe TransactionDisposition.VoteAbort
+      suspects() shouldBe Nil
+  }
+
+  test("an abort vote given without checking the requirements reports no suspect: no client prepare") {
+    withSuspects(missingDataWait = Duration.Zero): (frontend, net, suspects) =>
+      frontend.receiveTransactionMessage(driverPrepare(lockTxd(txid1, List(staleOverwrite))))
+      votes(net).map(_.disposition) shouldBe List(TransactionDisposition.VoteAbort)
+      suspects() shouldBe Nil
+  }
+
+  test("an abort vote given without checking the requirements reports no suspect: an invalid description") {
+    withSuspects(): (frontend, net, suspects) =>
+      prepare(frontend, net, lockTxd(txid1, List(staleOverwrite, staleOverwrite))).disposition shouldBe
+        TransactionDisposition.VoteAbort
+      suspects() shouldBe Nil
+  }
+
+  test("an abort vote given without checking the requirements reports no suspect: a failed backend commit") {
+    val backend = new DeferredCommitBackend
+    withSuspects(backend): (frontend, net, suspects) =>
+      prepare(frontend, net, lockTxd(txid1, List(overwrite(op1)))).disposition shouldBe
+        TransactionDisposition.VoteCommit
+      resolve(frontend, net, txid1, committed = true)
+      backend.deliverCommits(Right(CommitError.IOFailure))
+      frontend.commitFailed(oid1) shouldBe true
+      prepare(frontend, net, lockTxd(txid2, List(staleOverwrite))).disposition shouldBe
+        TransactionDisposition.VoteAbort
+      suspects() shouldBe Nil
+  }
+
+  test("a muted transaction reports no suspect") {
+    withSuspects(): (frontend, net, suspects) =>
+      sendPrepare(frontend, lockTxd(txid1, List(staleOverwrite))
+        .copy(startTimestamp = ahead(Frontend.MaxStartLead + FiniteDuration(60, SECONDS))))
+      votes(net) shouldBe Nil
+      suspects() shouldBe Nil
+  }
+
+  test("a transaction proven committed, whose objects already show its update, reports no suspect") {
+    val backend = new MapBackend(storeId)
+    withSuspects(backend): (frontend, net, suspects) =>
+      backend.bootstrapAllocate(oid1, ObjectType.Data, Metadata(provenRev, ObjectRefcount(1, 1), HLCTimestamp(100)),
+        DataBuffer(appliedData))
+      // The kv object has moved on since
+      sendPrepare(frontend, lockTxd(txid1, List(overwrite(op1), kvRequires(KeyValueUpdate.KeyRevision(k(1), staleRev)))))
+      resolvedMessages(net).map(_.proof) shouldBe List(true)
+      suspects() shouldBe Nil
   }
 }

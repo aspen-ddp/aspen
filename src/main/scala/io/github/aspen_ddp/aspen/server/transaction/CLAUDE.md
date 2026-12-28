@@ -43,6 +43,12 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   An abort vote is marked `stale` when every requirement error behind it is `RequirementError.stale` (a revision,
   refcount, content, key-existence or range mismatch against committed state: another transaction committed first,
   not a collision with one still holding locks nor a store-local refusal); a recovered vote is never marked
+- An abort vote decided by checking the requirements reports each object whose own error may mean this store's copy is
+  behind (`RequirementError.mayBeBehind`: a stale error or `MissingObject`) through `Frontend.onSuspect`, once, at the
+  end of `Tx.decideDisposition`. The host then looks for an ErrorTree entry and repairs the copy at once
+  (`server/repair/CLAUDE.md`, Suspects). It changes no vote or outcome. Nothing is reported for a vote given unchecked
+  (`OutcomeKnown`, `NoClientPrepare`, `InvalidDescription`, muted, a failed backend commit), a commit proven instead
+  (`proveCommitted`), a recovered vote, or while the vote is withheld
 - The client and all stores are informed of the final decision
 - If committed, FinalizationActions are then run. Once complete, the CRL content is dropped and the transaction is forgotten.
 - A Tx's object data is dropped from its CRL state once its commits persist, in memory only (`crl/CLAUDE.md`). Two

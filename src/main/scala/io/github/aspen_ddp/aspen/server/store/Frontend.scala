@@ -199,6 +199,11 @@ class Frontend(val storeId: StoreId,
                  * offline and rebuilds it. The default only logs, for tests
                  */
                onFailStop: Throwable => Unit = _ => (),
+               /** Called on the store's executor for each object whose requirement error made a transaction vote abort
+                 * here and may mean that this store's copy is behind (RequirementError.mayBeBehind). It must take
+                 * constant time and not throw. The default does nothing
+                 */
+               val onSuspect: ObjectId => Unit = _ => (),
                /** Which life of the store's data this is. None: StoreIncarnation.default(storeId). A default cannot
                  * name storeId in the same parameter list
                  */

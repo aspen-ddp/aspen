@@ -1336,6 +1336,13 @@ class Tx( trs: TransactionRecoveryState,
         else if disposition == TransactionDisposition.VoteCommit then "commit vote"
         else "abort vote"
       AbortVoteReport.report.recordCollisionWait(outcome, System.nanoTime() - collisionWaitStart)
+
+    // Last, once the vote is fixed: a report changes nothing here. Aborts decided without checking the requirements
+    // name no object, or only errors that are not reported
+    if disposition == TransactionDisposition.VoteAbort && !provenCommitted then
+      m.foreach: (oid, err) =>
+        if RequirementError.mayBeBehind(err) then
+          frontend.onSuspect(oid)
   }
 
   /** The requirements fail only because this store has applied the transaction: an object it hosts shows the update

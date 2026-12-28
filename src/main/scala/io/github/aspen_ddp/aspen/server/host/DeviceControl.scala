@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.server.host
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId}
+import io.github.aspen_ddp.aspen.common.objects.ObjectId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy}
@@ -115,6 +116,11 @@ final class DeviceControl(val metadata: DeviceMetadata,
   lazy val health: DeviceHealthJudge = new DeviceHealthJudge(this)
   /** Writes each device's health into its StorageDeviceState record for the judge (a seam: tests set a fake) */
   private[server] var healthPublisher: DeviceHealthPublisher = new ClientDeviceHealthPublisher(client, hostId)
+
+  /** Told of each object an abort vote of a store suspects its copy is behind on (Frontend.onSuspect), on the stores'
+   *  executors. The Host sets it once its repair service exists, when stores may already run; until then a report does
+   *  nothing */
+  @volatile private[server] var onSuspect: (StoreId, ObjectId) => Unit = (_, _) => ()
 
   /** Delivers the outcome of `job` (a management-lane job) to `apply` as a posted control event, Host.DeviceJobDone,
    *  never inline in whichever thread completes it. `apply` must recheck that the device, path or copy the job was

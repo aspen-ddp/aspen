@@ -50,7 +50,10 @@
   checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a late
   record could narrow the next pass of an entry rewritten since to too few keys. For the same reason
   `observeEntry` runs only under the claim
-- Suspects: `RepairService.suspect(storeId, objectId)` reports an object that made transactions abort on the store. If it
+- Suspects: `RepairService.suspect(storeId, objectId)` reports an object that made transactions abort on the store. The
+  stores' abort votes call it (`server/transaction/CLAUDE.md`, Lifecycle) through `Frontend.onSuspect`, `Store` and the
+  volatile `DeviceControl.onSuspect`, which `Host` sets once the service exists; `Host.Seams.suspectRepairs` = false
+  leaves it a no-op, and TestNetwork does so unless `HostOptions.suspectRepairs` is set. If the object
   has an ErrorTree entry it is repaired at once, without a tick or a scan slot. Hot healthy objects are reported about a
   thousand times a second on the stores' executors, so a report takes constant time, never takes the service's monitor
   (`kept` is a lock-free map for this), does no I/O and never throws. Cost follows distinct objects, never reports:

@@ -72,6 +72,10 @@ class Store(val storageDeviceId: StorageDeviceId,
               * offline and rebuilds it (Host.StoreFailStopped)
               */
             onFailStop: (Store, Throwable) => Unit = (_, _) => (),
+            /** Called on the store's executor for each object an abort vote suspects this store is behind on
+              * (Frontend.onSuspect)
+              */
+            onSuspect: ObjectId => Unit = _ => (),
             /** Which life of the store's data this is (Frontend.incarnation). None: StoreIncarnation.default(storeId) */
             incarnationOverride: Option[StoreIncarnation] = None,
             /** The IDA of the store's pool (Frontend.poolIDA). None: unchecked, tests only */
@@ -113,8 +117,8 @@ class Store(val storageDeviceId: StorageDeviceId,
     acceptorSince = acceptorSince, inheritedVotesAfter = inheritedVotesAfter, heldVoteQuery = heldVoteQuery,
     deferRecovery = deferRecovery, wallClockMillis = wallClockMillis,
     horizon = horizon, loadedAt = loadedAt, arrivedAt = arrivedAt, joinCeiling = joinCeiling, expiryMargin = expiryMargin,
-    onFailStop = err => onFailStop(this, err), incarnationOverride = incarnationOverride, poolIDA = poolIDA,
-    admissionTier = admissionTier,
+    onFailStop = err => onFailStop(this, err), onSuspect = onSuspect,
+    incarnationOverride = incarnationOverride, poolIDA = poolIDA, admissionTier = admissionTier,
     onCommitProven = txid => transactionDrivers.get(txid).foreach(giveProof(txid, _)),
     onExpiryCommit = txd => finalizeExpiryCommit(txd),
     onKnownCommitHeld = tx => finalizeHeldCommit(tx), deviceIo = deviceIo, slowOps = slowOps)

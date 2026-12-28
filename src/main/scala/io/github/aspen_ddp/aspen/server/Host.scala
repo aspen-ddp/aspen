@@ -197,7 +197,11 @@ object Host:
                          /** A throw of the copy registry's silence path (HostCopies.onChange) propagates rather than
                           *  leaving the store silent, and each lockstep testingOnlyHandleEvents fails on any throw
                           *  the registry recorded, its silence path's or a fact's or refused claim's violation */
-                         strictCopyRegistry: Boolean = false)
+                         strictCopyRegistry: Boolean = false,
+                         /** The objects the stores' abort votes report are looked up and repaired at once
+                          *  (RepairService.suspect). Off, a report does nothing, for tests that make copies stale and
+                          *  expect them to stay so until they scan */
+                         suspectRepairs: Boolean = true)
 
   object Seams:
     val default: Seams = Seams()
@@ -415,6 +419,8 @@ class Host(val client: AspenClient,
     * default policy for metadata that is not readable yet.
     */
   private val repairService = new RepairService(client, hostId, this, backgroundTasks)(using ec)
+  if seams.suspectRepairs then
+    deviceControl.onSuspect = repairService.suspect
 
   deviceControl.copyRegistry.strict = seams.verifyCopyRegistry || seams.strictCopyRegistry
   seams.copyRename.foreach(deviceControl.moves.rename = _)

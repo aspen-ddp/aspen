@@ -3,11 +3,13 @@ package io.github.aspen_ddp.aspen.server
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildDisk
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction, TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateFinalizationAction, MissedUpdateMarker, UnackedCommitEntry}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved, TransactionVote,
-  TxFinalized, TxMessage, TxPrepare, TxResolved, TxStatusRequest}
+  TxCommitted, TxFinalized, TxMessage, TxPrepare, TxPrepareResponse, TxResolved, TxStatusRequest}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDisposition, TransactionId, TransactionStatus}
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildingStore
@@ -533,60 +535,194 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       xAfter.revision shouldBe ObjectRevision(tx.id)
       xAfter.data.getByteArray.toSeq shouldBe Seq[Byte](2)
 
+  /** T's finalizers, by the store whose driver runs them, and the stores' acknowledgements to those drivers. Set as
+    * the network's hooks: `stalled` sees every finalizer created, `recordTxMessage` every message sent
+    */
+  private final class Finalizers(txid: TransactionId, stalledAt: Option[StoreId]):
+    private var created = Map[StoreId, Long]()
+    private var acknowledged = Map[(StoreId, StoreId), Long]()
+
+    net.FinalizerFactory.stalled = (store, txd) =>
+      if txd.transactionId == txid then
+        synchronized { if !created.contains(store) then created += store -> System.nanoTime() }
+      stalledAt.contains(store) && txd.transactionId == txid
+    net.recordTxMessage = m =>
+      m match
+        case c: TxCommitted if c.transactionId == txid =>
+          synchronized { if !acknowledged.contains(c.to -> c.from) then
+            acknowledged += (c.to -> c.from) -> System.nanoTime() }
+        case _ =>
+      false
+
+    def stores: Set[StoreId] = synchronized(created.keySet)
+
+    /** Whether the driver of some finalizer but store 0's heard from every one of `from`, before it had the finalizer (as
+      * a recovery driver) or since. One may be enough: it finalizes T
+      */
+    def acknowledgedBy(from: Set[StoreId]): Boolean = synchronized:
+      (created.keySet - sid(0)).exists(to => from.forall(f => acknowledged.contains(to -> f)))
+
+    /** A stall held an acknowledgement up for half of the marker's errorTimeout (50 ms of real time here) or longer, so
+      * its store may rightly have been marked
+      */
+    def tardy: Boolean = synchronized:
+      acknowledged.exists { case ((to, _), at) =>
+        created.get(to).exists(at - _ > MissedUpdateFinalizationAction.errorTimeout.toNanos / 2) }
+
+    def stop(): Unit =
+      net.FinalizerFactory.stalled = (_, _) => false
+      net.recordTxMessage = _ => false
+
+  /** The stores with an ErrorTree entry for `x`, and those with an UnackedCommits entry for `txid`. Read once no store
+    * holds a transaction: the marks' own transaction may have been led by a store that is down, and is then applied
+    * only once an idle store takes it over, which a read before that misses
+    */
+  private def entries(x: DataObjectPointer, txid: TransactionId): Future[(Set[Int], Set[Int])] =
+    for
+      _ <- eventually("no store holds a transaction", clock = true):
+             (0 until 5).forall(i => frontend(i).exists(_.transactions.isEmpty)) && !net.hasTransactions
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      marked <- Future.sequence((0 until 5).toList.map(i =>
+                  pool.errorTree.get(MissedUpdateMarker.errorKey(sid(i), x.id)).map(o => i -> o.isDefined)))
+      unacked <- pool.unackedCommitsTree.foldLeft(Set[Int]()): (acc, contents) =>
+                   acc ++ contents.keys.filter(UnackedCommitEntry.decodeTransactionId(_) == txid).map(_.bytes(0).toInt)
+    yield (marked.collect { case (i, true) => i }.toSet, unacked)
+
+  /** T, an overwrite of a fresh object led by store 0, alone on its host, whose finalizer stalls. Its driver lives on
+    * well past expiry, then its host dies and the holders finalize T. The stores in `missed` never hear of T.
+    *
+    * A scheduling stall can make a holder rightly take the live driver for dead, or the marker rightly give up on an
+    * acknowledgement. What such a stall explains is asserted only without one; FrontendSuite ("a held commit ...") and
+    * TransactionDriverSuite cover it without real time
+    */
+  private def slowThenDead(missed: Set[Int]): Future[Assertion] =
+    val lead = 0
+    val hostA = net.newHost()
+    // The longest the hosts went without a step: past the drivers' silence limit (5 heartbeats of 100 ms) a holder
+    // rightly takes the driver for dead
+    var lastStep = System.nanoTime()
+    var longestGap = 0L
+    def stepped(): Unit =
+      val now = System.nanoTime()
+      longestGap = math.max(longestGap, now - lastStep)
+      lastStep = now
+    val reached = (0 until 5).filterNot(missed.contains)
+    for
+      x <- allocateX()
+      xBefore <- client.read(x)
+      _ <- pump(net.moveStore(net.stores(lead), hostA, closeFirst = true), clock = false)
+      _ <- eventually("store 0 passed its load floor", clock = false)(net.loadFloorPassed(sid(lead)))
+      tx = client.newTransaction()
+      _ = net.unreachableStores = (1 until 5).map(sid).toSet
+      _ = net.droppedTx = missed.map(i => (sid(i), tx.id))
+      finalizers = new Finalizers(tx.id, stalledAt = Some(sid(lead)))
+      _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
+      result <- outcome(tx.commit(), clock = false)
+      _ = net.unreachableStores = Set()
+      _ = withClue("the client was told T committed: ")(result shouldBe a[Success[?]])
+      _ <- eventually("the stores resolved T committed", clock = false):
+             reached.forall(i => frontend(i).flatMap(_.transactions.get(tx.id)).exists(_.knownOutcome.contains(true)))
+      txd = frontend(1).get.transactions(tx.id).txd
+      _ = lastStep = System.nanoTime()
+      _ <- eventually("every holder is frozen past expiry", clock = true):
+             stepped()
+             (0 until 5).forall(i => frontend(i).exists(_.pastExpiry(txd)))
+      // Time for the rounds after 1, 2 and 4 heartbeats to end
+      until = System.nanoTime() + testHostOptions.heartbeatPeriod.toNanos * 12
+      _ <- eventually("12 more heartbeats", clock = true):
+             stepped()
+             System.nanoTime() > until
+      whileAlive = finalizers.stores
+      stalled = longestGap > testHostOptions.heartbeatPeriod.toNanos * 3
+      _ <- pump(hostA.control.loader.closeStore(sid(lead), extractCrl = false), clock = false)
+      _ <- eventually("the other holders finalized T and forgot it", clock = true)((1 until 5).forall(i => !holds(i, tx.id)))
+      afterDeath = finalizers.stores - sid(lead)
+      tardy = finalizers.tardy
+      _ = finalizers.stop()
+      _ = net.droppedTx = Set()
+      _ <- pump(net.moveStore(net.stores(lead), net.smgr, closeFirst = false), clock = false)
+      _ <- eventually("store 0 forgot T", clock = true)(holders(tx.id).isEmpty && crlStores(tx.id).isEmpty)
+      _ <- settle(clock = true)
+      (marked, unacked) <- pump(entries(x, tx.id), clock = true)
+    yield
+      if !stalled then
+        withClue("the stores that finalized T while its driver lived: ")(whileAlive shouldBe Set(sid(lead)))
+        withClue("a finalizer heard from every store that is up: "):
+          finalizers.acknowledgedBy((reached.toSet - lead).map(sid)) shouldBe true
+      if !stalled && !tardy then
+        // Store 0 was down when the others took over, so it acknowledged nothing
+        withClue("the stores marked in the ErrorTree: ")(marked shouldBe missed + lead)
+        withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe missed + lead)
+      withClue("the stores that finalized T after its driver died: ")(afterDeath should not be empty)
+      withClue("a store that missed T is always marked: ")((missed -- marked) shouldBe Set())
+
   test("a commit whose live driver finalizes slowly past expiry is finalized by no other store until it dies"):
     // As above, but store 0's driver lives on long past expiry, its finalizer still running (a deletion waiting its
-    // turn, say). Its heartbeats say so, and no other holder finalizes T. Once its host dies one of them does
-    val lead = 0
-    retrySpoiled("no other holder finalizes T while its driver lives"): _ =>
-      val hostA = net.newHost()
-      @volatile var finalizers = Set[StoreId]()
-      // The longest the hosts went without a step: past the drivers' silence limit (5 heartbeats of 100 ms) a holder
-      // rightly takes the driver for dead
-      var lastStep = System.nanoTime()
-      var longestGap = 0L
-      def stepped(): Unit =
-        val now = System.nanoTime()
-        longestGap = math.max(longestGap, now - lastStep)
-        lastStep = now
-      for
-        x <- allocateX()
-        xBefore <- client.read(x)
-        _ <- pump(net.moveStore(net.stores(lead), hostA, closeFirst = true), clock = false)
-        _ <- eventually("store 0 passed its load floor", clock = false)(net.loadFloorPassed(sid(lead)))
-        tx = client.newTransaction()
-        _ = net.unreachableStores = (1 until 5).map(sid).toSet
-        _ = net.FinalizerFactory.stalled = (store, txd) =>
-              if txd.transactionId == tx.id then finalizers += store
-              store == sid(lead) && txd.transactionId == tx.id
-        _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
-        result <- outcome(tx.commit(), clock = false)
-        _ = net.unreachableStores = Set()
-        _ = withClue("the client was told T committed: ")(result shouldBe a[Success[?]])
-        _ <- eventually("every store resolved T committed", clock = false):
-               (0 until 5).forall(i => frontend(i).flatMap(_.transactions.get(tx.id)).exists(_.knownOutcome.contains(true)))
-        txd = frontend(1).get.transactions(tx.id).txd
-        _ = lastStep = System.nanoTime()
-        _ <- eventually("every holder is frozen past expiry", clock = true):
-               stepped()
-               (0 until 5).forall(i => frontend(i).exists(_.pastExpiry(txd)))
-        // Time for the rounds after 1, 2 and 4 heartbeats to end
-        until = System.nanoTime() + testHostOptions.heartbeatPeriod.toNanos * 12
-        _ <- eventually("12 more heartbeats", clock = true):
-               stepped()
-               System.nanoTime() > until
-        whileAlive = finalizers
-        spoiled = longestGap > testHostOptions.heartbeatPeriod.toNanos * 3
-        _ <- pump(hostA.control.loader.closeStore(sid(lead), extractCrl = false), clock = false)
-        _ <- eventually("stores 1-4 finalized T and forgot it", clock = true)((1 until 5).forall(i => !holds(i, tx.id)))
-        afterDeath = finalizers - sid(lead)
-        _ = net.FinalizerFactory.stalled = (_, _) => false
-        _ <- pump(net.moveStore(net.stores(lead), net.smgr, closeFirst = false), clock = false)
-        _ <- eventually("store 0 forgot T", clock = true)(holders(tx.id).isEmpty && crlStores(tx.id).isEmpty)
-        _ <- settle(clock = true)
-      yield
-        Option.unless(spoiled):
-          withClue("the stores that finalized T while its driver lived: ")(whileAlive shouldBe Set(sid(lead)))
-          withClue("the stores that finalized T after it died: ")(afterDeath should not be empty)
+    // turn, say). Its heartbeats say so, and no other holder finalizes T. Once its host dies one of them does, asks the
+    // stores what they applied, and marks only store 0, which cannot answer
+    slowThenDead(missed = Set())
+
+  test("a takeover past expiry marks a store that missed the transaction"):
+    slowThenDead(missed = Set(4))
+
+  test("a live driver whose finalizers fail does not keep the other holders from finalizing past expiry"):
+    // Store 0's host lacks an action's type, say. Its driver's heartbeats keep the other holders from starting drivers
+    // of their own, so none has asked what the stores applied when one finalizes T past expiry. It asks then, and every
+    // store answers: none is marked
+    for
+      x <- allocateX()
+      xBefore <- client.read(x)
+      tx = client.newTransaction()
+      _ = net.unreachableStores = (1 until 5).map(sid).toSet
+      finalizers = new Finalizers(tx.id, stalledAt = None)
+      _ = net.FinalizerFactory.failingAt = (store, txd) => store == sid(0) && txd.transactionId == tx.id
+      _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
+      result <- outcome(tx.commit(), clock = false)
+      _ = net.unreachableStores = Set()
+      _ = withClue("the client was told T committed: ")(result shouldBe a[Success[?]])
+      _ <- eventually("another holder finalized T, and every store forgot it", clock = true):
+             holders(tx.id).isEmpty && crlStores(tx.id).isEmpty
+      others = finalizers.stores - sid(0)
+      tardy = finalizers.tardy
+      _ = finalizers.stop()
+      _ = net.FinalizerFactory.failingAt = (_, _) => false
+      (marked, unacked) <- pump(entries(x, tx.id), clock = true)
+    yield
+      if !tardy then
+        withClue("the stores marked in the ErrorTree: ")(marked shouldBe Set())
+        withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe Set())
+      withClue("the other stores that finalized T: ")(others should not be empty)
+      withClue("one of them heard from every store: ")(finalizers.acknowledgedBy((0 until 5).map(sid).toSet) shouldBe true)
+
+  test("a commit decided by expiry marks only the store that missed the transaction"):
+    // Stores 0-3 vote commit, which the client learns from their votes, but no driver hears a vote, so none learns the
+    // outcome. Past expiry a holder decides commit from its peers' status (ExpiryTally rule A) and finalizes T
+    val missed = 4
+    for
+      x <- allocateX()
+      xBefore <- client.read(x)
+      tx = client.newTransaction()
+      _ = net.unreachableStores = Set(sid(missed))
+      _ = net.droppedTx = Set((sid(missed), tx.id))
+      _ = net.dropTxMessage = (m: TxMessage) => m.transactionId == tx.id && m.isInstanceOf[TxPrepareResponse]
+      finalizers = new Finalizers(tx.id, stalledAt = None)
+      _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
+      result <- outcome(tx.commit(), clock = false)
+      _ = net.unreachableStores = Set()
+      _ = withClue("the client learned T's commit from the votes: ")(result shouldBe a[Success[?]])
+      _ = withClue("no driver learned it: ")(finalizers.stores shouldBe Set())
+      _ <- eventually("every store forgot T", clock = true)(holders(tx.id).isEmpty && crlStores(tx.id).isEmpty)
+      tardy = finalizers.tardy
+      _ = finalizers.stop()
+      _ = net.dropTxMessage = _ => false
+      _ = net.droppedTx = Set()
+      _ <- settle(clock = true)
+      (marked, unacked) <- pump(entries(x, tx.id), clock = true)
+    yield
+      if !tardy then
+        withClue("the stores marked in the ErrorTree: ")(marked shouldBe Set(missed))
+        withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe Set(missed))
+      withClue("the store that missed T is always marked: ")(marked should contain (missed))
 
   /** Delivers T's client prepare to store `i`, which forgot T, once it is served by `host` and loaded after T started:
     * it is refused there, though the host's status cache knows nothing of T and T is inside the horizon

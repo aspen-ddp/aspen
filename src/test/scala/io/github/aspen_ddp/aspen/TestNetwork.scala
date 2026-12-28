@@ -369,6 +369,9 @@ class TestNetwork(executionContext: ExecutionContext,
       * after its backoff (FinalizerRunner), on driverTimers, which heartbeat runs */
     @volatile var failing: TransactionDescription => Boolean = _ => false
 
+    /** As `failing`, by the store whose driver runs them: one whose host lacks an action's type, say */
+    @volatile var failingAt: (StoreId, TransactionDescription) => Boolean = (_, _) => false
+
     /** One network's gates, as a host's: every finalizer of the network shares their limits */
     val gates = new FinalizationGates(FinalizationGates.DefaultPerType)
 
@@ -386,7 +389,7 @@ class TestNetwork(executionContext: ExecutionContext,
           def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()
           def debugStatus: List[(String, Boolean)] = List("stalled" -> false)
           def cancel(): Unit = ()
-      else if failing(txd) then
+      else if failing(txd) || storeId.exists(failingAt(_, txd)) then
         new TransactionFinalizer:
           def complete: Future[Unit] = Future.failed(new Exception("TestNetwork: a failing finalizer"))
           def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = ()

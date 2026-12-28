@@ -670,6 +670,25 @@ abstract class TransactionDriver(
     }
   }
 
+  /** Asks every store this driver has not had a TxCommitted from for one: a store that applied T answers any prepare
+    * with it, past expiry too (Tx.receivePrepare). For a driver given a commit that was resolved, and acknowledged,
+    * without it (Store.finalizeExpiryCommit): its finalizer would otherwise mark every store as having missed T. The
+    * marker waits `errorTimeout` for the answers. Sent once: a lost one costs a needless mark, never a missing one.
+    *
+    * The prepare decides nothing: this driver is resolved and proposes nothing more, and a frozen acceptor promises
+    * nothing. `sendPrepareMessages` cannot serve, since it sends the outcome once there is one, which draws no answer
+    * from a store that already has it
+    */
+  def requestAcknowledgements(): Unit = {
+    val messages = synchronized {
+      if finalized then Nil
+      else
+        txd.allDataStores.filterNot(commitErrors.contains).toList.map(to =>
+          TxPrepare(to, storeId, txd, proposer.currentProposalId, Nil, fromClient = false))
+    }
+    messenger.sendTransactionMessages(messages)
+  }
+
   /** The Accept (of abort) of the current round, if any. None on a learn-only driver (mayPropose) and on a proof
     * holder, which knows T committed and never proposes (paxos-transactions 10.5), even an abort it proposed before the
     * proof arrived */

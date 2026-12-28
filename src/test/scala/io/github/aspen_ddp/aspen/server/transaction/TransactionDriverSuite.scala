@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.server.transaction
 import scala.concurrent.ExecutionContext.Implicits.global
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TxAccept, TxAcceptResponse, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxPrepareResponse, TxResolved}
+import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TxAccept, TxAcceptResponse, TxCommitted, TxFinalized, TxHeartbeat, TxMessage, TxPrepare, TxPrepareResponse, TxResolved}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId, ObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.paxos.ProposalId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -110,8 +110,12 @@ object TransactionDriverSuite {
     /** The stores the driver last reported as keeping the transaction's state for replay */
     var keptForReplay: Set[StoreId] = Set()
 
+    /** The commit errors the driver last reported, by the stores that acknowledged */
+    var errors: Map[StoreId, List[ObjectId]] = Map()
+
     def updateCommitErrors(commitErrors: Map[StoreId, List[ObjectId]], keptForReplay: Set[StoreId]): Unit = synchronized {
       peers = commitErrors.keySet
+      errors = commitErrors
       this.keptForReplay = keptForReplay
     }
 
@@ -424,6 +428,64 @@ class TransactionDriverSuite extends AnyFunSuite with Matchers {
     tasks.runAll()
     factory.created.size should be (2)
     finalizing() should be (List(false, false, false))
+  }
+
+  /** A driver that took T's commit from its store past expiry (Store.finalizeExpiryCommit), its messages cleared */
+  private def takeover(finalizer: TFinalizer): (TTD, TMessenger, TransactionDescription) =
+    val txd = mktxd(simpleObj, DataUpdate(simpleObj, rev, DataUpdateOperation.Overwrite) :: Nil)
+    val messenger = new TMessenger()
+    val driver = new TTD(ds0, messenger, mkprep(1, 0, 0, txd), finalizer, _ => ())
+    driver.receiveTxResolved(TxResolved(ds0, ds0, txd.transactionId, committed = true, late = false, proof = false))
+    messenger.clear()
+    (driver, messenger, txd)
+
+  private def prepares(messenger: TMessenger): List[TxPrepare] = messenger.messages.collect { case p: TxPrepare => p }
+
+  test("a finalizer that takes over asks every store that has not acknowledged the commit, until finalized") {
+    val (driver, messenger, txd) = takeover(new TFinalizer(autoComplete = false))
+    driver.receiveTxCommitted(TxCommitted(ds0, ds2, txd.transactionId, Nil, keptForReplay = false))
+
+    driver.requestAcknowledgements()
+    prepares(messenger).map(_.to).sortBy(_.poolIndex) should be (List(ds0, ds1))
+    prepares(messenger).foreach(p =>
+      (p.from, p.fromClient, p.objectUpdates, p.proposalId) should be ((ds0, false, Nil, driver.testProposalId)))
+    messenger.messages.size should be (2)
+
+    driver.receiveTxFinalized(TxFinalized(ds0, ds1, txd.transactionId, committed = true, late = false, owed = Set(),
+      startTimestamp = HLCTimestamp.now))
+    messenger.clear()
+    driver.requestAcknowledgements()
+    messenger.messages should be (Nil)
+  }
+
+  test("the acknowledgements a takeover asked for reach its finalizer, errors and replay state included") {
+    val finalizer = new TFinalizer(autoComplete = false)
+    val (driver, _, txd) = takeover(finalizer)
+    finalizer.peers should be (Set())
+    driver.requestAcknowledgements()
+
+    driver.receiveTxCommitted(TxCommitted(ds0, ds0, txd.transactionId, Nil, keptForReplay = false))
+    driver.receiveTxCommitted(TxCommitted(ds0, ds1, txd.transactionId, List(oid), keptForReplay = false))
+    driver.receiveTxCommitted(TxCommitted(ds0, ds2, txd.transactionId, Nil, keptForReplay = true))
+    finalizer.errors should be (Map(ds0 -> Nil, ds1 -> List(oid), ds2 -> Nil))
+    finalizer.keptForReplay should be (Set(ds2))
+  }
+
+  test("a nack of a takeover's prepare leaves it resolved and its finalizer running") {
+    val finalizer = new TFinalizer(autoComplete = false)
+    val (driver, messenger, txd) = takeover(finalizer)
+    driver.requestAcknowledgements()
+    val asked = driver.testProposalId
+    messenger.clear()
+
+    driver.receiveTxPrepareResponse(TxPrepareResponse(ds0, ds1, txd.transactionId,
+      Left(TxPrepareResponse.Nack(ProposalId(9, 1))), asked, TransactionDisposition.VoteCommit, Nil))
+    driver.hasOutcome should be (true)
+    driver.isFinalized should be (false)
+    finalizer.createCount should be (1)
+    finalizer.cancelled should be (false)
+    accepts(messenger) should be (Nil)
+    prepares(messenger) should be (Nil)
   }
 
   // The heartbeat snapshots finalized, the outcome and late under the driver's lock: onFinalized writes finalized before

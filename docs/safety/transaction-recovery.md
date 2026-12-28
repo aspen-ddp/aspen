@@ -945,7 +945,7 @@ Notation: L = designated leader store/driver; S = a participant store; D2 = a re
   written back, and reported, so the finalizer marks the store and repair removes it (transaction-requirements.md 9.4).
 * A transaction undecidable at expiry (too many rebuilt or forgetting primary stores, ExpiryTally rule G) holds its
   locks and CRL state, logged `UNDECIDABLE TRANSACTION`; a repair read of an allocation it holds times out and defers
-  its entry at every scan (repair-process.md 12.8).
+  its entry at every pass (repair-process.md 12.8).
 * Mixed-version finalizer types (Backlog.txt, "Mixed-Version Support").
 
 ## Open weaknesses

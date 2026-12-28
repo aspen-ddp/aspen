@@ -33,7 +33,7 @@ docs/safety; 8 unimplemented features.
 | [transaction-requirements.md](transaction-requirements.md) | Requirement checks, lock classes, vote tallying, the commit window, description validation, fail-stop and the apply re-check | Q-W* |
 | [transaction-recovery.md](transaction-recovery.md) | Driver takeover, participant recovery, finalizers, the missed-update marker, UnackedCommits entries and applied stubs | R-W* |
 | [crash-recovery-log.md](crash-recovery-log.md) | The CRL contract, SimpleCRL's format, rotation and recovery, admission, per-device sharing | CRL-W* |
-| [repair-process.md](repair-process.md) | ErrorTree and UnackedCommits repair scans, Reconcile, deferral, parking, proofs, deletes | RP-W* |
+| [repair-process.md](repair-process.md) | ErrorTree and UnackedCommits repair scans, suspects, Reconcile, deferral, parking, proofs, deletes | RP-W* |
 | [rebuild-process.md](rebuild-process.md) | Store rebuild triggers, discard, walk, pending allocations, promotion, the rebuilt acceptor | RB-W* |
 | [systemic-loss-protection.md](systemic-loss-protection.md) | Problem statement: every path that declares a store lost or destroys retained state | SL-W* |
 | [cross-document-review.md](cross-document-review.md) | How the subsystems rely on each other, contradictions between documents, interaction flaws | X-W* |

@@ -183,8 +183,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     *
     * Each tree is walked from where its Lap stands in `state`. A walk that reaches the last entry ends that tree's lap,
     * and prunes from `deferral` the tree's records not touched in the lap. The ErrorTree walk stops at `ErrorTreeShare`,
-    * so the UnackedCommits entries get their turn in every scan. A tree read that fails fails the scan, and the lap
-    * stays where it had come to.
+    * so the UnackedCommits entries get their turn in every scan. A tree read that fails fails the scan. The lap then
+    * goes on where this walk stopped, or at the beginning if the walk had reached no entry.
     *
     * `control` cancels it (RepairService, on its deadline): a cancelled scan starts no further
     * entry and leaves `deferral` unpruned, so the next scan may share it. A UnackedCommits entry under way

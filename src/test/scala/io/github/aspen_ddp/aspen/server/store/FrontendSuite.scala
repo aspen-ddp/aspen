@@ -5858,7 +5858,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     backend.m(oid2).kvState.get.content.keySet shouldBe (1 to 3).map(k).toSet
   }
 
-  // repair-process 7: a repair asked to wait for its object to settle parks while the object is busy
+  // repair-process 8.2: a repair asked to wait for its object to settle parks while the object is busy
   test("a repair asked to wait for its object to settle installs once the in-flight commit completes") {
     val (frontend, backend, _, net) = commitWindowFixture()
     prepare(frontend, net, lockTxd(txid1, List(overwrite(op1)))).disposition shouldBe TransactionDisposition.VoteCommit
@@ -5924,7 +5924,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     backend.repairs shouldBe 0
   }
 
-  // repair-process 7: a missed deletion's repair must not race a read, a commit or a transaction on the object
+  // repair-process 9.2: a missed deletion's repair must not race a read, a commit or a transaction on the object
   def refusedRepairDelete(frontend: Frontend, oid: ObjectId): Boolean =
     val completion = Promise[Unit]()
     frontend.deleteObjectForRepair(oid, ObjectPointer.EmptyArray, completion)

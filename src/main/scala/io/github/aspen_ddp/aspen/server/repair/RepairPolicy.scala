@@ -49,7 +49,9 @@ case class RepairPolicy(scanIntervalFloor: Duration,
 
 object RepairPolicy:
 
-  /** 5 minutes of deferral at the 30 s scan floor */
+  /** About 5 minutes of deferral at the 30 s scan floor, while the store's entries fit in one scan: a scan passes over
+    * an entry once a lap (Lap)
+    */
   val DefaultProofAfterDeferrals: Int = 10
 
   /** One walk of the bootstrap pool's small trees per minute per bootstrap store bounds a missed untracked write's

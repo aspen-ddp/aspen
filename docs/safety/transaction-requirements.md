@@ -326,7 +326,7 @@ the join moving it back holds K at (r, older timestamp) while the up-to-date sto
 so, a later Insert of K checked only by `Exists(K)`, started between the two timestamps, would be a no-op at the
 up-to-date stores (`insertWins`) and apply at the lagging one, unreported: a silent divergence. A key's read timestamp
 is the newest among the stores matching its revision (`KeyValueObjectReader.resolve`, as for the object timestamp), and
-an unlocked key in the read reflects every committed transaction (repair-process 6.3), so the read holds the move's
+an unlocked key in the read reflects every committed transaction (repair-process 11, E1), so the read holds the move's
 timestamp and repair never lowers a store's. A store that missed a carrying update is found as follows:
 - It missed an update with a required revision: the update moved the object's revision, which that store lacks, so
   reconcile installs the revision and every key whose revision or entry timestamp differs. A key it already holds at

@@ -104,7 +104,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
           tx.commit().map(_ => ())
 
   /** Removes the object's allocationTree entry, standing in for an AllocationFinalizationAction that has yet to run
-    * (repair-process 8.3): the object is live, and only its record is missing
+    * (repair-process 9.2): the object is live, and only its record is missing
     */
   private def forgetAllocation(objectId: ObjectId): Future[Unit] =
     val key = Key(objectId.toBytes)
@@ -401,7 +401,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       result.repaired shouldBe 0
       stillThere shouldBe true
 
-  // repair-process 13, clock skew: the age gate compares the repairing host's HLC with the marker transaction's, so a
+  // repair-process 9.2, clock skew: the age gate compares the repairing host's HLC with the marker transaction's, so a
   // repairer whose clock runs ahead opens it early. It only paces: the read decides, and a committed allocation its
   // stores have not applied yet reads as AllocationPending, never as a deletion: the read waits for the allocation to
   // apply (the stores park it) and then finds the object live. An age of zero is the gate a fast enough repairing clock
@@ -569,7 +569,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       stillThere shouldBe true
 
   test("a deletion the store defers while the object is in use keeps the entry for a later pass"):
-    // repair-process 7: Frontend.deleteObjectForRepair refuses while a read, commit or transaction is on the object
+    // repair-process 9.2: Frontend.deleteObjectForRepair refuses while a read, commit or transaction is on the object
     val objectId = ObjectId(new UUID(11, 12))
     var refuse = true
     var deletes = 0
@@ -1649,7 +1649,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       stored(2, dataPtr.id) shouldBe None
       remaining shouldBe empty
 
-  // repair-process 8.3: an object absent from the allocation tree may be live, its AllocationFinalizationAction
+  // repair-process 9.2: an object absent from the allocation tree may be live, its AllocationFinalizationAction
   // late. A read decides, not the entry's age, and the object is repaired instead of dropped
   test("an aged errorTree entry for a live object the allocation tree does not list repairs it, not deletes it"):
     val repairer = StoreRepairer(client, SeamTarget())

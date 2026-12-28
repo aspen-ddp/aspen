@@ -437,6 +437,9 @@
   store as lost
 - `Reconcile` (exact repair install): `server/repair/CLAUDE.md`; `ReconcileResult.changed` is true only when the
   install was applied (every deferred, stale or no-op path reports false)
+- Suspects (repair-process 5.6): `Frontend.onSuspect` is called on the executor for each object an abort vote found this
+  copy possibly behind on (`server/transaction/CLAUDE.md`, Lifecycle). It must take constant time and not throw. The
+  host's repair service then looks for an ErrorTree entry (`server/repair/CLAUDE.md`)
 - Parked repairs (repair-process 8.2): a reconcile whose `RepairSnapshot.awaitSettle` is set, finding its object
   unsettled (`settledForRepair`: a commit or repair write in flight or held, a committed transaction changing it
   waiting in lock order, `lockOrderWaiters`, or saving object data it adopted from a late client prepare,

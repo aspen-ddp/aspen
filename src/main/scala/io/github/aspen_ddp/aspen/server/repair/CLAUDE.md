@@ -47,9 +47,9 @@
   never calls permits or claims while holding its own lock
 - Each object's repair is given up after `StoreRepairer.RepairDeadline` (60 s), counted from when it holds its claim
   and permit: a warning, both released, the entry deferred. The abandoned work may still finish. Its reconcile is
-  checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a late
-  record could narrow the next pass of an entry rewritten since to too few keys. For the same reason
-  `observeEntry` runs only under the claim
+  checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a
+  late record could narrow the next pass of an entry rewritten since to too few keys (repair-process 8.1). For the
+  same reason `observeEntry` runs only under the claim
 - Suspects: `RepairService.suspect(storeId, objectId)` reports an object that made transactions abort on the store. The
   stores' abort votes call it (`server/transaction/CLAUDE.md`, Lifecycle) through `Frontend.onSuspect`, `Store` and the
   volatile `DeviceControl.onSuspect`, which `Host` sets once the service exists; `Host.Seams.suspectRepairs` = false
@@ -188,9 +188,9 @@
 - Timed object reads: `readObject` goes through `client.withReadTimeout(objectReadTimeout)` (default
   `StoreRepairer.ObjectReadTimeout`, 15 s, well under `ScanDeadline`). An object that cannot be restored now (below
   its read threshold, an allocation parked past expiry, a key that stays `NotRestorable`) fails with `ReadTimeout`
-  and its entry is deferred (`repairListed`, and `repairAbsent`'s catch-all), so it costs one bounded wait per scan
-  and the scan goes on to later entries. Tree reads (`foreachInRange`, `allocationTree.get`) stay untimed; the scan
-  deadline bounds them
+  and its entry is deferred (`repairListed`, and `repairAbsent`'s catch-all), so it costs one bounded wait per lap
+  and the scan goes on to later entries. Tree reads stay untimed: the scan deadline bounds a walk's, `RepairDeadline` an
+  `allocationTree.get`, and `SuspectLookupTimeout` a lookup's. The reads themselves go on until the tree is readable
 - A repair write that meets a foreign occupant of the object's slot (`backend.RepairSlotOccupied`, FSIF slot reuse
   over a missed delete) drops the occupant with an id-checked `repairDelete` once the AllocationTree does not list it
   and a re-read of the object, taken after the occupant was found, shows it still live (`stillLive`: restored with no
@@ -199,12 +199,12 @@
   (stale), and the next pass installs the object. A listed occupant is logged as an error and left (repair-process 6.5)
 - A deletion the store refuses because the object is in use (`Frontend.RepairDeleteDeferred`) counts as deferred: the
   entry stays for a later pass
-- Repair fence: a repair scan runs only while the store's pool entry names both this host and the device the store
-  is loaded from here (`RepairTarget.localDevice`, from `HostStoreView.storeDevices`; a store with no device here is
-  not owned), so a superseded copy, even one on another device of the same host, never consumes the current copy's
-  entries. Each batch of entry deletes re-checks it first: one cached ownership read per scan, redone when older than
-  `StoreRepairer.OwnershipRecheck` (1 s, constructor seam `ownershipRecheck`). A check that fails leaves its batch and
-  abandons the rest of the scan. The bootstrap sweep checks only at its start (it deletes nothing)
+- Repair fence: a repair scan runs only while the store's pool entry names both this host and the device the store is
+  loaded from here (`RepairTarget.localDevice`, from `HostStoreView.storeDevices`; a store with no device here is not
+  owned), so a superseded copy, even one on another device of the same host, never consumes the current copy's
+  entries. Each batch of entry deletes re-checks it first: one cached ownership read per scan or suspect, redone when
+  older than `StoreRepairer.OwnershipRecheck` (1 s, constructor seam `ownershipRecheck`). A check that fails leaves
+  its batch and abandons the rest of the scan. The bootstrap sweep checks only at its start (it deletes nothing)
 - A rebuilt store's inherited-growth scan (`StoreRepairer.inheritedGrowthScan`, run by the Host for the store's first
   held-vote round, `server/store/CLAUDE.md` Inherited growth): marks the given KeyValue objects the allocation tree
   lists (missed at `HLCTimestamp.Zero`), then lists every KeyValue object with an ErrorTree or UnackedCommits entry

@@ -390,10 +390,15 @@ to rebuild the ObjectPointer. The 1-byte prefix ensures that all of the key-valu
 together and, as the tree size grows, each store effectively gets its own sub-tree within the overall TKVL.
 
 To repair the errors, each host periodically scans both trees on behalf of each of its online DataStores. A store is
-scanned every 30 seconds while there is work to do, backing off to every 15 minutes when there is none. For each
+scanned about every 30 seconds while there is work to do, backing off to every 15 minutes when there is none. A scan
+repairs several entries at once, and one that runs out of time is resumed where it stopped. For each
 entry, the repair process reads the current state of the object and brings the store's copy up to date. The
 entry is then removed. Objects that are locked by a transaction in progress, or that cannot be read at the moment,
 are left for a later scan. This process continues on indefinitely as missed transactions can happen at any time.
+
+An out-of-date copy can make its store vote against transactions, and an object may have to wait long for its turn when
+there are many entries. So when a store votes to abort a transaction because an object is not in the state the
+transaction requires, its host looks the object up in the error tree, and repairs it at once if it has an entry.
 
 One point to note is that transactions modifying the bootstrap pool's own error and
 unacknowledged commits trees disable the usual FinalizationAction that records missed updates when DataStores may not

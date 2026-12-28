@@ -8,7 +8,8 @@ import scala.concurrent.{Future, Promise}
 
 /** The objects of one store that a repair is working on. Two repairs of one object at one store
   * would displace each other and share a deferral record, so each takes the object's claim first.
-  * Claims keep work from being wasted; safety does not rest on them.
+  * Their reconciles are safe without it, but DeferralState relies on it: its narrowing of an entry's next pass
+  * holds only while the entry's passes run one at a time (repair-process 8.1).
   *
   * Safe from any thread.
   */

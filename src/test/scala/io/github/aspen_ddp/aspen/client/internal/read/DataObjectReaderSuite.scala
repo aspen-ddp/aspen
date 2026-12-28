@@ -136,7 +136,7 @@ class DataObjectReaderSuite extends AnyFunSuite with Matchers {
   }
 
   test("InvalidObject proves a deletion only when more than width - writeThreshold stores say they lack the object") {
-    // repair-process 8.3: StoreRepairer acts on an object absent from the allocation tree only with this proof. A
+    // repair-process 9.2: StoreRepairer acts on an object absent from the allocation tree only with this proof. A
     // committed live object is on at least writeThreshold stores, so more absence replies than the rest cannot come
     // from one
     def invalid(r: TestReader): InvalidObject = r.result match

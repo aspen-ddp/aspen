@@ -179,10 +179,10 @@ The premises other subsystems take from this:
   pool state), ignoring a wrongly attributed mark would leave a real miss unrepaired, and an exact reconcile makes an
   inherited mark harmless.
 * Only the store the pool entry names, on the device it names, consumes entries (`StoreRepairer.OwnershipFence`:
-  host and device, failing closed, re-checked before each delete with one read shared for `OwnershipRecheck`, 1 s).
-  The fence is not part of the delete's transaction; what keeps a superseded copy from consuming entries is that a
-  copy stops being served before its successor is owner (a transfer closes its source first, a lost or retired copy
-  is not loaded), with the accepted exception of the no-fencing adoption trade-off below.
+  host and device, failing closed, re-checked before each batch of deletes with one read shared for 1 s,
+  `OwnershipRecheck`). The fence is not part of the delete's transaction; what keeps a superseded copy from consuming
+  entries is that a copy stops being served before its successor is owner (a transfer closes its source first, a lost
+  or retired copy is not loaded), with the accepted exception of the no-fencing adoption trade-off below.
 * A failed device is retired under a durable `failed` marker (`DeviceShutdown.retireFailedDevice`), and no host loads
   a device carrying it. Until a restarted or partition-healed old host's first reconcile, it may still answer peers
   holding a stale store-to-host mapping (the no-fencing trade-off accepted for adoption). A running, reachable old
@@ -326,12 +326,12 @@ The premises other subsystems take from this:
   from `outbound/`; the destination takes it as any arrival, Arrived and then Live when its pool update commits
   (`StoreTransfers.recordTransferIn`), since its entry is then Active; a failed move leaves the copy offline for the
   Completed Transfers In case.
-* Host-side client work (UnackedCommits lookups, held-vote queries, the repair service) runs
-  on the host's `ec`, not a store executor or the control thread. It keeps no host state of its own beyond what it
-  locks (`DeferralState`, `StoreRepairer`'s counters), reads store state only through `@volatile` snapshots
-  (`Frontend.mayHoldTransaction`, `RepairTarget.mayJoinTransaction`, `localDevice`), and reaches a store only by a
-  request posted to its executor whose answer completes a promise (`Frontend.post`, `RepairTarget.snapshot`,
-  `reconcile`), so the single-owner rule of `server/CLAUDE.md` holds.
+* Host-side client work (UnackedCommits lookups, held-vote queries, the repair service) runs on the host's `ec`, not a
+  store executor or the control thread. It keeps no host state of its own beyond what it locks (`DeferralState`,
+  `StoreRepairer`'s counters, the repair permits, claims, laps and suspects), reads store state only through
+  `@volatile` snapshots (`Frontend.mayHoldTransaction`, `RepairTarget.mayJoinTransaction`, `localDevice`), and reaches
+  a store only by a request posted to its executor whose answer completes a promise (`Frontend.post`,
+  `RepairTarget.snapshot`, `reconcile`), so the single-owner rule of `server/CLAUDE.md` holds.
 
 ### 2.3 Locks across crashes and copies
 
@@ -570,10 +570,10 @@ and rebuild can always install what the read restores (2.4); a rebuilt store gua
 have voted to grow until repaired (2.3).
 
 **Repair backlog.** ErrorTree and UnackedCommits entries cost backend space in the metadata pools, not CRL bytes; an
-entry occupies CRL admission only while the batch writing it is in flight. The backlog drains one entry at a time per
-store, a timed-out scan that saw entries stays at the scan floor and keeps its deferrals, and a silent voter's
-UnackedCommits entry costs one delete. No argument bounds the metadata-pool space the backlog holds during a long
-outage.
+entry occupies CRL admission only while the batch writing it is in flight. A scan repairs up to 8 entries of its store
+at once, within a limit per host, and deletes them in batches. One that runs out of time is resumed at the next tick
+where it stopped and keeps its deferrals (repair-process.md 4 and 5), and a silent voter's UnackedCommits entry costs
+one delete. No argument bounds the metadata-pool space the backlog holds during a long outage.
 
 ## 4. Clocks
 

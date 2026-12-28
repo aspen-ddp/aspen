@@ -111,6 +111,9 @@ Suspects are taken in arrival order. **Each store has at most one lookup outstan
    passes. A suspect is by definition being written, so its copy is often busy.
 4. Release the permit, start the cooldown.
 
+A suspect whose store has left this host since does not queue its entry's delete, even if the store has returned
+(decided during implementation, 2026-12-28).
+
 Only an object with an ErrorTree entry is ever repaired this way, so contention on a healthy object costs its lookup
 and nothing else. An entry found is logged at info, with the result.
 
@@ -151,9 +154,11 @@ at a time**. Repaired entries queue; each transaction takes up to `MaxDeletesPer
 `TieredKeyValueList.prepareUpdates(deletesAtRevision = ...)`, which requires each entry's scanned revision and removes
 emptied nodes. It checks the ownership fence first, and applies `limitTracking` as now.
 
-If a batch fails, each of its entries is deleted on its own, one after another, by today's
-`deleteEntryIfUnchanged`: one rewritten entry must not keep the others. An entry whose own delete fails stays, as
-today. An entry counts as repaired, and is recorded in `completedAt`, only once its delete has committed.
+If a batch fails, each of its entries is deleted on its own, one after another, by today's `deleteEntryIfUnchanged`:
+one rewritten entry must not keep the others. An entry whose own delete fails stays, as today. A batch that times out
+fails its entries instead of deleting them singly, because a single delete could overlap the hung batch, which may
+still commit (decided during implementation, 2026-12-28). An entry counts as repaired, and is recorded in
+`completedAt`, only once its delete has committed.
 
 One case remains, as today: the trees belong to the pool, so deleters of two stores can race on a node that holds the
 boundary between their key ranges and leave it empty. This is accepted. It costs one empty node at a boundary, readers
@@ -173,6 +178,12 @@ at and the deferral keys touched so far in the lap.
 - A part that reaches the end of its range finishes that tree's lap: the tree's deferral keys not touched in the lap
   (by the scan or a suspect) are pruned, and its next part starts at the beginning.
 - A part that fails (a tree read failed) keeps the position it had reached, and the store backs off as now.
+- A part that ends without its walk having reached any entry, because its tree read failed or hung, starts its next part
+  at the beginning, so that an unreadable node does not keep the entries before it waiting (decided during
+  implementation, 2026-12-28).
+- Once the repair of an UnackedCommits entry's first object has started, the entry counts as handled in its lap and
+  runs to its end even if its scan is cancelled. Otherwise an entry too slow for one scan would be resumed at for
+  good, and the lap would never get past it (decided during implementation, 2026-12-28).
 - A part that is cut off reads no further nodes: `foreachInRange` gets the `stopWhen` that `foreach` already has.
 - `completedAt` is not carried from scan to scan. That costs an extra read, never a wrong delete.
 - Losing a position (restart, store moved) only starts a new lap.

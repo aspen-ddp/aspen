@@ -1,5 +1,6 @@
 ### Repair
-- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`
+- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`,
+  `EntryDeleter.scala` (batched entry deletes), `RepairDeadlines.scala`
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
 - Repair reconciles exactly (`server.store.Reconcile`): it snapshots the store's copy, reads the object, then
@@ -31,6 +32,12 @@
   `MissedUpdateFinalizationAction.limitTracking(storeId.poolId, tx)` turning tracking off only for the bootstrap
   pool's own trees (an entry about P lives one level closer to the bootstrap pool, so the chain ends).
   `newRepairTransaction` is for repair proofs only
+- `EntryDeleter` (one per store and tree; the scan does not use it yet) deletes queued entries in batches of up to 64
+  (`StoreRepairer.deleteEntriesIfUnchanged`), one transaction outstanding at a time: concurrent deletes of a node's last
+  keys would each see the other's key and leave the node empty. Ownership is checked before each batch. A failed batch is
+  retried entry by entry (`deleteEntryIfUnchanged`), after another ownership check. Each step is given up after
+  `StoreRepairer.RepairDeadline` (60 s): its unsettled entries then fail with `RepairTimedOut`, without single deletes,
+  and the next batch runs. The abandoned delete may still commit, which the entries' revisions make safe
 - `StoreRepairer.sweepBootstrapTrees` reconciles one bootstrap store's copy of every node (all tiers,
   `TieredKeyValueList.foreachNode`) of the bootstrap pool's own errorTree and unackedCommitsTree, whose writes run
   untracked so a miss leaves no entry. Each node goes through `repairUpdate` with no minimum timestamp,

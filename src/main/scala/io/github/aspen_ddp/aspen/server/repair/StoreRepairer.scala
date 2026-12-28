@@ -788,6 +788,18 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       else
         Future.failed(new IllegalStateException(s"Repair entry $key is gone"))
 
+  /** Deletes every one of `entries` from `tree` in one transaction, or none: it fails if any is gone or no longer at its
+    * revision. Otherwise as deleteEntryIfUnchanged, for each entry. The batch form of the tree's delete updates each
+    * node once, and removes the nodes it empties
+    */
+  private[repair] def deleteEntriesIfUnchanged(entryPool: PoolId, tree: TieredKeyValueList,
+                                               entries: List[(Key, ObjectRevision)]): Future[Unit] =
+    val tx = client.newTransaction()
+    tree.prepareUpdates(Nil, Nil, deletesAtRevision = entries)(using tx).flatMap: _ =>
+      MissedUpdateFinalizationAction.limitTracking(entryPool, tx)
+      testingOnlyBeforeEntryDelete(entryPool, tx)
+      tx.commit().map(_ => ())
+
 object StoreRepairer:
 
   /** One reconcile of a pass: the snapshot and read it used, and its result */
@@ -832,6 +844,11 @@ object StoreRepairer:
     * out, and short enough that such an object costs a fraction of a scan (RepairService.ScanDeadline)
     */
   val ObjectReadTimeout: FiniteDuration = 15.seconds
+
+  /** How long a step of a repair may take before it is given up (RepairDeadlines), so that one that hangs does not hold
+    * up the work behind it. Far longer than any healthy step
+    */
+  val RepairDeadline: FiniteDuration = 60.seconds
 
   /** Consecutive stale passes after which a repair asks the store to wait for the object to settle before
     * reconciling it (RepairSnapshot.awaitSettle, repair-process 8.2). A stale pass is usually a commit that happened to

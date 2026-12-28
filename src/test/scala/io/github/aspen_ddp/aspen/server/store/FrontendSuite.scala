@@ -7828,7 +7828,8 @@ class FrontendSuite extends AnyFunSuite with Matchers {
 
   private def withExpiryFrontendAdmitting(admission: CrlAdmission,
                                           onExpiryCommit: TransactionDescription => Unit = _ => (),
-                                          slowOps: SlowOpPolicy = SlowOpPolicy.Default)
+                                          slowOps: SlowOpPolicy = SlowOpPolicy.Default,
+                                          onKnownCommitHeld: Tx => Unit = _ => ())
                                          (f: (Frontend, MapBackend, TestNet, TestCrl, ManualLookup, TestClock,
                                               TransactionStatusCache) => Unit): Unit =
     val clock = new TestClock(floorNow)
@@ -7841,7 +7842,8 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     val lookup = new ManualLookup
     val frontend = new Frontend(storeId, backend, cache, net, crl, statusCache, unackedLookup = lookup,
       wallClockMillis = () => clock.now, horizon = FiniteDuration(20, SECONDS), loadedAt = Some(floorNow - 60_000),
-      admission = admission, onExpiryCommit = onExpiryCommit, slowOps = slowOps)
+      admission = admission, onExpiryCommit = onExpiryCommit, slowOps = slowOps,
+      onKnownCommitHeld = onKnownCommitHeld)
     lookup.frontend = Some(frontend)
     backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
     f(frontend, backend, net, crl, lookup, clock, statusCache)
@@ -7895,6 +7897,83 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       rounds.values.foreach: round =>
         round.map(_.to).toSet shouldBe txd.allDataStores - storeId
         round.foreach(r => (r.from, r.transactionId, r.startTimestamp) shouldBe (storeId, txid1, txd.startTimestamp))
+  }
+
+  // paxos-transactions 10.10, "Finalization past expiry": a Tx that knows T committed and whose expiry rounds hold has
+  // its store finalize T, unless a live driver says it is finalizing it. A tick is a store heartbeat, 1 s; rounds start
+  // at ticks 1, 2, 4, 8, 16 and then every 8, each closing the one before it
+
+  private final class HeldCommit(val frontend: Frontend, clock: TestClock, held: () => Int):
+    /** Each `drivers` heartbeat arrives, then the store's own heartbeat runs. Returns how often T was to be finalized */
+    def step(drivers: (StoreId, Boolean)*): Int =
+      clock.now += 1_000
+      drivers.foreach((from, finalizing) =>
+        frontend.receiveTransactionMessage(TxHeartbeat(storeId, from, txid1, finalizing)))
+      val before = held()
+      frontend.expiryHeartbeat()
+      held() - before
+
+    def stepBack(millis: Long): Unit = clock.now -= millis
+
+  private def withHeldCommit(f: HeldCommit => Unit): Unit =
+    var held = 0
+    withExpiryFrontendAdmitting(CrlAdmission.Unlimited, onKnownCommitHeld = _ => held += 1):
+      (frontend, _, _, _, _, clock, _) =>
+        frontend.receiveTransactionMessage(clientPrepare(expiringTxd(List(overwrite(op1)))))
+        frontend.receiveTransactionMessage(TxResolved(storeId, peer1, txid1, committed = true, late = false,
+          proof = false))
+        frontend.transactions(txid1).knownOutcome shouldBe Some(true)
+        passHorizon(clock)
+        f(new HeldCommit(frontend, clock, () => held))
+
+  test("a held commit is finalized here while no driver says it is finalizing it") {
+    withHeldCommit: t =>
+      // Heartbeats of a driver without the outcome, a takeover driver's say, promise no finalization
+      List.fill(4)(t.step(peer1 -> false)) shouldBe List(0, 1, 0, 1)
+  }
+
+  test("a held commit is left alone while a live driver finalizes it, however long that takes") {
+    withHeldCommit: t =>
+      List.fill(80)(t.step(peer1 -> true)).sum shouldBe 0
+  }
+
+  test("a held commit is finalized here at the first round to end once its finalizing driver was silent for 5 s") {
+    withHeldCommit: t =>
+      List.fill(12)(t.step(peer1 -> true)).sum shouldBe 0
+      // The round ending at tick 16 comes 4 s after the last heartbeat, the next one at tick 24
+      List.fill(11)(t.step()).sum shouldBe 0
+      t.step() shouldBe 1
+    withHeldCommit: t =>
+      List.fill(11)(t.step(peer1 -> true)).sum shouldBe 0
+      List.fill(4)(t.step()).sum shouldBe 0
+      t.step() shouldBe 1 // Tick 16, 5 s after the last one
+  }
+
+  test("a learn-only driver's finalizing heartbeat counts, but still shows no driver activity") {
+    withHeldCommit: t =>
+      val learnOnly = StoreId(otherPoolId, 1)
+      val tx = t.frontend.transactions(txid1)
+      val idleSince = tx.lastEventTime
+      List.fill(16)(t.step(learnOnly -> true)).sum shouldBe 0
+      tx.lastEventTime shouldBe idleSince
+  }
+
+  test("a finalizing driver whose finalizer failed no longer holds the other stores back") {
+    withHeldCommit: t =>
+      List.fill(7)(t.step(peer1 -> true)).sum shouldBe 0
+      t.step(peer1 -> false) shouldBe 1
+  }
+
+  test("a driver without the outcome does not hide the one that is finalizing") {
+    withHeldCommit: t =>
+      List.fill(16)(t.step(peer1 -> true, peer2 -> false)).sum shouldBe 0
+  }
+
+  test("a wall clock stepped back past a finalizing heartbeat does not keep its driver alive") {
+    withHeldCommit: t =>
+      List.fill(15)(t.step(peer1 -> true)).sum shouldBe 0
+      t.stepBack(10_000)
+      t.step() shouldBe 1
   }
 
   test("an abort voter past the horizon whose peers answer unknown is discarded and releases its locks") {

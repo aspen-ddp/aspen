@@ -2105,7 +2105,26 @@ class Tx( trs: TransactionRecoveryState,
   def receiveHeartbeat(m: TxHeartbeat): Unit = {
     if fromProposer(m.from) then
       updateLastEvent()
+    // From a store of any pool: a learn-only driver finalizes what it learns too
+    if m.finalizing then
+      finalizingDriver = Some((m.from, frontend.wallClockMillis()))
+    else if finalizingDriver.exists((from, _) => from == m.from) then
+      finalizingDriver = None
   }
+
+  /** The store whose driver last said it is finalizing T (TxHeartbeat.finalizing), and when, on the host's wall clock.
+    * Cleared once that driver says it no longer is (a finalizer failed); another driver's heartbeat says nothing of it
+    */
+  private var finalizingDriver: Option[(StoreId, Long)] = None
+
+  /** Whether a driver said within the last `Frontend.driverSilence` that it is finalizing T, so this store need not
+    * (Frontend.expiryHeartbeat). A heartbeat from the future (the clock stepped back) does not count: finalizing T
+    * twice is harmless, never finalizing it is not
+    */
+  def finalizerAlive(nowMillis: Long): Boolean =
+    finalizingDriver.exists: (_, at) =>
+      val silent = nowMillis - at
+      silent >= 0 && silent < frontend.driverSilence.toMillis
 
   /** Whether a driver on `from` may propose (TransactionDriver.mayPropose): only then do its prepares and heartbeats
     * show this store that a driver is making progress. A secondary-pool store's driver is learn-only, and its

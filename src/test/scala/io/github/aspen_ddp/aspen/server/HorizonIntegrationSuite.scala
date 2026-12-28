@@ -533,6 +533,61 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       xAfter.revision shouldBe ObjectRevision(tx.id)
       xAfter.data.getByteArray.toSeq shouldBe Seq[Byte](2)
 
+  test("a commit whose live driver finalizes slowly past expiry is finalized by no other store until it dies"):
+    // As above, but store 0's driver lives on long past expiry, its finalizer still running (a deletion waiting its
+    // turn, say). Its heartbeats say so, and no other holder finalizes T. Once its host dies one of them does
+    val lead = 0
+    retrySpoiled("no other holder finalizes T while its driver lives"): _ =>
+      val hostA = net.newHost()
+      @volatile var finalizers = Set[StoreId]()
+      // The longest the hosts went without a step: past the drivers' silence limit (5 heartbeats of 100 ms) a holder
+      // rightly takes the driver for dead
+      var lastStep = System.nanoTime()
+      var longestGap = 0L
+      def stepped(): Unit =
+        val now = System.nanoTime()
+        longestGap = math.max(longestGap, now - lastStep)
+        lastStep = now
+      for
+        x <- allocateX()
+        xBefore <- client.read(x)
+        _ <- pump(net.moveStore(net.stores(lead), hostA, closeFirst = true), clock = false)
+        _ <- eventually("store 0 passed its load floor", clock = false)(net.loadFloorPassed(sid(lead)))
+        tx = client.newTransaction()
+        _ = net.unreachableStores = (1 until 5).map(sid).toSet
+        _ = net.FinalizerFactory.stalled = (store, txd) =>
+              if txd.transactionId == tx.id then finalizers += store
+              store == sid(lead) && txd.transactionId == tx.id
+        _ = tx.overwrite(x, xBefore.revision, DataBuffer(Array[Byte](2)))
+        result <- outcome(tx.commit(), clock = false)
+        _ = net.unreachableStores = Set()
+        _ = withClue("the client was told T committed: ")(result shouldBe a[Success[?]])
+        _ <- eventually("every store resolved T committed", clock = false):
+               (0 until 5).forall(i => frontend(i).flatMap(_.transactions.get(tx.id)).exists(_.knownOutcome.contains(true)))
+        txd = frontend(1).get.transactions(tx.id).txd
+        _ = lastStep = System.nanoTime()
+        _ <- eventually("every holder is frozen past expiry", clock = true):
+               stepped()
+               (0 until 5).forall(i => frontend(i).exists(_.pastExpiry(txd)))
+        // Time for the rounds after 1, 2 and 4 heartbeats to end
+        until = System.nanoTime() + testHostOptions.heartbeatPeriod.toNanos * 12
+        _ <- eventually("12 more heartbeats", clock = true):
+               stepped()
+               System.nanoTime() > until
+        whileAlive = finalizers
+        spoiled = longestGap > testHostOptions.heartbeatPeriod.toNanos * 3
+        _ <- pump(hostA.control.loader.closeStore(sid(lead), extractCrl = false), clock = false)
+        _ <- eventually("stores 1-4 finalized T and forgot it", clock = true)((1 until 5).forall(i => !holds(i, tx.id)))
+        afterDeath = finalizers - sid(lead)
+        _ = net.FinalizerFactory.stalled = (_, _) => false
+        _ <- pump(net.moveStore(net.stores(lead), net.smgr, closeFirst = false), clock = false)
+        _ <- eventually("store 0 forgot T", clock = true)(holders(tx.id).isEmpty && crlStores(tx.id).isEmpty)
+        _ <- settle(clock = true)
+      yield
+        Option.unless(spoiled):
+          withClue("the stores that finalized T while its driver lived: ")(whileAlive shouldBe Set(sid(lead)))
+          withClue("the stores that finalized T after it died: ")(afterDeath should not be empty)
+
   /** Delivers T's client prepare to store `i`, which forgot T, once it is served by `host` and loaded after T started:
     * it is refused there, though the host's status cache knows nothing of T and T is inside the horizon
     */

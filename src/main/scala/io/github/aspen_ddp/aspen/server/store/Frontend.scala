@@ -103,6 +103,9 @@ object Frontend {
   val DefaultExpiryMargin: FiniteDuration =
     expiryMargin(FiniteDuration(5, SECONDS), FiniteDuration(1, SECONDS))
 
+  /** `Frontend.driverSilence` for the default heartbeat period: Host.txHeartbeatTimeout of 1 s */
+  val DefaultDriverSilence: FiniteDuration = FiniteDuration(5, SECONDS)
+
   /** The most store heartbeats between an expiring Tx's status queries: they start one heartbeat apart and double */
   val MaxExpiryQueryInterval: Int = 8
 
@@ -193,6 +196,9 @@ class Frontend(val storeId: StoreId,
                val joinCeiling: JoinCeiling = JoinCeiling.Unbounded,
                /** How long past the horizon an unresolved Tx starts its status queries (Frontend.expiryMargin) */
                val expiryMargin: FiniteDuration = Frontend.DefaultExpiryMargin,
+               /** How long after its last heartbeat a driver finalizing a transaction is taken for dead: the host's
+                 * txHeartbeatTimeout (Tx.finalizerAlive) */
+               val driverSilence: FiniteDuration = Frontend.DefaultDriverSilence,
                /** How long a parked re-read waits for the commit it names (parkRead). A test seam */
                val parkedReadWait: FiniteDuration = Frontend.ParkedReadWait,
                /** Called once, on the store's executor, when the store fail-stops (failStop): its host takes it
@@ -223,8 +229,9 @@ class Frontend(val storeId: StoreId,
                onExpiryCommit: TransactionDescription => Unit = _ => (),
                /** A whole expiry round of a Tx that knows T committed held (ExpiryTally.decideKnown): at least `t`
                  * primary stores may still hold T, so its finalization may be unfinished, and past expiry no driver
-                 * learns the outcome from frozen peers. The Store finalizes it unless a driver of its own holds the
-                 * outcome (Store.finalizeHeldCommit) */
+                 * learns the outcome from frozen peers. Not called while a live driver says it is finalizing T
+                 * (Tx.finalizerAlive). The Store finalizes it unless a driver of its own holds the outcome
+                 * (Store.finalizeHeldCommit) */
                onKnownCommitHeld: Tx => Unit = _ => (),
                /** The store's device's I/O lanes: the store's executor never touches the disk, so file work of the
                  * Frontend (removeInheritedStateWhenDone) runs as a job on its management lane. None runs it inline:
@@ -1448,8 +1455,10 @@ class Frontend(val storeId: StoreId,
             round.countdown -= 1
             if round.countdown <= 0 then
               // A whole round, its peers given at least a heartbeat to answer, held a known commit: its finalization
-              // may be unfinished and its driver dead (onKnownCommitHeld)
-              if !round.decided && tx.knownOutcome.contains(true) then
+              // may be unfinished and its driver dead (onKnownCommitHeld). Not while a driver says it is finalizing T:
+              // a finalization can take far longer than the horizon (a burst of deletions waiting their turn), and
+              // a second one would repeat its work and mark the stores that acknowledged only to the first
+              if !round.decided && tx.knownOutcome.contains(true) && !tx.finalizerAlive(now) then
                 onKnownCommitHeld(tx)
               startExpiryRound(tx, round)
 

@@ -92,12 +92,13 @@ class Store(val storageDeviceId: StorageDeviceId,
             /** When the store reports slow transactions, drivers and parked reads (Frontend.slowOps) */
             slowOps: SlowOpPolicy = SlowOpPolicy.Default) extends Logging {
 
+  /** Frontend.driverSilence: txHeartbeatTimeout, if finite */
+  private val driverSilence: FiniteDuration = txHeartbeatTimeout match
+    case d: FiniteDuration => d
+    case _ => 5 * heartbeatPeriod
+
   /** How long past the horizon an unresolved Tx starts its status queries: Frontend.expiryMargin */
-  val expiryMargin: FiniteDuration = Frontend.expiryMargin(
-    txHeartbeatTimeout match
-      case d: FiniteDuration => d
-      case _ => 5 * heartbeatPeriod,
-    heartbeatPeriod)
+  val expiryMargin: FiniteDuration = Frontend.expiryMargin(driverSilence, heartbeatPeriod)
 
   /** Every method of a Store runs on its store executor (StoreRouter), so no lock guards its state. The one
    *  exception is this map: `hasTransactions` and `logTransactionStatus` read it from other threads (TestNetwork's
@@ -117,7 +118,7 @@ class Store(val storageDeviceId: StorageDeviceId,
     acceptorSince = acceptorSince, inheritedVotesAfter = inheritedVotesAfter, heldVoteQuery = heldVoteQuery,
     deferRecovery = deferRecovery, wallClockMillis = wallClockMillis,
     horizon = horizon, loadedAt = loadedAt, arrivedAt = arrivedAt, joinCeiling = joinCeiling, expiryMargin = expiryMargin,
-    onFailStop = err => onFailStop(this, err), onSuspect = onSuspect,
+    driverSilence = driverSilence, onFailStop = err => onFailStop(this, err), onSuspect = onSuspect,
     incarnationOverride = incarnationOverride, poolIDA = poolIDA, admissionTier = admissionTier,
     onCommitProven = txid => transactionDrivers.get(txid).foreach(giveProof(txid, _)),
     onExpiryCommit = txd => finalizeExpiryCommit(txd),

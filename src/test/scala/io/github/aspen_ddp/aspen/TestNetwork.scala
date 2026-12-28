@@ -127,13 +127,16 @@ object TestNetwork {
       throw new UnsupportedOperationException("ManualTimers runs one-shot tasks only")
 
     /** Runs the tasks whose delay has passed */
-    def runDue(): Unit =
+    def runDue(): Unit = takeDue()()
+
+    /** Takes the tasks whose delay has passed; the function returned runs those not cancelled by then */
+    def takeDue(): () => Unit =
       val now = System.nanoTime()
       val due = synchronized:
         val (d, rest) = tasks.partition(_.due <= now)
         tasks = rest
-        d
-      due.reverse.foreach(_.run())
+        d.reverse
+      () => due.foreach(_.run())
 
   /** What the bootstrap host recovers with. The defaults recover nothing: no CRL state, and store-side drivers that
     * never send (TransactionDriver.noErrorRecoveryFactory)
@@ -238,6 +241,17 @@ object TestNetwork {
       * not on time. With no backoff a retry that keeps failing spins, so it is only for tests whose retry succeeds or
       * is gated by beforeRetry */
     @volatile var immediateRetries: Boolean = false
+
+    /** Where missed-update marks wait their errorTimeout (MissedUpdateFinalizationAction.execute), if not on the
+      * client's own timer: TestNetwork.marksAfterSteps */
+    @volatile var markTimers: Option[ManualTimers] = None
+
+    override lazy val backgroundTaskManager: BackgroundTaskManager = new BackgroundTaskManager(executionContext):
+      override def schedule(delay: Duration)(fn: => Unit): BackgroundTaskManager.ScheduledTask =
+        markTimers match
+          // The very object the marker schedules with, so no other use of the timer is taken
+          case Some(timers) if delay eq MissedUpdateFinalizationAction.errorTimeout => timers.schedule(delay)(fn)
+          case _ => super.schedule(delay)(fn)
 
     private object retryTimers extends BackgroundTaskManager(executionContext):
       override def schedule(delay: Duration)(fn: => Unit): BackgroundTaskManager.ScheduledTask =
@@ -646,7 +660,7 @@ class TestNetwork(executionContext: ExecutionContext,
       clientDrivers = d :: clientDrivers
     d
 
-  val client: AspenClient = new TClient(executionContext, cliMessenger, radicle, ida, userTypeFactories,
+  val client: TClient = new TClient(executionContext, cliMessenger, radicle, ida, userTypeFactories,
     clientDriverFactory,
     if hostOptions.clientStatusCache then new TransactionStatusCache() else TransactionStatusCache.NoCache,
     hostOptions.clientSlowOps)
@@ -661,6 +675,15 @@ class TestNetwork(executionContext: ExecutionContext,
     * BackgroundTaskManager runs in production. The hosts here have none (NoBackgroundTaskManager)
     */
   val driverTimers: ManualTimers = new ManualTimers
+
+  /** The missed-update marks of marksAfterSteps */
+  private val markTimers: ManualTimers = new ManualTimers
+
+  /** Whether marks scheduled from now on are written by heartbeat, and only at the end of one that began once their
+    * errorTimeout had passed. Every message sent before is delivered and answered by then, so a store that can
+    * acknowledge a transaction has, however slow the machine. Marks already scheduled stay where they are
+    */
+  def marksAfterSteps(on: Boolean): Unit = client.markTimers = Option.when(on)(markTimers)
 
   private val txDriverFactory: TransactionDriver.Factory =
     val recovery = SimpleTransactionDriver.factory(Duration(10, MILLISECONDS), Duration(100, MILLISECONDS))
@@ -764,6 +787,7 @@ class TestNetwork(executionContext: ExecutionContext,
     */
   def heartbeat(except: Set[StoreId] = Set()): Unit =
     val now = System.nanoTime()
+    val runMarks = markTimers.takeDue()
     if now - lastHeartbeat >= hostOptions.heartbeatPeriod.toNanos then
       lastHeartbeat = now
       allHosts.foreach: host =>
@@ -780,6 +804,7 @@ class TestNetwork(executionContext: ExecutionContext,
     synchronized:
       clientDrivers = live ++ clientDrivers
     handleEvents()
+    runMarks()
 
   /** Whether a transaction started now is at or above the load floor of store `storeId` (Frontend.forgetFloorMillis:
     * its load plus MaxStartLead), so the store joins it: a store refuses every transaction it does not hold that

@@ -144,7 +144,7 @@ class Store(val storageDeviceId: StorageDeviceId,
     * holds the outcome, this store's driver takes the Tx's own resolution and finalizes T, as for an expiry commit.
     * Not gated on the Tx looking idle: the other holders' outcome-less takeover drivers keep every holder busy. The
     * Frontend does not call this while a driver's heartbeats say it is finalizing T (Tx.finalizerAlive), so a slow
-    * finalization gains no duplicates. One whose finalizer failed does, one per holder, and a finalization already
+    * finalization gains no duplicates. One whose finalizer failed may, up to one per holder, and a finalization already
     * complete (its TxFinalized lost here) runs again; both are harmless (finalization actions are idempotent)
     */
   private def finalizeHeldCommit(tx: Tx): Unit =

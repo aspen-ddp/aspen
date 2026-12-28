@@ -45,6 +45,11 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
   private val nearHorizonTest = "a store first reached near the horizon after finalization learns the outcome from " +
     "its peers' caches"
 
+  private val slowFinalizerTest = "a commit whose live driver finalizes slowly past expiry is finalized by no other " +
+    "store until it dies"
+
+  private val missedTakeoverTest = "a takeover past expiry marks a store that missed the transaction"
+
   /** How long before the horizon the near-horizon test's late store is first reached */
   private val nearHorizonLead: FiniteDuration = Duration(1200, MILLISECONDS)
 
@@ -53,8 +58,14 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       // An idle Tx self-drives after txHeartbeatTimeout (5 heartbeats): 1.5 s here, longer than nearHorizonLead, so the
       // late store's driver asks its peers only once they are past the horizon
       testHostOptions.copy(heartbeatPeriod = Duration(300, MILLISECONDS))
+    else if name == slowFinalizerTest || name == missedTakeoverTest then
+      // A driver may be silent for 5 heartbeats: 1.5 s here, more than a full run's busy thread pool stalls a step
+      testHostOptions.copy(heartbeatPeriod = SlowFinalizerHeartbeat)
     else
       testHostOptions
+
+  /** The heartbeat period of slowThenDead's tests */
+  private def SlowFinalizerHeartbeat: FiniteDuration = Duration(300, MILLISECONDS)
 
   private def deadline(): Long = System.nanoTime() + Duration(30, SECONDS).toNanos
 
@@ -539,39 +550,34 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
     * the network's hooks: `stalled` sees every finalizer created, `recordTxMessage` every message sent
     */
   private final class Finalizers(txid: TransactionId, stalledAt: Option[StoreId]):
-    private var created = Map[StoreId, Long]()
-    private var acknowledged = Map[(StoreId, StoreId), Long]()
+    private var created = Set[StoreId]()
+    private var acknowledged = Set[(StoreId, StoreId)]()
 
+    // A finalizer marks no store whose acknowledgement is only slow to be delivered here
+    net.marksAfterSteps(true)
     net.FinalizerFactory.stalled = (store, txd) =>
       if txd.transactionId == txid then
-        synchronized { if !created.contains(store) then created += store -> System.nanoTime() }
+        synchronized { created += store }
       stalledAt.contains(store) && txd.transactionId == txid
     net.recordTxMessage = m =>
       m match
         case c: TxCommitted if c.transactionId == txid =>
-          synchronized { if !acknowledged.contains(c.to -> c.from) then
-            acknowledged += (c.to -> c.from) -> System.nanoTime() }
+          synchronized { acknowledged += c.to -> c.from }
         case _ =>
       false
 
-    def stores: Set[StoreId] = synchronized(created.keySet)
+    def stores: Set[StoreId] = synchronized(created)
 
     /** Whether the driver of some finalizer but store 0's heard from every one of `from`, before it had the finalizer (as
       * a recovery driver) or since. One may be enough: it finalizes T
       */
     def acknowledgedBy(from: Set[StoreId]): Boolean = synchronized:
-      (created.keySet - sid(0)).exists(to => from.forall(f => acknowledged.contains(to -> f)))
-
-    /** A stall held an acknowledgement up for half of the marker's errorTimeout (50 ms of real time here) or longer, so
-      * its store may rightly have been marked
-      */
-    def tardy: Boolean = synchronized:
-      acknowledged.exists { case ((to, _), at) =>
-        created.get(to).exists(at - _ > MissedUpdateFinalizationAction.errorTimeout.toNanos / 2) }
+      (created - sid(0)).exists(to => from.forall(f => acknowledged.contains(to -> f)))
 
     def stop(): Unit =
       net.FinalizerFactory.stalled = (_, _) => false
       net.recordTxMessage = _ => false
+      net.marksAfterSteps(false)
 
   /** The stores with an ErrorTree entry for `x`, and those with an UnackedCommits entry for `txid`. Read once no store
     * holds a transaction: the marks' own transaction may have been led by a store that is down, and is then applied
@@ -591,14 +597,14 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
   /** T, an overwrite of a fresh object led by store 0, alone on its host, whose finalizer stalls. Its driver lives on
     * well past expiry, then its host dies and the holders finalize T. The stores in `missed` never hear of T.
     *
-    * A scheduling stall can make a holder rightly take the live driver for dead, or the marker rightly give up on an
-    * acknowledgement. What such a stall explains is asserted only without one; FrontendSuite ("a held commit ...") and
-    * TransactionDriverSuite cover it without real time
+    * A scheduling stall can make a holder rightly take the live driver for dead. What that explains is asserted only
+    * without one: the test then shows as canceled, not as passed, so a run says whether it was checked. FrontendSuite
+    * ("a held commit ...") covers it without real time
     */
   private def slowThenDead(missed: Set[Int]): Future[Assertion] =
     val lead = 0
     val hostA = net.newHost()
-    // The longest the hosts went without a step: past the drivers' silence limit (5 heartbeats of 100 ms) a holder
+    // The longest the hosts went without a step: past the drivers' silence limit (5 heartbeats) a holder
     // rightly takes the driver for dead
     var lastStep = System.nanoTime()
     var longestGap = 0L
@@ -628,16 +634,15 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
              stepped()
              (0 until 5).forall(i => frontend(i).exists(_.pastExpiry(txd)))
       // Time for the rounds after 1, 2 and 4 heartbeats to end
-      until = System.nanoTime() + testHostOptions.heartbeatPeriod.toNanos * 12
+      until = System.nanoTime() + SlowFinalizerHeartbeat.toNanos * 12
       _ <- eventually("12 more heartbeats", clock = true):
              stepped()
              System.nanoTime() > until
       whileAlive = finalizers.stores
-      stalled = longestGap > testHostOptions.heartbeatPeriod.toNanos * 3
+      stalled = longestGap > SlowFinalizerHeartbeat.toNanos * 3
       _ <- pump(hostA.control.loader.closeStore(sid(lead), extractCrl = false), clock = false)
       _ <- eventually("the other holders finalized T and forgot it", clock = true)((1 until 5).forall(i => !holds(i, tx.id)))
       afterDeath = finalizers.stores - sid(lead)
-      tardy = finalizers.tardy
       _ = finalizers.stop()
       _ = net.droppedTx = Set()
       _ <- pump(net.moveStore(net.stores(lead), net.smgr, closeFirst = false), clock = false)
@@ -645,24 +650,25 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       _ <- settle(clock = true)
       (marked, unacked) <- pump(entries(x, tx.id), clock = true)
     yield
-      if !stalled then
-        withClue("the stores that finalized T while its driver lived: ")(whileAlive shouldBe Set(sid(lead)))
-        withClue("a finalizer heard from every store that is up: "):
-          finalizers.acknowledgedBy((reached.toSet - lead).map(sid)) shouldBe true
-      if !stalled && !tardy then
-        // Store 0 was down when the others took over, so it acknowledged nothing
-        withClue("the stores marked in the ErrorTree: ")(marked shouldBe missed + lead)
-        withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe missed + lead)
-      withClue("the stores that finalized T after its driver died: ")(afterDeath should not be empty)
       withClue("a store that missed T is always marked: ")((missed -- marked) shouldBe Set())
+      withClue("a store but store 0 finalized T: ")(afterDeath should not be empty)
+      withClue("a store that applied T, and was up, is not marked: ")(marked -- missed - lead shouldBe Set())
+      withClue("a finalizer heard from every store that is up: "):
+        finalizers.acknowledgedBy((reached.toSet - lead).map(sid)) shouldBe true
+      if stalled then
+        cancel("The machine stalled for longer than a driver may be silent: takeover time not checked")
+      withClue("the stores that finalized T while its driver lived: ")(whileAlive shouldBe Set(sid(lead)))
+      // Store 0 was down when the others took over, so it acknowledged nothing
+      withClue("the stores marked in the ErrorTree: ")(marked shouldBe missed + lead)
+      withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe missed + lead)
 
-  test("a commit whose live driver finalizes slowly past expiry is finalized by no other store until it dies"):
+  test(slowFinalizerTest):
     // As above, but store 0's driver lives on long past expiry, its finalizer still running (a deletion waiting its
     // turn, say). Its heartbeats say so, and no other holder finalizes T. Once its host dies one of them does, asks the
     // stores what they applied, and marks only store 0, which cannot answer
     slowThenDead(missed = Set())
 
-  test("a takeover past expiry marks a store that missed the transaction"):
+  test(missedTakeoverTest):
     slowThenDead(missed = Set(4))
 
   test("a live driver whose finalizers fail does not keep the other holders from finalizing past expiry"):
@@ -683,16 +689,14 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       _ <- eventually("another holder finalized T, and every store forgot it", clock = true):
              holders(tx.id).isEmpty && crlStores(tx.id).isEmpty
       others = finalizers.stores - sid(0)
-      tardy = finalizers.tardy
       _ = finalizers.stop()
       _ = net.FinalizerFactory.failingAt = (_, _) => false
       (marked, unacked) <- pump(entries(x, tx.id), clock = true)
     yield
-      if !tardy then
-        withClue("the stores marked in the ErrorTree: ")(marked shouldBe Set())
-        withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe Set())
       withClue("the other stores that finalized T: ")(others should not be empty)
       withClue("one of them heard from every store: ")(finalizers.acknowledgedBy((0 until 5).map(sid).toSet) shouldBe true)
+      withClue("the stores marked in the ErrorTree: ")(marked shouldBe Set())
+      withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe Set())
 
   test("a commit decided by expiry marks only the store that missed the transaction"):
     // Stores 0-3 vote commit, which the client learns from their votes, but no driver hears a vote, so none learns the
@@ -712,17 +716,14 @@ class HorizonIntegrationSuite extends IntegrationTestSuite with org.scalatest.Pa
       _ = withClue("the client learned T's commit from the votes: ")(result shouldBe a[Success[?]])
       _ = withClue("no driver learned it: ")(finalizers.stores shouldBe Set())
       _ <- eventually("every store forgot T", clock = true)(holders(tx.id).isEmpty && crlStores(tx.id).isEmpty)
-      tardy = finalizers.tardy
       _ = finalizers.stop()
       _ = net.dropTxMessage = _ => false
       _ = net.droppedTx = Set()
       _ <- settle(clock = true)
       (marked, unacked) <- pump(entries(x, tx.id), clock = true)
     yield
-      if !tardy then
-        withClue("the stores marked in the ErrorTree: ")(marked shouldBe Set(missed))
-        withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe Set(missed))
-      withClue("the store that missed T is always marked: ")(marked should contain (missed))
+      withClue("the stores marked in the ErrorTree: ")(marked shouldBe Set(missed))
+      withClue("the stores with an UnackedCommits entry: ")(unacked shouldBe Set(missed))
 
   /** Delivers T's client prepare to store `i`, which forgot T, once it is served by `host` and loaded after T started:
     * it is refused there, though the host's status cache knows nothing of T and T is inside the horizon

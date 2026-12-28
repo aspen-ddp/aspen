@@ -585,6 +585,35 @@ class StoreSuite extends AnyFunSuite with Matchers:
     store.frontend.transactions.contains(foundTxid) shouldBe false
   }
 
+  // paxos-transactions 10.10: the marker starts its errorTimeout with the finalizer, so the question goes out at once
+  test("a store that finalizes a held commit past expiry asks every store for its acknowledgement in the same turn") {
+    var now = fixedStart
+    val batchNet = new BatchNet
+    val finalizer = new StubFinalizer
+    finalizer.completion = scala.concurrent.Promise()
+    val factory = new TransactionDriver.Factory:
+      def create(ec: ExecutionContext, storeId: StoreId, messenger: Messenger,
+                 backgroundTasks: BackgroundTaskManager, txd: TransactionDescription,
+                 finalizerFactory: TransactionFinalizer.Factory,
+                 start: TransactionDriver.Start): TransactionDriver =
+        TransactionDriver.noErrorRecoveryFactory.create(ec, storeId, messenger, backgroundTasks, txd, finalizer, start)
+    val (store, _, _) = mkStore(storeId, new TransactionStatusCache(), Duration(40, SECONDS), driverFactory = factory,
+      wallClockMillis = () => now, net = batchNet)
+    store.receiveTransactionMessage(TxPrepare(storeId, leader, fixedTxd, ProposalId.initialProposal(1.toByte),
+      List(ObjectUpdate(oid1, DataBuffer(Array[Byte](1)))), fromClient = true))
+    store.receiveTransactionMessage(TxResolved(storeId, leader, txid1, committed = true, late = false, proof = false))
+
+    // Its peers stay silent, so its first expiry round holds: the next heartbeat finalizes T here
+    now = fixedStart + 20_000 + store.expiryMargin.toMillis + 1
+    store.heartbeat()
+    finalizer.created shouldBe 0
+    batchNet.batched = Nil
+    store.heartbeat()
+    finalizer.created shouldBe 1
+    batchNet.batched.collect { case p: TxPrepare => (p.to, p.from, p.fromClient) }.toSet shouldBe
+      Set(leader, storeId, peer).map(to => (to, storeId, false))
+  }
+
   // paxos-transactions.md, late condition 1: an expiry commit is accepted by no acceptor, so its holders not yet frozen
   // by their own clocks answer memoryless promises while the expiry driver's finalizer writes its marks. A late
   // TxFinalized from this driver would cancel that finalizer. Past the horizon the driver waits for the real one

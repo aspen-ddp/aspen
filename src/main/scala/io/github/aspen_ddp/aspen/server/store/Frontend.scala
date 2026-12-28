@@ -103,7 +103,7 @@ object Frontend {
   val DefaultExpiryMargin: FiniteDuration =
     expiryMargin(FiniteDuration(5, SECONDS), FiniteDuration(1, SECONDS))
 
-  /** `Frontend.driverSilence` for the default heartbeat period: Host.txHeartbeatTimeout of 1 s */
+  /** `Frontend.driverSilence` with the default 1 s heartbeat: Host.txHeartbeatTimeout, 5 s */
   val DefaultDriverSilence: FiniteDuration = FiniteDuration(5, SECONDS)
 
   /** The most store heartbeats between an expiring Tx's status queries: they start one heartbeat apart and double */

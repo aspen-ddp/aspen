@@ -55,8 +55,8 @@ learn-only driver finalizes too. What counts as driver activity (`Tx.lastEvent`,
 
 - **Driver dies:** its heartbeats stop, and a holder takes over at the first expiry round to end more than 5 s later.
   Rounds are at most 8 heartbeats apart, so within about 14 s; today it can be up to 8 s.
-- **Finalizer fails** (an action type its host lacks, say): the flag is off from the first failure, so other holders
-  take over as today.
+- **Finalizer fails** (an action type its host lacks, say): the flag is off once an attempt has failed, which is when
+  its last action settles; other holders then take over as today.
 - **Finalizer hangs without failing:** no second finalizer starts while its host lives. It is alarmed as
   `FINALIZATION STALLED`, as today. This is the accepted cost.
 

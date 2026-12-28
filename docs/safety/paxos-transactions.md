@@ -1144,7 +1144,9 @@ depends on the flag: the freeze, the queries, every `ExpiryTally` rule. Safe: it
 argument needs at any given moment, and changes no vote, outcome or discard.
 - Its driver dies: the heartbeats stop, and a holder takes over at the first round to end more than 5 s later. Rounds
   are at most 8 heartbeats apart, so within about 14 s.
-- Its finalizer fails: the flag is off from the first failure, and the holders finalize T as above, one each.
+- Its finalizer fails: the flag is off for good once an attempt has failed, and the holders finalize T as above, up to
+  one each. An attempt fails only when its last action has settled, so one doomed early by an action that cannot run
+  still says it is finalizing while a deletion of the same transaction waits its turn: its takeover is later.
 - Its finalizer hangs without failing: no other store finalizes T while its host lives. It is alarmed
   (`FINALIZATION STALLED`). Accepted (section 12).
 
@@ -1156,10 +1158,12 @@ store as having missed T. Its driver therefore sends a `TxPrepare` to every data
 one that forgot T and has its outcome cached as finalized relays it, and the driver finalizes late, writing nothing; one
 that forgot T altogether, missed it or is down does not answer, and is marked. Safe:
 - only a store's own `TxCommitted` clears it, under the rules a first driver uses;
-- the prepare cannot change the outcome: the driver is resolved and proposes nothing more, a frozen acceptor promises
-  nothing, and no store below its floor joins T;
+- the prepare cannot change the outcome: the driver is resolved, so it sends no Accept whatever the answers. Usually
+  none is a promise either, since the stores are frozen or below their floor; but both go by each store's own clock, and
+  a slower one may still promise, nack or join T, which changes nothing;
 - the late relay comes only from a real `TxFinalized` or late outcome, so another finalizer completed every action;
-- a lost prepare or a late answer costs a needless mark, never a missing one, so it is sent once.
+- a lost prepare or a late answer costs a needless mark, never a missing one, so it is sent once. A store still applying
+  T acknowledges only the last driver that asked, so of several that take over at once the others mark it needlessly.
 
 HorizonIntegrationSuite "a commit whose live driver finalizes slowly past expiry is finalized by no other store until it
 dies", "a takeover past expiry marks a store that missed the transaction", "a live driver whose finalizers fail does not

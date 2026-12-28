@@ -327,8 +327,8 @@ abstract class TransactionDriver(
     * stores' silence is then at most two periods, well inside `Host.txHeartbeatTimeout`.
     *
     * `finalizing` keeps the other holders from finalizing T themselves past expiry (Frontend.expiryHeartbeat). It ends
-    * for good with the first finalizer failure, so a driver whose actions cannot succeed here (its host may lack an
-    * action's type) holds no other one back
+    * for good with the first failed finalizer attempt, so a driver whose actions cannot succeed here (its host may lack
+    * an action's type) holds no other one back
     */
   def heartbeat(): Unit = {
     // One snapshot under the lock, sent outside it: onFinalized, on another thread, writes `finalized` before the
@@ -675,9 +675,9 @@ abstract class TransactionDriver(
     * without it (Store.finalizeExpiryCommit): its finalizer would otherwise mark every store as having missed T. The
     * marker waits `errorTimeout` for the answers. Sent once: a lost one costs a needless mark, never a missing one.
     *
-    * The prepare decides nothing: this driver is resolved and proposes nothing more, and a frozen acceptor promises
-    * nothing. `sendPrepareMessages` cannot serve, since it sends the outcome once there is one, which draws no answer
-    * from a store that already has it
+    * The prepare decides nothing: this driver is resolved, so it sends no Accept whatever the answers.
+    * `sendPrepareMessages` cannot serve, since it sends the outcome once there is one, which draws no answer from a
+    * store that already has it
     */
   def requestAcknowledgements(): Unit = {
     val messages = synchronized {

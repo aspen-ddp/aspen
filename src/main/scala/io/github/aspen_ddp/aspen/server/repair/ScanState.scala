@@ -35,20 +35,27 @@ object ScanState:
     * scan doubles toward the cap. A failed scan passes foundEntries = false: a failed read says
     * nothing about whether the store is damaged, and retrying hard against a pool that cannot be
     * read is exactly the load this service exists to bound. A scan cut off by its deadline passes
-    * whether it had seen an entry (RepairService.scanOne, repair-process 4.2).
+    * whether it had seen an entry (RepairService.scanEntries, repair-process 4.2).
+    *
+    * A scan that found entries and was `cutOff` before it reached the last of a tree is due at once, so at the next
+    * tick, to go on where it stopped.
     */
-  def advance(prev: ScanState, now: Long, foundEntries: Boolean,
+  def advance(prev: ScanState, now: Long, foundEntries: Boolean, cutOff: Boolean,
               policy: RepairPolicy, rand: Random): ScanState =
-    val next =
-      if foundEntries then
-        policy.scanIntervalFloor
-      else
-        val doubled = prev.currentInterval * 2
-        if doubled < policy.scanIntervalFloor then policy.scanIntervalFloor
-        else if doubled > policy.scanIntervalCap then policy.scanIntervalCap
-        else doubled
+    if foundEntries && cutOff then
+      ScanState(now, policy.scanIntervalFloor)
+    else
+      val next = nextInterval(prev, foundEntries, policy)
+      ScanState(now + jitter(next.toMillis, rand), next)
 
-    ScanState(now + jitter(next.toMillis, rand), next)
+  private def nextInterval(prev: ScanState, foundEntries: Boolean, policy: RepairPolicy): Duration =
+    if foundEntries then
+      policy.scanIntervalFloor
+    else
+      val doubled = prev.currentInterval * 2
+      if doubled < policy.scanIntervalFloor then policy.scanIntervalFloor
+      else if doubled > policy.scanIntervalCap then policy.scanIntervalCap
+      else doubled
 
   /** The sweep's retry interval: the shorter of the scan floor and the sweep interval */
   private def sweepRetry(policy: RepairPolicy): Duration =

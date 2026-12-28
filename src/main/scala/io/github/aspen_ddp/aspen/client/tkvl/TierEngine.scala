@@ -113,8 +113,8 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * A failing `fn`, whether it returns a failed future or throws, is logged and the walk continues to the next
     * key. A failing read fails the returned future. `fn` is handed the node holding the key.
     *
-    * `stopWhen` is checked before each entry is handed to `fn` and before each node to the right is read. Once it
-    * holds, the walk ends successfully without reading anything more, so a consumer that has given up (a cancelled
+    * `stopWhen` is checked before the first node is read, before each entry is handed to `fn` and before each node to
+    * the right is read. Once it holds, the walk ends successfully without reading anything more, so a consumer that has given up (a cancelled
     * store rebuild) stops issuing reads at once rather than walking the rest of the tree as no-ops.
     */
   def foreach(fn: (ListNode, Key, Value) => Future[Unit], stopWhen: () => Boolean = () => false): Future[Unit] =
@@ -193,7 +193,10 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
                   case Failure(err) => Future.failed(err)
 
     def resume(after: Option[Key], restarts: Int): Future[Unit] =
-      withContainingNode(after.getOrElse(minKey), ())(node => advance(node, after, restarts))
+      if stopWhen() then
+        Future.unit
+      else
+        withContainingNode(after.getOrElse(minKey), ())(node => advance(node, after, restarts))
 
     resume(None, 0)
 

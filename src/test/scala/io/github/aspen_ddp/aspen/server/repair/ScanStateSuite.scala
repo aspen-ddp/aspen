@@ -30,7 +30,7 @@ class ScanStateSuite extends AnyFunSuite with Matchers:
     val r = rand
     var s = ScanState(0L, policy.scanIntervalFloor)
     val intervals = (0 until 8).map: _ =>
-      s = ScanState.advance(s, 0L, foundEntries = false, policy, r)
+      s = ScanState.advance(s, 0L, foundEntries = false, cutOff = false, policy, r)
       s.currentInterval
     intervals.take(5) shouldBe Seq(
       Duration(60, SECONDS), Duration(120, SECONDS), Duration(240, SECONDS),
@@ -40,20 +40,31 @@ class ScanStateSuite extends AnyFunSuite with Matchers:
   test("a scan that finds entries snaps back to the floor"):
     val r = rand
     val backedOff = ScanState(0L, Duration(15, MINUTES))
-    val s = ScanState.advance(backedOff, 0L, foundEntries = true, policy, r)
+    val s = ScanState.advance(backedOff, 0L, foundEntries = true, cutOff = false, policy, r)
     s.currentInterval shouldBe policy.scanIntervalFloor
 
   test("the next due time is the new interval from now, jittered"):
     val r = rand
     val s = ScanState.advance(ScanState(0L, policy.scanIntervalFloor), 5000L,
-                              foundEntries = true, policy, r)
+                              foundEntries = true, cutOff = false, policy, r)
     s.nextDue should be >= 5000L + 22_500L
     s.nextDue should be <= 5000L + 37_500L
+
+  test("a scan cut off after seeing entries is due at once, at the floor"):
+    val backedOff = ScanState(0L, Duration(15, MINUTES))
+    ScanState.advance(backedOff, 5000L, foundEntries = true, cutOff = true, policy, rand) shouldBe
+      ScanState(5000L, policy.scanIntervalFloor)
+
+  test("a scan cut off before seeing any entry backs off"):
+    val s = ScanState.advance(ScanState(0L, policy.scanIntervalFloor), 5000L, foundEntries = false, cutOff = true,
+                              policy, rand)
+    s.currentInterval shouldBe policy.scanIntervalFloor * 2
+    s.nextDue should be >= 5000L + 45_000L
 
   test("an interval below the pool floor is raised to it rather than doubled from"):
     val r = rand
     val stale = ScanState(0L, Duration(1, SECONDS))
-    val s = ScanState.advance(stale, 0L, foundEntries = false, policy, r)
+    val s = ScanState.advance(stale, 0L, foundEntries = false, cutOff = false, policy, r)
     s.currentInterval shouldBe policy.scanIntervalFloor
 
   test("a bootstrap store's first sweep is due within the shorter of the floor and the sweep interval"):

@@ -93,12 +93,14 @@ final class DeferralState:
   def deferredKeys(entryKey: Key): Option[Set[Key]] = synchronized:
     entries.get(entryKey).flatMap(_.only)
 
-  /** Forgets every entry not in `entryKeys`: those a completed scan did not see are gone or were rewritten. Sweep keys
-    * (StoreRepairer.sweepDeferralKey) are kept: they belong to the sweep, which prunes them with `retainSweep`
+  /** Forgets every entry of one tree not in `entryKeys`: those not seen in a whole lap of it (Lap) are gone.
+    *
+    * @param tree the first byte of the tree's deferral keys: StoreRepairer.ErrorTreeDeferrals or UnackedDeferrals. All
+    *             other keys are kept. The sweep's are pruned with `retainSweep`
     */
-  private[repair] def retain(entryKeys: Set[Key]): Unit = synchronized:
+  private[repair] def retain(entryKeys: Set[Key], tree: Byte): Unit = synchronized:
     def kept(k: Key): Boolean =
-      StoreRepairer.isSweepDeferralKey(k) || entryKeys.contains(k)
+      !k.bytes.headOption.contains(tree) || entryKeys.contains(k)
     entries = entries.filter((k, _) => kept(k))
     stalePasses = stalePasses.filter((k, _) => kept(k))
     revisions = revisions.filter((k, _) => kept(k))

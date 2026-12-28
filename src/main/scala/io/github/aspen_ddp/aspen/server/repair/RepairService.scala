@@ -54,13 +54,16 @@ class RepairService(client: AspenClient,
     def within[T](limit: FiniteDuration, what: String)(f: => Future[T]): Future[T] =
       withDeadline(limit, RepairTimedOut(what, limit))(Future.delegate(f))
 
-  private val repairer = StoreRepairer(client, target, Some(hostId), permits = permits, deadlines = Some(deadlines))
+  private val repairer = StoreRepairer(client, target, Some(hostId), permits = permits, deadlines = Some(deadlines),
+                                       clock = clock)
   private val rand = Random()
 
   private var scanStates: Map[StoreId, ScanState] = Map()
   /** Each bootstrap store's next bootstrap tree sweep, monotonic-clock milliseconds */
   private var sweepDue: Map[StoreId, Long] = Map()
-  /** What each store's repairs keep across its scans, dropped with its ScanState when it leaves */
+  /** What each store's repairs keep across its scans, dropped with its ScanState when it leaves. Its next scan here
+    * then starts both trees at the beginning
+    */
   private var kept: Map[StoreId, Kept] = Map()
   private var policyCache: Map[PoolId, RepairPolicy] = Map()
 
@@ -236,33 +239,34 @@ class RepairService(client: AspenClient,
     val policy = policyOf(storeId.poolId)
     val scanControl = ScanControl()
 
-    val fFound = Future.unit
+    // Whether the scan found entries, and whether it was cut off
+    val outcome = Future.unit
       .flatMap(_ => withDeadline(scanDeadline, ScanTimedOut(storeId, scanDeadline)):
         scanStore(storeId, policy, scanControl))
       .map: result =>
         if result.foundEntries then
           logger.info(s"Repair scan of $storeId: ${result.seen} seen, ${result.unackedSeen} UnackedCommits " +
                       s"seen, ${result.repaired} repaired, ${result.deferred} deferred")
-        result.foundEntries
+        (result.foundEntries, result.cutOff)
 
-    val recovered = fFound.recover:
+    val recovered = outcome.recover:
       case t: ScanTimedOut =>
-        // The cut-off scan stops at its next entry and prunes nothing, so the store keeps its DeferralState: lock
-        // deferral counts carry over to the next scan, which a proof needs when scans keep timing out. A scan cut off
-        // while working through entries found some, and the store stays at the floor: its backlog is what made it slow.
+        // The cut-off scan stops at its next entry and ends no lap from here on, so the store keeps its DeferralState:
+        // lock deferral counts carry over to the next scan, which a proof needs when scans keep timing out. A scan cut
+        // off while working through entries found some, and the next tick goes on where it stopped.
         // One that had reached none (its pool's trees unreadable) backs off like a failed scan (repair-process 4.2)
         scanControl.cancel()
         logger.warn(s"Repair scan of $storeId failed: $t")
-        scanControl.sawEntries
+        (scanControl.sawEntries, true)
       case t: Throwable =>
         logger.warn(s"Repair scan of $storeId failed: $t")
-        false
+        (false, false)
 
-    recovered.map: foundEntries =>
+    recovered.map: (foundEntries, cutOff) =>
       synchronized:
         scanStates.get(storeId).foreach: prev =>
           scanStates = scanStates +
-            (storeId -> ScanState.advance(prev, clock(), foundEntries, policy, rand))
+            (storeId -> ScanState.advance(prev, clock(), foundEntries, cutOff, policy, rand))
 
   /** The bootstrap pool's trees are also written by untracked marker and deletion writes, so a store of it sweeps every
     * node on its own schedule. A sweep that failed or timed out counts as needing another pass.
@@ -317,8 +321,8 @@ object RepairService:
     * handful of stores in an unreachable pool collapse host-wide scan throughput and eventually
     * trip StallAfter under exactly the conditions this service exists to tolerate. An interrupted
     * scan loses no completed work: every repaired entry is deleted as it goes, the store keeps its
-    * DeferralState, and the next scan resumes from the tree head. The interrupted scan is cancelled
-    * (ScanControl) and starts no further entry.
+    * DeferralState, and the next scan resumes at the first entry it had not handled (Lap). The
+    * interrupted scan is cancelled (ScanControl) and starts no further entry.
     */
   val ScanDeadline: FiniteDuration = FiniteDuration(90, SECONDS)
 

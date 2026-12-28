@@ -1,6 +1,6 @@
 ### Repair
 - Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`,
-  `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
+  `Lap.scala` (where each tree's walk is), `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
   `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
@@ -14,16 +14,28 @@
 - A scan repairs up to `StoreRepairer.MaxEntriesPerScan` (8) entries at once. The walk goes on once an entry has a slot
   (`EntrySlots`), and the entry holds the slot until its delete settles. All ErrorTree work, deletes included, ends
   before the UnackedCommits walk starts (`Counts.completedAt` relies on it), and the scan completes only once all its
-  work has settled. A failing entry is logged and kept, and the others go on. An abandoned scan's walk reads no further
-  node (`foreachInRange`'s `stopWhen`)
+  work has settled, also when a tree read fails. A failing entry is logged and kept, and the others go on. An abandoned
+  scan's walk reads no further node (`foreachInRange`'s `stopWhen`)
+- Each tree is walked in laps (`Lap`, one per tree in `StoreRepairState`), over as many scans as it takes. A scan's walk
+  is a part of the lap: it starts at the lowest entry the part before it began and did not handle, else just after the
+  last one handled. Handled is any entry whose work has ended: completed, deferred, skipped as claimed, failed,
+  malformed, or given up at its deadline. An entry passed over (scan cancelled, store not repairable or not owned) is
+  not, and its walk never counts as having reached the end. A walk that reaches the end finishes the lap: `retain`
+  prunes that tree's deferral records not touched in the lap, and the next part starts at the beginning. A failed tree
+  read fails the scan and keeps the position. A cancelled scan moves only its own `Lap.Part`: it starts no part and
+  finishes no lap, as the next scan may be under way
+- The ErrorTree part starts no entry once `StoreRepairer.ErrorTreeShare` (60 s) of the scan has passed, waits for those
+  under way, and leaves the rest of the scan to the UnackedCommits part: new ErrorTree entries keep landing ahead of the
+  walk under load. A scan that saw entries in a part cut off by its share or by the scan's deadline
+  (`ScanResult.cutOff`; a `ScanTimedOut` that had seen any) is due again at the next tick (`ScanState.advance`)
 - Order for each object (`StoreRepairer.repairClaimed`): claim, permit, repair, release both, then queue the entry's
   delete. Never wait for a claim while holding a permit or another claim. An ErrorTree entry whose object is claimed is
   counted deferred and left; an UnackedCommits entry's object and a sweep's node wait for the claim. A queued claim or
   permit cannot be withdrawn, so a cancelled scan waits for it and gives it back unused
-- `StoreRepairState` (claims, one `EntryDeleter` per tree) is kept per store by `RepairService`, created and dropped
-  with the store's `DeferralState`. One `RepairPermits` serves the whole host
-  (`HostRepairLimits.maxConcurrentRepairs`, 16). `RepairService` never calls permits or claims while holding its own
-  lock
+- `StoreRepairState` (claims, one `EntryDeleter` and one `Lap` per tree) is kept per store by `RepairService`,
+  created and dropped with the store's `DeferralState`, so a store that leaves and returns starts both laps at the
+  beginning. One `RepairPermits` serves the whole host (`HostRepairLimits.maxConcurrentRepairs`, 16). `RepairService`
+  never calls permits or claims while holding its own lock
 - Each object's repair is given up after `StoreRepairer.RepairDeadline` (60 s), counted from when it holds its claim
   and permit: a warning, both released, the entry deferred. The abandoned work may still finish. Its reconcile is
   checked against its snapshot as always, but it may no longer touch the `DeferralState` (`EntryDeferral.giveUp`): a late
@@ -64,13 +76,13 @@
   part (`behindOnDeferred`; a store current on a hot node must not hold it) gets the held attempt (a hot bootstrap-pool
   object makes its ErrorTree node hot, and the hold keeps marker writes off it), never the counted proof, which would
   collide with marker traffic; always over the whole node (never only the keys a lock deferred: a later missed untracked
-  write records nothing), keyed `sweepDeferralKey` (prefix 2, kept by `DeferralState.retain`; pruned by `retainSweep`
+  write records nothing), keyed `sweepDeferralKey` (prefix 2, left alone by `DeferralState.retain`; pruned by `retainSweep`
   after a complete walk). It creates and deletes no entries; an unreadable node counts as incomplete.
   `SweepResult.needsAnotherPass` is true when anything was reconciled or left incomplete, or a walk missed nodes
 - A scan or sweep cut off by its deadline (`ScanTimedOut`, `SweepTimedOut`) has its `ScanControl` cancelled: it starts
   no further entry or node, and skips `retain`/`retainSweep`, so the store keeps its DeferralState
   (repair-process 8.1). A timed-out scan counts as having found entries if it had seen any
-  (`ScanControl.sawEntries`): a backlog keeps the store at the floor, while a scan that reached no entry backs off
+  (`ScanControl.sawEntries`): its backlog is resumed at the next tick, while a scan that reached no entry backs off
   (repair-process 4.2). A reconcile in flight at the cancel still records, which can bring a proof one pass early
 - `RepairService` sweeps each store of the bootstrap pool on a schedule of its own (`sweepDue`, beside the store's
   `ScanState`), independent of the scan back-off: due every `RepairPolicy.bootstrapSweepInterval` (60 s, read from the

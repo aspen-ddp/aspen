@@ -339,6 +339,7 @@ class RepairServiceSuite extends IntegrationTestSuite:
   test("a scan cut off by its deadline after seeing entries keeps the store at the floor and its deferrals (repair F9)"):
     timeOutTwice(sawEntries = true).map: (svc, state) =>
       state.currentInterval shouldBe RepairPolicy.Default.scanIntervalFloor
+      withClue("its backlog is resumed at the next tick: ")(state.nextDue shouldBe 10 * 60_000L)
       svc.controls.size shouldBe 2
       svc.controls.map(_.cancelled) shouldBe List(true, true)
       // Both scans shared one DeferralState: lock-deferral counts carry across timed-out scans
@@ -408,6 +409,57 @@ class RepairServiceSuite extends IntegrationTestSuite:
       f.flatMap: _ =>
         clock.addAndGet(20 * 60_000L)
         svc.sweep()
+
+  /** The pacing state of a store after one scan, at 20 minutes, with the given outcome */
+  private def stateAfter(scan: => Future[ScanResult]): Future[ScanState] =
+    val clock = AtomicLong(0L)
+    val svc = SweepingService(clock, List(metadataStore), scan, Future.successful(SweepResult.Empty))
+    ticks(svc, clock, 1).map(_ => svc.testingOnlyScanStates(metadataStore))
+
+  test("a store whose scan had a part cut off is due at the next tick, and one whose scan ended is not"):
+    for
+      cutOff <- stateAfter(Future.successful(ScanResult(seen = 3, repaired = 2, deferred = 1, cutOff = true)))
+      ended <- stateAfter(Future.successful(ScanResult(seen = 3, repaired = 2, deferred = 1)))
+    yield
+      cutOff shouldBe ScanState(20 * 60_000L, RepairPolicy.Default.scanIntervalFloor)
+      ended.currentInterval shouldBe RepairPolicy.Default.scanIntervalFloor
+      ended.nextDue should be > 20 * 60_000L
+
+  test("a store whose scan failed backs off"):
+    stateAfter(Future.failed(RuntimeException("tree read failed"))).map: state =>
+      state.currentInterval shouldBe RepairPolicy.Default.scanIntervalFloor * 2
+      state.nextDue should be > 20 * 60_000L
+
+  test("a store resumes its laps from scan to scan, and starts at the beginning if it leaves and returns"):
+    val clock = AtomicLong(0L)
+    @volatile var hosted = List(metadataStore)
+    val key = Key(Array[Byte](0, 5))
+    @volatile var froms = Vector[(Key, Key)]()
+    val target = new FixedTarget:
+      override def repairableStoreIds: List[StoreId] = hosted
+    // Each scan's parts are cut off with `key` not done
+    val svc = new RepairService(client, HostId.BootstrapHostId, target,
+                                BackgroundTaskManager.NoBackgroundTaskManager, () => clock.get):
+      override protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
+        deferralOf(storeId)
+        val state = testingOnlyRepairStates(storeId)
+        val error = state.errorLap.start()
+        val unacked = state.unackedLap.start()
+        froms = froms :+ (error.from, unacked.from)
+        error.begin(key)
+        unacked.begin(key)
+        Future.successful(ScanResult(seen = 1, repaired = 0, deferred = 0, unackedSeen = 1, cutOff = true))
+    for
+      _ <- ticks(svc, clock, 2)
+      _ = hosted = Nil
+      _ <- ticks(svc, clock, 0)
+      _ = hosted = List(metadataStore)
+      _ <- ticks(svc, clock, 1)
+    yield
+      froms.size shouldBe 3
+      froms(1) shouldBe (key, key)
+      froms(2) shouldBe froms(0)
+      froms(0) should not be froms(1)
 
   test("a bootstrap store sweeps; a metadata pool store does not"):
     val clock = AtomicLong(0L)

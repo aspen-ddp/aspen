@@ -16,6 +16,7 @@ class RepairPolicySuite extends IntegrationTestSuite:
       RepairPolicy.Default.minErrorEntryAgeForDeletion shouldBe Duration(60, SECONDS)
       RepairPolicy.Default.bootstrapSweepInterval shouldBe Duration(60, SECONDS)
       HostRepairLimits.Default.maxConcurrentStoreScans shouldBe 4
+      HostRepairLimits.Default.maxConcurrentRepairs shouldBe 16
 
   test("a repair policy survives a codec round trip"):
     Future.successful:
@@ -29,7 +30,7 @@ class RepairPolicySuite extends IntegrationTestSuite:
 
   test("host repair limits survive a codec round trip"):
     Future.successful:
-      val l = HostRepairLimits(11)
+      val l = HostRepairLimits(11, 7)
       HostRepairLimits.decode(l.encode()) shouldBe l
 
   // proto3 scalars read as zero when never written, which is also what a record written before
@@ -37,7 +38,12 @@ class RepairPolicySuite extends IntegrationTestSuite:
   test("unset fields in an encoded policy fall back to the defaults"):
     Future.successful:
       RepairPolicy.decode(Array[Byte]()) shouldBe RepairPolicy.Default
-      HostRepairLimits.decode(Array[Byte]()) shouldBe HostRepairLimits.Default
+      HostRepairLimits.decode(Array[Byte]()) shouldBe HostRepairLimits(4, 16)
+
+  test("each unset host repair limit takes its own default"):
+    Future.successful:
+      HostRepairLimits.decode(HostRepairLimits(0, 7).encode()) shouldBe HostRepairLimits(4, 7)
+      HostRepairLimits.decode(HostRepairLimits(11, 0).encode()) shouldBe HostRepairLimits(11, 16)
 
   test("a pool with no repair policy key reads as the default policy"):
     RepairPolicy.read(client, PoolId.BootstrapPoolId).map: p =>

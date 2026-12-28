@@ -900,6 +900,7 @@ message RepairPolicy {
 
 message HostRepairLimits {
   uint32 maxConcurrentStoreScans = 1;
+  uint32 maxConcurrentRepairs = 2;
 }
 
 //---------------------------------------------------------------------------

@@ -2,6 +2,40 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
+Soon: repair copies that block transactions sooner (found 2026-12-27 by amoebas3, deleting 80,000 S3 objects in bulk on
+three real hosts, one pool of width 3 and write threshold 2). Two objects can each have one stale copy, on different
+stores. Each can still be updated alone, by the two stores that agree, but a transaction over both gets one commit vote
+of three and aborts, every time, until repair reaches one of the copies. TKVL trees make such transactions often:
+TailRemovalFinalizationAction (an empty node and its predecessor), joins, and batches over neighboring leaves. Such
+transactions failed for up to 26 minutes, long after everything else was idle, and then committed by themselves: slow,
+not permanent. No lost or wrong data was seen.
+   - Seen in the first run: nodes d9a553ed (stale on store 0) and 9f44e3a1 (stale on store 1), both missed from their
+     allocation on. Two TailRemovalFinalizationActions and three client transactions failed on them for as long as the
+     run lasted, about 10 minutes. A second run had 7 client transactions failing for 15 to 26 minutes, and each
+     committed as repair advanced (not traced to one pair of nodes each)
+   - Why repair takes so long: StoreRepairer.scan walks the ErrorTree in ObjectId order, one entry at a time, and
+     nearly all entries were missed deletions, which block nothing: 4,100 to 4,600 of them per store in the first run,
+     beside 200 to 300 updates, and about 14,000 beside 6,000 in the second. Once the load was over a store completed
+     500 to 1,200 entries a minute; under load often fewer than 100
+   - RepairService.ScanDeadline (90 s) cut off nearly every scan. The next starts at the tree's head again, up to a
+     minute later, and passes over the entries it deferred before it gets further. An ErrorTree scan that never ends
+     also never reaches the UnackedCommits entries
+   - Not known: whether repair keeps up with hours of such deletes, and why so many deletions are missed (stores that
+     did not answer within MissedUpdateFinalizationAction.errorTimeout, 2 s, is a guess)
+   Potential solutions:
+   - Repair first what blocks: a store that votes to abort for a RevisionMismatch, on an object it has an ErrorTree
+     entry for, asks for that object's repair at once, out of order
+     - The TransactionDriver for an aborting transaction may be able to assist with determining that a repair operation
+       is appropriate and should be fast-pathed. It could look at the responses from peers and determine if the peers
+       voting to abort are likely to be behind and in need of repair. When this situation is encountered, it could
+       send a RepairNow message to the stores that are behind.
+   - Resume a timed-out scan after the last key it handled, wrapping around, rather than at the head
+   - Repair several entries of a store at once, or missed updates before missed deletions
+   Logs of both runs: ../amoebas3/target/bulk-delete-stall/ (not in git; the second run's in rerun/). To reproduce:
+   amoebas3's `scripts/bench.sh bulk-delete --keys 80000 --concurrency 1 --repeat 1 --duration 180s`, with
+   BenchSettings.phaseBound raised from 15 to 75 minutes. It depends on timing: of three drains of about 80,000, two
+   showed it
+
 Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
 The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then

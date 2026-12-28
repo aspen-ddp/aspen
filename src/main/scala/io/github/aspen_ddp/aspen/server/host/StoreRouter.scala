@@ -343,11 +343,14 @@ class StoreRouter(ctx: DeviceControl) extends Logging:
   def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean =
     Option(stores.get(storeId)).exists(_.store.holdsTransaction(txid))
 
-  /** Callable from any thread (the repair scan): the forget floor reads a val, the wall clock and an atomic watermark.
-    * False for a store not loaded here
+  /** Whether store `storeId` may join a transaction started at `start` now or in any later life on this host: it
+    * started within the horizon. By age alone, loaded or not. A loaded store may refuse the transaction now, by its
+    * load floor, and join it once loaded again, as the floor of that load may be lower (Frontend.loadFloorMillis). But
+    * every life's floor is at least the horizon before now, on this same clock (Frontend.forgetFloorMillis), so what is
+    * below that is refused for good. Callable from any thread
     */
   def mayJoinTransaction(storeId: StoreId, start: HLCTimestamp): Boolean =
-    Option(stores.get(storeId)).exists(s => !s.store.frontend.belowForgetFloor(start))
+    start.wallTime >= ctx.wallClockMillis() - ctx.transactionHorizon.toMillis
 
   /** Callable from any thread (TestNetwork's checker thread): Store.hasTransactions reads a volatile snapshot. */
   def hasTransactions: Boolean = stores.values.asScala.exists(_.store.hasTransactions)

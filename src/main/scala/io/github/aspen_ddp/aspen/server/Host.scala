@@ -201,7 +201,10 @@ object Host:
                          /** The objects the stores' abort votes report are looked up and repaired at once
                           *  (RepairService.suspect). Off, a report does nothing, for tests that make copies stale and
                           *  expect them to stay so until they scan */
-                         suspectRepairs: Boolean = true)
+                         suspectRepairs: Boolean = true,
+                         /** The host's wall clock: its stores' (Frontend.wallClockMillis), and that of the join
+                          *  ceiling, the status cache and the repair's join check (StoreRouter.mayJoinTransaction) */
+                         wallClockMillis: () => Long = () => System.currentTimeMillis())
 
   object Seams:
     val default: Seams = Seams()
@@ -262,12 +265,14 @@ class Host(val client: AspenClient,
    *  and a ceiling left behind would soon mute every store: it has none, unless a test supplies one and renews it */
   val joinCeiling: JoinCeiling =
     seams.joinCeiling match
-      case Some(persistence) => new JoinCeiling(Some(persistence), seams.joinCeilingStep)
+      case Some(persistence) => new JoinCeiling(Some(persistence), seams.joinCeilingStep, seams.wallClockMillis)
       case None if backgroundTasks eq BackgroundTaskManager.NoBackgroundTaskManager => JoinCeiling.Unbounded
-      case None => new JoinCeiling(Some(new JoinCeiling.FilePersistence(rootDir)), seams.joinCeilingStep)
+      case None =>
+        new JoinCeiling(Some(new JoinCeiling.FilePersistence(rootDir)), seams.joinCeilingStep, seams.wallClockMillis)
   joinCeiling.renew()
 
-  private val txStatusCache = new TransactionStatusCache(Host.txStatusCacheDuration(heartbeatPeriod, transactionHorizon))
+  private val txStatusCache = new TransactionStatusCache(
+    Host.txStatusCacheDuration(heartbeatPeriod, transactionHorizon), wallClockMillis = seams.wallClockMillis)
 
   private val localDevices = new LocalDevices()
 
@@ -367,6 +372,7 @@ class Host(val client: AspenClient,
     parkedReadWait = seams.parkedReadWait,
     storeLoadedAt = seams.storeLoadedAt,
     transactionHorizon = transactionHorizon,
+    wallClockMillis = seams.wallClockMillis,
     joinCeiling = joinCeiling,
     slowOps = slowOps)
 
@@ -537,7 +543,7 @@ class Host(val client: AspenClient,
   def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean =
     deviceControl.router.holdsTransaction(storeId, txid)
 
-  /** Called from the repair scan's thread: see StoreRouter.mayJoinTransaction */
+  /** Called from the repair scan's thread: by the start's age alone (StoreRouter.mayJoinTransaction) */
   override def mayJoinTransaction(storeId: StoreId, start: HLCTimestamp): Boolean =
     deviceControl.router.mayJoinTransaction(storeId, start)
 

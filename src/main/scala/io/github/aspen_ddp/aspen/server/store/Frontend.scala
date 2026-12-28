@@ -960,7 +960,11 @@ class Frontend(val storeId: StoreId,
     * record or at its creation: the install, or the mark the pass's entry delete removed, may hold a later
     * transaction's deletion of a key the transaction blindly Inserts, which its apply would write back at this store
     * alone, so the apply reports the object (Tx.issueCommits, transaction-requirements 9.4). Empty except within a
-    * horizon of a repair pass of the object, and at load: the load's floor refuses every transaction started before it
+    * horizon of a repair pass of the object. Empty at load too, though the load's floor may admit a transaction started
+    * before an install of an earlier life: the install came from other stores' copies, so nothing bounds its timestamp
+    * by what this store joined. The entries of the transaction, and of the deletion if the store missed it, cover that:
+    * repair keeps each until no life of the store may join its transaction (RepairTarget.mayJoinTransaction). Not
+    * covered is a store that acknowledges both late, so that neither gets an entry (repair-process 13)
     */
   private val repairInstalls = scala.collection.mutable.HashMap[ObjectId, HLCTimestamp]()
 
@@ -975,7 +979,8 @@ class Frontend(val storeId: StoreId,
     * apply of the Insert over the absent key may write back a key a later transaction deleted (Tx.issueCommits,
     * transaction-requirements 9.4). Only a deletion started at or after the Insert's transaction can be ordered after
     * it: one ordered after it at a store that applied the Insert checked an object timestamp at least the Insert's.
-    * Empty at load: the load's floor refuses every transaction started before it
+    * Empty at load: the store joined every deletion an earlier life recorded, so the load's floor is above that
+    * deletion's start (loadFloorMillis) and refuses every transaction started before it
     */
   private val keyDeletions =
     scala.collection.mutable.HashMap[ObjectId, scala.collection.mutable.HashMap[Key, HLCTimestamp]]()

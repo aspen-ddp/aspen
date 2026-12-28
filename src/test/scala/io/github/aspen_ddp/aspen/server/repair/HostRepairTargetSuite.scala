@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.server.repair
 
-import io.github.aspen_ddp.aspen.IntegrationTestSuite
+import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
 import io.github.aspen_ddp.aspen.common.objects.ObjectId
@@ -33,18 +33,36 @@ class HostRepairTargetSuite extends IntegrationTestSuite:
         Some(StorageDeviceId.BootstrapStorageDeviceId)
       net.smgr.localDevice(unhostedStore) shouldBe None
 
-  // The repair scan leaves an entry alone while its store may still join the entry's transaction (StoreRepairer)
-  test("mayJoinTransaction follows the store's forget floor"):
-    client.read(radicle, "warm up").map: _ =>
-      val store0 = StoreId(PoolId.BootstrapPoolId, 0.toByte)
-      def at(offsetMillis: Long) = HLCTimestamp((System.currentTimeMillis() + offsetMillis) << 16)
-      // The floor is at most the store's load plus MaxStartLead, or now less the horizon: never above now + 2 s
-      withClue("a transaction starting after the floor may be joined: "):
-        net.smgr.mayJoinTransaction(store0, at(5000)) shouldBe true
-      withClue("one started more than the horizon ago may not: "):
-        net.smgr.mayJoinTransaction(store0, at(-60000)) shouldBe false
-      withClue("an unhosted store joins nothing: "):
-        net.smgr.mayJoinTransaction(unhostedStore, at(5000)) shouldBe false
+  /** The host's wall clock while set: a test that needs exact boundaries stops it */
+  @volatile private var stoppedClock: Option[Long] = None
+
+  override def testHostOptionsFor(name: String): TestNetwork.HostOptions =
+    testHostOptions.copy(wallClockMillis = () => stoppedClock.getOrElse(System.currentTimeMillis()))
+
+  // A repaired entry stays while a later life of its store may still join the entry's transaction (StoreRepairer). What
+  // the store as loaded now refuses is no guide: a later load may have a lower floor (Frontend.loadFloorMillis)
+  test("mayJoinTransaction depends on the start's age alone, whatever the store's load floor and loaded or not"):
+    val store0 = StoreId(PoolId.BootstrapPoolId, 0.toByte)
+    for
+      _ <- client.read(radicle, "warm up")
+      now = System.currentTimeMillis()
+      _ = stoppedClock = Some(now)
+      loaded = net.restartStore(net.stores.head)
+      _ = net.handleEvents()
+      _ <- loaded
+    yield
+      def at(offsetMillis: Long) = HLCTimestamp((now + offsetMillis) << 16)
+      val horizon = net.smgr.transactionHorizon.toMillis
+      withClue("the store itself refuses a transaction started before its load: "):
+        net.smgr.control.router.loaded(store0).frontend.belowForgetFloor(at(0)) shouldBe true
+      List("loaded" -> store0, "not loaded" -> unhostedStore).foreach: (what, storeId) =>
+        withClue(s"a store $what: "):
+          net.smgr.mayJoinTransaction(storeId, at(5000)) shouldBe true
+          net.smgr.mayJoinTransaction(storeId, at(0)) shouldBe true
+          net.smgr.mayJoinTransaction(storeId, at(-horizon)) shouldBe true
+          net.smgr.mayJoinTransaction(storeId, at(-horizon - 1)) shouldBe false
+          net.smgr.mayJoinTransaction(storeId, HLCTimestamp.Zero) shouldBe false
+      succeed
 
   test("a repair snapshot for an unhosted store fails rather than hanging"):
     val p = Promise[RepairSnapshot]()

@@ -501,7 +501,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     // As for UnackedCommits entries: a replay may still create a Tx for the missed transaction here and apply
     // it after this entry's reconcile, so the entry must stay (repair-process 5.4). The object is reconciled
     // all the same: a mark moves the entry's missedTimestamp to the newest miss, so the entry of an object
-    // written more often than the forget floor's lag stays joinable for as long as the writes go on, while
+    // written more often than once a horizon stays joinable for as long as the writes go on, while
     // the store, behind on the object, votes abort on each of them and is marked again. Reconciling is safe at
     // any time (the bootstrap sweep has no such gate); only the delete waits. An object the allocation tree
     // does not list waits too: its handling may delete the store's copy
@@ -571,9 +571,9 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
   /** A UnackedCommits entry: the store cast a commit vote on transaction T and had not acknowledged applying it when
     * T was finalized, so it may be owed T. The entry names every object of the store that T changes, traced or
     * traceless; it may also be left over after the store applied T late, and reconciling such objects is a no-op.
-    * Skipped while the store holds T live: its Tx applies T (recovery). Also skipped while T's start is at or above
-    * the store's forget floor (RepairTarget.mayJoinTransaction): a replay may still create a Tx for T there and apply
-    * it late through this entry, after a reconcile, so the entry must outlive that window. Otherwise each
+    * Skipped while the store holds T live: its Tx applies T (recovery). Also skipped while T started within the
+    * transaction horizon (RepairTarget.mayJoinTransaction): a replay may still create a Tx for T there, if only after
+    * the store's next load, and apply it late, after a reconcile, so the entry must outlive that window. Otherwise each
     * object is reconciled, or, when the allocation tree does not list it, handled by repairAbsent. As for errorTree
     * entries, that needs the entry to be older than `policy.minErrorEntryAgeForDeletion`: an allocation's
     * RefcountUpdate is traceless, so a store that missed it gets an entry before AllocationFinalizationAction records
@@ -604,7 +604,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
       if target.mayJoinTransaction(storeId, entry.timestamp) then
         // A replay may still create a Tx for T here, after the holdsTransaction check above, and apply T late
         // through this entry once its reconcile is done: deleting the entry then would leave that apply
-        // unrepaired (repair-process 5.4). Below the store's forget floor no new Tx for T can appear
+        // unrepaired (repair-process 5.4). Past the horizon no new Tx for T can appear
         logger.debug(s"Deferring UnackedCommits entry of $txid on $storeId: the store may still join it")
         counts.deferred.incrementAndGet()
         Future.successful(true)

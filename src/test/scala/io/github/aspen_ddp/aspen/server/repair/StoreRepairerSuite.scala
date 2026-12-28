@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
-import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LogCapture, PinAudit}
+import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LogCapture, PinAudit, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadLocks, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, UnackedCommitEntry}
 import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.{MissedUnackedCommit, MissedUpdate}
@@ -11,7 +11,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer, ObjectId,
                                            ObjectPointer, ObjectRefcount, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionHorizon, TransactionId}
 import io.github.aspen_ddp.aspen.common.network.{AdmitWrites, OpenWriteHold, ReadResponse, TxPrepare, TxResolved}
 import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
 import io.github.aspen_ddp.aspen.server.store.backend.RepairSlotOccupied
@@ -28,6 +28,12 @@ import scala.concurrent.{Future, Promise}
 class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExecution:
 
   private val storeId = StoreId(PoolId.BootstrapPoolId, 0.toByte)
+
+  /** The host's wall clock while set, else the real one */
+  @volatile private var stoppedHostClock: Option[Long] = None
+
+  override def testHostOptionsFor(name: String): TestNetwork.HostOptions =
+    testHostOptions.copy(wallClockMillis = () => stoppedHostClock.getOrElse(System.currentTimeMillis()))
 
   /** Duplicated rather than shared with MissedUpdateFinalizationAction on purpose: a bug in the
     * key layout must not cancel itself out between the writer and the reader.
@@ -1474,6 +1480,41 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
         keysWhileJoinable shouldBe Set(k0, k1)
       remaining shouldBe empty
       storeKeys(2, kvPtr) shouldBe Set(k0, k1)
+
+  // The store's load floor may be lower after its next load (Frontend.loadFloorMillis), so its refusing the transaction
+  // now does not make the entry safe to delete (repair-process 5.4)
+  test("an errorTree entry whose transaction only the store's present load refuses is reconciled but kept until the horizon"):
+    val repairer = StoreRepairer(client, net.smgr)
+    def floorAbove(start: HLCTimestamp): Boolean =
+      net.smgr.control.router.loaded(sid(2)).frontend.belowForgetFloor(start)
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      missedAt = HLCTimestamp.now
+      // Loaded by a clock set back, the store's floor, its load plus the lead, ends up just past the missed transaction:
+      // it refuses that one and joins the repair's own at once
+      _ = stoppedHostClock = Some(missedAt.wallTime - TransactionHorizon.MaxStartLead.toMillis + 1)
+      _ <- pump(net.restartStore(net.stores(2)), deadline())
+      _ = stoppedHostClock = None
+      _ <- untilLoadFloorPassed(2)
+      before <- errorEntries(2)
+      refusedAtLoad = floorAbove(missedAt)
+      result <- pass(2, repairer, DeferralState())
+      held <- errorEntries(2)
+      keysWhileYoung = storeKeys(2, kvPtr)
+      // Every transaction from here on starts after `missedAt`, so within the horizon of this clock
+      _ = stoppedHostClock = Some(missedAt.wallTime + net.smgr.transactionHorizon.toMillis + 1)
+      _ <- pass(2, repairer, DeferralState())
+      remaining <- errorEntries(2)
+    yield
+      refusedAtLoad shouldBe true
+      before.size shouldBe 1
+      withClue("within the horizon the object is reconciled and its entry kept: "):
+        held shouldBe before
+        result.deferred shouldBe 1
+        keysWhileYoung shouldBe Set(k0, k1)
+      withClue("once the horizon has passed: "):
+        remaining shouldBe empty
 
   // A re-run finalizer, or a replay of its marker batch, can write an entry again after the scan deleted it (the
   // marker keeps no tombstone). The store held no Tx for the transaction when it was deleted and never rejoins one it

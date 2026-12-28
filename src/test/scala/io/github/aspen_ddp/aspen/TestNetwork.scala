@@ -180,7 +180,10 @@ object TestNetwork {
                                /** The hosts repair the objects their stores' abort votes report
                                  * (Host.Seams.suspectRepairs). Off by default: a test that makes a copy stale expects it,
                                  * and its ErrorTree entry, to stay so until the test repairs it */
-                               suspectRepairs: Boolean = false)
+                               suspectRepairs: Boolean = false,
+                               /** The hosts' wall clock (Host.Seams.wallClockMillis). The client's transactions start by
+                                 * the real one all the same (HLCTimestamp.now) */
+                               wallClockMillis: () => Long = () => System.currentTimeMillis())
 
   /** Opens a fresh no-op CRL for each device, creating the crl directory a real one would, so discovery does not
     * take the device's stores to have lost theirs */
@@ -723,7 +726,8 @@ class TestNetwork(executionContext: ExecutionContext,
     // Its stores are loaded directly (below), onto a device it never loads
     seams = Host.Seams(unloadedDeviceCrl = Some(crl), wrapUnackedLookup = hostOptions.wrapUnackedLookup,
       missingDataWait = hostOptions.missingDataWait, parkedReadWait = hostOptions.parkedReadWait, storeLoadedAt = storeLoadedAt, joinCeiling = Some(smgrCeiling),
-      joinCeilingStep = CeilingStep, verifyCopyRegistry = true, suspectRepairs = hostOptions.suspectRepairs),
+      joinCeilingStep = CeilingStep, verifyCopyRegistry = true, suspectRepairs = hostOptions.suspectRepairs,
+      wallClockMillis = hostOptions.wallClockMillis),
     transactionHorizon = hostOptions.transactionHorizon, slowOps = hostOptions.hostSlowOps)
 
   // Stand in for each store's StoreConfig.effectiveMaxSliceSize and ida, which Host reads from the store config file
@@ -795,7 +799,8 @@ class TestNetwork(executionContext: ExecutionContext,
       TestCRL, FinalizerFactory, txDriverFactory, hostOptions.heartbeatPeriod, Duration(60, SECONDS),
       seams = Host.Seams(unloadedDeviceCrl = Some(crl), wrapUnackedLookup = hostOptions.wrapUnackedLookup,
         missingDataWait = hostOptions.missingDataWait, parkedReadWait = hostOptions.parkedReadWait, storeLoadedAt = storeLoadedAt, joinCeiling = Some(ceiling),
-        joinCeilingStep = CeilingStep, verifyCopyRegistry = true, suspectRepairs = hostOptions.suspectRepairs),
+        joinCeilingStep = CeilingStep, verifyCopyRegistry = true, suspectRepairs = hostOptions.suspectRepairs,
+        wallClockMillis = hostOptions.wallClockMillis),
       transactionHorizon = hostOptions.transactionHorizon, slowOps = hostOptions.hostSlowOps)
     synchronized:
       ceilings = (host, ceiling) :: ceilings

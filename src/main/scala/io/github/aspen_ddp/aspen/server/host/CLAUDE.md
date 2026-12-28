@@ -641,7 +641,7 @@
   (`Frontend.arrivedAt`). A same-host restart past the margin adds only the lead. The exception is a store this process
   just created (`StoreLoader.newStores`: a `startOpen` with `create`, made only by `StoreRebuilds.createNewStore` for a
   new pool's store with no directory yet). It has never served, so it records no load and joins at once. Tests set load
-  times through `Host.Seams.storeLoadedAt`
+  times through `Host.Seams.storeLoadedAt`, and the host's whole wall clock through `Host.Seams.wallClockMillis`
 - Join ceiling (`JoinCeiling`, paxos-transactions 10.10): `Host` keeps a durable upper bound on the start of every
   transaction its stores joined. It is one file, `<host-root>/join-ceiling`, written with `DurableFiles`. The bound is
   renewed once at construction, then every `RenewPeriod` (250 ms), to now + `MaxStartLead` + `Step` (1 s), and only

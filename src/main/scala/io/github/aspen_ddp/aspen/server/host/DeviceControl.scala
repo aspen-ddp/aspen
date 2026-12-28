@@ -96,7 +96,11 @@ final class DeviceControl(val metadata: DeviceMetadata,
                           /** The host's join ceiling, which its stores join below (Frontend.joinCeiling) */
                           val joinCeiling: JoinCeiling = JoinCeiling.Unbounded,
                           /** When the stores report slow operations (Frontend.slowOps) */
-                          val slowOps: SlowOpPolicy = SlowOpPolicy.Default):
+                          val slowOps: SlowOpPolicy = SlowOpPolicy.Default,
+                          /** The host's wall clock, which its stores use (Frontend.wallClockMillis). A test seam
+                            * (Host.Seams.wallClockMillis)
+                            */
+                          val wallClockMillis: () => Long = () => System.currentTimeMillis()):
   given ExecutionContext = threading.control
 
   /** Every device's DeviceIo (control-owned), built over this host's threading */

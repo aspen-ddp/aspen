@@ -42,12 +42,13 @@ trait RepairTarget:
     */
   def holdsTransaction(storeId: StoreId, txid: TransactionId): Boolean
 
-  /** Whether the store may still join a transaction started at `start`: it is at or above the store's forget floor
-    * (Frontend.forgetFloorMillis), so a replayed prepare may yet create a Tx for it there. A UnackedCommits or ErrorTree entry
-    * for such a transaction is left for a later pass: a Tx created after the scan's `holdsTransaction` check could apply
-    * the entry's transaction late after its reconcile, and the scan would then delete the entry (repair-process
-    * 5.4). Below the floor no new Tx for it can appear. Callable from any thread. False for a store not hosted here,
-    * whose repair fails with StoreNotHosted anyway, and by default (test targets)
+  /** Whether the store, as loaded now or after any later load, may still join a transaction started at `start`: it
+    * started within the transaction horizon, so a replayed prepare may yet create a Tx for it there. The UnackedCommits
+    * or ErrorTree entry of such a transaction stays for a later pass: a Tx created after the scan's `holdsTransaction`
+    * check could apply the transaction late, after the entry's reconcile, and nothing would record it once the entry
+    * was deleted (repair-process 5.4). Once false it stays false, and no new Tx for the transaction can appear. That
+    * the store refuses the transaction now, or is not loaded, is not enough: a later load may have a lower floor
+    * (Frontend.loadFloorMillis). Callable from any thread. False by default (test targets)
     */
   def mayJoinTransaction(storeId: StoreId, start: HLCTimestamp): Boolean = false
 

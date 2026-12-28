@@ -46,7 +46,14 @@ object Lap:
 
     private var open: SortedSet[Key] = SortedSet()(using ByteArrayKeyOrdering)
     private var highest: Option[Key] = None
-    private var failed = false
+    private var hasWalked = false
+    private var hasReached = false
+
+    /** The walk is about to read the tree */
+    def walking(): Unit = synchronized { hasWalked = true }
+
+    /** The walk has come to an entry, whether or not work on it starts */
+    def reached(): Unit = synchronized { hasReached = true }
 
     /** Work on the entry `key` starts */
     def begin(key: Key): Unit = synchronized:
@@ -58,14 +65,11 @@ object Lap:
       */
     def done(key: Key): Unit = synchronized { open -= key }
 
-    /** The walk ended on a tree read that failed */
-    def fail(): Unit = synchronized { failed = true }
-
     /** Where the part after this one starts: the lowest key begun and not done, else just after the last one done, else
-      * `from`. None, for the lap's `min`, if the walk failed before it began an entry: the entries further on may be
-      * out of reach for long, and those before `from` must not wait for them
+      * `from`. None, for the lap's `min`, if the walk has read the tree and reached no entry: its read failed, or hangs
+      * still. The entries further on may be out of reach for long, and those before `from` must not wait for them
       */
     private[Lap] def next: Option[Key] = synchronized:
       open.headOption
         .orElse(highest.map(key => Key(key.bytes :+ 0.toByte)))
-        .orElse(Option.when(!failed)(from))
+        .orElse(Option.when(hasReached || !hasWalked)(from))

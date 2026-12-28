@@ -22,9 +22,11 @@
   malformed, or given up at its deadline. An entry passed over (scan cancelled, store not repairable or not owned) is
   not, and its walk never counts as having reached the end. A walk that reaches the end finishes the lap: `retain`
   prunes that tree's deferral records not touched in the lap, and the next part starts at the beginning. A failed tree
-  read fails the scan and keeps the position, but if the part had begun no entry the next one starts at the beginning,
-  so an unreadable node does not keep the entries before it waiting. A cancelled scan moves only its own `Lap.Part`:
-  it starts no part and finishes no lap, as the next scan may be under way
+  read fails the scan and keeps the position, and a scan cut off keeps it too. But after a part whose walk read the
+  tree and reached no entry (its read failed, or hung past the scan's deadline) the next one starts at the beginning, so
+  an unreadable node does not keep the entries before it waiting. A part that reached an entry keeps the position even
+  if no permit was free for it, and so does one that never read. A cancelled scan moves only its own `Lap.Part`: it
+  starts no part and finishes no lap, as the next scan may be under way
 - An UnackedCommits entry counts as handled from the moment its first repair starts (claim and permit held), and from
   then on runs to its end, delete included, even after its scan is cancelled; only the store leaving stops it
   (`repairUnackedObjects`). Its objects go one at a time, so a large or slow entry may not fit in a scan, and resuming at

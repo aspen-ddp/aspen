@@ -12,7 +12,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer, ObjectId,
                                            ObjectPointer, ObjectRefcount, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionId}
-import io.github.aspen_ddp.aspen.common.network.{AdmitWrites, OpenWriteHold, TxPrepare, TxResolved}
+import io.github.aspen_ddp.aspen.common.network.{AdmitWrites, OpenWriteHold, ReadResponse, TxPrepare, TxResolved}
 import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
 import io.github.aspen_ddp.aspen.server.store.backend.RepairSlotOccupied
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StoragePoolState}
@@ -2934,6 +2934,15 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       target.repairs.drop(4) shouldBe List(ids(0))
       third shouldBe ScanResult(seen = 1, repaired = 0, deferred = 1)
 
+  /** Has the lap's next part start after `keys`, as if an earlier scan had handled them */
+  private def alreadyHandled(lap: Lap, keys: List[Key]): Unit =
+    val part = lap.start()
+    part.walking()
+    keys.foreach: key =>
+      part.reached()
+      part.begin(key)
+      part.done(key)
+
   test("an entry a cancelled scan passed over while it waited for a permit is the next scan's first"):
     val taken = new AtomicBoolean(false)
     val asked = Promise[Unit]()
@@ -2945,7 +2954,9 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     val state = newState()
     val repairer = StoreRepairer(client, target, permits = permits)
     for
-      ptrs <- objectsWithEntries(1)
+      ptrs <- objectsWithEntries(2)
+      ids = inWalkOrder(ptrs)
+      _ = alreadyHandled(state.errorLap, List(buildErrorKey(0.toByte, ids(0))))
       permit <- permits.acquire(suspect = false)
       _ = taken.set(true)
       scan = repairer.scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
@@ -2956,7 +2967,8 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       from = state.errorLap.start().from
       second <- repairer.scan(storeId, RepairPolicy.Default, state = state)
     yield
-      from shouldBe buildErrorKey(0.toByte, ptrs.head.id)
+      withClue("a busy permit does not send the lap back to its beginning: "):
+        from shouldBe buildErrorKey(0.toByte, ids(1))
       second shouldBe ScanResult(seen = 1, repaired = 1, deferred = 0)
 
   /** A UnackedCommits entry of store 0 for the transaction (0, `n`), so that entries sort by `n`. Returns its key */
@@ -3286,6 +3298,19 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     * reaches it. The objects of the entries before it, in walk order. They do not exist, so their repairs are deletions
     */
   private def errorTreeWithUnreadableNode(): Future[List[ObjectId]] =
+    for
+      (ids, node) <- errorTreeOfTwoNodes()
+      state <- client.read(node)
+      tx = client.newTransaction()
+      _ = tx.setRefcount(node, state.refcount, state.refcount.decrement())
+      _ <- tx.commit()
+      _ <- net.waitForTransactionsToComplete()
+    yield ids
+
+  /** Seeds four errorTree entries, which fill more than one node. The objects of those in the first, in walk order, and
+    * the second node
+    */
+  private def errorTreeOfTwoNodes(): Future[(List[ObjectId], KeyValueObjectPointer)] =
     // Each entry carries a 400 KiB store pointer, so the 1 MiB tier-0 nodes hold two each
     val bigPointer = Array.fill[Byte](400 * 1024)(3)
     for
@@ -3294,13 +3319,8 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       tree <- errorTree
       nodes <- treeNodes(tree).map(_.collect { case (0, ptr) => ptr })
       first <- client.read(nodes(0))
-      second <- client.read(nodes(1))
-      tx = client.newTransaction()
-      _ = tx.setRefcount(nodes(1), second.refcount, second.refcount.decrement())
-      _ <- tx.commit()
-      _ <- net.waitForTransactionsToComplete()
     yield
-      first.contents.keys.toList.sorted(using ByteArrayKeyOrdering).map(StoreRepairer.decodeObjectId)
+      (first.contents.keys.toList.sorted(using ByteArrayKeyOrdering).map(StoreRepairer.decodeObjectId), nodes(1))
 
   /** Fails the deletion of each object once `until` completes, so the entries stay */
   private class FailingDeletions(until: Future[Unit]) extends RecordingTarget(List(storeId)):
@@ -3311,7 +3331,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   private val anyAge = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration.Zero)
 
-  test("a failed tree walk keeps the position it reached, unless it began no entry: the next then starts over"):
+  test("a failed tree walk keeps the position it reached, unless it reached no entry: the next then starts over"):
     val target = FailingDeletions(Future.unit)
     val repairer = StoreRepairer(client, target)
     val state = newState()
@@ -3330,8 +3350,79 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       withClue("the second scan repeats nothing the first handled: "):
         attemptedByThen should contain theSameElementsAs ids
       third.isFailure shouldBe true
-      withClue("the third starts at the beginning, as the second began no entry: "):
+      withClue("the third starts at the beginning, as the second reached no entry: "):
         target.deletions.drop(attemptedByThen.size).map(_._1) should contain theSameElementsAs ids
+
+  test("after a scan whose tree read hung before it reached an entry, the next starts at the beginning"):
+    val target = FailingDeletions(Future.unit)
+    val repairer = StoreRepairer(client, target)
+    val state = newState()
+    val control = ScanControl()
+    val hung = Promise[Unit]()
+    // The answers to the first scan's reads of the second node, held back until the test sends them on
+    @volatile var hanging: Option[ObjectId] = None
+    @volatile var reads: Set[UUID] = Set()
+    @volatile var answers: List[ReadResponse] = Nil
+    net.observeRead = r =>
+      if hanging.contains(r.objectPointer.id) then
+        reads += r.readUUID
+        hung.trySuccess(())
+    net.dropClientResponse =
+      case rr: ReadResponse if reads.contains(rr.readUUID) =>
+        answers = rr :: answers
+        true
+      case _ => false
+    for
+      (ids, node) <- errorTreeOfTwoNodes()
+      _ = alreadyHandled(state.errorLap, ids.map(buildErrorKey(0.toByte, _)))
+      _ = hanging = Some(node.id)
+      first = repairer.scan(storeId, anyAge, DeferralState(), control, state)
+      _ <- hung.future
+      _ = hanging = None
+      _ = control.cancel()
+      second <- repairer.scan(storeId, anyAge, state = state)
+      attempted = target.deletions.map(_._1)
+      endedEarly = first.isCompleted
+      // A newer part, which has handled one entry when the hung read returns
+      _ = alreadyHandled(state.errorLap, List(buildErrorKey(0.toByte, ids.head)))
+      _ = net.dropClientResponse = _ => false
+      _ = answers.foreach(net.sendClientResponse)
+      result <- within(FiniteDuration(10, SECONDS), "the hung scan")(first)
+    yield
+      second.seen shouldBe 4
+      attempted.take(2) should contain theSameElementsAs ids
+      endedEarly shouldBe false
+      withClue("the late return changes nothing: "):
+        result shouldBe ScanResult.Empty
+        target.deletions.size shouldBe 4
+        state.errorLap.start().from shouldBe justAfterEntry(ids.head)
+
+  test("a part whose scan ended before it could walk keeps the position"):
+    // The ErrorTree part's share has passed by the time it would start
+    val calls = java.util.concurrent.atomic.AtomicLong(0L)
+    val pastShare = StoreRepairer(client, RecordingTarget(List(storeId)),
+                                  clock = () => calls.getAndIncrement() * StoreRepairer.ErrorTreeShare.toMillis)
+    val held = HeldRepairs()
+    val holding = StoreRepairer(client, RecordingTarget(List(storeId), duringRepair = held.hold))
+    val control = ScanControl()
+    val state = newState()
+    val unackedKey = Key(Array[Byte](0, 5))
+    for
+      ptrs <- objectsWithEntries(2)
+      ids = inWalkOrder(ptrs)
+      _ = alreadyHandled(state.errorLap, List(buildErrorKey(0.toByte, ids(0))))
+      _ <- pastShare.scan(storeId, RepairPolicy.Default, state = state)
+      errorFrom = state.errorLap.start().from
+      // This scan is cancelled in its ErrorTree part, so its UnackedCommits part never starts
+      _ = alreadyHandled(state.unackedLap, List(unackedKey))
+      scan = holding.scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      _ <- held.begun(1)
+      _ = control.cancel()
+      _ = held.endAll()
+      _ <- scan
+    yield
+      errorFrom shouldBe justAfterEntry(ids(0))
+      state.unackedLap.start().from shouldBe justAfter(unackedKey)
 
   test("a scan whose tree walk fails with repairs outstanding ends only once they have settled"):
     val release = Promise[Unit]()

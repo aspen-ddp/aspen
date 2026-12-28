@@ -235,12 +235,14 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
               .map: handled =>
                 if handled then part.done(key) else stopped = true
 
+        // Told beforehand, as a read that hangs never returns. A part stopped by now reads nothing
+        if !stop() then part.walking()
         tree.foreachInRange(List(min, part.from).max(using ByteArrayKeyOrdering), max,
-            (_, key, value) => slots.start(repairEntry(key, value)),
+            (_, key, value) =>
+              part.reached()
+              slots.start(repairEntry(key, value)),
             stopWhen = () => stop())
-          .transformWith: walked =>
-            if walked.isFailure then part.fail()
-            slots.drained.transform(_ => walked)
+          .transformWith(walked => slots.drained.transform(_ => walked))
           .map: _ =>
             if stopped then
               if sawEntry && (control.cancelled || timeUp()) then counts.cutOff = true

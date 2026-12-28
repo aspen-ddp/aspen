@@ -40,19 +40,51 @@ class LapSuite extends AnyFunSuite with Matchers:
     lap.start().from shouldBe justAfter(key(1))
     lap.start().from shouldBe justAfter(key(1))
 
-  test("a part that fails before it begins an entry sends the next one to the beginning, and a later one stays put"):
+  /** A lap whose next part starts at key(2) */
+  private def lapAtKey2(): Lap =
     val lap = Lap(min)
     val part = lap.start()
-    (1 to 2).foreach(n => part.begin(key(n)))
+    part.walking()
+    (1 to 2).foreach: n =>
+      part.reached()
+      part.begin(key(n))
     part.done(key(1))
-    part.fail()
-    val second = lap.start()
-    second.from shouldBe key(2)
-    lap.touch(List(key(2)))
-    second.fail()
-    val third = lap.start()
-    third.from shouldBe min
-    withClue("it is still the same lap: ")(lap.finish() shouldBe Set(key(2)))
+    lap.touch(List(key(1), key(2)))
+    lap
+
+  test("after a part whose walk reached no entry, however it ended, the next starts at the beginning of the same lap"):
+    val lap = lapAtKey2()
+    val part = lap.start()
+    part.from shouldBe key(2)
+    part.walking()
+    lap.start().from shouldBe min
+    lap.finish() shouldBe Set(key(1), key(2))
+
+  test("a part whose walk reached an entry keeps the position, even if it began none"):
+    val lap = lapAtKey2()
+    val part = lap.start()
+    part.walking()
+    part.reached()
+    lap.start().from shouldBe key(2)
+
+  test("a part that never walked keeps the position"):
+    val lap = lapAtKey2()
+    lap.start()
+    lap.start().from shouldBe key(2)
+
+  test("a walk that reaches an entry after the next part has started changes nothing"):
+    val lap = lapAtKey2()
+    val hung = lap.start()
+    hung.walking()
+    val newer = lap.start()
+    newer.walking()
+    newer.reached()
+    newer.begin(key(1))
+    newer.done(key(1))
+    hung.reached()
+    hung.begin(key(4))
+    hung.done(key(4))
+    lap.start().from shouldBe justAfter(key(1))
 
   test("a finished lap starts again at the beginning, whatever its last part still does"):
     val lap = Lap(min)

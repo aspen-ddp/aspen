@@ -36,6 +36,17 @@ not permanent. No lost or wrong data was seen.
    BenchSettings.phaseBound raised from 15 to 75 minutes. It depends on timing: of three drains of about 80,000, two
    showed it
 
+Investigate: why bulk deletes leave so many missed deletions (found 2026-12-27 by amoebas3, deleting 80,000 S3 objects in
+bulk on three real hosts, one pool of width 3 and write threshold 2). Nearly every ErrorTree entry was a missed deletion:
+4,100 to 4,600 per store in the first run, beside 200 to 300 updates, and about 14,000 beside 6,000 in the second. Each
+costs a repair, and they are most of the backlog that live objects' repairs wait behind.
+   - A guess, not confirmed: stores that did not answer within MissedUpdateFinalizationAction.errorTimeout (2 s)
+   - Not known: whether the stores had applied the deletions by the time repair reached them (late answers, so needless
+     entries) or had really missed them
+   - Logs of both runs: ../amoebas3/target/bulk-delete-stall/ (not in git; the second run's in rerun/). To reproduce:
+     amoebas3's `scripts/bench.sh bulk-delete --keys 80000 --concurrency 1 --repeat 1 --duration 180s`, with
+     BenchSettings.phaseBound raised from 15 to 75 minutes
+
 Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
 The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then

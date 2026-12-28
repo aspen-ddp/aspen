@@ -2871,6 +2871,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       result.repaired shouldBe 0
       target.repairs shouldBe empty
       left.size shouldBe 1
+      withClue("it was not handled, so it is the next scan's first: ")(state.unackedLap.start().from shouldBe left.head)
       state.claims.tryClaim(ptr.id) should not be empty
 
   test("a repair given up records nothing more"):
@@ -2958,25 +2959,156 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       from shouldBe buildErrorKey(0.toByte, ptrs.head.id)
       second shouldBe ScanResult(seen = 1, repaired = 1, deferred = 0)
 
-  test("a UnackedCommits entry a cancelled scan left part way is the next scan's first"):
+  /** A UnackedCommits entry of store 0 for the transaction (0, `n`), so that entries sort by `n`. Returns its key */
+  private def seedUnackedEntry(n: Int, objects: List[ObjectPointer]): Future[Key] =
+    val txid = TransactionId(new UUID(0, n))
+    val entry = MissedUnackedCommit(storeId, txid, UnackedCommitEntry(HLCTimestamp.Zero, None, objects))
+    for
+      _ <- client.missedUpdateMarker.mark(Nil, List(entry))
+      _ <- net.waitForTransactionsToComplete()
+    yield UnackedCommitEntry.key(storeId, txid)
+
+  private def justAfter(key: Key): Key = Key(key.bytes :+ 0.toByte)
+
+  private def allocateObjects(n: Int): Future[List[KeyValueObjectPointer]] =
+    (1 to n).foldLeft(Future.successful(List[KeyValueObjectPointer]())): (f, _) =>
+      f.flatMap(ptrs => allocateObjectPointer().map(_ :: ptrs))
+
+  test("a UnackedCommits entry whose first object a cancelled scan has started runs to its end, delete included"):
     val control = ScanControl()
     val target = RecordingTarget(List(storeId), duringRepair = _ => { control.cancel(); Future.unit })
-    val repairer = StoreRepairer(client, target)
+    val repairer = StoreRepairer(client, target, maxEntriesPerScan = 1)
     val state = newState()
     for
-      a <- allocateObjectPointer()
-      b <- allocateObjectPointer()
-      _ <- seedUnackedEntries(1, List(a, b))
-      entries <- unackedEntries(0)
-      first <- repairer.scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      objects <- allocateObjects(3)
+      key <- seedUnackedEntry(1, objects)
+      later <- seedUnackedEntry(2, objects)
+      result <- repairer.scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      left <- unackedEntries(0)
+    yield
+      target.repairs shouldBe objects.map(_.id)
+      withClue("the cancelled scan starts no other entry: "):
+        result shouldBe ScanResult(seen = 0, repaired = 1, deferred = 0, unackedSeen = 1, cutOff = true)
+        left shouldBe List(later)
+      state.unackedLap.start().from shouldBe justAfter(key)
+
+  test("a UnackedCommits entry cancelled while it waits for its first permit is the next scan's first"):
+    val taken = new AtomicBoolean(false)
+    val asked = Promise[Unit]()
+    val permits = RepairPermits: () =>
+      if taken.get then asked.trySuccess(())
+      1
+    val target = RecordingTarget(List(storeId))
+    val control = ScanControl()
+    val state = newState()
+    val repairer = StoreRepairer(client, target, permits = permits)
+    for
+      objects <- allocateObjects(2)
+      key <- seedUnackedEntry(1, objects)
+      permit <- permits.acquire(suspect = false)
+      _ = taken.set(true)
+      scan = repairer.scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      _ <- asked.future
+      _ = control.cancel()
+      _ = permit.release()
+      _ <- scan
       repairedFirst = target.repairs
       from = state.unackedLap.start().from
       second <- repairer.scan(storeId, RepairPolicy.Default, state = state)
     yield
-      first.repaired shouldBe 0
-      repairedFirst shouldBe List(a.id)
-      from shouldBe entries.head
+      repairedFirst shouldBe empty
+      from shouldBe key
       second shouldBe ScanResult(seen = 0, repaired = 1, deferred = 0, unackedSeen = 1)
+
+  test("a UnackedCommits entry running on after its scan was cancelled stops when the store leaves, and is kept"):
+    val control = ScanControl()
+    val begun, left = Promise[Unit]()
+    val target = RecordingTarget(List(storeId), duringRepair = _ =>
+      control.cancel()
+      begun.trySuccess(())
+      left.future)
+    val repairer = StoreRepairer(client, target)
+    val state = newState()
+    for
+      objects <- allocateObjects(3)
+      key <- seedUnackedEntry(1, objects)
+      scan = repairer.scan(storeId, RepairPolicy.Default, DeferralState(), control, state)
+      _ <- begun.future
+      _ = target.departed.set(true)
+      _ = left.success(())
+      result <- scan
+      kept <- unackedEntries(0)
+    yield
+      target.repairs shouldBe List(objects.head.id)
+      result.repaired shouldBe 0
+      kept shouldBe List(key)
+      state.unackedLap.start().from shouldBe justAfter(key)
+
+  test("a UnackedCommits entry too slow for any scan does not keep an earlier one from being repaired"):
+    @volatile var control = ScanControl()
+    @volatile var slow: Set[ObjectId] = Set()
+    // Every scan that starts on the slow entry is cut off by it, and leaves it incomplete
+    val target = StaleTarget: id =>
+      if slow.contains(id) then control.cancel()
+      Future.unit
+    val repairer = StoreRepairer(client, target)
+    val state = newState()
+    val deferral = DeferralState()
+    def cutOffScan(): Future[Unit] =
+      control = ScanControl()
+      repairer.scan(storeId, RepairPolicy.Default, deferral, control, state).map(_ => ())
+    for
+      objects <- allocateObjects(3)
+      other <- allocateObjectPointer()
+      _ = slow = objects.map(_.id).toSet
+      _ = target.stale = slow
+      slowKey <- seedUnackedEntry(9, objects)
+      _ <- cutOffScan()
+      earlier <- seedUnackedEntry(1, List(other))
+      // The first ends the lap, and the second starts the next one
+      _ <- cutOffScan()
+      _ <- cutOffScan()
+      left <- unackedEntries(0)
+    yield
+      target.repairs should contain (other.id)
+      left shouldBe List(slowKey)
+
+  test("a UnackedCommits entry an earlier scan is still repairing is left to it, and holds up no later scan"):
+    val held = HeldRepairs()
+    @volatile var hung: Set[ObjectId] = Set()
+    val target = RecordingTarget(List(storeId), duringRepair = id =>
+      if hung.contains(id) then held.hold(id) else Future.unit)
+    val repairer = StoreRepairer(client, target)
+    val control = ScanControl()
+    val state = newState()
+    val deferral = DeferralState()
+    def soon[T](what: String)(f: Future[T]): Future[T] = within(FiniteDuration(10, SECONDS), what)(f)
+    for
+      objects <- allocateObjects(2)
+      other <- allocateObjectPointer()
+      _ = hung = Set(objects.head.id)
+      key <- seedUnackedEntry(9, objects)
+      record = StoreRepairer.unackedDeferralKey(key, objects.last.id)
+      _ = deferral.record(record, ReconcileResult(Set(k0), false, false))
+      first = repairer.scan(storeId, RepairPolicy.Default, deferral, control, state)
+      _ <- held.begun(1)
+      _ = control.cancel()
+      earlierKey <- seedUnackedEntry(1, List(other))
+      second <- soon("the scan that ends the lap")(repairer.scan(storeId, RepairPolicy.Default, deferral, state = state))
+      third <- soon("the next lap's scan")(repairer.scan(storeId, RepairPolicy.Default, deferral, state = state))
+      leftMeanwhile <- unackedEntries(0)
+      recordKept = deferral.deferredKeys(record)
+      _ = held.endAll()
+      result <- first
+      leftAfter <- unackedEntries(0)
+    yield
+      second shouldBe ScanResult.Empty
+      third shouldBe ScanResult(seen = 0, repaired = 1, deferred = 1, unackedSeen = 2)
+      leftMeanwhile shouldBe List(key)
+      withClue("the entry was seen in the lap, so its deferrals are not forgotten: ")(recordKept shouldBe Some(Set(k0)))
+      result.repaired shouldBe 1
+      leftAfter shouldBe empty
+      target.repairs shouldBe List(objects.head.id, other.id, objects.last.id)
 
   test("a store that is not repairable for a moment does not end its lap, and its next scan resumes"):
     // It is repairable again by the time the walk asks next
@@ -3179,7 +3311,7 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
 
   private val anyAge = RepairPolicy.Default.copy(minErrorEntryAgeForDeletion = Duration.Zero)
 
-  test("a failed tree walk fails the scan and keeps the position it reached"):
+  test("a failed tree walk keeps the position it reached, unless it began no entry: the next then starts over"):
     val target = FailingDeletions(Future.unit)
     val repairer = StoreRepairer(client, target)
     val state = newState()
@@ -3188,13 +3320,18 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
       first <- repairer.scan(storeId, anyAge, state = state).transform(scala.util.Success(_))
       from = state.errorLap.start().from
       second <- repairer.scan(storeId, anyAge, state = state).transform(scala.util.Success(_))
+      attemptedByThen = target.deletions.map(_._1)
+      third <- repairer.scan(storeId, anyAge, state = state).transform(scala.util.Success(_))
     yield
       ids should not be empty
       first.isFailure shouldBe true
       from shouldBe justAfterEntry(ids.last)
       second.isFailure shouldBe true
       withClue("the second scan repeats nothing the first handled: "):
-        target.deletions.map(_._1) should contain theSameElementsAs ids
+        attemptedByThen should contain theSameElementsAs ids
+      third.isFailure shouldBe true
+      withClue("the third starts at the beginning, as the second began no entry: "):
+        target.deletions.drop(attemptedByThen.size).map(_._1) should contain theSameElementsAs ids
 
   test("a scan whose tree walk fails with repairs outstanding ends only once they have settled"):
     val release = Promise[Unit]()

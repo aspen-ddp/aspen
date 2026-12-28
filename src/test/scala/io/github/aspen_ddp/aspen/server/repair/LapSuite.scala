@@ -40,6 +40,20 @@ class LapSuite extends AnyFunSuite with Matchers:
     lap.start().from shouldBe justAfter(key(1))
     lap.start().from shouldBe justAfter(key(1))
 
+  test("a part that fails before it begins an entry sends the next one to the beginning, and a later one stays put"):
+    val lap = Lap(min)
+    val part = lap.start()
+    (1 to 2).foreach(n => part.begin(key(n)))
+    part.done(key(1))
+    part.fail()
+    val second = lap.start()
+    second.from shouldBe key(2)
+    lap.touch(List(key(2)))
+    second.fail()
+    val third = lap.start()
+    third.from shouldBe min
+    withClue("it is still the same lap: ")(lap.finish() shouldBe Set(key(2)))
+
   test("a finished lap starts again at the beginning, whatever its last part still does"):
     val lap = Lap(min)
     val part = lap.start()

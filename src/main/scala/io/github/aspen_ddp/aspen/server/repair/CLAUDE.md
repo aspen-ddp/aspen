@@ -22,8 +22,14 @@
   malformed, or given up at its deadline. An entry passed over (scan cancelled, store not repairable or not owned) is
   not, and its walk never counts as having reached the end. A walk that reaches the end finishes the lap: `retain`
   prunes that tree's deferral records not touched in the lap, and the next part starts at the beginning. A failed tree
-  read fails the scan and keeps the position. A cancelled scan moves only its own `Lap.Part`: it starts no part and
-  finishes no lap, as the next scan may be under way
+  read fails the scan and keeps the position, but if the part had begun no entry the next one starts at the beginning,
+  so an unreadable node does not keep the entries before it waiting. A cancelled scan moves only its own `Lap.Part`:
+  it starts no part and finishes no lap, as the next scan may be under way
+- An UnackedCommits entry counts as handled from the moment its first repair starts (claim and permit held), and from
+  then on runs to its end, delete included, even after its scan is cancelled; only the store leaving stops it
+  (`repairUnackedObjects`). Its objects go one at a time, so a large or slow entry may not fit in a scan, and resuming at
+  it each time would pin the lap there. A later scan that reaches an entry still under way
+  (`StoreRepairState.unackedUnderWay`) counts it deferred and goes on
 - The ErrorTree part starts no entry once `StoreRepairer.ErrorTreeShare` (60 s) of the scan has passed, waits for those
   under way, and leaves the rest of the scan to the UnackedCommits part: new ErrorTree entries keep landing ahead of the
   walk under load. A scan that saw entries in a part cut off by its share or by the scan's deadline
@@ -32,8 +38,8 @@
   delete. Never wait for a claim while holding a permit or another claim. An ErrorTree entry whose object is claimed is
   counted deferred and left; an UnackedCommits entry's object and a sweep's node wait for the claim. A queued claim or
   permit cannot be withdrawn, so a cancelled scan waits for it and gives it back unused
-- `StoreRepairState` (claims, one `EntryDeleter` and one `Lap` per tree) is kept per store by `RepairService`,
-  created and dropped with the store's `DeferralState`, so a store that leaves and returns starts both laps at the
+- `StoreRepairState` (claims, the UnackedCommits entries under way, one `EntryDeleter` and one `Lap` per tree) is kept
+  per store by `RepairService`, created and dropped with the store's `DeferralState`, so a store that leaves and returns starts both laps at the
   beginning. One `RepairPermits` serves the whole host (`HostRepairLimits.maxConcurrentRepairs`, 16). `RepairService`
   never calls permits or claims while holding its own lock
 - Each object's repair is given up after `StoreRepairer.RepairDeadline` (60 s), counted from when it holds its claim
@@ -80,8 +86,8 @@
   after a complete walk). It creates and deletes no entries; an unreadable node counts as incomplete.
   `SweepResult.needsAnotherPass` is true when anything was reconciled or left incomplete, or a walk missed nodes
 - A scan or sweep cut off by its deadline (`ScanTimedOut`, `SweepTimedOut`) has its `ScanControl` cancelled: it starts
-  no further entry or node, and skips `retain`/`retainSweep`, so the store keeps its DeferralState
-  (repair-process 8.1). A timed-out scan counts as having found entries if it had seen any
+  no further entry or node (an UnackedCommits entry under way runs on), and skips `retain`/`retainSweep`, so the
+  store keeps its DeferralState (repair-process 8.1). A timed-out scan counts as having found entries if it had seen any
   (`ScanControl.sawEntries`): its backlog is resumed at the next tick, while a scan that reached no entry backs off
   (repair-process 4.2). A reconcile in flight at the cancel still records, which can bring a proof one pass early
 - `RepairService` sweeps each store of the bootstrap pool on a schedule of its own (`sweepDue`, beside the store's

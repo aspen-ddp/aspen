@@ -20,7 +20,7 @@ final class Lap(min: Key):
 
   /** The lap's next part. The parts before it move the lap no more, whatever work of theirs is still to end */
   def start(): Lap.Part = synchronized:
-    val part = Lap.Part(latest.map(_.next).getOrElse(min))
+    val part = Lap.Part(latest.flatMap(_.next).getOrElse(min))
     latest = Some(part)
     part
 
@@ -46,17 +46,26 @@ object Lap:
 
     private var open: SortedSet[Key] = SortedSet()(using ByteArrayKeyOrdering)
     private var highest: Option[Key] = None
+    private var failed = false
 
     /** Work on the entry `key` starts */
     def begin(key: Key): Unit = synchronized:
       open += key
       if highest.forall(ByteArrayKeyOrdering.compare(_, key) < 0) then highest = Some(key)
 
-    /** Work on the entry `key` has ended, whatever came of it */
+    /** The entry `key` is handled: its work has ended, whatever came of it, or it has got far enough that no later part
+      * need start at it
+      */
     def done(key: Key): Unit = synchronized { open -= key }
 
-    /** Where the part after this one starts: the lowest key begun and not done, else just after the last one done */
-    private[Lap] def next: Key = synchronized:
+    /** The walk ended on a tree read that failed */
+    def fail(): Unit = synchronized { failed = true }
+
+    /** Where the part after this one starts: the lowest key begun and not done, else just after the last one done, else
+      * `from`. None, for the lap's `min`, if the walk failed before it began an entry: the entries further on may be
+      * out of reach for long, and those before `from` must not wait for them
+      */
+    private[Lap] def next: Option[Key] = synchronized:
       open.headOption
         .orElse(highest.map(key => Key(key.bytes :+ 0.toByte)))
-        .getOrElse(from)
+        .orElse(Option.when(!failed)(from))

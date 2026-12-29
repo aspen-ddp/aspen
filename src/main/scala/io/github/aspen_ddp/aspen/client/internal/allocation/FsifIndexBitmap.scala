@@ -5,8 +5,10 @@ import io.github.aspen_ddp.aspen.common.util.int2byte
 
 import java.nio.ByteBuffer
 
-/** Pure helpers for the allocated-index bitmap of an FSIF pool. The bitmap is split into 1024-bit segments, one per
-  * key. Bit `b` of a segment is bit `b % 8` (LSB first) of byte `b / 8`.
+/** Pure helpers for one allocated-index bitmap object of an FSIF pool. A pool has several, each tracking a range of
+  * its indices (FsifIndexPartition); here `indexCount` is the size of one bitmap's range and indices are relative to its
+  * start, except in `storePointer` and `indexOf`, which take the pool's. The bitmap is split into 1024-bit segments, one
+  * per key. Bit `b` of a segment is bit `b % 8` (LSB first) of byte `b / 8`.
   */
 object FsifIndexBitmap:
 

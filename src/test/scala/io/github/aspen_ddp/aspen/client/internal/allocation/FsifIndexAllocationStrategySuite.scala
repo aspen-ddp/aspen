@@ -3,11 +3,11 @@ package io.github.aspen_ddp.aspen.client.internal.allocation
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ObjectSizeLimitExceeded, RegisteredTypeFactory, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ObjectSizeLimitExceeded, RegisteredTypeFactory, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
@@ -47,15 +47,16 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
       _ <- waitForTransactionsToComplete()
     yield poolId
 
-  /** Allocates the zeroed bitmap and points the pool at the strategy, in one transaction. Returns a fresh allocator
-    * and the bitmap pointer.
+  /** Allocates the zeroed bitmaps and points the pool at the strategy, in one transaction. Returns a fresh allocator
+    * and the bitmap pointers.
     */
-  private def installStrategy(poolId: PoolId, indexCount: Int): Future[(PoolObjectAllocator, KeyValueObjectPointer)] =
+  private def installStrategy(poolId: PoolId, indexCount: Int, bitmaps: Int = 1)
+                             : Future[(PoolObjectAllocator, List[KeyValueObjectPointer])] =
     for
       poolPtr <- client.getStoragePoolPointer(poolId)
       radiclePool <- client.getStoragePool(Radicle.poolId)
       tx = TestTransactions.replaySafe(client.newTransaction())
-      entries <- FsifIndexAllocationStrategy.prepareBitmap(indexCount, radiclePool.allocator)(using tx)
+      entries <- FsifIndexAllocationStrategy.prepareBitmaps(indexCount, bitmaps, radiclePool.allocator)(using tx)
       _ = tx.update(poolPtr, None, None, entries.keys.toList.map(DoesNotExist(_)),
             entries.toList.map((k, v) => Insert(k, v.bytes)))
       _ <- tx.commit()
@@ -63,17 +64,42 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
       _ = client.dropCachedStoragePool(poolId)
       pool <- client.getStoragePool(poolId)
     yield
-      val (_, bitmap) = FsifIndexAllocationStrategy.decodeConfig(
+      val (_, pointers) = FsifIndexAllocationStrategy.decodeConfig(
         entries(StoragePoolState.AllocationStrategyConfigKey).bytes)
-      (new PoolObjectAllocator(client, pool), bitmap)
+      (new PoolObjectAllocator(client, pool), pointers)
 
+  /** A pool with a single bitmap */
   private def install(indexCount: Int): Future[(PoolId, PoolObjectAllocator, KeyValueObjectPointer)] =
+    installSplit(indexCount, 1).map(p => (p.poolId, p.allocator, p.bitmaps.head))
+
+  private case class SplitPool(poolId: PoolId, allocator: PoolObjectAllocator, bitmaps: List[KeyValueObjectPointer],
+                               strategy: FsifIndexAllocationStrategy.Strategy):
+    def partition: FsifIndexPartition = strategy.partition
+
+    /** Every index whose bit is set in any bitmap, read fresh */
+    def setBits(): Future[Set[Int]] =
+      Future.sequence(bitmaps.zipWithIndex.map: (ptr, b) =>
+        FsifIndexAllocationStrategySuite.this.setBits(ptr).map(_.map(_ + partition.start(b))))
+      .map(_.flatten.toSet)
+
+    /** The revision of each bitmap's first key: the transaction that last wrote it */
+    def firstKeyRevisions(): Future[List[ObjectRevision]] =
+      Future.sequence(bitmaps.map(client.read(_)))
+        .map(_.map(_.contents(FsifIndexBitmap.segmentKey(0)).revision))
+
+  private def installSplit(indexCount: Int, bitmaps: Int): Future[SplitPool] =
     for
       poolId <- createServedPool()
-      (allocator, bitmap) <- installStrategy(poolId, indexCount)
-    yield (poolId, allocator, bitmap)
+      (allocator, pointers) <- installStrategy(poolId, indexCount, bitmaps)
+      pool <- client.getStoragePool(poolId)
+    yield SplitPool(poolId, allocator, pointers,
+      pool.allocationStrategy.asInstanceOf[FsifIndexAllocationStrategy.Strategy])
 
-  /** Every index whose bit is set, read fresh */
+  private def allocateMany(allocator: PoolObjectAllocator, count: Int): Future[List[ObjectPointer]] =
+    (1 to count).foldLeft(Future.successful(List.empty[ObjectPointer])): (prev, _) =>
+      prev.flatMap(acc => allocateOne(allocator).map(_ :: acc))
+
+  /** Every index whose bit is set in one bitmap, relative to its range, read fresh */
   private def setBits(bitmap: KeyValueObjectPointer): Future[Set[Int]] =
     client.read(bitmap).map: kvos =>
       kvos.contents.toList.flatMap: (key, vs) =>
@@ -482,15 +508,116 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
   private def readPoolState(poolId: PoolId): Future[KeyValueObjectState] =
     client.getStoragePoolPointer(poolId).flatMap(client.read(_))
 
-  atest("a new FSIF pool records the strategy and a zeroed bitmap in its metadata group"):
+  atest("allocations in one transaction stay in one bitmap until it is full"):
+    for
+      p <- installSplit(50, 5)
+      tx = client.newTransaction()
+      ptrs <- Future.sequence((1 to 10).map(_ => p.allocator.createDataObjectPointer()(using tx)))
+      readFirst = p.strategy.bitmapsRead(p.poolId)(using tx)
+      next <- p.allocator.createDataObjectPointer()(using tx)
+      readAfter = p.strategy.bitmapsRead(p.poolId)(using tx)
+    yield
+      ptrs.map(indexOf).distinct.size should be(10)
+      ptrs.map(ptr => p.partition.bitmapOf(indexOf(ptr))).toSet should be(readFirst)
+      readFirst.size should be(1)
+      readAfter should be(readFirst + p.partition.bitmapOf(indexOf(next)))
+      readAfter.size should be(2)
+
+  atest("a pool with one free index is still allocated from"):
+    for
+      p <- installSplit(6, 3)
+      ptrs <- allocateMany(p.allocator, 6)
+      full <- p.setBits()
+      _ <- delete(ptrs.head)
+      next <- allocateOne(p.allocator)
+      bits <- p.setBits()
+    yield
+      ptrs.map(indexOf).toSet should be((0 until 6).toSet)
+      full should be((0 until 6).toSet)
+      indexOf(next) should be(indexOf(ptrs.head))
+      bits should be((0 until 6).toSet)
+
+  atest("exhaustion is reported only after every bitmap was read"):
+    for
+      p <- installSplit(3, 2)
+      _ <- allocateMany(p.allocator, 3)
+      tx = client.newTransaction()
+      failure <- p.allocator.createDataObjectPointer()(using tx).failed
+      again <- p.allocator.createDataObjectPointer()(using tx).failed
+    yield
+      failure should be(FsifIndexAllocationStrategy.IndicesExhausted(p.poolId))
+      again should be(FsifIndexAllocationStrategy.IndicesExhausted(p.poolId))
+      p.strategy.bitmapsRead(p.poolId)(using tx) should be(Set(0, 1))
+
+  /** Stages the deletion of every object in one new transaction */
+  private def stageDeletes(ptrs: List[ObjectPointer]): Future[Transaction] =
+    Future.sequence(ptrs.map(client.readMetadata(_))).map: metas =>
+      val tx = client.newTransaction()
+      ptrs.zip(metas).foreach((ptr, meta) => tx.setRefcount(ptr, meta.refcount, meta.refcount.decrement()))
+      tx
+
+  atest("a deletion over two bitmaps is one transaction"):
+    for
+      p <- installSplit(2, 2)
+      ptrs <- allocateMany(p.allocator, 2)
+      before <- p.setBits()
+      tx <- stageDeletes(ptrs)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      after <- p.setBits()
+      revisions <- p.firstKeyRevisions()
+    yield
+      before should be(Set(0, 1))
+      after should be(Set())
+      revisions.distinct.size should be(1)
+
+  atest("an aborted transaction over two bitmaps changes neither"):
+    for
+      p <- installSplit(2, 2)
+      ptrs <- allocateMany(p.allocator, 2)
+      tx <- stageDeletes(ptrs)
+      _ = tx.update(radicle, None, None, List(DoesNotExist(Radicle.SystemIdKey)), Nil)
+      failure <- tx.commit().failed
+      _ <- waitForTransactionsToComplete()
+      after <- p.setBits()
+    yield
+      failure shouldBe a[TransactionAborted]
+      after should be(Set(0, 1))
+
+  atest("concurrent transactions on different bitmaps both commit"):
+    for
+      p <- installSplit(2, 2)
+      ptrs <- allocateMany(p.allocator, 2)
+      tx1 <- stageDeletes(ptrs.take(1))
+      tx2 <- stageDeletes(ptrs.drop(1))
+      commits = List(tx1.commit(), tx2.commit())
+      _ <- Future.sequence(commits)
+      _ <- waitForTransactionsToComplete()
+      after <- p.setBits()
+    yield
+      after should be(Set())
+
+  atest("the config round-trips"):
+    val ptrs = List(
+      KeyValueObjectPointer(ObjectId(java.util.UUID.randomUUID()), Radicle.poolId),
+      KeyValueObjectPointer(ObjectId(java.util.UUID.randomUUID()), Radicle.poolId, Array[Byte](1, 2, 3, 4)),
+      KeyValueObjectPointer(ObjectId(java.util.UUID.randomUUID()), Radicle.poolId))
+    val (indexCount, decoded) = FsifIndexAllocationStrategy.decodeConfig(
+      FsifIndexAllocationStrategy.encodeConfig(3000, ptrs))
+    Future.successful:
+      indexCount should be(3000)
+      decoded should be(ptrs)
+      decoded.map(_.storePointer.toList) should be(ptrs.map(_.storePointer.toList))
+
+  atest("a new FSIF pool records the strategy and its zeroed bitmaps in its metadata group"):
     for
       poolId <- client.createNewStoragePool(s"fsif-new-${java.util.UUID.randomUUID()}", ida, None,
                   FsifConfig.forObjectSize(ida, 4096, 3000), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
       _ <- waitForTransactionsToComplete()
       kvos <- readPoolState(poolId)
-      (indexCount, bitmapPtr) = FsifIndexAllocationStrategy.decodeConfig(
+      (indexCount, pointers) = FsifIndexAllocationStrategy.decodeConfig(
         kvos.contents(StoragePoolState.AllocationStrategyConfigKey).value.bytes)
-      bitmap <- client.read(bitmapPtr)
+      bitmaps <- Future.sequence(pointers.map(client.read(_)))
       groupId <- client.getDefaultMetadataGroupId()
       group <- client.getAllocationGroupState(groupId)
       pool <- client.getStoragePool(poolId)
@@ -498,10 +625,13 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
       byte2uuid(kvos.contents(StoragePoolState.AllocationStrategyKey).value.bytes) should be(
         FsifIndexAllocationStrategy.typeUUID)
       indexCount should be(3000)
-      group.members.exists(_.uuid == bitmapPtr.poolId.uuid) should be(true)
-      bitmap.contents.size should be(3)
-      bitmap.contents.values.foreach: vs =>
-        vs.value.bytes.foreach(_ should be(0.toByte))
+      pointers.map(_.id).distinct.size should be(25)
+      pointers.foreach(ptr => group.members.exists(_.uuid == ptr.poolId.uuid) should be(true))
+      // 120 indices each, so one key
+      bitmaps.foreach: bitmap =>
+        bitmap.contents.keySet should be(Set(FsifIndexBitmap.segmentKey(0)))
+        bitmap.contents.values.foreach: vs =>
+          vs.value.bytes.foreach(_ should be(0.toByte))
       pool.allocationStrategy shouldBe a[FsifIndexAllocationStrategy.Strategy]
 
   atest("a new RocksDB pool has no allocation strategy"):
@@ -527,7 +657,7 @@ class FsifBitmapSizeLimitSuite extends IntegrationTestSuite:
     for
       radiclePool <- client.getStoragePool(Radicle.poolId)
       tx = TestTransactions.replaySafe(client.newTransaction())
-      failure <- FsifIndexAllocationStrategy.prepareBitmap(64 * 1024, radiclePool.allocator)(using tx)
+      failure <- FsifIndexAllocationStrategy.prepareBitmaps(64 * 1024, 1, radiclePool.allocator)(using tx)
         .flatMap(_ => tx.commit()).failed
     yield
       failure shouldBe an[ObjectSizeLimitExceeded]

@@ -376,7 +376,8 @@ class FsifIntegrationSuite extends IntegrationTestSuite with ControlFixture:
     yield
       dpLink.map(_.toList) should be(Some(dp.toArray.toList))
       otherLink.map(_.toList) should be(Some(other.toArray.toList))
-      List(externalIndex(dp), externalIndex(other)) should be(List(0, 1))
+      externalIndex(dp) should not be externalIndex(other)
+      List(externalIndex(dp), externalIndex(other)).foreach(_ should (be >= 0 and be < segmentCount))
       start.length should be(0)
       last.length should be(expected.length)
       finalPos should be(last)
@@ -528,7 +529,7 @@ class FsifIntegrationSuite extends IntegrationTestSuite with ControlFixture:
       os.exists(deviceDir / RebuildingStore.RebuildDirectory / storeIds(lost).directoryName) should be(false)
       succeed
 
-  atest("FSIF pool allocations come from its bitmap and stay distinct from live ones across a delete"):
+  atest("FSIF pool allocations come from its bitmaps and stay distinct from live ones across a delete"):
     val firstContent = Array[Byte](1, 2, 3)
     val secondContent = Array[Byte](4, 5, 6)
     val thirdContent = Array[Byte](7, 8, 9, 10)

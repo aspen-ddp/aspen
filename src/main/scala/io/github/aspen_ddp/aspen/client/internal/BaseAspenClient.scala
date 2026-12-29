@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.client.internal
 
-import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, PoolObjectAllocator}
+import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition, PoolObjectAllocator}
 import io.github.aspen_ddp.aspen.server.store.backend.FsifConfig
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager, SnapshotReader}
@@ -639,11 +639,11 @@ abstract class BaseAspenClient(
           allocTree = Root(0, ByteArrayKeyOrdering, Some(allocTreeRoot), nodeAllocator).encode()
           unackedTree = Root(0, ByteArrayKeyOrdering, Some(unackedRoot), nodeAllocator).encode()
 
-          // An FSIF pool selects FsifIndexAllocationStrategy and gets its zeroed index bitmap from the same
+          // An FSIF pool selects FsifIndexAllocationStrategy and gets its zeroed index bitmaps from the same
           // metadata allocator as the trees
           strategyEntries <- config.backendConfig match
             case FsifConfig(_, segmentCount) =>
-              FsifIndexAllocationStrategy.prepareBitmap(segmentCount, treeAlloc)
+              FsifIndexAllocationStrategy.prepareBitmaps(segmentCount, FsifIndexPartition.DefaultBitmaps, treeAlloc)
             case _ => Future.successful(Map[Key, Value]())
 
           poolPtr <- alloc.allocateKeyValueObject(Map(

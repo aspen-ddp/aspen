@@ -1,7 +1,8 @@
 # Removing a deleted object's allocation tree entry with a one-key read
 
-Status: removals (sections 1 to 7) approved and built 2026-12-29. Allocations (section 8), added at the user's request
-once the baseline showed their queue as long as the removals', await approval. Source: Todo.txt, first item.
+Status: removals (sections 1 to 7) approved and built 2026-12-29 (`aec64665`). They finish about 30% more removals a
+second, but the limit is the node's commits, not its reads, so one-key inserts were dropped in favour of batching:
+`2026-12-29-allocation-tree-batching-design.md`. Source: Todo.txt, first item.
 
 ## 1. Intent
 
@@ -20,7 +21,7 @@ Goals
 - Measurements before and after, which decide whether batching stays in Todo.txt.
 
 Non-goals
-- Allocations: at first left out by the user, now section 8.
+- Allocations (decided by the user; see the batching design).
 - Fewer transactions: there is still one per deleted object.
 - Changing the limit of 16, or `TieredKeyValueList.delete` for its other callers.
 
@@ -30,7 +31,8 @@ Anti-goals
 
 ## 3. Approaches
 
-1. **One-key removals (chosen by the user).** Same gain at any pool size, and commit and retry stay as they are. Still one
+1. **One-key removals (chosen by the user).** Same gain at any pool size, and commit and retry stay as they are. Still
+   one
    transaction per object.
 2. Batched removals: a host applies a pool's pending removals together, one full read per node. Fewer transactions, but
    keys are random UUIDs, so batches share fewer nodes as the pool grows (by calculation, 64 removals touch about 47 of
@@ -43,7 +45,8 @@ Anti-goals
 
 Stores already send the object's full size in every read reply (`ReadResponse.CurrentState.sizeOnStore`); the client
 drops it for KeyValue objects. `KeyValueObjectStoreState` keeps it, and `KeyValueObjectState` gets a new field holding
-the smallest and largest size among the replies that match the restored revision. The existing `KeyValueObjectState.sizeOnStore` is
+the smallest and largest size among the replies that match the restored revision. The existing
+`KeyValueObjectState.sizeOnStore` is
 computed from `contents`, so on a partial state it counts only the keys read. The new field has its own name and that
 difference is documented.
 
@@ -71,7 +74,8 @@ A new `private[aspen]` operation of `TieredKeyValueList`, used only by `Deletion
 ## 5. Testing
 
 - The reported size of a partial read equals the whole object's, under Replication and Reed-Solomon.
-- Removal from a large node, both as a tier-0 root and below upper tiers, reads no whole tier-0 node and removes only its
+- Removal from a large node, both as a tier-0 root and below upper tiers, reads no whole tier-0 node and removes only
+  its
   entry.
 - Removal from a small node, of a node's last key, of an absent key and from an empty tree end as today's do.
 - A split or join between the read and the commit: the retry removes the entry.
@@ -96,55 +100,3 @@ is removed.
 
 Names, where the one-key descent lives in `TierEngine`, and the measuring scripts. My calls, not the user's: the 64 KiB
 bound, keeping `TieredKeyValueList.delete` as it is, and using both benches.
-
-## 8. Allocations
-
-### 8.1 Why
-
-The baseline of 2026-12-29 (lucene-aspen commits in a row, one host, before any change) did not show commits slowing
-while files are freed: 97 to 100 ms before, 96 to 116 ms during, and 97 against 99 ms over 2,200 commits. It did show
-both queues growing. After 900 commits about 3,000 removals and 3,000 allocations waited their turn, after 2,200 about
-6,200 and 5,700, each for about 70 s. Success is therefore judged by actions finished per second, time per action, queue
-length, wait and heap, with commits no slower than before.
-
-`AllocationFinalizationAction` reads the node whole for its insert, up to three times when the node is the root, and once
-more when it looks for an entry already there, if the node is the root.
-
-### 8.2 The insert
-
-A second `private[aspen]` operation, `insertByKeyRead`, used only by `AllocationFinalizationAction`. It finds the node as
-the removal does, and takes `maxNodeSize` from the root it already read.
-1. Key absent, and the largest reported size plus the new entry (and the growth of the entry count's encoding) stays
-   below `maxNodeSize`: stage `Insert` requiring `WithinRange` and `DoesNotExist` of the key. This is the update `set`
-   stages for an insert that fits.
-2. Otherwise run today's `set`, which reads the whole node and splits it: a node about to split, a key already there,
-   an empty tree, or a tree that changed under the read.
-
-The action's first step, looking for an entry an earlier run left, uses the same one-key read. The object's metadata
-read, the shared lock on its revision and the replay-safe mark stay as they are.
-
-### 8.3 Why it is safe
-
-- The requirements are those `set` stages, so replays, collisions and a split moving the range fail as today.
-- Today each insert is sized against the node as it read it, so inserts running together can overfill a node by what is
-  in flight, and the next whole read splits it. That stays true: an overfull node is always over the bound in 8.2, so
-  the next insert into it takes the `set` path. Stores still refuse growth past the pool's slice limit.
-- The largest size is used because a store that has not applied a removal yet, or has applied an insert early, only makes
-  the estimate higher: at worst a node is read whole without need.
-
-### 8.4 Approaches
-
-1. **One-key inserts, splits through today's `set` (recommended).** Only an insert that finds the node full reads it.
-2. Stores report the size and the median key, so that a split needs no whole read. More protocol, and a split must read
-   the entries it moves anyway.
-3. Always insert, and let a separate action split overfull nodes. Every tree reader and the stores' limits would have to
-   live with overfull nodes for longer.
-
-### 8.5 Testing
-
-- An insert into a node with room, as the root and below upper tiers, reads no tier-0 node whole and adds its entry.
-- An insert that does not fit splits the node as `set` does; many inserts through this path keep every node within
-  `maxNodeSize` once they have run one at a time.
-- An insert into an empty tree, of a key already there, and one overtaken by a split, end as `set`'s do.
-- `AllocationFinalizationActionSuite` stays green; a burst of allocations into a large node reads it whole for none.
-- The measurements of section 6 again, for removals alone and for both.

@@ -749,8 +749,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     "Could not confirm all notifications left this process. Affected hosts will " +
     s"act on their next periodic check, within $CheckStorageDevicesPeriod."
 
-  /** --max-object-size and --segment-count go with --backend fsif, which requires both. Metadata pools can't use
-   *  FSIF: the allocation strategy keeps its bitmap in the pool's own metadata group.
+  /** --max-object-size and --segment-count go with --backend fsif, which requires both and takes --allocation-bitmaps. Metadata pools can't use
+   *  FSIF: the allocation strategy keeps its bitmaps in the pool's own metadata group.
    */
   private[cmdline] def validatePoolBackend(c: Args): Either[String, Unit] =
     if c.backend == "fsif" then

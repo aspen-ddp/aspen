@@ -524,6 +524,14 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
       readAfter should be(readFirst + p.partition.bitmapOf(indexOf(next)))
       readAfter.size should be(2)
 
+  atest("concurrent allocations of one transaction that find a bitmap full skip none"):
+    for
+      p <- installSplit(6, 3)
+      tx = client.newTransaction()
+      ptrs <- Future.sequence((1 to 6).map(_ => p.allocator.createDataObjectPointer()(using tx)))
+    yield
+      ptrs.map(indexOf).toSet should be((0 until 6).toSet)
+
   atest("a pool with one free index is still allocated from"):
     for
       p <- installSplit(6, 3)

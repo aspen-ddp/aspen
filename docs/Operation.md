@@ -455,7 +455,8 @@ The segments in use are recorded in several bitmap objects in the pool's metadat
 them, chosen at random, and each deletion the one its object came from. Transactions that use the same one may wait for
 each other or be retried. `--allocation-bitmaps <n>` sets their number, from 1 to 256 (default 25, and never more than
 the segment count). It is also fixed when the pool is created. A higher number helps when many clients allocate and
-delete at once; a nearly full pool may have to read several of them to find a free segment.
+delete at once, but in a nearly full pool an allocation may have to
+read up to all of them, one after another, to find a free segment.
 
 The segment size is also an object size limit. An allocation group must therefore be created with a compatible
 `--max-slice-size` before an `fsif` pool can join it (see below).

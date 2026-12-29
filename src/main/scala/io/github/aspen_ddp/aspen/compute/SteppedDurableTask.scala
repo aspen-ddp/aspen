@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import java.util.concurrent.ThreadLocalRandom
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 object SteppedDurableTask:
   val StepStateKey: Key = Key(0xFE)
@@ -34,7 +34,8 @@ abstract class SteppedDurableTask(
   val steps: Array[Step]
 
   /** The task's steps, given its state. Override it when their number depends on the state: whatever it is derived
-    * from must then stay the same from step to step, since each step and each restart asks again.
+    * from must then stay the same from step to step, since each step and each restart asks again. A failure is handled like a failing step's: retried, unless it is a
+    * StopRetrying.
     */
   protected def stepsFor(state: Map[String, Array[Byte]]): Array[Step] = steps
 
@@ -87,14 +88,21 @@ abstract class SteppedDurableTask(
   private def runStep(vs: KeyValueObjectState.ValueState): Unit =
     val (step, stateMap) = Codec.decodeSteppedDurableTaskState(vs.value.bytes)
 
-    val steps = stepsFor(stateMap)
+    Try(stepsFor(stateMap)) match
+      case Failure(e: StopRetrying) => fail(e)
+      case Failure(err) =>
+        logger.error(s"Could not tell the steps of task ${taskPointer.kvPointer}, retrying", err)
+        scheduleRetry()
+      case Success(steps) => runStep(steps, step, stateMap, vs.revision)
 
+  private def runStep(steps: Array[Step], step: Int, stateMap: Map[String, Array[Byte]],
+                      stepRevision: ObjectRevision): Unit =
     if step >= steps.length then
       succeed(stateMap)
     else
       val tx = client.newTransaction()
 
-      Future.delegate(steps(step)(tx, stateMap, vs.revision)).onComplete:
+      Future.delegate(steps(step)(tx, stateMap, stepRevision)).onComplete:
         case Failure(e: StopRetrying) => fail(e)
         case Failure(err) =>
           logger.error(s"Step $step failed for task ${taskPointer.kvPointer}, retrying", err)
@@ -103,7 +111,7 @@ abstract class SteppedDurableTask(
         case Success(newState) =>
           val encoded = Codec.encodeSteppedDurableTaskState(step + 1, newState)
           // Every enrollment in this object writes the step's key, so its revision also names the enrollment
-          val requirements = KeyValueUpdate.KeyRevision(StepStateKey, vs.revision) :: Nil
+          val requirements = KeyValueUpdate.KeyRevision(StepStateKey, stepRevision) :: Nil
           val operations = Insert(StepStateKey, encoded) :: Nil
 
           tx.update(taskPointer.kvPointer, None, None, requirements, operations)

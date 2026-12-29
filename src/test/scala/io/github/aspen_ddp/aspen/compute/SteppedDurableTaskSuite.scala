@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision, Value}
@@ -100,23 +100,32 @@ class TestSteppedTask(
 class PerEntryTask(taskPointer: DurableTaskPointer, client: AspenClient) extends SteppedDurableTask(taskPointer, client):
   @volatile var ran: List[String] = Nil
 
+  /** What stepsFor throws, one for each call, before it answers */
+  @volatile var stepsFailures: List[Throwable] = Nil
+
   val steps: Array[SteppedDurableTask.Step] = Array.empty
 
   override protected def stepsFor(state: Map[String, Array[Byte]]): Array[SteppedDurableTask.Step] =
-    state.keys.filter(_.startsWith("item:")).toArray.sorted.map: key =>
-      (_, state, _) =>
-        ran = ran :+ key
-        Future.successful(state.updated(s"done:$key", Array[Byte]()))
+    stepsFailures match
+      case e :: rest =>
+        stepsFailures = rest
+        throw e
+      case Nil =>
+        state.keys.filter(_.startsWith("item:")).toArray.sorted.map: key =>
+          (_, state, _) =>
+            ran = ran :+ key
+            Future.successful(state.updated(s"done:$key", Array[Byte]()))
 
   override def resultFromState(state: Map[String, Array[Byte]]): Option[AnyRef] =
     Some(state.keySet.filter(_.startsWith("done:")))
 
 class SteppedDurableTaskSuite extends IntegrationTestSuite:
 
-  atest("the number of steps can follow from the task's state"):
-    given ExecutionContext = executionContext
+  private val items = List("item:a", "item:b", "item:c")
 
-    val items = List("item:a", "item:b", "item:c")
+  /** A task for `items`, not started */
+  private def perEntryTask(): Future[PerEntryTask] =
+    given ExecutionContext = executionContext
     for
       kvos <- client.read(radicle)
       rootPool <- client.getStoragePool(kvos.pointer.poolId)
@@ -125,12 +134,39 @@ class SteppedDurableTaskSuite extends IntegrationTestSuite:
       taskPtr <- new PoolObjectAllocator(client, rootPool).allocateKeyValueObject(Map(stepKey -> stepValue))(using tx)
       _ = tx.bumpVersion(radicle, kvos.revision)
       _ <- tx.commit()
-      task = new PerEntryTask(DurableTaskPointer(taskPtr), client)
+    yield new PerEntryTask(DurableTaskPointer(taskPtr), client)
+
+  atest("the number of steps can follow from the task's state"):
+    given ExecutionContext = executionContext
+    for
+      task <- perEntryTask()
       _ = task.start()
       result <- task.completed
     yield
       task.ran should be(items)
       result should be(Some(items.map(i => s"done:$i").toSet))
+
+  atest("a failure to tell the steps is retried, as a failing step is"):
+    given ExecutionContext = executionContext
+    for
+      task <- perEntryTask()
+      _ = task.stepsFailures = List(new IllegalStateException("expected by the test"))
+      _ = task.start()
+      _ <- within(Duration(10, "seconds"), "the task")(task.completed)
+    yield
+      task.ran should be(items)
+
+  atest("a StopRetrying from telling the steps fails the task"):
+    given ExecutionContext = executionContext
+    val stop = StopRetrying(new IllegalStateException("expected by the test"))
+    for
+      task <- perEntryTask()
+      _ = task.stepsFailures = List(stop)
+      _ = task.start()
+      failure <- within(Duration(10, "seconds"), "the task")(task.completed.failed)
+    yield
+      failure should be(stop)
+      task.ran should be(Nil)
 
   atest("Two-step task updates data object and state correctly"):
     given ExecutionContext = executionContext

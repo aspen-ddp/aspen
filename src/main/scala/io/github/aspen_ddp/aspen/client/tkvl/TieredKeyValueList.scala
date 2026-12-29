@@ -67,6 +67,12 @@ class TieredKeyValueList(val client: AspenClient,
 
   def delete(key: Key)(using t: Transaction): Future[Unit] = engine.delete(key)
 
+  /** `keys` by the tier-0 node each belongs to, reading no tier-0 node: for batching writes by the node they update. An
+    * empty tree has one group, of no node. The answer comes from the upper tiers, cached where possible, so it can be
+    * out of date: a key can be listed under a node that has since split or joined, never lost
+    */
+  private[aspen] def groupByNode(keys: List[Key]): Future[Map[Option[ObjectId], List[Key]]] = engine.groupByNode(keys)
+
   /** `delete`, reading only `key` of the node that holds it while the node is larger than `smallNode`. Such a node keeps
     * other entries, so the update is the one `delete` stages: the key's removal, requiring its revision as read. A
     * smaller node may be about to empty, which takes its entries and its neighbor's: `delete` reads it whole. The size

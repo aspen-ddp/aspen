@@ -121,6 +121,54 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     found.recover:
       case _: InvalidObject | _: BrokenTree => None
 
+  /** See `TieredKeyValueList.groupByNode` */
+  private[tkvl] def groupByNode(keys: List[Key]): Future[Map[Option[ObjectId], List[Key]]] =
+
+    /** Gives each of `ks`, ascending and all in `parent`'s range, the child of the greatest entry at or below it. A key
+      * below every entry has no node to name
+      */
+    def children(parent: ListNode, ks: List[Key]): List[(Option[ObjectId], Key)] =
+      val entries = parent.entries.toIndexedSeq
+      var next = 0
+      ks.map: k =>
+        while next < entries.size && parent.ordering.compare(entries(next)._1, k) <= 0 do next += 1
+        Option.when(next > 0)(ObjectPointer(entries(next - 1)._2.bytes).id) -> k
+
+    /** Walks the tier-1 nodes holding `ks`, ascending, from `root` on `tier` */
+    def walk(cache: TierCache, tier: Int, ordering: KeyOrdering, root: ListNode, ks: List[Key],
+             done: List[(Option[ObjectId], Key)]): Future[List[(Option[ObjectId], Key)]] =
+      ks match
+        case Nil => Future.successful(done)
+        case first :: rest =>
+          fetchContainingNode(client, tier, 1, ordering, first, root, Set(), cache = cache).flatMap:
+            case Left(_) => throw new BrokenTree()
+            case Right(parent) =>
+              // `first` always goes with the node found for it, so the walk ends
+              val (here, beyond) = rest.span(parent.keyInRange)
+              walk(cache, tier, ordering, root, beyond, children(parent, first :: here) ::: done)
+
+    def viaUpperTiers(): Future[Map[Option[ObjectId], List[Key]]] =
+      navigate(write = true): (cache, getRoot) =>
+        getRoot().flatMap: (tier, ordering, oroot) =>
+          oroot match
+            case None => Future.successful(Map(None -> keys))
+            // The tree was reduced to one node since its stored root was read
+            case Some(root) if tier == 0 => Future.successful(Map(Some(root.pointer.id) -> keys))
+            case Some(root) =>
+              walk(cache, tier, ordering, root, keys.sortWith((a, b) => ordering.compare(a, b) < 0), Nil)
+                .map(_.groupMap(_._1)(_._2))
+
+    if keys.isEmpty then
+      Future.successful(Map())
+    else if writeRoot.cache.root.isDefined then
+      viaUpperTiers()
+    else
+      writeRoot.readStoredRoot().flatMap: root =>
+        if root.tier > 0 && root.orootObject.isDefined then
+          viaUpperTiers()
+        else
+          Future.successful(Map(root.orootObject.map(_.id) -> keys))
+
   def get(key: Key): Future[Option[Value]] =
     lookupNode(key).map(_.flatMap(_.get(key)))
 

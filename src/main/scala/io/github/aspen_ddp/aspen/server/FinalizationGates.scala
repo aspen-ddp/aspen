@@ -14,8 +14,9 @@ import scala.concurrent.{Future, Promise}
   * Without them a burst of committed transactions starts every action at once. Actions whose transactions update one
   * shared object (AllocationFinalizationAction's inserts into a pool's allocation tree, DeletionFinalizationAction's
   * removals from it) each read that object first. Their updates of different keys do not collide, but the reads are not
-  * shared: every attempt holds its own decoded copies of the node, up to one per store reply. A 1 MiB node is megabytes
-  * per action, and a host's heap runs out. Waiting actions hold only their description. The backlog itself is
+  * shared: every attempt that reads the whole node holds its own decoded copies of it, up to one per store reply. A
+  * 1 MiB node is megabytes per action, and a host's heap runs out. A removal reads only its key unless the node is
+  * small (`TieredKeyValueList.deleteByKeyRead`). Waiting actions hold only their description. The backlog itself is
   * bounded upstream: a transaction keeps its CRL entries until it is finalized, so CRL admission slows new prepares.
   *
   * The limit is per class and key, not one for all, so an action never queues behind another type's, nor behind one

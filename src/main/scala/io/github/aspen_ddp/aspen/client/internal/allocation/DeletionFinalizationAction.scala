@@ -20,10 +20,9 @@ class DeletionFinalizationAction(val client: AspenClient,
 
   def complete: Future[Unit] = completionPromise.future
 
-  /** Every action of a pool removes one key from its allocation tree, reading the whole node that holds it (up to
-    * 1 MiB, from every store) on every attempt. The removals do not collide, each requiring and locking only its own
-    * key, but a burst of deletions ran all these reads at once and exhausted the host's heap. Limited per pool, as
-    * AllocationFinalizationAction is and for the same reasons
+  /** Every action of a pool removes one key from its allocation tree. It reads only that key while the node holding it
+    * is large (`TieredKeyValueList.deleteByKeyRead`); reading whole nodes, up to 1 MiB from every store, a burst of
+    * deletions once exhausted the host's heap. Limited per pool, as AllocationFinalizationAction is
     */
   override def limitKey: Option[Any] = Some(deletedObject.poolId)
 
@@ -32,7 +31,7 @@ class DeletionFinalizationAction(val client: AspenClient,
       for {
         pool <- client.getStoragePool(deletedObject.poolId)
         tx = client.newTransaction()
-        _ <- pool.allocationTree.delete(Key(deletedObject.id.toBytes))(using tx)
+        _ <- pool.allocationTree.deleteByKeyRead(Key(deletedObject.id.toBytes))(using tx)
         _ <- tx.commit()
       } yield ()
     }

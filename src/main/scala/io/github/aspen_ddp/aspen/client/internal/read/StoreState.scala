@@ -56,7 +56,9 @@ class KeyValueObjectStoreState(
                                 val rawData: Option[DataBuffer],
                                 val lockedWriteTransactions: Set[TransactionId],
                                 shared: Option[KeyValueObjectStoreState] = None,
-                                alignmentBase: Option[KeyValueObjectStoreState] = None) extends StoreState(storeId, revision, refcount, timestamp, readTimestamp) {
+                                alignmentBase: Option[KeyValueObjectStoreState] = None,
+                                /** The object's whole size on the store, whatever part of it was read */
+                                val sizeOnStore: Option[Int] = None) extends StoreState(storeId, revision, refcount, timestamp, readTimestamp) {
 
   import KeyValueObjectStoreState.Layout
 

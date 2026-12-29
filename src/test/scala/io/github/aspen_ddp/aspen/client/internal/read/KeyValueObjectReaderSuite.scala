@@ -6,7 +6,7 @@ import java.util.UUID
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ReadLocks}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
-import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
+import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.network.{ClientId, ReadResponse}
 import io.github.aspen_ddp.aspen.common.objects._
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -581,5 +581,22 @@ class KeyValueObjectReaderSuite extends AnyFunSuite with Matchers {
     r.ok(3, v1, Set(), a1)
     compareToOracle(ida5, r.sent, r.result)
   }
+
+  /** A reply to a read of no keys from a store that holds `size` bytes of the object */
+  private def sized(r: TestReader, store: Int, oversion: (ObjectRevision, HLCTimestamp), size: Int): Unit =
+    val data = Some(KVObjectState.encode(None, None, None, None, Map()))
+    val cs = ReadResponse.CurrentState(oversion._1, ObjectRefcount(0, 1), oversion._2, size, data, Set(), Set(), false)
+    r.receiveReadResponse(ReadResponse(client, StoreId(pool, store.toByte), r.readUUID, HLCTimestamp.Zero, Right(cs)))
+
+  for ida <- List(Replication(3, 2), ReedSolomon(3, 2, 2)) do
+    test(s"a restored object reports the smallest and largest size of the replies at its revision, $ida") {
+      val r = TestReader(ida)
+      sized(r, 0, v0, 10)
+      sized(r, 1, v1, 5000)
+      sized(r, 2, v1, 4000)
+      val state = r.result.get.toOption.get.asInstanceOf[KeyValueObjectState]
+      state.revision should be (r1)
+      state.reportedSize should be (Some(KeyValueObjectState.ReportedSize(4000, 5000)))
+    }
 
 }

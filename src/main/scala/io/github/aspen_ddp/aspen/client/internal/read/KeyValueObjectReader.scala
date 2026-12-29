@@ -39,11 +39,11 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
         }
       }
       new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData,
-        cs.lockedWriteTransactions, shared)
+        cs.lockedWriteTransactions, shared, sizeOnStore = Some(cs.sizeOnStore))
     else
       val base = responses.valuesIterator.collectFirst { case Right(ss) if ss.isAlignmentBase => ss }
       new KeyValueObjectStoreState(storeId, cs.revision, cs.refcount, cs.timestamp, readTime, cs.objectData,
-        cs.lockedWriteTransactions, alignmentBase = base)
+        cs.lockedWriteTransactions, alignmentBase = base, sizeOnStore = Some(cs.sizeOnStore))
   }
 
   /** The restored contents when every reply that carries data is one alignment base or aligned with it
@@ -130,17 +130,22 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
       None
     }
 
+    val sizes = matchingStoreStates.flatMap(_.sizeOnStore)
+    val reportedSize = Option.when(sizes.nonEmpty)(KeyValueObjectState.ReportedSize(sizes.min, sizes.max))
+
     sharedContents(storeStates).orElse(alignedContents(storeStates)) match
       case Some(contents) =>
-        new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial)
+        new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial,
+          reportedSize)
       case None =>
-        restoreMerged(revision, refcount, timestamp, readTime, storeStates, min, max, left, right)
+        restoreMerged(revision, refcount, timestamp, readTime, storeStates, min, max, left, right, reportedSize)
   }
 
   private def restoreMerged(revision: ObjectRevision, refcount: ObjectRefcount, timestamp: HLCTimestamp,
                             readTime: HLCTimestamp, storeStates: List[KeyValueObjectStoreState],
                             min: Option[Key], max: Option[Key], left: Option[Value],
-                            right: Option[Value]): ObjectState = {
+                            right: Option[Value],
+                            reportedSize: Option[KeyValueObjectState.ReportedSize]): ObjectState = {
     // One pass: each key collects one slot per store reply (null where that store lacks the key)
     val nStores = storeStates.size
     val perKey = new java.util.HashMap[Key, Array[Segment]](
@@ -171,7 +176,8 @@ class KeyValueObjectReader(metadataOnly: Boolean, pointer: KeyValueObjectPointer
 
     val contents = builder.result()
 
-    new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial)
+    new KeyValueObjectState(pointer, revision, refcount, timestamp, readTime, ida, min, max, left, right, contents, partial,
+          reportedSize)
   }
 
 

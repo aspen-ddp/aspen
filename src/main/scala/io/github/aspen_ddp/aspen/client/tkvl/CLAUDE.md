@@ -22,7 +22,12 @@
 - `get` reads its tier-0 node with `readKeys` (partial: holds at most the key; minimum, maximum and link are kept). A
   partial node is never cached, never returned from `getContainingNode*`, and never reaches a write path.
   (`NodeEncoding.readForKey`, `TierEngine.lookupNode`; only `TierEngine.get` / `TieredKeyValueList.get` pass
-  `lookupOnly`. Root reads, tier >= 1 reads and restart refreshes stay full reads; DataObject trees read whole.)
+  `lookupOnly`, and `keyNodeForWrite`. Root reads, tier >= 1 reads and restart refreshes stay full reads; DataObject
+  trees read whole.)
+- `deleteByKeyRead` (KV only, `private[aspen]`, used by `DeletionFinalizationAction`) removes a key after a partial read
+  of its node, the root included (`TierEngine.keyNodeForWrite`), if the stores report the node larger than `SmallNode`
+  (`KeyValueObjectState.reportedSize`: the whole object's size, which `sizeOnStore` of a partial state is not). It
+  stages what `delete` would. A smaller node may be about to empty and goes through `delete`, which reads it whole
 - Root managers read the root through `RootManager.readRootState`. A tree reads as empty (not cached) only when its
   root node read fails with `InvalidObject.provesDeletion` and a fresh host read still names that node: the state a
   `deleteTree` leaves before it clears the root. A host naming a different root (a root reduction ran between the two

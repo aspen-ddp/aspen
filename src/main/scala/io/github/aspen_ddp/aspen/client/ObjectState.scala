@@ -199,9 +199,14 @@ class KeyValueObjectState(
                            val contents: Map[Key, KeyValueObjectState.ValueState],
                            /** True when produced by a partial read (KeySet or KeyRange). `contents` then
                              * holds only the entries that were requested, not the object's full contents */
-                           val partial: Boolean = false
+                           val partial: Boolean = false,
+                           /** The object's whole encoded size as the stores reported it with their replies, a partial
+                             * read's included. None for a state not restored from replies. Not part of equality */
+                           val reportedSize: Option[KeyValueObjectState.ReportedSize] = None
                          ) extends ObjectState(pointer, revision, refcount, timestamp, readTimestamp) {
 
+  /** The size of `contents` as a store encodes it: for a partial state, only of what was read (`reportedSize` has the
+    * whole object's) */
   def sizeOnStore: Int =
     def encodedValueSize(v: Value): Int =
       val sz = ida.calculateEncodedSegmentLength(v.bytes.length)
@@ -327,6 +332,11 @@ class KeyValueObjectState(
 }
 
 object KeyValueObjectState {
+
+  /** The smallest and largest whole size of the object among the stores whose replies held its restored revision. They
+    * differ while key updates, which leave that revision alone, are applied on some stores and not yet on others
+    */
+  final case class ReportedSize(smallest: Int, largest: Int)
 
   final case class ValueState(value: Value, revision: ObjectRevision, timestamp: HLCTimestamp) {
     override def hashCode = (java.util.Arrays.hashCode(value.bytes), revision, timestamp).##

@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.client.tkvl
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, KeyValueObjectPointer, ObjectId, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Key, KeyOrdering, KeyValueObjectPointer, ObjectId, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 import scribe.Logging
 
@@ -66,6 +66,20 @@ class TieredKeyValueList(val client: AspenClient,
     engine.set(key, value, requirement)
 
   def delete(key: Key)(using t: Transaction): Future[Unit] = engine.delete(key)
+
+  /** `delete`, reading only `key` of the node that holds it while the node is larger than `smallNode`. Such a node keeps
+    * other entries, so the update is the one `delete` stages: the key's removal, requiring its revision as read. A
+    * smaller node may be about to empty, which takes its entries and its neighbor's: `delete` reads it whole. The size
+    * can be out of date, as can the node `delete` reads: removals that run together may leave a node empty with
+    * nothing to unlink it, and only among small nodes. Stages nothing before the choice
+    */
+  private[aspen] def deleteByKeyRead(key: Key, smallNode: Int = SmallNode)(using t: Transaction): Future[Unit] =
+    engine.keyNodeForWrite(key).map(_.map(kvNode)).flatMap:
+      case Some(node) if node.reportedSize.exists(_.smallest > smallNode) =>
+        node.contents.get(key).foreach: vs =>
+          t.update(node.pointer, None, None, List(KeyValueUpdate.KeyRevision(key, vs.revision)), List(Delete(key)))
+        Future.unit
+      case _ => delete(key)
 
   /** `set`, with the update of the node holding `key` also requiring that node's revision as read. For transactions
     * that have no other pin (see `Pins`): the insert of an absent key carries only `DoesNotExist`, which a later
@@ -344,6 +358,9 @@ class TieredKeyValueList(val client: AspenClient,
 }
 
 object TieredKeyValueList {
+
+  /** A node no larger than this is read whole by `deleteByKeyRead`: that is cheap, and it may be about to empty */
+  private[aspen] val SmallNode: Int = 64 * 1024
 
   /** The guard items of `atRevision` and `absent`, each once. Throws `IllegalArgumentException` if a key is named
     * twice with different expectations (two revisions, or at a revision and absent)

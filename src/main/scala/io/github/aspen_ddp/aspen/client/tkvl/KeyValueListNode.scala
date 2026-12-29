@@ -16,6 +16,7 @@ import scala.util.{Failure, Success}
 
 /** `lastUpdate` is the object's timestamp as read (`KeyValueObjectState.timestamp`), which every update of the object
   * advances. None for a node not built from a read; such a node never splits at its end (`KeyValueListNode.endSplit`)
+  * `reportedSize` is the whole object's size as the stores reported it, which a partial node's `contents` do not show
   */
 class KeyValueListNode(val reader: ObjectReader,
                        val ida: IDA,
@@ -27,7 +28,8 @@ class KeyValueListNode(val reader: ObjectReader,
                        val contents: Map[Key, ValueState],
                        val tail: Option[KeyValueListPointer],
                        val storedMaximum: Option[Key] = None,
-                       val lastUpdate: Option[HLCTimestamp] = None) extends ListNode with Logging {
+                       val lastUpdate: Option[HLCTimestamp] = None,
+                       val reportedSize: Option[KeyValueObjectState.ReportedSize] = None) extends ListNode with Logging {
 
   given ExecutionContext = reader.client.clientContext
 
@@ -368,7 +370,7 @@ object KeyValueListNode extends Logging {
             kvos: KeyValueObjectState): KeyValueListNode = {
     new KeyValueListNode(reader, kvos.ida, pointer.pointer, ordering, pointer.minimum, kvos.revision,
       kvos.refcount, kvos.contents, kvos.right.map(v => KeyValueListPointer(v.bytes)), kvos.maximum,
-      Some(kvos.timestamp))
+      Some(kvos.timestamp), kvos.reportedSize)
   }
 
   // ---------------------------------------------------------------------------------------------------------------

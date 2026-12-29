@@ -93,6 +93,34 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     */
   private[tkvl] def lookupNode(key: Key): Future[Option[ListNode]] = containingNode(key, lookupOnly = true)
 
+  /** The tier-0 node containing `key` for a write of `key` alone, read partially (see `NodeEncoding.readForKey`), even
+    * when it is the root, which every other path reads whole. None if the tree has no root node or changed under the
+    * read: the caller then takes the ordinary write path, which handles both
+    */
+  private[tkvl] def keyNodeForWrite(key: Key): Future[Option[ListNode]] =
+    def descend(): Future[Option[ListNode]] = containingNode(key, write = true, lookupOnly = true)
+
+    val found =
+      if writeRoot.cache.root.isDefined then
+        descend()
+      else
+        writeRoot.readStoredRoot().flatMap: root =>
+          root.orootObject match
+            case None => Future.successful(None)
+            case Some(_) if root.tier > 0 => descend()
+            case Some(pointer) =>
+              val encoding = NodeEncoding(root.kind)
+              for
+                node <- encoding.readForKey(client, pointer, Key.AbsoluteMinimum, root.ordering, key,
+                  s"TKVL root node ${pointer.id}, for one key")
+                // A root that has split and not yet grown a tier has right neighbors
+                containing <- scanToContainingNode(client, encoding, node, key, lookupOnly = true)
+              yield
+                Some(containing)
+
+    found.recover:
+      case _: InvalidObject | _: BrokenTree => None
+
   def get(key: Key): Future[Option[Value]] =
     lookupNode(key).map(_.flatMap(_.get(key)))
 

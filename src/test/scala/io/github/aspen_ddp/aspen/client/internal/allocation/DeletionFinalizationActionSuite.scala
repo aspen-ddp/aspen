@@ -2,8 +2,9 @@ package io.github.aspen_ddp.aspen.client.internal.allocation
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{FullObject, Key, KeyValueObjectPointer, ObjectId, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.{ExclusiveRevisionLock, TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.server.FinalizationGates
@@ -70,3 +71,30 @@ class DeletionFinalizationActionSuite extends IntegrationTestSuite:
       (held, waited) should be ((2, 5))
       after should contain only false
       gate.holding should be (0)
+
+  // A node of 64 KiB or less is read whole; this many entries make it larger
+  atest("removals from a large allocation tree node do not read it whole"):
+    val filler = (1 to 1500).toList.map(_ => Key(UUID.randomUUID()))
+    var whole = Set[ObjectId]()
+    for
+      ptrs <- Future.sequence(List.fill(5)(allocate()))
+      _ <- waitForTransactionsToComplete()
+      pool <- client.getStoragePool(Radicle.poolId)
+      tree = pool.allocationTree
+      _ <- client.transactUntilSuccessful: tx =>
+        given Transaction = tx
+        tx.replaySafe("test")
+        tree.prepareUpdates(filler.map(k => TKVLInsert(k, Value(new Array[Byte](40)))), Nil)
+      _ <- waitForTransactionsToComplete()
+      node <- tree.getContainingNode(Key(ptrs.head.id.toBytes)).map(_.get)
+      _ = net.observeRead = r => if r.readType == FullObject() then net.synchronized { whole += r.objectPointer.id }
+      finalizers = ptrs.map(p => new Finalizer(List(action(p)), None))
+      _ <- Future.sequence(finalizers.map(_.complete))
+      _ = net.observeRead = _ => ()
+      _ <- waitForTransactionsToComplete()
+      after <- Future.sequence(ptrs.map(hasEntry))
+      kept <- Future.sequence(filler.take(20).map(tree.get))
+    yield
+      whole should not contain ObjectId(node.nodeUUID)
+      after should contain only false
+      kept.forall(_.isDefined) should be (true)

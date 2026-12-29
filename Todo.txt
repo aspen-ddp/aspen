@@ -2,11 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Split the FSIF allocation bitmap object into a configurable number of segment bitmaps, default to 25. When allocating,
-choose a segment at random to allocate from. This should reduce the contention for concurrent allocate/delete
-operations. A single transaction allocating multiple objects from the same FSIF pool should re-use the chosen segment
-bitmap unless insufficient space is available. This reduces the chance for conflict and reduces reads.
-
 Consider: shorten the last failing stretches of clean-up transactions under a bulk delete. The target was that no
 transaction, retried promptly, keeps failing for more than about 30 s.
    - Measured 2026-12-28 with amoebas3's bulk delete of 80,000 S3 objects (three hosts in one machine, one pool of

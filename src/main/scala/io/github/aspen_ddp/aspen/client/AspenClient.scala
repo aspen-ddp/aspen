@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.client
 
+import io.github.aspen_ddp.aspen.client.internal.allocation.FsifIndexPartition
 import io.github.aspen_ddp.aspen.client.internal.pool.SimpleStoragePool
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, TransactionBuilder}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
@@ -288,8 +289,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
 
   /** @param metadataGroup the metadata group whose pools hold the new pool's ErrorTree and AllocationTree, or
     *                      `None` to keep them in the bootstrap pool
+    * @param allocationBitmaps see `createNewStoragePool`. Used for FSIF pools only
     */
-  protected def createStoragePool(config: StoragePoolState, metadataGroup: Option[AllocationGroupId]): Future[PoolId]
+  protected def createStoragePool(config: StoragePoolState,
+                                  metadataGroup: Option[AllocationGroupId],
+                                  allocationBitmaps: Int): Future[PoolId]
 
   /** Creates a new allocation group.
     *
@@ -445,6 +449,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     * @param metadataGroup the metadata group whose pools hold the new pool's ErrorTree and AllocationTree, or
     *                      `None` for the default one (`getDefaultMetadataGroupId`). Fails with `NotAMetadataGroup`,
     *                      before any transaction, if the group is not a metadata group.
+    * @param allocationBitmaps the number of objects the allocation bitmap of an FSIF pool is split over, 1 to 256,
+    *                          or `None` for the default of 25. A pool gets no more than its segmentCount. Transactions
+    *                          that allocate from or delete in different ones do not wait for each other. Fixed for the
+    *                          pool's lifetime. Fails with `IllegalArgumentException`, before any transaction, if it is
+    *                          out of range or given for another backend.
     * @throws IllegalArgumentException (immediately, before any state changes) if `maxSliceSize` or the backend's
     *                                  `maxSliceSize` is smaller than `ida.minSliceSize`, since such a limit admits
     *                                  no objects at all
@@ -455,7 +464,8 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                            backendConfig: BackendConfig,
                            storageDeviceSet: StorageDeviceSetId,
                            maximumStoreSize: Long,
-                           metadataGroup: Option[AllocationGroupId] = None): Future[PoolId] =
+                           metadataGroup: Option[AllocationGroupId] = None,
+                           allocationBitmaps: Option[Int] = None): Future[PoolId] =
     given ExecutionContext = this.clientContext
 
     def resolvedGroup: Future[Option[AllocationGroupId]] =
@@ -467,8 +477,18 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
           throw NotAMetadataGroup(groupId)
         Some(groupId)
 
-    createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
-      isMetadataPool = false, metadataGroup = resolvedGroup)
+    val refusal = allocationBitmaps.flatMap: count =>
+      backendConfig match
+        case _: FsifConfig if count >= 1 && count <= FsifIndexPartition.MaxBitmaps => None
+        case _: FsifConfig => Some(s"allocationBitmaps must be in [1, ${FsifIndexPartition.MaxBitmaps}]: $count")
+        case _ => Some(s"allocationBitmaps applies only to FSIF pools, not to ${backendConfig.backendName}")
+
+    refusal match
+      case Some(reason) => Future.failed(IllegalArgumentException(reason))
+      case None =>
+        createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
+          isMetadataPool = false, metadataGroup = resolvedGroup,
+          allocationBitmaps = allocationBitmaps.getOrElse(FsifIndexPartition.DefaultBitmaps))
 
   /** Creates a new metadata pool: one that holds the metadata trees of other pools and may join only metadata
     * groups. Its own trees live in the bootstrap pool. Arguments are as for `createNewStoragePool`.
@@ -493,7 +513,8 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                             storageDeviceSet: StorageDeviceSetId,
                             maximumStoreSize: Long,
                             isMetadataPool: Boolean,
-                            metadataGroup: => Future[Option[AllocationGroupId]]): Future[PoolId] =
+                            metadataGroup: => Future[Option[AllocationGroupId]],
+                            allocationBitmaps: Int = FsifIndexPartition.DefaultBitmaps): Future[PoolId] =
     maxSliceSize.foreach: limit =>
       if limit < ida.minSliceSize then
         throw new IllegalArgumentException(
@@ -538,7 +559,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
         maximumStoreSize,
         isMetadataPool = isMetadataPool
       )
-      _ <- createStoragePool(config, group)
+      _ <- createStoragePool(config, group, allocationBitmaps)
     yield
       poolId
       

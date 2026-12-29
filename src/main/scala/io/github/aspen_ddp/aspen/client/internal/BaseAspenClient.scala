@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.client.internal
 
-import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition, PoolObjectAllocator}
+import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, PoolObjectAllocator}
 import io.github.aspen_ddp.aspen.server.store.backend.FsifConfig
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager, SnapshotReader}
@@ -600,7 +600,8 @@ abstract class BaseAspenClient(
         prepare(tx)
 
   override protected def createStoragePool(config: StoragePoolState,
-                                           metadataGroup: Option[AllocationGroupId]): Future[PoolId] =
+                                           metadataGroup: Option[AllocationGroupId],
+                                           allocationBitmaps: Int): Future[PoolId] =
     // Metadata pools' trees live in the bootstrap pool, every other pool's in a metadata group
     require(config.isMetadataPool == metadataGroup.isEmpty,
       s"Pool ${config.name}: isMetadataPool=${config.isMetadataPool} but metadataGroup=$metadataGroup")
@@ -643,7 +644,7 @@ abstract class BaseAspenClient(
           // metadata allocator as the trees
           strategyEntries <- config.backendConfig match
             case FsifConfig(_, segmentCount) =>
-              FsifIndexAllocationStrategy.prepareBitmaps(segmentCount, FsifIndexPartition.DefaultBitmaps, treeAlloc)
+              FsifIndexAllocationStrategy.prepareBitmaps(segmentCount, allocationBitmaps, treeAlloc)
             case _ => Future.successful(Map[Key, Value]())
 
           poolPtr <- alloc.allocateKeyValueObject(Map(

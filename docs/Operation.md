@@ -421,7 +421,8 @@ Options:
 * `--cell-size <bytes>` sets the row cell size for `random-access-reed-solomon` (default 16).
 * `--metadata-group <group-name>` chooses the metadata group that keeps track of the pool's content. See
   [Metadata Pools](#metadata-pools).
-* `--backend`, `--max-object-size` and `--segment-count` select and size the backend. See [FSIF Pools](#fsif-pools).
+* `--backend`, `--max-object-size`, `--segment-count` and `--allocation-bitmaps` select and size the backend. See
+  [FSIF Pools](#fsif-pools).
 
 Whatever the limits, no object may exceed 8 MiB, and no transaction may send more than 32 MiB to a single DataStore.
 Clients reject transactions over either cap when building them (see "Object Size Limits" in the
@@ -449,6 +450,12 @@ Both values are fixed when the pool is created. Every object occupies a whole se
 use these pools for objects of widely varying sizes. Key-value objects work but are inefficient. The file grows as needed
 and shrinks again when objects are deleted. If the device runs out of space, the DataStore holds its writes until
 space is available and continues to serve reads.
+
+The segments in use are recorded in several bitmap objects in the pool's metadata group. Each allocation uses one of
+them, chosen at random, and each deletion the one its object came from. Transactions that use the same one may wait for
+each other or be retried. `--allocation-bitmaps <n>` sets their number, from 1 to 256 (default 25, and never more than
+the segment count). It is also fixed when the pool is created. A higher number helps when many clients allocate and
+delete at once; a nearly full pool may have to read several of them to find a free segment.
 
 The segment size is also an object size limit. An allocation group must therefore be created with a compatible
 `--max-slice-size` before an `fsif` pool can join it (see below).

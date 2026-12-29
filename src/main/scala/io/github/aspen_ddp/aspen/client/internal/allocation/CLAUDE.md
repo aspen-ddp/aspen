@@ -1,8 +1,13 @@
 ### Allocation
 - Pool/group rules and the metadata layout: `common/metadata/CLAUDE.md`
-- FSIF pools use `FsifIndexAllocationStrategy`: a per-pool bitmap KeyValue object in the metadata group; bits are
-  set/cleared in the transaction, or by a system DurableTask after `Transaction.deferAllocationRelease()`
-  (`FsifReleaseIndicesTask`: one task per transaction, covering all its FSIF pools). Metadata pools can't use FSIF
+- FSIF pools use `FsifIndexAllocationStrategy`: the allocated indices are tracked in several bitmap KeyValue objects in
+  the metadata group (25 by default, `create-pool --allocation-bitmaps`, fixed at creation), each covering a contiguous
+  range of the indices (`FsifIndexPartition`). Several, because stores persist the commits to one object one at a time
+  whatever keys they touch. A transaction allocates from one bitmap, chosen at random, until it is full, and reads only
+  those it allocates from or frees in. Bits are set/cleared in the transaction, so a deletion updates every bitmap its
+  objects came from, or by a system DurableTask after `Transaction.deferAllocationRelease()`
+  (`FsifReleaseIndicesTask`: one task per transaction, covering all its FSIF pools, one bitmap per step). The pool
+  state names the bitmaps; their number is stored nowhere else. Metadata pools can't use FSIF
 - A pool's allocation strategy lives on its `StoragePool`, and `AspenClient.getStoragePool` caches the load's
   Future, so concurrent callers (the commit hooks included) share one instance. Building a second `StoragePool` for
   the same pool would give it a second strategy that the commit hooks never call

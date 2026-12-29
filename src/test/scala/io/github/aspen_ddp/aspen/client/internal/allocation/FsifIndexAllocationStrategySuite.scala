@@ -18,7 +18,7 @@ import io.github.aspen_ddp.aspen.common.util.{byte2int, byte2uuid}
 import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry, SteppedDurableTask}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
-import io.github.aspen_ddp.aspen.server.store.backend.{FsifConfig, MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig, MapBackend, RocksDBConfig}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -680,6 +680,37 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
         bitmap.contents.values.foreach: vs =>
           vs.value.bytes.foreach(_ should be(0.toByte))
       pool.allocationStrategy shouldBe a[FsifIndexAllocationStrategy.Strategy]
+
+  private def createPool(name: String, backend: BackendConfig, allocationBitmaps: Option[Int]): Future[PoolId] =
+    client.createNewStoragePool(name, ida, None, backend, StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L,
+      allocationBitmaps = allocationBitmaps)
+
+  private def bitmapCount(poolId: PoolId): Future[Int] =
+    readPoolState(poolId).map: kvos =>
+      FsifIndexAllocationStrategy.decodeConfig(
+        kvos.contents(StoragePoolState.AllocationStrategyConfigKey).value.bytes)._2.size
+
+  atest("a new FSIF pool has the bitmaps asked for, but no more than indices"):
+    for
+      asked <- createPool("fsif-asked", FsifConfig.forObjectSize(ida, 4096, 3000), Some(4))
+      small <- createPool("fsif-small", FsifConfig.forObjectSize(ida, 4096, 3), None)
+      askedCount <- bitmapCount(asked)
+      smallCount <- bitmapCount(small)
+    yield
+      askedCount should be(4)
+      smallCount should be(3)
+
+  atest("a number of bitmaps that is out of range or not for FSIF is refused before anything is created"):
+    val fsif = FsifConfig.forObjectSize(ida, 4096, 3000)
+    for
+      zero <- createPool("fsif-refused", fsif, Some(0)).failed
+      tooMany <- createPool("fsif-refused", fsif, Some(257)).failed
+      rocks <- createPool("fsif-refused", RocksDBConfig(), Some(4)).failed
+      created <- createPool("fsif-refused", fsif, Some(1))
+      count <- bitmapCount(created)
+    yield
+      List(zero, tooMany, rocks).foreach(_ shouldBe an[IllegalArgumentException])
+      count should be(1)
 
   atest("a new RocksDB pool has no allocation strategy"):
     for

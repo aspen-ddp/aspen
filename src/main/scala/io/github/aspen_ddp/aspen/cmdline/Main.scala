@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.cmdline
 
+import io.github.aspen_ddp.aspen.client.internal.allocation.FsifIndexPartition
 import io.github.aspen_ddp.aspen.client.*
 import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventLogEntry, EventLogReader}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
@@ -347,6 +348,14 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
           else failure(s"--segment-count must be positive, got $x")).
         action((x, c) => c.copy(segmentCount = Some(x))),
 
+      opt[Int]("allocation-bitmaps").valueName("<n>").
+        text(s"Objects the allocation bitmap of an fsif pool is split over, 1 to ${FsifIndexPartition.MaxBitmaps} " +
+          s"(default ${FsifIndexPartition.DefaultBitmaps}). More let more allocations and deletions run side by side").
+        validate(x =>
+          if x >= 1 && x <= FsifIndexPartition.MaxBitmaps then success
+          else failure(s"--allocation-bitmaps must be 1 to ${FsifIndexPartition.MaxBitmaps}, got $x")).
+        action((x, c) => c.copy(allocationBitmaps = Some(x))),
+
       arg[Long]("<maximum-store-size>").optional().text("Maximum per-store size in bytes (0 = default/unbounded)").
         action((x, c) => c.copy(maximumStoreSize = x)),
     )
@@ -631,7 +640,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c =>
         val ida = createIDA(c)
         create_pool(c.session, c.newPoolName, ida, c.deviceSetName, c.maximumStoreSize, c.maxSliceSize,
-          poolBackendConfig(c, ida), c.metadataGroup)),
+          poolBackendConfig(c, ida), c.metadataGroup, allocationBitmaps = c.allocationBitmaps)),
     Command("create-metadata-pool", "Creates a new storage pool that holds other pools' metadata", createMetadataPoolArgs,
       c =>
         val ida = createIDA(c)
@@ -751,8 +760,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         Left("--backend fsif is not supported for metadata pools")
       else
         Right(())
-    else if c.maxObjectSize.nonEmpty || c.segmentCount.nonEmpty then
-      Left("--max-object-size and --segment-count apply only to --backend fsif")
+    else if c.maxObjectSize.nonEmpty || c.segmentCount.nonEmpty || c.allocationBitmaps.nonEmpty then
+      Left("--max-object-size, --segment-count and --allocation-bitmaps apply only to --backend fsif")
     else
       Right(())
 
@@ -1185,7 +1194,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                   maxSliceSize: Option[Int] = None,
                   backendConfig: BackendConfig = RocksDBConfig(),
                   metadataGroupName: Option[String] = None,
-                  metadataPool: Boolean = false): Int = {
+                  metadataPool: Boolean = false,
+                  allocationBitmaps: Option[Int] = None): Int = {
 
     configureLogging()
 
@@ -1206,7 +1216,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         if metadataPool then
           client.createNewMetadataPool(poolName, ida, maxSliceSize, backendConfig, setId, maximumStoreSize)
         else
-          client.createNewStoragePool(poolName, ida, maxSliceSize, backendConfig, setId, maximumStoreSize, groupId)
+          client.createNewStoragePool(poolName, ida, maxSliceSize, backendConfig, setId, maximumStoreSize, groupId,
+            allocationBitmaps)
     yield poolId
 
     // Translate the known failure modes into human-readable messages. The client's retry

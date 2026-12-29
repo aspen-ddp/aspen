@@ -795,6 +795,17 @@ class MainSuite extends CommandLineProgramTests:
       parse("--backend", "lmdb") shouldBe None
       parse("--backend", "fsif", "--max-object-size", "0", "--segment-count", "100") shouldBe None
 
+  test("create-pool --allocation-bitmaps takes 1 to 256, with --backend fsif only"):
+    val fsif = poolArgs ++ Seq("--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100")
+    def bitmaps(args: Seq[String]) = parseCmd("create-pool", args*).map(_.allocationBitmaps)
+    bitmaps(fsif) shouldBe Some(None)
+    bitmaps(fsif ++ Seq("--allocation-bitmaps", "10")) shouldBe Some(Some(10))
+    bitmaps(fsif ++ Seq("--allocation-bitmaps", "256")) shouldBe Some(Some(256))
+    bitmaps(fsif ++ Seq("--allocation-bitmaps", "0")) shouldBe None
+    bitmaps(fsif ++ Seq("--allocation-bitmaps", "257")) shouldBe None
+    bitmaps(poolArgs ++ Seq("--allocation-bitmaps", "10")) shouldBe None
+    parseCmd("create-metadata-pool", (poolArgs ++ Seq("--allocation-bitmaps", "10"))*) shouldBe None
+
   test("create-pool accepts --backend fsif"):
     withTempDir("parse-fsif-accepted"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")

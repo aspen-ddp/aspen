@@ -85,6 +85,9 @@
   another instance's `splitTree` can commit into a node that moved to the new tree, as the split did not write it
   (amoebafs `ContentTrees` caches no upper tiers for such writes). The finalization actions decode their root managers,
   which read with the client
+- A read that times out (`ReadTimeout`, only with a timed reader) fails a descent at once with that error: no other
+  candidate is tried, and nothing is evicted or cleared. Any other failed read of a child sends the descent to the next
+  candidate to the left (`TierEngine.fetchNode`)
 - The entry walks (`foreach*`, through `TierEngine.walk`) survive joins: a right-neighbour read that fails because a
   join deleted the neighbour (often caused by `fn` itself deleting what it visits) descends again to the node holding
   the last visited key and continues after it, up to `MaxJoinRaceRestarts` restarts in a row without a visited key.

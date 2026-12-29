@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectAllocator, ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectAllocator, ObjectReader, ReadTimeout, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, ObjectId, ObjectPointer, ObjectRevision, Value}
 
 import scribe.Logging
@@ -835,7 +835,8 @@ object TierEngine:
     * means P is behind a split, and a child that cannot be read means P points at a node a join deleted. Either way P
     * is evicted from `cache` (dropping the cached root, if P is the root node) and the descent carries on as without
     * a cache: a scan right on targetTier, or the next candidate. A child of a later candidate is not expected to hold
-    * `target`, so only a failed read of it evicts P. A predecessor search (linksTo) skips the range check, since it
+    * `target`, so only a failed read of it evicts P. A read that times out fails the descent at once and evicts
+    * nothing: only a reader with a limit sees one. A predecessor search (linksTo) skips the range check, since it
     * deliberately descends to the left of `target`.
     */
   private def descend(reader: ObjectReader,
@@ -870,12 +871,14 @@ object TierEngine:
         } else {
           val (minimum, pointer) = candidates.head
           val forKey = if lookupOnly && currentTier - 1 == 0 then Some(target) else None
-          fetchNode(reader, encoding, ordering, currentTier - 1, minimum, pointer, blacklist, cache, forKey) foreach {
-            case Left(blklst) =>
+          fetchNode(reader, encoding, ordering, currentTier - 1, minimum, pointer, blacklist, cache, forKey) onComplete {
+            // The other candidates' reads would most likely time out as well, one after another
+            case Failure(err) => p.failure(err)
+            case Success(Left(blklst)) =>
               if !blacklist.contains(pointer.id) then
                 cache.stale(currentTier, currentNode)
               rtry(candidates.tail, blklst, false)
-            case Right(next) =>
+            case Success(Right(next)) =>
               if first && linksTo.isEmpty && !next.keyInRange(target) then
                 cache.stale(currentTier, currentNode)
               descend(reader, encoding, currentTier-1, targetTier, ordering, target,
@@ -908,6 +911,7 @@ object TierEngine:
   }
 
   /** The node `pointer` names, on `tier`, or Left with it added to `blacklist` if it is blacklisted or cannot be read.
+    * A read that times out fails the result instead: it says nothing about the node.
     * On tier >= 1 a node in `cache` is returned without a read, and a node read is put in it unless the cache was
     * cleared during the read. With `forKey` (tier 0 only) the node is read partially, for that key alone
     * (`NodeEncoding.readForKey`), and is not offered to `cache`.
@@ -940,6 +944,7 @@ object TierEngine:
             case Some(key) => Future.delegate(encoding.readForKey(reader, pointer, minimum, ordering, key, comment))
             case None => Future.delegate(encoding.read(reader, pointer, minimum, ordering, comment))
           read onComplete {
+            case Failure(err: ReadTimeout) => p.failure(err)
             case Failure(_) => p.success(Left(blacklist + pointer.id))
             case Success(node) =>
               if forKey.isEmpty then

@@ -1,8 +1,10 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
+import io.github.aspen_ddp.aspen.client.ReadTimeout
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectPointer}
 
 import scala.collection.immutable.TreeMap
+import scala.concurrent.duration.DurationInt
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A tree instance reused across operations caches its upper tiers. These tests run a warm instance against changes
@@ -100,6 +102,16 @@ class TierCacheTreeSuite extends TreeKindSuiteBase with org.scalatest.ParallelTe
       _ <- waitForTransactionsToComplete()
     yield
       (f, b)
+
+  /** A default-cached instance of the fixture's tree whose reads time out soon */
+  private def timed(f: Fixture): (KVObjectRootManager, Tree) =
+    val rm = new KVObjectRootManager(client, f.otherRm.treeKey, f.otherRm.pointer, TierCache.default(),
+      readWith = Some(client.withReadTimeout(200.millis)))
+    (rm, open(f.kind, rm))
+
+  /** Runs `f` with the reads of `nodes` left unanswered */
+  private def silencing[T](nodes: List[ListNode])(f: => Future[T]): Future[T] =
+    net.withObjectReadsSilenced(nodes.map(_.pointer.id).toSet)(f)
 
   for kind <- TreeKind.values do
 
@@ -336,3 +348,46 @@ class TierCacheTreeSuite extends TreeKindSuiteBase with org.scalatest.ParallelTe
         assert(tiers2 == 2)
         assert(values == initial.map(bytesOf))
         assert(entries == expectedEntries(initial))
+
+    // ---- Reads that time out ----
+
+    atest(s"$kind: a lookup whose tier-0 read times out fails at once and leaves the cache alone"):
+      for
+        f <- fixture(kind)
+        (rm, tree) = timed(f)
+        _ <- tree.get(initial.last)
+        tiers <- f.tiers
+        parent = tiers(1).last
+        leaf = holding(tiers.last, initial.last)
+        (err, reads) <- counted(silencing(tiers.last)(tree.get(initial.last).failed))
+      yield
+        err shouldBe a [ReadTimeout]
+        reads.keySet shouldBe Set(leaf.pointer.id)
+        rm.cache.root.isDefined shouldBe true
+        rm.cache.node(1, parent.pointer.id).isDefined shouldBe true
+
+    atest(s"$kind: a lookup whose tier-1 read times out tries no other tier-1 node"):
+      for
+        f <- fixture(kind)
+        (_, tree) = timed(f)
+        tiers <- f.tiers
+        (err, reads) <- counted(silencing(tiers(1))(tree.get(initial.last).failed))
+      yield
+        tiers(1).size should be > 1
+        err shouldBe a [ReadTimeout]
+        reads.keySet.intersect(tiers(1).map(_.pointer.id).toSet) shouldBe Set(tiers(1).last.pointer.id)
+
+    atest(s"$kind: one unreadable node leaves lookups of keys in other nodes working"):
+      for
+        f <- fixture(kind)
+        (_, tree) = timed(f)
+        tiers <- f.tiers
+        leaf = holding(tiers.last, initial.last)
+        (err, found) <- silencing(List(leaf)):
+                          for
+                            err <- tree.get(initial.last).failed
+                            found <- tree.get(initial.head)
+                          yield (err, found)
+      yield
+        err shouldBe a [ReadTimeout]
+        found shouldBe bytesOf(initial.head)

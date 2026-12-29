@@ -2,10 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Bound the tree reads of repair while a metadata pool cannot be read (found 2026-12-28 by reading). A suspect's lookup
-is given up after 15 s and a scan after 90 s, but the reads they started keep running, so they add up for as long as
-the outage lasts. A read timeout on the tree reads (withReadTimeout) may be enough.
-
 Make recording object deletions cheaper. A burst of them filled a host's heap (found 2026-12-26 by lucene-aspen, which
 frees files in groups of up to 64) until DeletionFinalizationAction got a limit on how many run at once. Each deleted object gets its own DeletionFinalizationAction, and each action reads the whole tier-0 node of
 the pool's allocation tree (up to 1 MiB, from every store, and again from a store whose reply still holds a lock of a

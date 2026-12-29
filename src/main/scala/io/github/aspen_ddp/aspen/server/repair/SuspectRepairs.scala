@@ -73,8 +73,8 @@ final class SuspectRepairs(storeId: StoreId, val suspects: SuspectSet, lookups: 
 
 object SuspectRepairs:
 
-  /** How long a lookup may take. Tree reads have no limit of their own, and one that hangs would end its store's
-    * lookups
+  /** How long a lookup may take. Each of its reads times out by itself (RepairReads), but it makes several, and the
+    * store's other lookups wait for it
     */
   val SuspectLookupTimeout: FiniteDuration = 15.seconds
 

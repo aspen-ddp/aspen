@@ -1,5 +1,5 @@
 ### Repair
-- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`,
+- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`, `RepairReads.scala` (timed reads),
   `Lap.scala` (where each tree's walk is), `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
   `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`,
   `SuspectSet.scala`, `SuspectRepairs.scala` (repairs out of the scan's order)
@@ -26,7 +26,7 @@
   at the beginning. Neither `Lap` nor `DeferralState` may hold anything per entry passed: a backlog can be millions of
   entries. A failed tree
   read fails the scan and keeps the position, and a scan cut off keeps it too. But after a part whose walk read the
-  tree and reached no entry (its read failed, or hung past the scan's deadline) the next one starts at the beginning, so
+  tree and reached no entry (its read failed or timed out) the next one starts at the beginning, so
   an unreadable node does not keep the entries before it waiting. A part that reached an entry keeps the position even
   if no permit was free for it, and so does one that never read. A cancelled scan moves only its own `Lap.Part`: it
   starts no part and finishes no lap, as the next scan may be under way
@@ -42,7 +42,7 @@
 - The ErrorTree part starts no entry once `StoreRepairer.ErrorTreeShare` (60 s) of the scan has passed, waits for those
   under way, and leaves the rest of the scan to the UnackedCommits part: new ErrorTree entries keep landing ahead of the
   walk under load. A scan that saw entries in a part cut off by its share or by the scan's deadline
-  (`ScanResult.cutOff`; a `ScanTimedOut` that had seen any) is due again at the next tick (`ScanState.advance`)
+  (`ScanResult.cutOff`; a `ScanTimedOut`, or a `ReadTimeout` of a walk, that had seen any) is due again at the next tick (`ScanState.advance`)
 - Order for each object (`StoreRepairer.repairClaimed`): claim, permit, repair, release both, then queue the entry's
   delete. Never wait for a claim while holding a permit or another claim. An ErrorTree entry whose object is claimed is
   counted deferred and left; an UnackedCommits entry's object and a sweep's node wait for the claim. A queued claim or
@@ -149,8 +149,8 @@
   as incomplete too. The sweep never moves the scan's pacing. When a scan and a sweep are both due on a tick,
   `scanOne` runs the sweep after the entry scan settles (success or failure), each under its own deadline
   (`ScanDeadline`, `SweepDeadline`, 90 s), in the same scan slot. A missed untracked write is therefore healed within
-  about one sweep interval plus a tick. While the bootstrap pool is unreadable, each sweep runs to its 90 s deadline,
-  so a bootstrap store holds a scan slot for most of each retry interval (there are only IDA-width such stores)
+  about one sweep interval plus a tick. While the bootstrap pool is unreadable, each sweep ends at its first
+  read that times out (15 s)
 - Write holds (repair-process 8.4; design `docs/superpowers/specs/2026-12-12-hot-object-repair-write-hold-design.md`):
   an entry-scan pass (`HoldWhen.LockDeferred`; the bootstrap sweep only when behind, `HoldWhen.Behind`) whose first
   reconcile is lock-deferred (`deferredKeys` non-empty or `objectLevelDeferred`) escalates in the same pass to
@@ -207,12 +207,16 @@
   type is acted on only for a proven deletion. A listed object's repair read can find it deleted too (its
   DeletionFinalizationAction not yet run): `repairListed` drops it on the same proof, with no age gate, and defers on an
   `InvalidObject` short of one (repair-process 9.2)
-- Timed object reads: `readObject` goes through `client.withReadTimeout(objectReadTimeout)` (default
+- Timed reads: every read of a repair goes through `RepairReads`, whose reads each time out after `objectReadTimeout` (default
   `StoreRepairer.ObjectReadTimeout`, 15 s, well under `ScanDeadline`). An object that cannot be restored now (below
   its read threshold, an allocation parked past expiry, a key that stays `NotRestorable`) fails with `ReadTimeout`
   and its entry is deferred (`repairListed`, and `repairAbsent`'s catch-all), so it costs one bounded wait per lap
-  and the scan goes on to later entries. Tree reads stay untimed: the scan deadline bounds a walk's, `RepairDeadline` an
-  `allocationTree.get`, and `SuspectLookupTimeout` a lookup's. The reads themselves go on until the tree is readable
+  and the scan goes on to later entries. The metadata trees, the
+  ownership check, the policy and the limits are read the same way, so an outage of a metadata pool adds up no reads
+  (repair-process 12.7). `RepairReads.trees` are repair's own trees: never read a `StoragePool`'s trees or call the
+  client's untimed lookups (`getStoragePoolState`, `getStoragePoolPointer`) here. Those trees must stay untimed, since
+  finalization actions and recovered votes rely on it, and trees with different readers cannot share a `TierCache`.
+  Entry deletes write through the same trees and read untimed, as all tree writes do
 - A repair write that meets a foreign occupant of the object's slot (`backend.RepairSlotOccupied`, FSIF slot reuse
   over a missed delete) drops the occupant with an id-checked `repairDelete` once the AllocationTree does not list it
   and a re-read of the object, taken after the occupant was found, shows it still live (`stillLive`: restored with no

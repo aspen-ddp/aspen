@@ -263,7 +263,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
               .map: handled =>
                 if handled then part.done(key) else stopped = true
 
-        // Told beforehand, as a read that hangs never returns. A part stopped by now reads nothing
+        // Told beforehand, as the scan may be cut off during a read. A part stopped by now reads nothing
         if !stop() then part.walking()
         tree.foreachInRange(List(min, part.from).max(using ByteArrayKeyOrdering), max,
             (_, key, value) =>
@@ -493,7 +493,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
                     state: StoreRepairState, stopped: () => Boolean): Future[Future[Boolean]] =
     val fence = OwnershipFence(storeId)
 
-    // Bounded, as neither read has a limit of its own
+    // Bounded as a whole: each of its reads has a limit of its own
     def ownedTrees: Future[Option[RepairTrees]] =
       stepDeadlines.within(RepairDeadline, s"ownership check for suspect entry $key on $storeId"):
         fence.stillOwned().flatMap: owned =>

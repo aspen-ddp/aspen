@@ -362,8 +362,7 @@ object RepairService:
 
   /** The sweep of a bootstrap store's tree nodes runs as its own step so the entry scan cannot starve it. A cut-off
     * sweep counts as needing another pass and the next one starts from the beginning. While the bootstrap pool is
-    * unreadable each sweep runs to this deadline, so a bootstrap store holds a scan slot for most of each retry
-    * interval; there are only IDA-width bootstrap stores.
+    * unreadable each sweep ends at its first read that times out (RepairReads).
     */
   val SweepDeadline: FiniteDuration = FiniteDuration(90, SECONDS)
 

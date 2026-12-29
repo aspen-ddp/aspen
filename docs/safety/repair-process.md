@@ -200,6 +200,7 @@ scanOne(store):
     kept = keptOf(store)                   -- the store's DeferralState and StoreRepairState
     (found, cutOff) = withDeadline(90 s)(StoreRepairer.scan(store, policy, kept.deferral, control, kept.repair))
       on ScanTimedOut: control.cancel(); (found, cutOff) = (control.sawEntries, true)
+      on ReadTimeout: (found, cutOff) = (control.sawEntries, true)          -- a read of the walk gave up (12.7)
       on any other failure: (false, false)
     scanStates[store] = ScanState.advance(prev, now, found, cutOff, policy)
   if sweep due (after the scan settles):
@@ -224,7 +225,7 @@ afresh (above), and both its laps start at the beginning.
 
 | Outcome | Next interval |
 |---------|---------------|
-| Cut off after seeing an entry: a part's walk stopped by the ErrorTree share (5.1), or the scan timed out | none: due at the next tick, to go on where it stopped |
+| Cut off after seeing an entry: a part's walk stopped by the ErrorTree share (5.1), or the scan, or a read of its walk, timed out | none: due at the next tick, to go on where it stopped |
 | Any other scan that saw an entry in either tree (repaired, deferred or skipped), or whose UnackedCommits part was held up by entries of earlier scans (5.3) | floor |
 | Clean scan, or a failed one, or one timed out before seeing any entry | `min(2 * current, cap)`, at least floor |
 
@@ -244,7 +245,7 @@ Sweep intervals are jittered the same way; like the floor, one below the tick ac
 | Bound | Value | Code |
 |-------|-------|------|
 | Concurrent store scans per host | 4 by default | `HostRepairLimits` |
-| Scan deadline, bootstrap sweep deadline | 90 s each (`ScanDeadline`, `SweepDeadline`): a read of an unavailable object never fails, so without a bound one sick pool would wedge the single-flight sweep | `RepairService.withDeadline` |
+| Scan deadline, bootstrap sweep deadline | 90 s each (`ScanDeadline`, `SweepDeadline`): each read times out (12.7), but a scan makes many, and the reads and commit of an entry delete have no limit, so without a bound one sick pool could wedge the single-flight sweep | `RepairService.withDeadline` |
 | Metadata reads (policy, limits) | 15 s | `MetadataDeadline` |
 | Entries repaired at once by one scan | 8; the walk waits for a free slot. An UnackedCommits entry's objects go one at a time | `StoreRepairer.MaxEntriesPerScan`, `EntrySlots`; `repairUnackedObjects` |
 | ErrorTree share of a scan | no ErrorTree entry is started once 60 s of the scan have passed | `StoreRepairer.ErrorTreeShare` |
@@ -344,8 +345,8 @@ part that reached an entry keeps the position, even if no permit was free for it
 
 Each tree normally has a share of every scan because ObjectIds are random: under a steady load new ErrorTree entries
 keep landing ahead of the walk, and without `ErrorTreeShare` the UnackedCommits entries might wait until the load
-stops. The share stops only new entries: ErrorTree work still running at 60 s, such as a repair whose
-`allocationTree.get` hangs, is waited for and can use up the rest of the scan (13).
+stops. The share stops only new entries: ErrorTree work still running at 60 s, such as a repair
+parked on a busy store, is waited for and can use up the rest of the scan (13).
 
 ### 5.2 ErrorTree entry (phase A): `repairErrorEntry`
 
@@ -1378,21 +1379,29 @@ but the object was unreadable already.
 
 ### 12.7 Trees unavailable (metadata pool degraded)
 
-- A tree walk hangs: the 90 s deadline cancels the scan. A scan that had seen no entry backs off; one that had is due
-  at the next tick and keeps its DeferralState. A part that had reached an entry resumes at the bad node, hangs there
-  having reached none, and the part after that starts at the beginning (5.1), so the entries before the node are still
-  repaired. `ErrorTreeShare` is checked only between reads, so an ErrorTree walk that hangs uses up the scan and its
-  UnackedCommits part does not start (13).
-- An `allocationTree.get` hangs: that repair is given up after `RepairDeadline`, and its entry stays.
-- A tree walk fails (a node read fails other than by a join race): the scan ends once the entries it started have
+Repair reads the metadata trees, the pool's state (the ownership check, the policy) and the host's (the limits) through
+`RepairReads`: each read gives up after `ObjectReadTimeout` (15 s) with `ReadTimeout` and leaves nothing running, so an
+outage adds up no reads however long it lasts. A tree descent fails at its first read that times out. The trees are
+repair's own, not the StoragePool's: finalization actions and the UnackedCommits lookups of recovered votes read those,
+and rely on reads that go on until the tree is readable. The deadlines of whole steps stay (4.3): a step may make
+several reads.
+
+- A read of a tree walk times out: the scan ends once the entries it started have settled, and frees its slot. One that
+  had seen no entry backs off; one that had is due at the next tick and keeps its DeferralState. A part that had
+  reached an entry resumes at the bad node, times out there having reached none, and the part after that starts at the
+  beginning (5.1), so the entries before the node are still repaired. An ErrorTree walk that fails so ends the scan
+  before its UnackedCommits part (13).
+- An `allocationTree.get` times out: the entry is deferred.
+- A tree walk fails otherwise (a node read fails other than by a join race or a timeout): the scan ends once the entries it started have
   settled, fails, is logged, and is paced as a clean scan even if it had seen entries: the interval doubles toward the
-  cap. Its lap resumes as after a hang.
-- A suspect's lookup hangs: it is given up after 15 s, and the store's next one starts. The read itself goes on (13).
+  cap. Its lap resumes as after a timeout.
+- A suspect's lookup times out, or is given up after 15 s (`SuspectLookupTimeout`): the store's next one starts. A
+  lookup given up between two reads ends by the timeout of the next.
 - A marker write cannot commit: `retryUntilSuccessful`; the transaction stays unfinalized and its stores keep its
   state (the `FINALIZATION STALLED` alarm after 60 s). A permanent error fails the batch and the finalizer is re-run.
   No entry is lost.
 - An entry delete fails or hangs: one more pass; a hung one holds up its tree's deleter for at most `RepairDeadline` a
-  step. Policy or limits unreadable: last good or defaults.
+  step. A delete's own reads are not timed (13). Policy or limits unreadable: last good or defaults.
 
 ### 12.8 An object whose read never completes
 
@@ -1406,7 +1415,7 @@ failure of its deciding read that proves nothing; a timeout of its follow-up `re
 logged, with the same effect). Each stuck object so costs one or two bounded waits of one slot and one permit per pass
 (`repairAbsent` may read twice), and leaves no read behind. The scan makes one pass over it a lap; as a suspect it may
 be tried again after each cooldown. The other slots go on meanwhile, and a scan that runs out of time on stuck objects
-resumes after them, so they keep no later entry waiting for good. Tree reads are not timed: 12.7.
+resumes after them, so they keep no later entry waiting for good. Tree reads are timed too: 12.7.
 
 ### 12.9 More scenarios
 
@@ -1432,17 +1441,16 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
 - **Many unreadable objects** (12.8): each holds a slot of its scan and one of the host's permits for one or two
   `ObjectReadTimeout`s a pass, once a lap and, for a suspect, again after each cooldown, which slows the other repairs
   of the host.
-- **A hung ErrorTree read uses up its scan** (12.7): while an ErrorTree node in a store's range stays unreadable, the
+- **An unreadable ErrorTree node ends its scan** (12.7): while an ErrorTree node in a store's range stays unreadable, the
   store's UnackedCommits entries are not repaired. Such a node is a metadata object below its read threshold, and both
-  trees are in the same pool. ErrorTree work still running when the ErrorTree's share ends does the same to one scan: a
-  repair whose `allocationTree.get` hangs is waited for until its `RepairDeadline`.
+  trees are in the same pool. ErrorTree work still running when the ErrorTree's share ends can do the same to one scan: a
+  repair that hangs is waited for until its `RepairDeadline`.
 - **Hung UnackedCommits entries hold up the others of their store** (5.3): while 8 entries of earlier scans are under
   way, the store's other UnackedCommits entries wait. Each object is given up at its `RepairDeadline`, so an entry with
   many objects that all hang takes that long for each. The ErrorTree entries are repaired meanwhile.
-- **Tree reads of timed-out lookups keep running** (12.7): a tree read has no timeout, so during an outage of the
-  metadata pool a store whose transactions keep aborting leaves up to one more read running every
-  `SuspectLookupTimeout` (15 s), until the tree is readable again. An `allocationTree.get` whose repair was
-  given up at its `RepairDeadline` keeps running too, one more each time the entry is tried again.
+- **The reads of an entry delete are not timed** (12.7): a tree's writes read with the client. A delete starts only
+  after timed reads of the same trees succeeded, so a full outage starts none. But a node that only a delete reads, such
+  as the right neighbor of one it empties, leaves one read running for each try while it alone is unreadable.
 - **An empty node at a boundary**: the trees belong to the pool, so the deleters of two stores can race on the node
   that holds the boundary between their key ranges and leave it empty with no removal started. It costs one node.
   Readers step over it, and it is removed when a later entry in its range is deleted. A delete given up at its

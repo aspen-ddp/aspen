@@ -112,8 +112,10 @@ What they show:
 - **Large PUTs gain little if anything**: the medians rise, but within the spread of the points
 - **Retries per overwrite did not fall** (medians of about 0.3 before and 0.25 after). Which object the aborted ones
   collided on was not looked into
-- Frees still abort at times, all with `TransactionAborted`, and amoebas3's drainer then puts the entry off for 10 s. The
-  drain times cluster near 9, 18 and 34 s, which suggests that these pauses, not the bitmaps, now set the drain's length
+- Frees still abort at times, all with `TransactionAborted`, and amoebas3's drainer then put the entry off for 5 s,
+  doubling with each failure in a row. The drain times near 9, 18 and 34 s fit one, two and three such failures of the
+  last entries (5, 15 and 35 s): they show the wait for a few stragglers, not the rate at which most entries drain.
+  amoebas3 has since been changed to handle an aborted entry again at once, and to put it off only if that keeps failing
 - One overwrite failed in a run of the old code, none with the new. The drain pattern was made for this in a scratch
   copy of amoebas3 and not kept
 

@@ -4014,11 +4014,37 @@ class StoreRepairerSuite extends IntegrationTestSuite with ReadOutage with org.s
     for
       id <- allocateObject()
       _ <- seedErrorEntry(id, Array[Byte](1))
+      // Known beforehand, so that it is the walk of the ErrorTree that times out
+      _ <- repairer.reads.trees(storeId.poolId)
       err <- failureInOutage(scan())
       after <- scan()
     yield
       err shouldBe a [ReadTimeout]
       after.repaired shouldBe 1
+
+  test("a scan whose walk times out after seeing entries fails, and the next one goes on where it stopped"):
+    // Each entry carries a 400 KiB store pointer, so the 1 MiB tier-0 nodes hold two each
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)
+    val state = StoreRepairState(RepairDeadlines(client))
+    val control = ScanControl()
+    def scan(control: ScanControl) = within(FiniteDuration(10, SECONDS), "the scan"):
+      repairer.scan(storeId, RepairPolicy.Default, control = control, state = state)
+    for
+      _ <- (1 to 4).foldLeft(Future.unit): (f, n) =>
+             f.flatMap(_ => seedErrorEntry(ObjectId(new UUID(12, n)), Array.fill[Byte](400 * 1024)(3)))
+      _ <- settle()
+      tree <- errorTree
+      nodes <- treeNodes(tree)
+      leaves = nodes.collect { case (0, ptr) => ptr }
+      last <- client.read(leaves.last)
+      err <- net.withObjectReadsSilenced(Set(leaves.last.id))(scan(control).failed)
+      after <- scan(ScanControl())
+    yield
+      leaves.size should be > 1
+      last.contents.size should be > 0
+      err shouldBe a [ReadTimeout]
+      control.sawEntries shouldBe true
+      after.seen shouldBe last.contents.size
 
   test("the ownership check during an outage leaves no read running"):
     val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), Some(HostId.BootstrapHostId),
@@ -4035,6 +4061,8 @@ class StoreRepairerSuite extends IntegrationTestSuite with ReadOutage with org.s
   test("a bootstrap sweep during an outage leaves no read running"):
     val repairer = StoreRepairer(client, SeamTarget(), objectReadTimeout = shortReads)
     for
+      // Known beforehand, so that it is the walk of the ErrorTree that times out
+      _ <- repairer.reads.trees(storeId.poolId)
       err <- failureInOutage(repairer.sweepBootstrapTrees(storeId, RepairPolicy.Default, DeferralState()))
     yield
       err shouldBe a [ReadTimeout]

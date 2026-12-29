@@ -339,8 +339,8 @@ given up. An UnackedCommits entry is handled as soon as its first repair starts 
 was cancelled, or the store is not repairable or not owned here) is not handled, and the part does not count as having
 reached the end.
 
-A part whose walk read the tree but reached no entry starts its next part at the beginning: its read failed, or hung
-past the scan's deadline. The unreadable node may stay so for long, and the entries before it must not wait for it. A
+A part whose walk read the tree but reached no entry starts its next part at the beginning: its read failed or
+timed out. The unreadable node may stay so for long, and the entries before it must not wait for it. A
 part that reached an entry keeps the position, even if no permit was free for it, and so does one that never read.
 
 Each tree normally has a share of every scan because ObjectIds are random: under a steady load new ErrorTree entries
@@ -494,8 +494,9 @@ deletes nothing: an entry left out stays for a later pass, and one left in is st
 After `EntryDeleter.MaxBatchAttempts` (3) batches, or if a batch or the lookup fails in any other way, the entries left
 are deleted one after another, after another fence check, each in a transaction of its own (`deleteEntryIfUnchanged`,
 under the same requirement), and each settles by its own outcome. If a step (fence check, batch, lookup or single
-delete) times out after `RepairDeadline`, every entry of the batch not yet settled fails, without single deletes: the
-hung transaction may still commit, and they would collide with it. Those entries count as still there, and the next
+delete) times out after `RepairDeadline`, or a read of the lookup times out (12.7), every entry of the batch not yet
+settled fails, without single deletes: a hung transaction may still commit, and they would collide with it, and a tree
+that cannot be read would hang them too. Those entries count as still there, and the next
 batch runs.
 
 **One waiting delete per key.** An object may be repaired again while its entry's delete waits (5.6), so a key may be
@@ -1449,7 +1450,8 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
   way, the store's other UnackedCommits entries wait. Each object is given up at its `RepairDeadline`, so an entry with
   many objects that all hang takes that long for each. The ErrorTree entries are repaired meanwhile.
 - **The reads of an entry delete are not timed** (12.7): a tree's writes read with the client. A delete starts only
-  after timed reads of the same trees succeeded, so a full outage starts none. But a node that only a delete reads, such
+  after timed reads of the same trees succeeded, so a full outage starts none beyond those
+  already queued. But a node that only a delete reads, such
   as the right neighbor of one it empties, leaves one read running for each try while it alone is unreadable.
 - **An empty node at a boundary**: the trees belong to the pool, so the deleters of two stores can race on the node
   that holds the boundary between their key ranges and leave it empty with no removal started. It costs one node.

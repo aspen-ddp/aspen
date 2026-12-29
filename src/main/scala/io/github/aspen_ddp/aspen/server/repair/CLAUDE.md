@@ -123,7 +123,8 @@
   a request at the same revision shares it, one at another revision takes its place and the earlier caller gets false.
   A delete under way is never shared, as it may have committed before the later repair's read
   (`Counts.recordCompleted`). Each step is given up after `StoreRepairer.RepairDeadline` (60 s): its unsettled entries
-  then fail with `RepairTimedOut`, without single deletes, and the next batch runs. The abandoned delete may still
+  then fail with `RepairTimedOut`, without single deletes, and the next batch runs. A `ReadTimeout` of the lookup does
+  the same. The abandoned delete may still
   commit, which the entries' revisions make safe
 - `StoreRepairer.sweepBootstrapTrees` reconciles one bootstrap store's copy of every node (all tiers,
   `TieredKeyValueList.foreachNode`) of the bootstrap pool's own errorTree and unackedCommitsTree, whose writes run
@@ -214,7 +215,8 @@
   and the scan goes on to later entries. The metadata trees, the
   ownership check, the policy and the limits are read the same way, so an outage of a metadata pool adds up no reads
   (repair-process 12.7). `RepairReads.trees` are repair's own trees: never read a `StoragePool`'s trees or call the
-  client's untimed lookups (`getStoragePoolState`, `getStoragePoolPointer`) here. Those trees must stay untimed, since
+  client's untimed lookups (`getStoragePoolState`, `getStoragePoolPointer`) in a repair. (`inheritedGrowthScan` is no
+  repair and does both on purpose: it needs settled reads.) Those trees must stay untimed, since
   finalization actions and recovered votes rely on it, and trees with different readers cannot share a `TierCache`.
   Entry deletes write through the same trees and read untimed, as all tree writes do
 - A repair write that meets a foreign occupant of the object's slot (`backend.RepairSlotOccupied`, FSIF slot reuse

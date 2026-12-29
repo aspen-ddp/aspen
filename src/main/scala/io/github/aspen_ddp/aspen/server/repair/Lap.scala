@@ -61,8 +61,8 @@ object Lap:
     private[Lap] def size: Int = synchronized(open.size)
 
     /** Where the part after this one starts: the lowest key begun and not done, else just after the last one done, else
-      * `from`. None, for the lap's `min`, if the walk has read the tree and reached no entry: its read failed, or hangs
-      * still. The entries further on may be out of reach for long, and those before `from` must not wait for them
+      * `from`. None, for the lap's `min`, if the walk has read the tree and reached no entry: its read failed or
+      * timed out, or is still under way. The entries further on may be out of reach for long, and those before `from` must not wait for them
       */
     private[Lap] def next: Option[Key] = synchronized:
       open.headOption

@@ -10,12 +10,14 @@ import scala.concurrent.Future
 
 /** A system DurableTask that clears the bitmap bits of indices freed by FSIF pool deletions whose transaction
   * called `deferAllocationRelease()`. One task covers every FSIF pool the transaction deleted from. It is enrolled in
-  * the deleting transaction, so it exists iff the delete committed.
+  * the deleting transaction, so it exists iff the delete committed. Each step frees the indices of one bitmap, so its
+  * transaction waits only for that bitmap's other users. The step's commit records it done, so no index is freed twice.
   */
 object FsifReleaseIndicesTask extends DurableTaskFactory:
   val typeUUID: UUID = UUID.fromString("5e2b7c91-0d4a-4f63-b8e5-a17c3f9d2e48")
 
-  /** One state entry per pool: this prefix and the pool's UUID, mapping to its encoded indices */
+  /** One state entry per bitmap: this prefix, the pool's UUID, a colon and the bitmap's number, mapping to the encoded
+    * indices, which are the pool's */
   private val PoolPrefix = "pool:"
 
   def createTask(client: AspenClient,
@@ -25,10 +27,11 @@ object FsifReleaseIndicesTask extends DurableTaskFactory:
                  taskExecutor: TaskExecutor): DurableTask =
     new FsifReleaseIndicesTask(pointer, client)
 
-  /** Enrolls a task, within the transaction, that clears the bits of each pool's indices in that pool's bitmap */
-  def prepare(client: AspenClient, release: Map[PoolId, Seq[Int]])(using Transaction): Future[Unit] =
-    val initial = SteppedDurableTask.getInitialContent(release.map: (poolId, indices) =>
-      s"$PoolPrefix${poolId.uuid}" -> FsifIndexBitmap.encodeIndices(indices))._2.bytes
+  /** Enrolls a task, within the transaction, that clears the bits of the indices given for each pool and bitmap */
+  def prepare(client: AspenClient, release: Map[(PoolId, Int), Seq[Int]])(using Transaction): Future[Unit] =
+    val initial = SteppedDurableTask.getInitialContent(release.map: (target, indices) =>
+      val (poolId, bitmap) = target
+      s"$PoolPrefix${poolId.uuid}:$bitmap" -> FsifIndexBitmap.encodeIndices(indices))._2.bytes
     client.prepareSystemDurableTask(typeUUID, Map(SteppedDurableTask.StepStateKey -> initial))
 
 class FsifReleaseIndicesTask(taskPointer: DurableTaskPointer, client: AspenClient)
@@ -36,24 +39,23 @@ class FsifReleaseIndicesTask(taskPointer: DurableTaskPointer, client: AspenClien
 
   import FsifReleaseIndicesTask.*
 
-  private def release(tx: Transaction, state: Map[String, Array[Byte]],
-                      stepRevision: ObjectRevision): Future[Map[String, Array[Byte]]] =
+  /** Clears the bits of one state entry's indices. The state is kept as it is, so stepsFor always gives the same steps */
+  private def release(key: String)(tx: Transaction, state: Map[String, Array[Byte]],
+                                   stepRevision: ObjectRevision): Future[Map[String, Array[Byte]]] =
     given Transaction = tx
-    val pools = state.toList.collect:
-      case (key, bytes) if key.startsWith(PoolPrefix) =>
-        PoolId(UUID.fromString(key.drop(PoolPrefix.length))) -> FsifIndexBitmap.decodeIndices(bytes)
-    // Every pool's bitmap in this one step's transaction, one pool at a time
-    pools.foldLeft(Future.unit): (prev, entry) =>
-      val (poolId, indices) = entry
-      prev.flatMap: _ =>
-        client.getStoragePool(poolId).flatMap: pool =>
-          pool.allocationStrategy match
-            case strategy: FsifIndexAllocationStrategy.Strategy =>
-              strategy.prepareRelease(poolId, indices)
-            case other =>
-              Future.failed(StopRetrying(new IllegalStateException(
-                s"FSIF index release: pool $poolId uses ${other.getClass.getName}, not the FSIF allocation strategy")))
+    val poolId = PoolId(UUID.fromString(key.drop(PoolPrefix.length).takeWhile(_ != ':')))
+    client.getStoragePool(poolId).flatMap: pool =>
+      pool.allocationStrategy match
+        case strategy: FsifIndexAllocationStrategy.Strategy =>
+          strategy.prepareRelease(poolId, FsifIndexBitmap.decodeIndices(state(key)))
+        case other =>
+          Future.failed(StopRetrying(new IllegalStateException(
+            s"FSIF index release: pool $poolId uses ${other.getClass.getName}, not the FSIF allocation strategy")))
     .map(_ => state)
 
-  val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]] =
-    Array(release)
+  /** Unused: the steps follow from the state */
+  val steps: Array[SteppedDurableTask.Step] = Array.empty
+
+  /** One step per entry, in key order, which is the same after a restart */
+  override protected def stepsFor(state: Map[String, Array[Byte]]): Array[SteppedDurableTask.Step] =
+    state.keys.filter(_.startsWith(PoolPrefix)).toArray.sorted.map(key => release(key))

@@ -199,11 +199,15 @@ object FsifIndexAllocationStrategy extends StoragePoolAllocationStrategy.Factory
         Future.sequence(t.deletedObjects.groupBy(_.poolId).toList.map: (pid, ptrs) =>
           client.getStoragePool(pid).map: pool =>
             pool.allocationStrategy match
-              case s: Strategy => Some(pid -> ptrs.map(p => FsifIndexBitmap.indexOf(p.storePointer, s.indexCount)))
+              case s: Strategy =>
+                val indices = ptrs.map(p => FsifIndexBitmap.indexOf(p.storePointer, s.indexCount))
+                Some((pid, indices, indices.groupBy(s.partition.bitmapOf)))
               case _ => None)
         .flatMap: entries =>
-          val release = entries.flatten.toMap
-          FsifReleaseIndicesTask.prepare(client, release).map(_ => release.map((pid, is) => pid -> is.toSet))
+          val pools = entries.flatten
+          val release = pools.flatMap((pid, _, byBitmap) => byBitmap.map((b, indices) => (pid, b) -> indices)).toMap
+          FsifReleaseIndicesTask.prepare(client, release)
+            .map(_ => pools.map((pid, indices, _) => pid -> indices.toSet).toMap)
 
     /** Clears the bits of `indices` within the transaction, in one guarded update per bitmap they are in. Used by
       * FsifReleaseIndicesTask.

@@ -7,6 +7,7 @@ import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ObjectSizeLimitExc
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.network.Codec
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -14,7 +15,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.DoesNotExist
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.util.{byte2int, byte2uuid}
-import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry}
+import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry, SteppedDurableTask}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
 import io.github.aspen_ddp.aspen.server.store.backend.{FsifConfig, MapBackend, RocksDBConfig}
@@ -596,6 +597,52 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
       after <- p.setBits()
     yield
       after should be(Set())
+
+  atest("a deferred release over two bitmaps frees each in its own transaction"):
+    for
+      p <- installSplit(2, 2)
+      ptrs <- allocateMany(p.allocator, 2)
+      tx <- stageDeletes(ptrs)
+      _ = tx.deferAllocationRelease()
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      afterDelete <- p.setBits()
+      tasks <- releaseTasks()
+      _ <- runTask(tasks.head)
+      afterTask <- p.setBits()
+      revisions <- p.firstKeyRevisions()
+    yield
+      afterDelete should be(Set(0, 1))
+      tasks.size should be(1)
+      afterTask should be(Set())
+      revisions.distinct.size should be(2)
+
+  atest("a release task resumes at its recorded step"):
+    // As if the task had stopped after its first step's commit. The first entry's bit is still set, so a repeat of
+    // that step would show
+    val stepKey = SteppedDurableTask.StepStateKey
+    for
+      p <- installSplit(2, 2)
+      ptrs <- allocateMany(p.allocator, 2)
+      tx <- stageDeletes(ptrs)
+      _ = tx.deferAllocationRelease()
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      tasks <- releaseTasks()
+      vs = tasks.head.contents(stepKey)
+      (step, state) = Codec.decodeSteppedDurableTaskState(vs.value.bytes)
+      advance = client.newTransaction()
+      _ = advance.update(tasks.head.pointer, None, None, List(KeyValueUpdate.KeyRevision(stepKey, vs.revision)),
+            List(Insert(stepKey, Codec.encodeSteppedDurableTaskState(1, state))))
+      _ <- advance.commit()
+      _ <- waitForTransactionsToComplete()
+      advanced <- client.read(tasks.head.pointer)
+      _ <- runTask(advanced)
+      bits <- p.setBits()
+    yield
+      step should be(0)
+      state.size should be(2)
+      bits should be(Set(0))
 
   atest("the config round-trips"):
     val ptrs = List(

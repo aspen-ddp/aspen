@@ -14,6 +14,10 @@ import scala.util.{Failure, Success}
 object SteppedDurableTask:
   val StepStateKey: Key = Key(0xFE)
 
+  /** Adds a step's work to the transaction, given the task's state and the revision of its key, and returns the next
+    * state */
+  type Step = (Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]
+
   def getInitialContent(initialState: Map[String, Array[Byte]]): (Key, Value) =
     val encoded = Codec.encodeSteppedDurableTaskState(0, initialState)
     (StepStateKey, Value(encoded))
@@ -27,7 +31,12 @@ abstract class SteppedDurableTask(
 
   given ExecutionContext = client.clientContext
 
-  val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]]
+  val steps: Array[Step]
+
+  /** The task's steps, given its state. Override it when their number depends on the state: whatever it is derived
+    * from must then stay the same from step to step, since each step and each restart asks again.
+    */
+  protected def stepsFor(state: Map[String, Array[Byte]]): Array[Step] = steps
 
   def resultFromState(state: Map[String, Array[Byte]]): Option[AnyRef] = None
 
@@ -77,6 +86,8 @@ abstract class SteppedDurableTask(
 
   private def runStep(vs: KeyValueObjectState.ValueState): Unit =
     val (step, stateMap) = Codec.decodeSteppedDurableTaskState(vs.value.bytes)
+
+    val steps = stepsFor(stateMap)
 
     if step >= steps.length then
       succeed(stateMap)

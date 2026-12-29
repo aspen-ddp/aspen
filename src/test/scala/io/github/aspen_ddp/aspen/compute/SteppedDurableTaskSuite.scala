@@ -96,7 +96,41 @@ class TestSteppedTask(
   val steps: Array[(Transaction, Map[String, Array[Byte]], ObjectRevision) => Future[Map[String, Array[Byte]]]] =
     Array(step0, step1)
 
+/** Runs one step for each "item:" entry of its state, in key order. Every step records the entry it ran for */
+class PerEntryTask(taskPointer: DurableTaskPointer, client: AspenClient) extends SteppedDurableTask(taskPointer, client):
+  @volatile var ran: List[String] = Nil
+
+  val steps: Array[SteppedDurableTask.Step] = Array.empty
+
+  override protected def stepsFor(state: Map[String, Array[Byte]]): Array[SteppedDurableTask.Step] =
+    state.keys.filter(_.startsWith("item:")).toArray.sorted.map: key =>
+      (_, state, _) =>
+        ran = ran :+ key
+        Future.successful(state.updated(s"done:$key", Array[Byte]()))
+
+  override def resultFromState(state: Map[String, Array[Byte]]): Option[AnyRef] =
+    Some(state.keySet.filter(_.startsWith("done:")))
+
 class SteppedDurableTaskSuite extends IntegrationTestSuite:
+
+  atest("the number of steps can follow from the task's state"):
+    given ExecutionContext = executionContext
+
+    val items = List("item:a", "item:b", "item:c")
+    for
+      kvos <- client.read(radicle)
+      rootPool <- client.getStoragePool(kvos.pointer.poolId)
+      tx = client.newTransaction()
+      (stepKey, stepValue) = SteppedDurableTask.getInitialContent(items.map(_ -> Array[Byte]()).toMap)
+      taskPtr <- new PoolObjectAllocator(client, rootPool).allocateKeyValueObject(Map(stepKey -> stepValue))(using tx)
+      _ = tx.bumpVersion(radicle, kvos.revision)
+      _ <- tx.commit()
+      task = new PerEntryTask(DurableTaskPointer(taskPtr), client)
+      _ = task.start()
+      result <- task.completed
+    yield
+      task.ran should be(items)
+      result should be(Some(items.map(i => s"done:$i").toSet))
 
   atest("Two-step task updates data object and state correctly"):
     given ExecutionContext = executionContext

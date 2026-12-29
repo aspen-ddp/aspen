@@ -16,8 +16,8 @@ import scala.util.{Failure, Success}
   * Entries queue while a delete is outstanding, and the next transaction takes up to `maxPerBatch` of them in the order
   * they came. On a busy tree some entries have been rewritten by a later mark by then, or are gone, and one fails the
   * whole batch with KeyNotAtRevision. The tree is then asked which are, those fail, and the rest go as a batch again.
-  * If that read times out, the batch is given up. After `MaxBatchAttempts` batches, or any other failure, the entries left are deleted on their own, one after
-  * another. What the tree answers only decides which entries are left out: every delete requires its entry's revision.
+  * If that read times out, the batch is given up. After `MaxBatchAttempts` batches, or any other failure, the entries
+  * left are deleted on their own, one after another. What the tree answers only decides which entries are left out: every delete requires its entry's revision.
   *
   * At most one delete of a key waits, so the queue grows with the number of entries, not with how often the object of
   * one is repaired while its delete waits.
@@ -56,8 +56,8 @@ final class EntryDeleter(deadlines: RepairDeadlines, maxPerBatch: Int = EntryDel
     * @return true once the delete committed; false, with the entry not deleted, if the store is no longer owned or a
     *   later request took this one's place. Fails if the entry's own delete failed, with KeyNotAtRevision if the entry
     *   was found rewritten and RepairEntryGone if it was found gone, if ownership could not be checked, with
-    *   ReadTimeout if the lookup of stale entries timed out, or with RepairTimedOut if a step was given up before the entry was known to be deleted. After RepairTimedOut the entry
-    *   may be gone, or go later: the caller must treat it as still there, and a later pass finds out
+    *   ReadTimeout if the lookup of stale entries timed out, or with RepairTimedOut if a step was
+    *   given up before the entry was known to be deleted. After RepairTimedOut the entry may be gone, or go later: the caller must treat it as still there, and a later pass finds out
     */
   def delete(key: Key, revision: ObjectRevision,
              stillOwned: () => Future[Boolean],

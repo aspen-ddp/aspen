@@ -35,7 +35,8 @@ object ScanState:
     * scan doubles toward the cap. A failed scan passes foundEntries = false: a failed read says
     * nothing about whether the store is damaged, and retrying hard against a pool that cannot be
     * read is exactly the load this service exists to bound. A scan cut off by its deadline, or
-    * ended by a read that timed out, passes whether it had seen an entry (RepairService.scanEntries, repair-process 4.2).
+    * ended by a read that timed out, passes whether it had seen an entry (RepairService.scanEntries,
+    * repair-process 4.2).
     *
     * A scan that found entries and was `cutOff` before it reached the last of a tree is due at once, so at the next
     * tick, to go on where it stopped. One held up by entries of earlier scans (ScanResult.heldUp) is not: those may

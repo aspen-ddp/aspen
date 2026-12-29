@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.ObjectState as ClientObjectState
+import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadTimeout}
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -375,6 +375,59 @@ class RepairServiceSuite extends IntegrationTestSuite:
     timeOutTwice(sawEntries = false).map: (svc, state) =>
       svc.controls.map(_.cancelled) shouldBe List(true, true)
       state.currentInterval shouldBe Duration(120, SECONDS)
+
+  /** The state of a store after two scans, at 1 and 10 minutes, that each fail with a ReadTimeout, having seen an entry
+    * when `sawEntries`
+    */
+  private def readTimesOutTwice(sawEntries: Boolean): Future[ScanState] =
+    val clock = AtomicLong(0L)
+    val svc = new RepairService(client, HostId.BootstrapHostId,
+                                new FixedTarget { override def repairableStoreIds: List[StoreId] = List(metadataStore) },
+                                BackgroundTaskManager.NoBackgroundTaskManager, () => clock.get):
+      override protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
+        if sawEntries then control.sawEntry()
+        Future.failed(new ReadTimeout(radicle))
+    for
+      _ <- svc.sweep()
+      _ = clock.set(60_000L)
+      _ <- svc.sweep()
+      _ = clock.set(10 * 60_000L)
+      _ <- svc.sweep()
+    yield svc.testingOnlyScanStates(metadataStore)
+
+  test("a scan ended by a read timeout after seeing entries is due at the next tick"):
+    readTimesOutTwice(sawEntries = true).map: state =>
+      state.currentInterval shouldBe RepairPolicy.Default.scanIntervalFloor
+      state.nextDue shouldBe 10 * 60_000L
+
+  test("a scan ended by a read timeout before seeing any entry backs off"):
+    readTimesOutTwice(sawEntries = false).map: state =>
+      state.currentInterval shouldBe Duration(120, SECONDS)
+
+  test("a policy read that times out keeps the last good policy"):
+    val clock = AtomicLong(0L)
+    val slow = RepairPolicy.Default.copy(scanIntervalFloor = Duration(45, SECONDS))
+    @volatile var reads = 0
+    @volatile var used: List[RepairPolicy] = Nil
+    val svc = new RepairService(client, HostId.BootstrapHostId,
+                                new FixedTarget { override def repairableStoreIds: List[StoreId] = List(metadataStore) },
+                                BackgroundTaskManager.NoBackgroundTaskManager, () => clock.get):
+      override protected def readPolicy(poolId: PoolId): Future[RepairPolicy] =
+        reads += 1
+        if reads == 1 then Future.successful(slow) else Future.failed(new ReadTimeout(radicle))
+      override protected def scanStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[ScanResult] =
+        used = policy :: used
+        Future.successful(ScanResult(seen = 1, repaired = 1, deferred = 0))
+    for
+      _ <- svc.sweep()
+      _ = clock.set(60_000L)
+      _ <- svc.sweep()
+      _ = clock.set(10 * 60_000L)
+      _ <- svc.sweep()
+    yield
+      reads shouldBe 2
+      used shouldBe List(slow, slow)
+      svc.testingOnlyScanStates(metadataStore).currentInterval shouldBe slow.scanIntervalFloor
 
   test("a metadata read that never completes does not wedge the sweep"):
     val clock = AtomicLong(0L)

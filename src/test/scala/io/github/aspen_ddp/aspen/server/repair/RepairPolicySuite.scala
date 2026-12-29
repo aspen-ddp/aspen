@@ -1,13 +1,16 @@
 package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
+import io.github.aspen_ddp.aspen.client.ReadTimeout
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 
 import scala.concurrent.Future
-import scala.concurrent.duration.{Duration, MINUTES, SECONDS}
+import scala.concurrent.duration.{Duration, DurationInt, MINUTES, SECONDS}
 
-class RepairPolicySuite extends IntegrationTestSuite:
+class RepairPolicySuite extends IntegrationTestSuite with ReadOutage:
+
+  private def reads: RepairReads = RepairReads(client, 10.seconds)
 
   test("the repair policy defaults preserve the CLI repair timings"):
     Future.successful:
@@ -46,9 +49,18 @@ class RepairPolicySuite extends IntegrationTestSuite:
       HostRepairLimits.decode(HostRepairLimits(11, 0).encode()) shouldBe HostRepairLimits(11, 16)
 
   test("a pool with no repair policy key reads as the default policy"):
-    RepairPolicy.read(client, PoolId.BootstrapPoolId).map: p =>
+    RepairPolicy.read(reads, PoolId.BootstrapPoolId).map: p =>
       p shouldBe RepairPolicy.Default
 
   test("a host with no repair limits key reads as the default limits"):
-    HostRepairLimits.read(client, HostId.BootstrapHostId).map: l =>
+    HostRepairLimits.read(reads, HostId.BootstrapHostId).map: l =>
       l shouldBe HostRepairLimits.Default
+
+  test("policy and limits reads during an outage leave no read running"):
+    val short = RepairReads(client, 200.millis)
+    for
+      policy <- failureInOutage(RepairPolicy.read(short, PoolId.BootstrapPoolId))
+      limits <- failureInOutage(HostRepairLimits.read(short, HostId.BootstrapHostId))
+    yield
+      policy shouldBe a [ReadTimeout]
+      limits shouldBe a [ReadTimeout]

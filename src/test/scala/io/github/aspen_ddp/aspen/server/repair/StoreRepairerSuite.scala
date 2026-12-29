@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS, SECONDS}
 import scala.concurrent.{Future, Promise}
 
-class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.ParallelTestExecution:
+class StoreRepairerSuite extends IntegrationTestSuite with ReadOutage with org.scalatest.ParallelTestExecution:
 
   private val storeId = StoreId(PoolId.BootstrapPoolId, 0.toByte)
 
@@ -3993,33 +3993,6 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
   private val shortReads = FiniteDuration(200, MILLISECONDS)
 
   private def allStores: Set[StoreId] = net.stores.map(_.storeId).toSet
-
-  /** Completes once the client has no read running */
-  private def noReadLeft(until: Long = System.nanoTime() + Duration(10, SECONDS).toNanos): Future[Unit] =
-    if net.client.testingOnlyOutstandingReads == 0 then
-      Future.unit
-    else if System.nanoTime() > until then
-      Future.failed(new AssertionError(s"${net.client.testingOnlyOutstandingReads} reads are still running"))
-    else
-      Future(Thread.sleep(1)).flatMap(_ => noReadLeft(until))
-
-  /** Completes once no read has run for 200 turns of the test's one executor thread. The host starts its services while
-    * a test begins, and an outage would leave that read running, too
-    */
-  private def quiet(turns: Int = 200): Future[Unit] =
-    if turns == 0 then
-      Future.unit
-    else
-      Future(net.handleEvents()).flatMap(_ => quiet(if net.client.testingOnlyOutstandingReads == 0 then turns - 1 else 200))
-
-  /** What `f` fails with while no store answers a read. It must leave no read running, with the stores still silent */
-  private def failureInOutage(f: => Future[Any]): Future[Throwable] =
-    settle().flatMap(_ => quiet()).flatMap: _ =>
-      net.withReadSilenced(allStores):
-        for
-          err <- within(FiniteDuration(10, SECONDS), "the call")(f.failed)
-          _ <- noReadLeft()
-        yield err
 
   test("a suspect's lookup during an outage ends by itself, and the next one after it succeeds"):
     val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)

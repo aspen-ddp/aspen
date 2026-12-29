@@ -1,6 +1,5 @@
 package io.github.aspen_ddp.aspen.server.repair
 
-import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.codec
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState}
 
@@ -41,11 +40,8 @@ object HostRepairLimits:
       orDefault(m.maxConcurrentStoreScans, Default.maxConcurrentStoreScans),
       orDefault(m.maxConcurrentRepairs, Default.maxConcurrentRepairs))
 
-  def read(client: AspenClient, hostId: HostId)(using ec: ExecutionContext): Future[HostRepairLimits] =
-    for
-      ptr <- client.getHostPointer(hostId)
-      kvos <- client.read(ptr, "repair limits")
-    yield
+  def read(reads: RepairReads, hostId: HostId)(using ec: ExecutionContext): Future[HostRepairLimits] =
+    reads.hostObject(hostId).map: kvos =>
       kvos.contents.get(HostState.RepairLimitsKey) match
         case Some(vs) => decode(vs.value.bytes)
         case None => Default

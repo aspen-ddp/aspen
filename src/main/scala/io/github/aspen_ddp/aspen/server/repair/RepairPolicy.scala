@@ -1,6 +1,5 @@
 package io.github.aspen_ddp.aspen.server.repair
 
-import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.codec
 import io.github.aspen_ddp.aspen.common.metadata.StoragePoolState
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -86,11 +85,8 @@ object RepairPolicy:
     * fails this future; RepairService is what decides to fall back, since only it knows the
     * last-known-good value.
     */
-  def read(client: AspenClient, poolId: PoolId)(using ec: ExecutionContext): Future[RepairPolicy] =
-    for
-      ptr <- client.getStoragePoolPointer(poolId)
-      kvos <- client.read(ptr, "repair policy")
-    yield
+  def read(reads: RepairReads, poolId: PoolId)(using ec: ExecutionContext): Future[RepairPolicy] =
+    reads.poolObject(poolId).map: kvos =>
       kvos.contents.get(StoragePoolState.RepairPolicyKey) match
         case Some(vs) => decode(vs.value.bytes)
         case None => Default

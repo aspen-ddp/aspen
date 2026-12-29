@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.server.repair
 
-import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.client.{AspenClient, ReadTimeout}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.HostId
@@ -151,19 +151,17 @@ class RepairService(client: AspenClient,
 
   /** Overridable so tests can hang a policy read. */
   protected def readPolicy(poolId: PoolId): Future[RepairPolicy] =
-    RepairPolicy.read(client, poolId)
+    RepairPolicy.read(repairer.reads, poolId)
 
   /** Overridable so tests can hang a limits read. */
   protected def readLimits(): Future[HostRepairLimits] =
-    HostRepairLimits.read(client, hostId)
+    HostRepairLimits.read(repairer.reads, hostId)
 
-  /** Bounds a future that would otherwise never settle.
-    *
-    * Aspen reads of an unavailable object retry indefinitely rather than failing, so any read on
-    * the sweep's critical path can stay outstanding forever. Unbounded, that wedges the sweep,
-    * and the single-flight guard then suppresses every later tick -- one sick pool would stop
-    * repair for every healthy store on the host. The abandoned read continues in the background;
-    * the timeout is reported through the caller's normal recovery path.
+  /** Bounds a step that may never settle, or may take far too long: repair's reads each time out (RepairReads), but a
+    * step may make many of them, and the reads and commits of an entry delete have no limit. Unbounded, one would wedge
+    * the sweep, and the single-flight guard would then suppress every later tick -- one sick pool would stop repair for
+    * every healthy store on the host. The abandoned step continues in the background; the timeout is reported through
+    * the caller's normal recovery path.
     */
   private def withDeadline[T](deadline: FiniteDuration, timeoutError: => Throwable)
                              (f: Future[T]): Future[T] =
@@ -291,6 +289,10 @@ class RepairService(client: AspenClient,
         // off while working through entries found some, and the next tick goes on where it stopped.
         // One that had reached none (its pool's trees unreadable) backs off like a failed scan (repair-process 4.2)
         scanControl.cancel()
+        logger.warn(s"Repair scan of $storeId failed: $t")
+        (scanControl.sawEntries, true)
+      case t: ReadTimeout =>
+        // A read of the walk gave up before the deadline did, so it is paced the same. All of its work has settled
         logger.warn(s"Repair scan of $storeId failed: $t")
         (scanControl.sawEntries, true)
       case t: Throwable =>

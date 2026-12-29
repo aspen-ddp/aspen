@@ -29,7 +29,8 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
   import TierEngine.*
 
   /** The root manager of the write paths (setPinned, prepareUpdates, deleteFromContainingNode, deleteTree, splitTree,
-    * foreachNode, getContainingNodeForWrite), which read with the client whatever reader `rootManager` reads with (`RootManager.forWrites`) */
+    * getContainingNodeForWrite), which read with the client whatever reader `rootManager` reads with
+    * (`RootManager.forWrites`) */
   private val writeRoot: RootManager = rootManager.forWrites
 
   /** Runs `nav` with the instance's cache and root. A BrokenTree or InvalidObject clears the cache and runs `nav`
@@ -204,7 +205,8 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * (`readStoredRoot`, not `getFreshRootNode`, whose empty-tree fallback would report a root a reduction just
     * deleted as a complete walk of an empty tree) and its root node, finds each tier's
     * leftmost node by following `Key.AbsoluteMinimum` down from it, and walks each tier left to right through its
-    * links, from the root's tier down to tier 0. Nothing is read from the cache.
+    * links, from the root's tier down to tier 0. Nothing is read from the cache. Reads with the tree's reader
+    * (`RootManager.nodeReader`).
     *
     * A read failing with InvalidObject, the root node's included, means a join, tail removal or root reduction
     * deleted the node: that tier's
@@ -213,12 +215,13 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
     * read failure fails the result.
     */
   def foreachNode(fn: (Int, ObjectPointer) => Future[Unit]): Future[NodeWalk] =
+    val reader = rootManager.nodeReader.getOrElse(client)
     var visited = 0
     var complete = true
 
     def read(encoding: NodeEncoding, pointer: ObjectPointer, minimum: Key, ordering: KeyOrdering,
              label: String): Future[Option[ListNode]] =
-      Future.delegate(encoding.read(client, pointer, minimum, ordering, s"foreachNode() $label")).map(Some(_))
+      Future.delegate(encoding.read(reader, pointer, minimum, ordering, s"foreachNode() $label")).map(Some(_))
         .recover:
           case _: InvalidObject =>
             complete = false
@@ -258,7 +261,7 @@ private[tkvl] class TierEngine(val client: AspenClient, val rootManager: RootMan
         case Nil => Future.unit
         case (tier, node) :: rest => walkTier(encoding, tier, node).flatMap(_ => walkTiers(encoding, rest))
 
-    writeRoot.readStoredRoot().flatMap: stored =>
+    rootManager.readStoredRoot().flatMap: stored =>
       stored.orootObject match
         case None => Future.successful(NodeWalk(0, complete = true))
         case Some(rootPointer) =>

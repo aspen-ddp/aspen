@@ -77,7 +77,7 @@
   `ObjectReader`) read the nodes they reach with the reader of the node they came from. `KVObjectRootManager`'s
   `readWith` sets the reader of the root's host object and root node, and so of a whole read walk (the event log
   reader passes `client.settledReader`). Write paths (`setPinned`, `prepareUpdates`, deletes and the joins they cause,
-  splits, `splitTree`, `deleteTree`, `prepareRequireRevisions`, `foreachNode`) read with the client, root included:
+  splits, `splitTree`, `deleteTree`, `prepareRequireRevisions`) read with the client, root included:
   `TierEngine.writeRoot` is `RootManager.forWrites`, which for a `KVObjectRootManager` with `readWith` is a manager
   reading with the client on `TierCache.invalidateOnly(cache)` (lookups miss, fills are ignored, so nodes it reads
   never reach a read walk; clears, evictions and suspensions still reach the shared cache). Settled reads are never
@@ -101,7 +101,8 @@
   `InvalidObject` ends that tier (the root node or the descent: the tiers below too) and returns
   `NodeWalk(visited, complete = false)`, so a periodic caller (the repair sweep) retries on its next pass. `complete`
   reflects deletions only: nodes created by splits (or a new root tier) during the walk may be missed and are covered
-  by the next pass. A failing `fn` is logged; other read failures fail the walk
+  by the next pass. A failing `fn` is logged; other read failures fail the walk. It reads with the tree's reader
+  (`RootManager.nodeReader`), never from the cache
 - A join absorbs a node's right neighbor, so a tier's rightmost node is never joined away. A join is also declined when
   the joined node would be larger than the neighbor, which happens when the emptied node's minimum is longer than the
   neighbor's. In both cases the node is left empty and `TailRemovalFinalizationAction` removes it: its predecessor

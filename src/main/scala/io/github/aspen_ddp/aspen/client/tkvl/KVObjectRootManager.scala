@@ -30,6 +30,8 @@ class KVObjectRootManager(val client: AspenClient,
 
   private val reader: ObjectReader = readWith.getOrElse(client)
 
+  override def nodeReader: Option[ObjectReader] = readWith
+
   given ExecutionContext = client.clientContext
 
   def typeId: RootManagerTypeId = RootManagerTypeId(typeUUID)

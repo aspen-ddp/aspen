@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.client.tkvl
 
-import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, MultipleDataUpdatesToObject, ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, MultipleDataUpdatesToObject, ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -21,6 +21,11 @@ trait RootManager {
    *  reads with the client
    */
   def forWrites: RootManager = this
+
+  /** The reader the tree's nodes are read with when a walk reads them itself (`TierEngine.foreachNode`), rather than
+   *  with the reader of the node it came from. The client when None
+   */
+  def nodeReader: Option[ObjectReader] = None
   
   /** Returns (numTiers, keyOrdering, rootNode) */
   def getRootNode(): Future[(Int, KeyOrdering, Option[ListNode])]

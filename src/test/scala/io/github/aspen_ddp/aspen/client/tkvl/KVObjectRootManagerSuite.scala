@@ -528,7 +528,6 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite with org.scalatest.P
       _ <- inTx(tx => tree.delete(Key(20))(using tx))
       v21 <- plain.getTree().flatMap(_.get(Key(21))).map(_.get)
       _ <- inTx(tx => tree.prepareRequireRevisions(List(Key(21) -> v21.revision))(using tx))
-      _ <- tree.foreachNode((_, _) => Future.unit)
       readsByWrites = counting.reads.get
       keys <- plain.getTree().flatMap(_.foldLeft(Set[Key]())((acc, c) => acc ++ c.keys))
     yield
@@ -536,3 +535,14 @@ class KVObjectRootManagerSuite extends IntegrationTestSuite with org.scalatest.P
       assert(readsByGet > 0)
       assert(readsByWrites == 0)
       assert(keys == ((21 until 60).map(Key(_)).toSet + Key(70)))
+
+  atest("foreachNode reads with the tree's reader"):
+    val counting = new CountingReader
+    for
+      plain <- multiTierTree()
+      tree = new TieredKeyValueList(client, new KVObjectRootManager(client, treeKey, plain.pointer, readWith = Some(counting)))
+      walk <- tree.foreachNode((_, _) => Future.unit)
+    yield
+      assert(walk.complete)
+      // Every node, and the root's host object
+      assert(counting.reads.get == walk.visited + 1)

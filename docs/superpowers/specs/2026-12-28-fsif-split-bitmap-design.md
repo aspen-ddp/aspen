@@ -1,6 +1,6 @@
 # Design: split the FSIF allocation bitmap over several objects
 
-Date: 2026-12-28. Status: approved. Extends `archive/2026-10-30-fsif-allocation-strategy-design.md`.
+Date: 2026-12-28. Status: implemented; see Results. Extends `archive/2026-10-30-fsif-allocation-strategy-design.md`.
 
 "Decided" marks what the user decided; "my call" a choice made while writing this, open to correction.
 
@@ -84,3 +84,37 @@ matching optional parameter, which fails for other backends. It is not part of `
 ## Left to the builder
 
 Names, the config's encoding, the shape of the per-transaction state, and how `SteppedDurableTask` takes its steps.
+
+## Results
+
+Measured 2026-12-28 with amoebas3 4fed6b1 on the development desktop: three hosts on its one drive, a data pool of
+65,536 segments (width 3, write threshold 2), 16 clients. Before is f74658a6, after is this change with 25 bitmaps.
+Before and after alternated, twice each on a fresh cluster, two repeats a cluster, points of 10 s. No sbt ran beside
+them; the load average was about 10 throughout, most of it the benchmark's own. Four values a cell, in run order:
+
+| | Before | After |
+|---|---|---|
+| Overwrites of 64 KiB a second, drainer on | 1.2, 29.4, 4.6, 41.2 | 48.8, 154.0, 112.1, 78.1 |
+| The same, no drainer | 29.1, 31.1, 48.3, 48.4 | 175.7, 172.4, 88.9, 93.1 |
+| PUTs of 32 MiB a second, same keys | 5.2, 4.4, 6.2, 4.4 | 5.7, 5.2, 6.1, 6.0 |
+| The same, distinct keys | 5.0, 4.0, 3.9, 6.2 | 3.0, 5.8, 6.7, 6.7 |
+
+Entries drained a second, 600 of deleted 64 KiB objects, eight runs each (both sides of the pattern are the same here):
+
+- Before: 14.4, 21.8, 14.8, 15.8, 14.2, 14.2, 14.1, 14.5
+- After: 32.0, 33.3, 32.7, 32.2, 65.2, 32.7, 31.8, 32.4. A trial of the new code alone gave 17.1, 32.7, 32.5, 17.7
+
+What they show:
+
+- **Overwrites are about three to five times as fast**, by the medians: 17 to 95 a second with the drainer, 40 to 133
+  without. Single points vary a lot, on both sides
+- **Draining data is about twice as fast.**
+- **Large PUTs gain little if anything**: the medians rise, but within the spread of the points
+- **Retries per overwrite did not fall** (medians of about 0.3 before and 0.25 after). Which object the aborted ones
+  collided on was not looked into
+- Frees still abort at times, all with `TransactionAborted`, and amoebas3's drainer then puts the entry off for 10 s. The
+  drain times cluster near 9, 18 and 34 s, which suggests that these pauses, not the bitmaps, now set the drain's length
+- One overwrite failed in a run of the old code, none with the new. The drain pattern was made for this in a scratch
+  copy of amoebas3 and not kept
+
+The tests of Aspen (5,497), amoebafs (429) and amoebadisk (592) pass.

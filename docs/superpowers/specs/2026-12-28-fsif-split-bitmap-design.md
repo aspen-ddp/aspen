@@ -1,6 +1,6 @@
 # Design: split the FSIF allocation bitmap over several objects
 
-Date: 2026-12-28. Status: draft, awaiting approval. Extends `archive/2026-10-30-fsif-allocation-strategy-design.md`.
+Date: 2026-12-28. Status: approved. Extends `archive/2026-10-30-fsif-allocation-strategy-design.md`.
 
 "Decided" marks what the user decided; "my call" a choice made while writing this, open to correction.
 

@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen.server.repair
 import io.github.aspen_ddp.aspen.client.TestTransactions
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LogCapture, PinAudit, TestNetwork}
-import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadLocks, Transaction}
+import io.github.aspen_ddp.aspen.client.{ObjectState as ClientObjectState, ReadLocks, ReadTimeout, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, UnackedCommitEntry}
 import io.github.aspen_ddp.aspen.client.internal.transaction.MissedUpdateMarker.{MissedUnackedCommit, MissedUpdate}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
@@ -3987,3 +3987,117 @@ class StoreRepairerSuite extends IntegrationTestSuite with org.scalatest.Paralle
     recoverToSucceededIf[IllegalArgumentException]:
       repairer.sweepBootstrapTrees(StoreId(PoolId(UUID.randomUUID()), 0.toByte), RepairPolicy.Default,
                                    DeferralState())
+
+  // ---- Reads while the metadata pool cannot be read -------------------------------------------------------------
+
+  private val shortReads = FiniteDuration(200, MILLISECONDS)
+
+  private def allStores: Set[StoreId] = net.stores.map(_.storeId).toSet
+
+  /** Completes once the client has no read running */
+  private def noReadLeft(until: Long = System.nanoTime() + Duration(10, SECONDS).toNanos): Future[Unit] =
+    if net.client.testingOnlyOutstandingReads == 0 then
+      Future.unit
+    else if System.nanoTime() > until then
+      Future.failed(new AssertionError(s"${net.client.testingOnlyOutstandingReads} reads are still running"))
+    else
+      Future(Thread.sleep(1)).flatMap(_ => noReadLeft(until))
+
+  /** Completes once no read has run for 200 turns of the test's one executor thread. The host starts its services while
+    * a test begins, and an outage would leave that read running, too
+    */
+  private def quiet(turns: Int = 200): Future[Unit] =
+    if turns == 0 then
+      Future.unit
+    else
+      Future(net.handleEvents()).flatMap(_ => quiet(if net.client.testingOnlyOutstandingReads == 0 then turns - 1 else 200))
+
+  /** What `f` fails with while no store answers a read. It must leave no read running, with the stores still silent */
+  private def failureInOutage(f: => Future[Any]): Future[Throwable] =
+    settle().flatMap(_ => quiet()).flatMap: _ =>
+      net.withReadSilenced(allStores):
+        for
+          err <- within(FiniteDuration(10, SECONDS), "the call")(f.failed)
+          _ <- noReadLeft()
+        yield err
+
+  test("a suspect's lookup during an outage ends by itself, and the next one after it succeeds"):
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)
+    for
+      id <- allocateObject()
+      _ <- seedErrorEntry(id, Array[Byte](1))
+      err <- failureInOutage(repairer.lookupEntry(storeId, id))
+      found <- repairer.lookupEntry(storeId, id)
+      warm <- failureInOutage(repairer.lookupEntry(storeId, id))
+    yield
+      err shouldBe a [ReadTimeout]
+      found.isDefined shouldBe true
+      warm shouldBe a [ReadTimeout]
+
+  test("a scan during an outage fails with ReadTimeout and leaves no read running"):
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)
+    val state = StoreRepairState(RepairDeadlines(client))
+    def scan() = repairer.scan(storeId, RepairPolicy.Default, state = state)
+    for
+      id <- allocateObject()
+      _ <- seedErrorEntry(id, Array[Byte](1))
+      err <- failureInOutage(scan())
+      after <- scan()
+    yield
+      err shouldBe a [ReadTimeout]
+      after.repaired shouldBe 1
+
+  test("the ownership check during an outage leaves no read running"):
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), Some(HostId.BootstrapHostId),
+                                 objectReadTimeout = shortReads)
+    for
+      id <- allocateObject()
+      _ <- seedErrorEntry(id, Array[Byte](1))
+      err <- failureInOutage(repairer.scan(storeId, RepairPolicy.Default))
+      after <- repairer.scan(storeId, RepairPolicy.Default)
+    yield
+      err shouldBe a [ReadTimeout]
+      after.repaired shouldBe 1
+
+  test("a bootstrap sweep during an outage leaves no read running"):
+    val repairer = StoreRepairer(client, SeamTarget(), objectReadTimeout = shortReads)
+    for
+      err <- failureInOutage(repairer.sweepBootstrapTrees(storeId, RepairPolicy.Default, DeferralState()))
+    yield
+      err shouldBe a [ReadTimeout]
+
+  test("an entry whose allocation tree read times out is deferred, and a later scan repairs it"):
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)
+    val state = StoreRepairState(RepairDeadlines(client))
+    def scan() = within(FiniteDuration(10, SECONDS), "the scan"):
+      repairer.scan(storeId, RepairPolicy.Default, state = state)
+    for
+      id <- allocateObject()
+      _ <- seedErrorEntry(id, Array[Byte](1))
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      nodes <- treeNodes(pool.allocationTree)
+      first <- net.withObjectReadsSilenced(nodes.map(_._2.id).toSet)(scan())
+      keptAfterFirst <- errorEntryExists(id)
+      second <- scan()
+    yield
+      first.repaired shouldBe 0
+      first.deferred shouldBe 1
+      keptAfterFirst shouldBe true
+      second.repaired shouldBe 1
+
+  test("a timed-out repair read does not fail an untimed read of the same tree"):
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)
+    for
+      id <- allocateObject()
+      _ <- seedErrorEntry(id, Array[Byte](1))
+      tree <- errorTree
+      _ = net.readSilencedStores = allStores
+      untimed = tree.get(buildErrorKey(0.toByte, id))
+      err <- within(FiniteDuration(10, SECONDS), "the lookup")(repairer.lookupEntry(storeId, id).failed)
+      endedEarly = untimed.isCompleted
+      _ = net.readSilencedStores = Set()
+      found <- within(FiniteDuration(10, SECONDS), "the untimed read")(untimed)
+    yield
+      err shouldBe a [ReadTimeout]
+      endedEarly shouldBe false
+      found.isDefined shouldBe true

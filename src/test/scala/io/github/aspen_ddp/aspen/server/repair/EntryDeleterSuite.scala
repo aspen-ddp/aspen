@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server.repair
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{ReadTimeout, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -259,6 +259,17 @@ class EntryDeleterSuite extends IntegrationTestSuite with ParallelTestExecution:
     s.singles shouldBe empty
     s.batches(2)._2.success(())
     allAre(fs.drop(4), true)
+
+  test("a lookup whose read times out gives up its batch: the tree is probably unavailable"):
+    val s = Script()
+    val timeout = new ReadTimeout(KeyValueObjectPointer(io.github.aspen_ddp.aspen.common.objects.ObjectId(new UUID(3, 3)),
+      PoolId.BootstrapPoolId))
+    s.onLookup = _ => Some(Future.failed(timeout))
+    val fs = s.queueBehindOpenBatch(3)
+    s.batches(0)._2.success(())
+    refuse(s.batches(1))
+    allFailWith(fs.drop(1), timeout)
+    s.singles shouldBe empty
 
   test("a lookup that fails or throws leaves its batch to single deletes"):
     for lookup <- List[() => Future[Map[Key, ObjectRevision]]](() => Future.failed(boom), () => throw boom) do

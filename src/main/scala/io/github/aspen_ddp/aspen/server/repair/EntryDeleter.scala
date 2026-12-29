@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.server.repair
 
+import io.github.aspen_ddp.aspen.client.ReadTimeout
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import scribe.Logging
@@ -126,7 +127,7 @@ final class EntryDeleter(deadlines: RepairDeadlines, maxPerBatch: Int = EntryDel
           Future.unit
         else
           run(left, attempt + 1)
-      case Failure(err: RepairTimedOut) =>
+      case Failure(err @ (_: RepairTimedOut | _: ReadTimeout)) =>
         // The tree is probably unavailable
         logger.warn(s"Gave up a batch of repair entry deletes: $err")
         Future.failed(err)

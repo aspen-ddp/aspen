@@ -2,36 +2,9 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Consider: shorten the last failing stretches of clean-up transactions under a bulk delete. The target was that no
-transaction, retried promptly, keeps failing for more than about 30 s.
-   - Measured 2026-12-28 with amoebas3's bulk delete of 80,000 S3 objects (three hosts in one machine, one pool of
-     width 3 and write threshold 2), three runs each. Longest stretch 33, 36 and 39 s, with 1, 3 and 6 transactions
-     over 30 s. Before false missed-update marks were stopped: 81, 47 and 59 s, with 10, 4 and 14
-   - The marker's queue is no longer the cause: it peaked at 16 to 401 entries per host (before: 12,000 to 38,000)
-   - Not known: what the remaining stretches wait for. Contention is a guess: in an earlier run all three stores
-     refused such transactions about equally, which no repair helps. The retry backoff (5, 10, 20 s) is part of each
-   To reproduce: amoebas3's `scripts/bench.sh bulk-delete --keys 80000 --concurrency 1 --repeat 1 --duration 180s`,
-   with BenchSettings.phaseBound raised from 15 to 75 minutes. Logs and the scripts that read them (not in git):
-   .superpowers/sdd/bulk-delete-runs-2026-12-28/ (before) and .superpowers/sdd/false-marks-runs-2026-12-28/ (after)
-
-Fix: a store can keep a key that a committed transaction deleted (found 2026-12-28 by reading, not reproduced; older
-than the suspects). It takes two loads of the store soon after its arrival on a host, then late client prepares: a
-repair's installs (Frontend.repairInstalls) are forgotten at a load, and a blind Insert of the key is applied again.
-Nothing records it, so nothing repairs it. The steps and a possible fix: docs/safety/repair-process.md section 14.
-
 Bound the tree reads of repair while a metadata pool cannot be read (found 2026-12-28 by reading). A suspect's lookup
 is given up after 15 s and a scan after 90 s, but the reads they started keep running, so they add up for as long as
 the outage lasts. A read timeout on the tree reads (withReadTimeout) may be enough.
-
-Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
-use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
-The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then
-when a split is needed, the transactions collide with one another badly and increase commit latency until one succeeds.
-In the "Batching" model, we track which lookups are in-flight to reduce the number of concurrent re-reads of the same
-node and buffer key/value pairs for writing while a commit is in-flight. All of the pending inserts that were buffered
-while a read or commit is in progress should be batch applied, potentially splitting the node. No optimization should
-be made to reduce contention in the presence of other processes updating the same node, for that we rely on the
-existing contention model.
 
 Make recording object deletions cheaper. A burst of them filled a host's heap (found 2026-12-26 by lucene-aspen, which
 frees files in groups of up to 64) until DeletionFinalizationAction got a limit on how many run at once. Each deleted object gets its own DeletionFinalizationAction, and each action reads the whole tier-0 node of
@@ -49,6 +22,16 @@ solutions:
    - Read only the key being removed rather than the whole node. The issue is knowing whether the removal empties the
      node, which must then be joined with its right neighbor or taken out of the list: a read of one key does not say
      what else the node holds
+
+Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
+use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
+The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then
+when a split is needed, the transactions collide with one another badly and increase commit latency until one succeeds.
+In the "Batching" model, we track which lookups are in-flight to reduce the number of concurrent re-reads of the same
+node and buffer key/value pairs for writing while a commit is in-flight. All of the pending inserts that were buffered
+while a read or commit is in progress should be batch applied, potentially splitting the node. No optimization should
+be made to reduce contention in the presence of other processes updating the same node, for that we rely on the
+existing contention model.
 
 Investigate: test flakes under heavy CPU load (found 2026-12-13, paused 2026-12-13)
 

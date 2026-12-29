@@ -1582,20 +1582,23 @@ class Tx( trs: TransactionRecoveryState,
     * absent, where a repair wrote, or found current, a state newer than this transaction's start (repairInstalled),
     * where this Tx did not vote commit here (it held no key lock that kept a later deletion out) and a committed
     * Delete of the key started since applied here, a no-op over the absent key included (Frontend.keyDeletedSince),
-    * or, for a recovered commit vote, whose marks were lost with the crash, where any write newer than its start
-    * reached the object. The state may hold a later transaction's deletion of the key at a store that never held T's
-    * update. The apply still runs, and reports the object, so the finalizer marks the store and repair installs the
-    * object's current state (transaction-requirements 9.4, 10.5c). A non-voter is not counted toward the write
-    * threshold, so its report costs a repair pass, not margin. A non-voter's Insert of a key no deletion reached
-    * reports nothing, and a commit voter applied normally checks nothing here
+    * or, where the installs a repair recorded may be lost with an earlier life of the store, any write newer than its
+    * start reached the object: for a recovered commit vote, and for a transaction started before the load plus a margin
+    * (Frontend.installsForgotten). The state may hold a later transaction's deletion of the key at a store that never
+    * held T's update. The apply still runs, and reports the object, so the finalizer marks the store and repair
+    * installs the object's current state (transaction-requirements 9.4, 10.5c). A non-voter is not counted toward the
+    * write threshold, so its report costs a repair pass, not margin. On a store not just loaded, a non-voter's Insert
+    * of a key no deletion reached reports nothing, and a commit voter applied normally decodes nothing here
     */
   private def blindReinsertObjects(ou: Map[ObjectId, DataBuffer], failedHere: Set[ObjectId]): Set[ObjectId] =
     val nonVoter = disposition != TransactionDisposition.VoteCommit
+    val installsForgotten = recovered || frontend.installsForgotten(txd.startTimestamp)
     requirements.iterator.collect {
       case r: KeyValueUpdate if r.requiredRevision.isEmpty => r.objectPointer.id
     }.filter { oid =>
       objects.get(oid).exists { state =>
-        val suspect = repairedUnder.contains(oid) || (recovered && state.metadata.timestamp > txd.startTimestamp)
+        val suspect = repairedUnder.contains(oid) ||
+          (installsForgotten && state.metadata.timestamp > txd.startTimestamp)
         // An undecodable update fails its re-check and is skipped and reported by the apply: it writes nothing back
         (suspect || nonVoter) && !failedHere.contains(oid) && state.kvState.exists { kvs =>
           ou.get(oid).exists(u => scala.util.Try(opsOf(u)).toOption.exists(_.exists {

@@ -1010,8 +1010,9 @@ installs under it. An apply of a blind Insert of a key absent before the apply, 
 reports the object in `objectCommitErrors` (`Tx.issueCommits`): the finalizer marks the store, and the mark's repair,
 once T can no longer join here, installs the object's current state. A recovered commit vote, whose marks were lost
 with the crash, reports the same apply when any write newer than T's start reached the object. The map is lost at a
-load (repair-process.md 14). It is empty except soon after a repair, so an ordinary commit voter checks nothing; a
-counted voter that reports only adds a repair pass.
+load, so a T started before the load plus `RebuildingStore.AcceptorSinceMargin` (10 s) reports on the same condition,
+commit voter or not (`Frontend.installsForgotten`, repair-process.md 6.2). Otherwise the map is empty except soon after a
+repair, so an ordinary commit voter compares a timestamp at most; a counted voter that reports only adds a repair pass.
 
 An allocation is read like any other object (`Frontend.readObjectForTransaction`): the in-memory state, `ObjectNotFound`
 while a deletion is in flight, else the backend. Only a backend miss gives the fresh `Allocating` state

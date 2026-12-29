@@ -332,7 +332,9 @@
   may still join (pruned below the forget floor at `expiryHeartbeat`), and tells every held Tx of the object, and
   every later-created one, started before it (`Tx.repairInstalled`). An apply of a blind Insert of a key absent before it, on an object so marked,
   applies and reports the object (`Tx.issueCommits`), so the finalizer marks the store. A recovered commit vote
-  (its marks lost with the crash) reports the same apply when any write newer than T's start reached the object
+  (its marks lost with the crash) reports the same apply when any write newer than T's start reached the object, and
+  so does any T, voter or not, started before the load plus `AcceptorSinceMargin`: the load forgot `repairInstalls`
+  (`Frontend.installsForgotten`)
 - Ranged-write/append deltas are read through `EncodedAppendDelta`, which parses only the header and region table
   and XORs straight from the encoded buffer, so checking and applying never copy the delta
 

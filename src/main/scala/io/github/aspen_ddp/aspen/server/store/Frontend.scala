@@ -967,21 +967,19 @@ class Frontend(val storeId: StoreId,
     * record or at its creation: the install, or the mark the pass's entry delete removed, may hold a later
     * transaction's deletion of a key the transaction blindly Inserts, which its apply would write back at this store
     * alone, so the apply reports the object (Tx.issueCommits, transaction-requirements 9.4). Empty except within a
-    * horizon of a repair pass of the object. Empty at load too, though the load's floor may admit a transaction started
-    * before an install of an earlier life: the install came from other stores' copies, so nothing bounds its timestamp
-    * by what this store joined. The entries of the transaction, and of the deletion if the store missed it, cover that:
-    * repair keeps each until no life of the store may join its transaction (RepairTarget.mayJoinTransaction).
-    *
-    * Known open problem, older than concurrent repairs (repair-process 14): the store refuses T, a blind Insert of a
-    * key, and X, a later deletion of it, by its load floor; a repair for an older entry installs X's state; the store
-    * is loaded again with a lower floor and applies X (found applied, so not in keyDeletions), then T, and acknowledges
-    * both before their finalizers mark it. The key is back here alone, unrecorded. It also needs that load to be past
-    * the arrival's AcceptorSinceMargin (within it the floor only rises), and T's start to be at or above its floor
-    * though T committed before it: T's start must lead this host's clock by about MaxStartLead (2 s) or more, by skew,
-    * or by less if the join ceiling's renewal had stalled. Possible fix: a non-voter started
-    * before the load plus AcceptorSinceMargin also reports when the object's timestamp is past its start
+    * horizon of a repair pass of the object. Empty at load too: installsForgotten covers those of earlier lives
     */
   private val repairInstalls = scala.collection.mutable.HashMap[ObjectId, HLCTimestamp]()
+
+  /** Whether an earlier life of the store may have recorded a repair install (repairInstalls) that a transaction started
+    * at `start` should be told of: the install came from other stores' copies, so nothing bounds its timestamp by what
+    * this store joined, and the load's floor may admit the transaction (loadFloorMillis). One that must be told
+    * committed before the load, as the install holds a later transaction's deletion, so it started before the load plus
+    * the lead and skew of a client's clock that AcceptorSinceMargin allows for. Its apply then takes any object
+    * timestamp past its start for such an install (Tx.blindReinsertObjects)
+    */
+  def installsForgotten(start: HLCTimestamp): Boolean =
+    start.wallTime < loadedAtMillis + RebuildingStore.AcceptorSinceMargin.toMillis
 
   private def recordRepairInstall(oid: ObjectId, at: HLCTimestamp): Unit =
     if repairInstalls.get(oid).forall(_ < at) then repairInstalls(oid) = at

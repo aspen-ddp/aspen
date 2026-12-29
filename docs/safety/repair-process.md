@@ -733,8 +733,20 @@ recorded. Every Tx on the object started before the recorded
 timestamp, held now or created while the record lasts (`registerReplayHazards`), is told (`Tx.repairInstalled`), and
 its apply of a blind Insert of a key absent here reports the object, whether or not it voted commit here
 (`Tx.issueCommits`), since the installed or matched state may hold a deletion of the key this store never applied
-(transaction-requirements.md 9.4). The record lives in one Frontend instance: a Tx recovered by a later instance (a reload) finds none, and
-instead reports on any write newer than its start (`Tx.blindReinsertObjects`, `recovered`). A committed Delete the store applied as a no-op over the absent key is recorded
+(transaction-requirements.md 9.4). The record lives in one Frontend instance, so a load loses it. A Tx recovered by a
+later instance, and any Tx T started before the load plus `RebuildingStore.AcceptorSinceMargin` (10 s), voter or not,
+instead reports when the object's timestamp is past its start (`Tx.blindReinsertObjects`,
+`Frontend.installsForgotten`). That covers every install and no-op pass an earlier life recorded:
+
+- The deletion it may hold was read before the load, so T, which it is ordered after, committed before the load. T
+  started at most a client clock's lead and skew later than that, which the margin allows for.
+- A whole-object pass leaves the object's timestamp at least at the read's, which reflects the deletion, and a complete
+  no-op pass at least at the entry's minimum timestamp. Both are past T's start.
+
+It matters because the load floor can admit such a T: a client's clock may lead the store's by more than
+`MaxStartLead`, and a floor can drop at the next load (5.4). S would then write the key back alone and acknowledge T
+before its finalizer marked S, recording nothing. The cost is a needless report, so a repair pass, for a blind Insert
+started within the margin of a load on an object a later-started transaction wrote first. A committed Delete the store applied as a no-op over the absent key is recorded
 apart (`Frontend.keyDeletions`), so a non-voter's blind Insert of a key also reports after a deletion of it applied
 here. A Tx a no-op pass's record reports writes a mark carrying its own start, below the recorded timestamp, so the
 next pass of that mark records no higher: on a hot KeyValue object under concurrent inserts the reports die out
@@ -1456,29 +1468,8 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
 
 ## 14. Open weaknesses
 
-One known problem is open. It is not an accepted limitation. It predates the concurrent repairs and the suspects (4.5,
-5.6), and was found by reading, not reproduced.
+None is known.
 
-- **A blind Insert let in by a lower load floor, over a deletion that repair installed** (5.4,
-  `Frontend.repairInstalls`): what a store remembers of its repairs' installs is lost at a load. T blindly Inserts key
-  K, and X, under a required revision, later deletes K. Both commit without store S. Then:
-  1. S arrives from another host and loads within 10 s of that, so its load floor is the load plus 10 s. It refuses T
-     and X.
-  2. A repair for an older entry of the object installs X's state, without K, and deletes that entry.
-  3. S is loaded again within about 8 s of the first load, but more than 10 s after its arrival: within that margin its
-     floor would only rise. Its floor is now at or below T's start, and `repairInstalls` is empty. That
-     floor is this load plus `MaxStartLead` (2 s), or the join ceiling S's first life ran under when lower (5.4), which
-     is about 3 s past that life's end. T committed before that end, so its start must lead S's clock by about 2 s or
-     more: its client's clock runs that far ahead. A smaller lead is enough only if the ceiling's renewal had stalled.
-  4. Late client prepares for X and T reach S, in that order. X is found already applied, so no key deletion is
-     recorded. T, a non-voter, writes K back, and nothing tells its Tx of the install. S acknowledges both without an
-     error.
-  5. Both acknowledgements come before the finalizers mark S (`errorTimeout`), so neither transaction gets an entry. S
-     alone holds K, and nothing records it.
+Closed: a blind Insert admitted after a second load, over a deletion that repair installed before it, is reported (6.2).
 
-  If either acknowledgement comes too late, that transaction's entry covers the case (5.4). A deletion S itself applied
-  is no such case: its start is below every later load floor, and so is every transaction started before it. Possible
-  fix: report a non-voter's blind Insert of an absent key also when the object's timestamp is past T's start and T
-  started before the load plus 10 s, as is done for a recovered commit vote (`Tx.blindReinsertObjects`).
-
-An earlier one, hot nodes of the bootstrap pool's own trees, is closed: the sweep proves under a write hold (10.1).
+Closed: hot nodes of the bootstrap pool's own trees: the sweep proves under a write hold (10.1).

@@ -6414,11 +6414,11 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   // read, before T reaches it (a delayed client prepare). T's Insert of the absent key then passes its re-check and
   // writes the key back at this store alone: the apply reports the object, so the finalizer marks the store
 
-  /** A repair install on oid2 of keys 1 to 3 and 5 at object timestamp `at` */
-  def repairInstall(frontend: Frontend, at: HLCTimestamp): Unit =
+  /** A repair install on oid2 of keys 1 to 3 and 5 at object timestamp `at` and `revision` */
+  def repairInstall(frontend: Frontend, at: HLCTimestamp, revision: ObjectRevision = rev0): Unit =
     def vs(n: Int) = io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState(Value(Array[Byte](n.toByte)), rev0,
       HLCTimestamp(n.toLong))
-    val read = new io.github.aspen_ddp.aspen.client.KeyValueObjectState(kvPtr, rev0, ObjectRefcount(1, 1), at, at, ida,
+    val read = new io.github.aspen_ddp.aspen.client.KeyValueObjectState(kvPtr, revision, ObjectRefcount(1, 1), at, at, ida,
       Some(k(0)), None, None, None, List(1, 2, 3, 5).map(n => k(n) -> vs(n)).toMap)
     val done = Promise[ReconcileResult]()
     frontend.reconcileForRepair(repairSnapshot(frontend, kvPtr), read, done)
@@ -6536,6 +6536,79 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       clock = clock + io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon.Horizon.toMillis + 60_000L
       frontend.expiryHeartbeat()
       frontend.transactions.contains(txid1) shouldBe true, () => fixture()) shouldBe List(oid2)
+  }
+
+  // ---- A late blind Insert after a repair install of an earlier life (repair-process 6.2) ----
+
+  /** One life of a store on `backend`, by a clock at `now` */
+  private def life(backend: MapBackend, now: Long, loadedAt: Long, arrivedAt: Option[Long],
+                   statusCache: TransactionStatusCache = new TransactionStatusCache(wallClockMillis = () => floorNow))
+      : (Frontend, TestNet) =
+    val net = new TestNet
+    val frontend = new Frontend(storeId, backend, new HostObjectCache(1024 * 1024).forStore(storeId), net, new TestCrl,
+      statusCache, wallClockMillis = () => now,
+      horizon = FiniteDuration(20, SECONDS), loadedAt = Some(loadedAt), arrivedAt = arrivedAt)
+    backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
+    (frontend, net)
+
+  for voter <- List(true, false) do
+    test("a blind Insert of a key whose deletion repair installed before the store was loaded again reports the object " +
+         s"(${if voter then "commit voter" else "non-voter"})") {
+      // The store arrived at 0 s and was loaded at 9 s (floor 19 s) and again at 14 s (floor 16 s). T (txid1) blindly
+      // Inserts key 4 and D (txid2) deletes it, both committed without this store by a client whose clock runs ahead
+      val arrived = floorNow
+      def at(ms: Long) = HLCTimestamp((arrived + ms) << 16)
+      val insert = lockTxd(txid1, List(insertK4)).copy(startTimestamp = at(16_100))
+      val delete = lockTxd(txid2, List(KeyValueUpdate(kvPtr, Some(rev0), None, Nil, deletesKeys = true)))
+        .copy(startTimestamp = at(16_200))
+      val deleteData = KeyValueOperation.encode(List(new Delete(k(4))), ida)(0)
+      val backend = new MapBackend(storeId)
+      populate(backend)
+
+      val (first, firstNet) = life(backend, arrived + 13_900, arrived + 9_000, Some(arrived))
+      first.receiveTransactionMessage(mkPrepare(insert, fromClient = true).copy(
+        objectUpdates = List(ObjectUpdate(oid2, insertK4Data))))
+      first.transactions shouldBe empty
+      firstNet.sentTx shouldBe empty
+      repairInstall(first, delete.startTimestamp, ObjectRevision(txid2))
+
+      val statusCache = new TransactionStatusCache(wallClockMillis = () => arrived + 16_300)
+      val (second, net) = life(backend, arrived + 16_300, arrived + 14_000, Some(arrived), statusCache)
+      // Another store of the host learned D's outcome, so this one does not prove it: it finds D applied and
+      // acknowledges it
+      statusCache.updateStatus(txid2, TransactionStatus.Committed)
+      second.receiveTransactionMessage(mkPrepare(delete, fromClient = true).copy(
+        objectUpdates = List(ObjectUpdate(oid2, deleteData))))
+      resolve(second, net, txid2, committed = true)
+      if !voter then
+        prepare(second, net, insert.copy(transactionId = txid3), insertK4Data).disposition shouldBe
+          TransactionDisposition.VoteCommit
+      prepare(second, net, insert, insertK4Data).disposition shouldBe
+        (if voter then TransactionDisposition.VoteCommit else TransactionDisposition.VoteAbort)
+      if !voter then resolve(second, net, txid3, committed = false)
+      resolve(second, net, txid1, committed = true)
+
+      kvKeys(backend) should contain (k(4))
+      committedMessages(net).map(m => m.transactionId -> m.objectCommitErrors) shouldBe
+        List(txid2 -> Nil, txid1 -> List(oid2))
+    }
+
+  test("a blind Insert reports nothing after a load when the object is no newer, or it started past the load's margin") {
+    /** T started `start` ms after the load; the object was last written `written` ms after it, in an earlier life */
+    def reported(start: Long, written: Long): List[ObjectId] =
+      def at(ms: Long) = HLCTimestamp((floorNow + ms) << 16)
+      val backend = new MapBackend(storeId)
+      populate(backend)
+      val (first, _) = life(backend, floorNow - 1, floorNow - 60_000, None)
+      repairInstall(first, at(written))
+      val (second, net) = life(backend, floorNow + start, floorNow, None)
+      prepare(second, net, lockTxd(txid1, List(insertK4)).copy(startTimestamp = at(start)), insertK4Data)
+        .disposition shouldBe TransactionDisposition.VoteCommit
+      resolve(second, net, txid1, committed = true)
+      committedMessages(net).flatMap(_.objectCommitErrors)
+    reported(start = margin - 1, written = margin) shouldBe List(oid2)
+    reported(start = margin, written = margin + 1) shouldBe Nil
+    reported(start = margin - 1, written = margin - 2) shouldBe Nil
   }
 
   /** T (txid1), a non-voter's blind Insert of key 4, resolved committed after txid2 wrote key 5 here (started 1000 ms

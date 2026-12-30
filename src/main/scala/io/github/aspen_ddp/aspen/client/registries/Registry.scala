@@ -39,6 +39,10 @@ class Registry(val client: AspenClient,
         case None => throw new NoSuchElementException(key.toString)
         case Some(vs) => vs.value
 
+  /** The entries of the namespace `prefix`. Read with settled reads: as `get` says, an ordinary read can miss a
+    * registration that committed, and a scan cannot tell that it missed one. It waits for the transactions under way
+    * on the nodes it reads
+    */
   def scan(prefix: String): Future[List[(Key, Value)]] =
     val minKey = Key(s"$prefix.")
     // Boundary trick: '/' (0x2F) is the byte immediately after '.' (0x2E). Because
@@ -47,7 +51,7 @@ class Registry(val client: AspenClient,
     // and excludes any sibling namespace whose name merely starts with the same text.
     val maxKey = Key(s"$prefix/")
     val buf = scala.collection.mutable.ListBuffer[(Key, Value)]()
-    tkvl.foreachInRange(minKey, maxKey, (_, key, vs) => {
+    settledTkvl.foreachInRange(minKey, maxKey, (_, key, vs) => {
       buf += key -> vs.value
       Future.unit
     }).map(_ => buf.toList)

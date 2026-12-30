@@ -358,6 +358,40 @@ class FastCommitIntegrationSuite extends IntegrationTestSuite with org.scalatest
     yield
       found.bytes.toSeq shouldBe Seq[Byte](7)
 
+  // The same for a scan, by which commands look up a pool or group by its name or UUID (CommandSupport.allocatorId): it
+  // answered an empty list just after aspen create-pool
+  test("a registry scan finds a name whose registration committed but no store has applied"):
+    val treeKey = Key(Array[Byte](100))
+    val key = Key("pool.fresh")
+    for
+      ikvos <- client.read(radicle)
+      pool <- client.getStoragePool(Radicle.poolId)
+      ptr <- client.transactUntilSuccessful: tx =>
+               given Transaction = tx
+               tx.replaySafe("test")
+               tx.exclusiveLockRevision(radicle, ikvos.revision)
+               pool.allocator.allocateKeyValueObject()
+      _ <- client.transactUntilSuccessful: tx =>
+             given Transaction = tx
+             tx.replaySafe("test")
+             KVObjectRootManager.createNewTree(client, ptr, treeKey, ByteArrayKeyOrdering,
+               SinglePoolNodeAllocator(client, Radicle.poolId), Map())
+      _ <- settle(clock = false)
+      registry = Registry(client, ptr, treeKey)
+      tx = client.newTransaction()
+      _ = net.dropTxMessage = outcomeToStores(tx.id)
+      _ <- registry.prepareRegister(key, Value(Array[Byte](7)))(using tx)
+      result <- outcome(tx.commit(), clock = false)
+      _ = result shouldBe a[Success[?]]
+      lookup = registry.scan("pool")
+      _ <- pumpFor(Duration(300, MILLISECONDS), clock = false)
+      _ = withClue("the lookup neither misses nor completes while the registration is unapplied: "):
+            withClue(s"scan answered ${lookup.value}: ")(lookup.isCompleted shouldBe false)
+      _ = net.dropTxMessage = _ => false
+      found <- pump(lookup, clock = true)
+    yield
+      found.map((k, v) => (k, v.bytes.toSeq)) shouldBe List(key -> Seq[Byte](7))
+
   // A host acts on a CheckStorageDevice nudge by reading its device's state. The nudge's sender may have learned its
   // change committed from the votes alone and sent it at once (aspen create-pool, then exiting), so the read can
   // reach the stores before any applied it. An ordinary read then returned the old state, and the host saw no new

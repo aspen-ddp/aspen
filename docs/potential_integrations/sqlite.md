@@ -11,7 +11,9 @@ each placed on chosen pools by its ObjectPointers and free to move between hosts
 Turso/libSQL and Cloudflare D1. mvsqlite (SQLite over FoundationDB) is the closest precedent and worth studying first.
 
 It is a poor fit for one large database with heavy concurrent writing: every commit contends on one root object
-(see [Commit mapping](#commit-mapping)), and collisions are expensive in Aspen.
+(see [Commit mapping](#commit-mapping)), and collisions are expensive in Aspen. The way past that limit is sharding
+across many databases that can still commit atomically together
+([Writers, sharding and cross-database commits](#writers-sharding-and-cross-database-commits)).
 
 ## The integration point: SQLite's VFS
 
@@ -113,6 +115,91 @@ page number, using Scaffeine on the JVM side.
   missed, fall back to dropping that database's cache (or keep a short history of changed-page lists)
 * With copy-on-write pages, cache entries can be keyed by page ObjectPointer instead and never need invalidation
 
+## Writers, sharding and cross-database commits
+
+SQLite admits one writer per database. On Aspen that limit is softer than elsewhere, and the recommended way past it is
+many databases committing together, not many writers on one database. `sql.md` places this option among the
+alternatives for SQL on Aspen.
+
+### One writer, but any host
+
+* **No leader.** The root requirement is an optimistic lock, so any sidecar on any host may commit to any database.
+  There is no election, lease or failover; a host that dies mid-commit leaves either a committed transaction or
+  nothing. Concurrent writers on different hosts only collide, one aborting with `SQLITE_BUSY`
+* **Writer affinity, for speed only.** SQLite already serializes writers within one sidecar, so contention reaches
+  Aspen only between hosts. Routing a database's writing clients to one sidecar where convenient (a hint in the
+  database directory, say) keeps collisions rare. Correctness never depends on the routing, so a stale hint costs
+  only collisions
+* **Readers anywhere.** With copy-on-write pages, any number of readers on any host read immutable snapshots that
+  never fail and never block the writer
+
+### Multiple writers on one database
+
+Page-level optimistic concurrency, in the style of mvsqlite (believed to offer it; verify), lets two writers commit
+together when their page sets are disjoint: the VFS records each page read and written, guards the reads
+(`sharedLockRevision`) and requires the written pages' revisions, and no longer requires the root. It gains little for
+SQLite:
+
+* **Page 1 changes on nearly every commit.** Its header holds the file change counter, the database size and the
+  free-list head. The VFS could synthesize the change counter, but the size and free list are real shared state:
+  every commit that allocates or frees a page contends on them, which means most inserts
+* **Interior B-tree pages** change whenever a leaf splits, and every insert at the end of a rowid table hits the same
+  rightmost leaf
+* **The root still changes**: its page table and changed-page list record every commit, unless they are split into
+  per-page objects, which costs reads and allocations elsewhere
+* **SQLite's locks become fiction.** Each writer believes it holds RESERVED/EXCLUSIVE; conflicts appear only as
+  `SQLITE_BUSY` at commit, after the whole transaction ran
+
+Removing those hot spots means virtualizing SQLite's file format (page allocation, the header, rowid assignment),
+which is most of the work of a native engine (`sql.md`) for little of its payoff. Worth a measurement once the
+single-writer VFS exists, on update-in-place workloads; not a long-term plan.
+
+### Sharded databases
+
+The scalable model is many small databases: one per tenant, user, or entity group, each with its own writer. Aspen
+suits it well:
+
+* **A database directory**: a TKVL tree from shard key (or database name) to the database's root pointer and settings
+  (pools, writer-affinity hint). Creating a database allocates its root and inserts it in one transaction (the
+  allocation rule)
+* **Placement by pointer.** Each database's objects live on pools chosen at creation; moving one is moving stores,
+  which Aspen does freely, so rebalancing data between hosts needs no copying at this layer
+* **Splitting a hot shard.** With copy-on-write pages a copy is cheap: a new root shares every page by refcount. A
+  split is a Durable Task: copy the database, delete each half's foreign rows, and switch the directory entries, the
+  last step one transaction. The split's first step fences writers at no cost to ordinary commits: it writes a
+  "splitting" mark into the shard's root, which every commit already requires, so a commit built on the old root
+  aborts and a sidecar that reads the mark waits for the directory switch
+* **Routing** reads the directory through a cache; a stale entry is detected because the root it names is marked as
+  split or deleted, and the client rereads the directory
+
+### Cross-database atomic commits
+
+Aspen transactions span any objects in any pools, so commits to several databases can be one Aspen transaction: each
+root's requirement and update, plus all their pages. Few SQLite deployments can offer this (Turso and D1 cannot, as
+far as known). Atomicity is Aspen's; nothing like SQLite's super-journal is needed.
+
+**Mechanics.** A commit group spans several SQLite transactions, on one connection with `ATTACH` or on several
+connections in one sidecar:
+
+* Each database's `SQLITE_FCNTL_COMMIT_ATOMIC_WRITE` hands its buffered page set to the group and blocks
+* When every member has arrived, the sidecar submits one Aspen transaction. If it commits, every member returns
+  `SQLITE_OK`; if it aborts, every member fails (`SQLITE_BUSY` for a collision), and SQLite rolls each back through
+  `SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE`
+* The group is declared through the sidecar's own API (begin group, list members, commit), since SQLite has no notion
+  of it across connections
+* With `ATTACH` on one connection, SQLite coordinates a multi-database commit with a super-journal (formerly the
+  master journal). Whether batch atomic writes still apply per file then, and whether the VFS can instead treat the
+  super-journal's deletion (SQLite's commit point) as the moment to submit one Aspen transaction, needs checking in
+  SQLite's source
+
+**Reading across databases.** A query that must see several databases at one moment reads their roots with
+`AspenClient.readSnapshot`; with copy-on-write pages, those roots are a consistent snapshot of all of them. Without
+copy-on-write, validate-at-end applies to every root.
+
+**Costs.** A group commit requires every root it touches, so its collision exposure grows with its fan-out: keep
+groups small and use them for the cross-shard cases (transfers between tenants, moving a row between shards), not as
+the default commit.
+
 ## Aspen constraints to respect
 
 * **Pin rule:** the root update is the pin of every commit (see above)
@@ -133,7 +220,10 @@ page number, using Scaffeine on the JVM side.
 3. Page cache with changed-page lists
 4. Page runs per object and ranged writes; measure
 5. Copy-on-write snapshots and garbage collection of old pages, if long reads matter
-6. In-process FFM VFS (Option A) for JVM users, if the socket hop is a measurable cost
+6. Database directory and cross-database group commits; consistent multi-database reads with `readSnapshot`
+7. Shard splitting as a Durable Task (needs copy-on-write)
+8. In-process FFM VFS (Option A) for JVM users, if the socket hop is a measurable cost
+9. Optional experiment: page-level multiple writers on update-in-place workloads, measured against sharding
 
 ## Open questions
 
@@ -142,3 +232,5 @@ page number, using Scaffeine on the JVM side.
 * Whether a database's root, page table and pages should share a pool (simplest) or split hot metadata from bulk
   pages
 * Database lifecycle: create, delete (refcount the whole page set), copy (cheap with copy-on-write: share pages)
+* Multi-database commits under `ATTACH`: how SQLite's super-journal interacts with batch atomic writes, and whether
+  the VFS can map the whole commit onto one Aspen transaction

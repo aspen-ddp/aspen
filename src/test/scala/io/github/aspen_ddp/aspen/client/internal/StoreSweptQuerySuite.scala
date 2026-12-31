@@ -2,6 +2,7 @@ package io.github.aspen_ddp.aspen.client.internal
 
 import io.github.aspen_ddp.aspen.TestNetwork
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger
+import io.github.aspen_ddp.aspen.cmdline.NetworkBridge
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.HostId
@@ -72,6 +73,15 @@ class StoreSweptQuerySuite extends AnyFunSuite with Matchers:
       answer.value shouldBe Some(Success(swept))
       f.timers.tasks.map(_.cancelled) shouldBe List(true)
       f.client.testingOnlyPendingSweptQueries shouldBe 0
+
+  test("NetworkBridge hands host responses to its client"):
+    val f = new Fixture
+    val answer = f.client.isStoreSwept(f.hostId, f.storeId)
+    val bridge = new NetworkBridge
+    bridge.oclient = Some(f.client)
+    bridge.onHostResponseReceived(
+      StoreSweptReply(f.client.clientId, f.hostId, f.query.queryId, f.storeId, swept = true))
+    answer.value shouldBe Some(Success(true))
 
   test("a reply to another query is ignored"):
     val f = new Fixture

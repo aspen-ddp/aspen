@@ -753,8 +753,8 @@ only starts as many transfers at once as the pools involved can tolerate.
 
 * **Transferring a single DataStore** to a specific device is occasionally useful. The DataStore is named by the pool's UUID
   and the store's index within the pool. The command first waits, normally for about 30 seconds and at most for
-  2 minutes, until the pool's other DataStores have been brought up to date. It refuses a transfer that would leave the
-  pool with too few up-to-date, online DataStores. `--force` skips both the wait and the check:
+  about 2 minutes, until the pool's other DataStores have been brought up to date. It refuses a transfer that would leave
+  the pool with too few up-to-date, online DataStores. `--force` skips both the wait and the check:
 
   ```shell
   aspen transfer-store <pool-uuid>:<index> <device-uuid>

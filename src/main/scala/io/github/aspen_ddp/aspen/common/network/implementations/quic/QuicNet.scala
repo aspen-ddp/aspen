@@ -270,7 +270,9 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
   /** The outbound connection to each client we send `ClientMessage`s to. An entry goes when its connection closes */
   private val peerConnections = new ConcurrentHashMap[ClientEndpoint, QuicConnection]()
 
-  /** Most recent connection each client's `ClientRequest`s and `StoreSweptQuery`s arrived on. Written on loops, read by any sender. */
+  /** Most recent connection each client's `ClientRequest`s and `StoreSweptQuery`s arrived on. Written on loops, read by
+    * any sender.
+    */
   private val clientRouteMap = new ConcurrentHashMap[ClientId, QuicConnection]()
 
   /** Most recent connection each host's scalecube traffic arrived on. Written on loops, read by membership's sends.

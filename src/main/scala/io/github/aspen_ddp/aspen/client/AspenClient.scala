@@ -1033,7 +1033,8 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   private[aspen] def receiveHostResponse(msg: HostResponse): Unit
 
   /** Asks `hostId` whether it has completed a repair sweep of `storeId`. Never fails: a query that cannot be sent, or
-   *  is not answered within `BaseAspenClient.StoreSweptTimeout`, gives false */
+   *  is not answered within `BaseAspenClient.StoreSweptTimeout`, gives false. On a client that has been shut
+   *  down it may never complete, as its timers no longer run */
   private[aspen] def isStoreSwept(hostId: HostId, storeId: StoreId): Future[Boolean]
 
   /** Delivers a gossip message to this client's listeners, as if it had arrived from the network. The network's

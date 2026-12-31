@@ -89,16 +89,27 @@ class SetRebalanceDurableTask(
   private val backoff = new TransferBackoff(() => System.currentTimeMillis(),
     SetRebalanceDurableTask.StartBackoffBase, SetRebalanceDurableTask.StartBackoffMax, new Random(), SetRebalanceDurableTask.StartBackoffJitter)
 
-  /** Single-flight guard shared by the poll and wake(). Two passes may overlap (maxInFlight 2) so
-   *  a wake-up arriving mid-pass is not lost, but a pileup is bounded. A pass handles its own
-   *  errors, so a failed Future or synchronous throw only releases the guard. */
+  /** Single-flight guard shared by the poll and wake(). A tick or wake-up that arrives during a pass
+   *  is dropped, and the next tick makes up for it. Only once a pass has run for `stallAfter` (15
+   *  minutes) may a second one start beside it (maxInFlight 2), so one that hangs does not end the
+   *  task. A pass handles its own errors, so a failed Future or synchronous throw only releases
+   *  the guard. */
   private val guardedRun: () => Unit =
     boundedSingleFlight(s"set-rebalance-task $setId", maxInFlight = 2)(countedPass())
 
   private val passes = new java.util.concurrent.atomic.AtomicInteger(0)
 
+  /** Whether a start was refused with `CatchingUp` since a pass last ended */
+  private val heldBack = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /** A pass that met a `CatchingUp` brings the next tick forward, but only as it ends, however it ends: a tick due
+   *  during the pass is dropped and leaves only the poll, by when the sweeps asked for no longer count. The recheck
+   *  period is far longer than the guard takes to be released after this, so that tick is not dropped (see run). */
   private def countedPass(): Future[Unit] =
-    processNext().andThen(_ => passes.incrementAndGet())
+    processNext().andThen: _ =>
+      if heldBack.getAndSet(false) then
+        scheduleRecheck(TaskRecheck.soon(recheckPeriod, pollPeriod))
+      passes.incrementAndGet()
 
   /** Testing hook: how many polling passes have finished, for waiting on "N more passes ran"
    *  instead of sleeping. */
@@ -127,9 +138,6 @@ class SetRebalanceDurableTask(
       pollTask.cancel()
       pollTask = client.backgroundTaskManager.schedule(period):
         run()
-
-  /** Brings the next tick forward */
-  private def recheckSoon(): Unit = scheduleRecheck(TaskRecheck.soon(recheckPeriod, pollPeriod))
 
   private def finishOk(): Unit = synchronized:
     if !promise.isCompleted then
@@ -213,10 +221,11 @@ class SetRebalanceDurableTask(
                   .map(_ => ())
 
   /** Make progress on one not-started transfer: replace its destination if that is no longer
-   *  usable or has no room left, otherwise try to start it. Never fails; errors are logged and retried by the poll. */
-  private def advance(t: Transfer,
-                      setState: StorageDeviceSetState,
-                      planningState: State.PlanningState): Future[Unit] =
+   *  usable or has no room left, otherwise try to start it. Never fails; errors are logged and retried by the poll.
+   *  Overridden only by tests. */
+  private[rebalancing] def advance(t: Transfer,
+                                   setState: StorageDeviceSetState,
+                                   planningState: State.PlanningState): Future[Unit] =
     val (storeId, _, toDevice) = t
     val f = client.getStorageDeviceState(toDevice).flatMap: dst =>
       if !usable(dst) then
@@ -241,7 +250,7 @@ class SetRebalanceDurableTask(
           case Success(StartResult.CatchingUp(_)) =>
             // The other stores are being repaired. Asked again well before the poll, they stay requested and their
             // sweeps still count.
-            recheckSoon()
+            heldBack.set(true)
             Future.unit
           case Success(StartResult.NoRoom) =>
             // Something else filled the destination after planning. Pick another now rather

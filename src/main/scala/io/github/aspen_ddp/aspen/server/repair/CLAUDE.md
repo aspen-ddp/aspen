@@ -1,8 +1,12 @@
 ### Repair
-- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`, `RepairReads.scala` (timed reads),
-  `Lap.scala` (where each tree's walk is), `SweepProgress.scala` (what a sweep of the entries has still to do), `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
-  `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`,
-  `SuspectSet.scala`, `SuspectRepairs.scala` (repairs out of the scan's order), `RequestedSweeps.scala` (is a store swept?)
+- Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`),
+  `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling),
+  `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`),
+  `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`, `RepairReads.scala` (timed reads), `Lap.scala`
+  (where each tree's walk is), `SweepProgress.scala` (what a sweep of the entries has still to do),
+  `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
+  `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`, `SuspectSet.scala`,
+  `SuspectRepairs.scala` (repairs out of the scan's order), `RequestedSweeps.scala` (is a store swept?)
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
   (`client/internal/transaction/CLAUDE.md`), both kept in the pool's metadata trees
 - Repair reconciles exactly (`server.store.Reconcile`): it snapshots the store's copy, reads the object, then
@@ -34,38 +38,42 @@
   been repaired (not to be confused with `sweepBootstrapTrees`, which visits tree nodes). It shares `scan`'s walk and
   entry repairs (`EntryRepairs`), on the laps of its `SweepProgress`, so scans between its parts disturb neither. It
   never calls `DeferralState.endLap`. Once both walks have finished, each part looks up every entry not yet repaired and
-  tries it again; one that is gone was repaired. A false "complete" can cost a pool its margin, a false "incomplete" only
-  time, so:
+  tries it again; one that is gone was repaired. A false "complete" can cost a pool its margin, a false "incomplete"
+  only time, so:
   - every entry handled gets an `EntryVerdict`, and one without is `Unrepaired` (claimed, failed, given up, malformed).
     `Repaired` means the object's repair was complete, whatever became of the entry's delete
   - an ErrorTree entry is `TooYoung` only if the AllocationTree does not list its object. The entry of a listed one may
-    carry a new miss and hide an old one. `TooYoung` never settles an entry found `Unrepaired` before, for the same reason.
-    This does not survive a start-over (below), which forgets what was found (repair-process 4.6, Limits)
-  - an UnackedCommits entry is `Unrepaired` from when its repair starts, before the lap passes it: it may run on after its
-    part was cancelled, and the next part must not complete without it
+    carry a new miss and hide an old one. `TooYoung` never settles an entry found `Unrepaired` before, for the same
+    reason. This does not survive a start-over (below), which forgets what was found (repair-process 4.6, Limits)
+  - an UnackedCommits entry is `Unrepaired` from when its repair starts, before the lap passes it: it may run on after
+    its part was cancelled, and the next part must not complete without it
   - a walk finishes, and a part returns true, only if the part is not cancelled and the store is still repairable; the
     ownership fence is asked again at the end, as a sweep may have deleted nothing
   - `SweepProgress` remembers 1024 unrepaired entries. With more, the sweep starts over after both walks
 - Requested sweeps (`RequestedSweeps`, repair-process 4.6): a host asked by `StoreSweptQuery` answers with
   `RepairService.isSwept`, on its control thread: yes if a requested sweep of the store completed within `SweptFor`
-  (60 s), itself within `RequestedSweeps.MaxSweepAge` of its first part. Otherwise it records a request (later asks join it), scans the store now, and sweeps it from 30 s after
-  the request on (`TransferSafety.SettleAfterPoolChange`, checked on the service's clock: the timer alone proves nothing).
-  A false yes can cost data, a false no only time, so:
+  (60 s), itself within `RequestedSweeps.MaxSweepAge` of its first part. Otherwise it records a request (later asks join
+  it), scans the store now, and sweeps it from 30 s after the request on (`TransferSafety.SettleAfterPoolChange`,
+  checked on the service's clock: the timer alone proves nothing). A false yes can cost data, a false no only time, so:
   - a request and a completed sweep belong to one `RepairTarget.loadedInstance` (the `Store` object), compared by
     reference, read before the request's time and compared again after the last part. A store loaded again, not
     repairable, or recorded elsewhere by its pool drops its request
-  - only the Boolean of `sweepPart` completes a sweep, never `SweepProgress.complete`. Each sweep has a new `SweepProgress`
-  - a sweep that completes more than `MaxSweepAge` (2 min) after its first part began does not count: the store may have been
-    cut off meanwhile without a reload, and its misses since are marked behind the walk. Another begins at once under the
-    same request, tree nodes included, without a new 30 s wait
-  - a bootstrap store also needs a `sweepBootstrapTrees` run, begun after the 30 s, with `SweepResult.allCurrent`. It runs
-    first, as the walk reads those trees. A rebuilt store's sweep waits for its inherited-growth scan (`awaitsGrowthScan`)
+  - only the Boolean of `sweepPart` completes a sweep, never `SweepProgress.complete`. Each sweep has a new
+    `SweepProgress`
+  - a sweep that completes more than `MaxSweepAge` (2 min) after its first part began does not count: the store may have
+    been cut off meanwhile without a reload, and its misses since are marked behind the walk. Another begins at once
+    under the same request, tree nodes included, without a new 30 s wait
+  - a bootstrap store also needs a `sweepBootstrapTrees` run, begun after the 30 s, with `SweepResult.allCurrent`. It
+    runs first, as the walk reads those trees. A rebuilt store's sweep waits for its inherited-growth scan
+    (`awaitsGrowthScan`)
   - parts: the next follows at once after a cut-off one (`ScanDeadline`), 1 s later when only found entries are left to
-    retry, else 5 s later. Each holds a permit of `sweepPermits` (as many as `maxConcurrentStoreScans`), given back in between
-  - a store has one scan or part at a time (`RepairService.ifIdle`). A tick passes over a store with a part or a request's
-    scan under way, which stays due. Neither ever moves the store's `ScanState` or `sweepDue`
-  - a request no one has asked about for `RequestedSweeps.AbandonedAfter` (5 min; callers ask every 5 s) is dropped, with
-    one info line, before its next part would start. A part under way is not interrupted, and may still complete the sweep
+    retry, else 5 s later. Each holds a permit of `sweepPermits` (as many as `maxConcurrentStoreScans`), given back in
+    between
+  - a store has one scan or part at a time (`RepairService.ifIdle`). A tick passes over a store with a part or a
+    request's scan under way, which stays due. Neither ever moves the store's `ScanState` or `sweepDue`
+  - a request no one has asked about for `RequestedSweeps.AbandonedAfter` (5 min; callers ask every 5 s) is dropped,
+    with one info line, before its next part would start. A part under way is not interrupted, and may still complete
+    the sweep
 - An UnackedCommits entry counts as handled from the moment its first repair starts (claim and permit held), and from
   then on runs to its end, delete included, even after its scan is cancelled; only the store leaving stops it
   (`repairUnackedObjects`). Its objects go one at a time, so a large or slow entry may not fit in a scan, and resuming at

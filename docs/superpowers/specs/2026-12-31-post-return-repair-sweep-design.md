@@ -120,7 +120,9 @@ swept; no answer within 5 s is a no. A late answer is ignored.
 
 `TransferStarter.catchingUp` asks the hosts of all other stores of the pool, in parallel, instead of reading the trees.
 Those that do not answer yes are the stores catching up, counted offline as now. So a wide pool with enough margin does
-not wait for one slow store. The floor is still checked first, without them, so a transfer it rules out asks nobody.
+not wait for one slow store. A store on a host known to be offline is not asked and counts as catching up at once:
+every start in its pool would otherwise wait 5 s for it, and a long pass outlives the sweeps. The floor is still checked
+first, without them, so a transfer it rules out asks nobody.
 An error reading the pool stays `Rejected`.
 
 For a store of the bootstrap pool a sweep also includes every node of that pool's own ErrorTree and UnackedCommits

@@ -52,8 +52,10 @@ object TransferStarter:
    *    1. Read the pool's state and check `isSafe` against it and the current `offlineHosts()`. If
    *       that holds, ask the hosts of the pool's other stores which are catching up
    *       (`catchingUp`), re-read the pool's state immediately before the start, and check `isSafe`
-   *       with those counted as offline, and those that moved since they were asked about. Fails -> `CatchingUp` if only those stand in the way, else
-   *       `Rejected`, also when the pool cannot be read; nothing started. Then check that the
+   *       with those counted as offline, and those that moved since they were asked about. Fails ->
+   *       `CatchingUp` if only those stand in the way, else `Rejected`, also when it cannot be read
+   *       which stores are catching up; nothing started. A failure of either read of the pool's
+   *       state is returned as a failed future, also with nothing started. Then check that the
    *       store fits on the destination beside the stores it is already committed to receive
    *       (`StorageDeviceSetState.availableSpace`). Fails -> `NoRoom`, nothing started. The fit
    *       check races competing starts the same way admission does, but it is not verified
@@ -213,11 +215,11 @@ object TransferStarter:
       asked.collect { case (sid, placement) if !current.get(sid).contains(placement) => sid }.toSet
 
   /** The other stores of `storeId`'s pool that may still be missing updates (TransferSafety, CATCHING UP): those whose
-   *  host does not say that they are swept. All hosts are asked at once, so a silent one costs one timeout. In the
-   *  bootstrap pool also those that came online on a new device within `TransferSafety.SettleAfterPoolChange` (the
-   *  pool's repoint key for them), and those with entries in its ErrorTree or UnackedCommits tree. None when the pool
-   *  cannot be read, or not within `CatchingUpReadTimeout`: a read that cannot finish is itself a sign that the pool
-   *  is degraded. */
+   *  host does not say that they are swept. All hosts are asked at once, so a silent one costs one timeout. One known
+   *  to be offline is not asked, as each start of a pass would wait for that timeout. In the bootstrap pool also those
+   *  that came online on a new device within `TransferSafety.SettleAfterPoolChange` (the pool's repoint key for them),
+   *  and those with entries in its ErrorTree or UnackedCommits tree. None when the pool cannot be read, or not within
+   *  `CatchingUpReadTimeout`: a read that cannot finish is itself a sign that the pool is degraded. */
   private[rebalancing] def catchingUp(client: AspenClient, storeId: StoreId): Future[Option[Set[StoreId]]] =
     askOthers(client, storeId).map(_.map(_.behind))(using client.clientContext)
 
@@ -226,11 +228,13 @@ object TransferStarter:
     given ExecutionContext = client.clientContext
     val poolId = storeId.poolId
 
+    val offline = client.offlineHosts()
+
     // A pool state that names no host for the store leaves nobody to ask
     def isSwept(other: StoreId, placement: Placement): Future[Boolean] =
       placement.entry match
-        case Some(entry) => client.isStoreSwept(entry.hostId, other)
-        case None => Future.successful(false)
+        case Some(entry) if !offline.contains(entry.hostId) => client.isStoreSwept(entry.hostId, other)
+        case _ => Future.successful(false)
 
     // Both trees' keys start with the store's pool index (StoreRepairer.scan), so the first key at
     // or above that index says whether the store has an entry

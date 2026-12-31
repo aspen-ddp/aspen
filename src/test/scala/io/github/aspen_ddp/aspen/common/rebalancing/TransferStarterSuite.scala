@@ -316,8 +316,15 @@ class TransferStarterSuite extends TransferStarterSuiteBase:
 
   private val WidePool = "a pool of width 9 and writeThreshold 5 starts with one store unswept, and is refused with two"
 
+  private val OfflineHost =
+    "a store on an offline host counts as not swept without being asked about, and a wide pool still starts"
+
   // Floor min(5 + 2, 9 - 1) = 7
-  override def testIdaFor(name: String): IDA = if name == WidePool then Replication(9, 5) else testIda
+  override def testIdaFor(name: String): IDA =
+    if name == WidePool || name == OfflineHost then
+      Replication(9, 5)
+    else
+      testIda
 
   /** A store of a pool other than the bootstrap pool, all of whose stores are Active on the bootstrap device */
   private def ordinary(i: Int): StoreId = StoreId(PoolId.InitialMetadataPoolId, i.toByte)
@@ -362,6 +369,26 @@ class TransferStarterSuite extends TransferStarterSuiteBase:
     yield
       refused should be(StartResult.CatchingUp(two))
       started should be(StartResult.Started)
+
+  atest(OfflineHost):
+    given ExecutionContext = executionContext
+    val down = ordinary(3)
+    for
+      _ <- setup()
+      host <- client.createHost("down", "localhost", 1, 2, 3)
+      _ <- waitForTransactionsToComplete()
+      _ <- setDeviceState(net.thirdDeviceId)(_.copy(hostId = host))
+      _ <- net.simulateTransferComplete(down, sourceId, net.thirdDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ <- client.hostLivenessReady
+      _ = net.offlineHostIds = Set(host)
+      _ = client.offlineHosts() should be(Set(host))
+      behind <- TransferStarter.catchingUp(client, ordinary(0))
+      result <- TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+    yield
+      behind should be(Some(Set(down)))
+      result should be(StartResult.Started)
+      net.takeSweptAsks().toSet should be(asked((1 to 8).filter(_ != 3).map(ordinary)*))
 
   atest("a start the floor rules out asks nobody"):
     given ExecutionContext = executionContext

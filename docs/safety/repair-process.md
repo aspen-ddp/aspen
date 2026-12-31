@@ -348,7 +348,8 @@ repaired at S:
 
 **How old it may be.** A sweep says nothing of what S missed after R: such misses may be marked behind the walk. One that
 stayed open for long, for an entry that could not be repaired, could so complete just after a cut and say yes although
-all that S missed during the cut is unrepaired. So it does not count if it took more than 2 minutes.
+all that S missed during the cut is unrepaired. So it does not count if it took more than 2 minutes. The time that its
+parts wait for a permit in between counts toward them.
 
 Two kinds of entry are too young to be repaired, and are passed over:
 
@@ -1518,7 +1519,9 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
   unhealed until the store's next sweep, about one `bootstrapSweepInterval` (60 s) plus a tick. It is longer while a
   requested sweep (4.6) of the store works through a large backlog: parts cut off after 90 s follow each other at once, so
   the ticks keep finding one under way, and neither the periodic scans nor the periodic tree-node sweep of the store run
-  until the backlog's walk has ended. The requested sweep has swept the tree nodes itself before it began the entries.
+  until the backlog's walk has ended. They can stay out longer than one walk: a sweep that took over 2 minutes does not
+  count, and another begins at once in its place, for as long as someone asks. The requested sweep has swept the tree
+  nodes itself before it began the entries.
 - **Many unreadable objects** (12.8): each holds a slot of its scan and one of the host's permits for one or two
   `ObjectReadTimeout`s a pass, once a lap and, for a suspect, again after each cooldown, which slows the other repairs
   of the host.

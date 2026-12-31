@@ -1091,7 +1091,7 @@ abstract class BaseAspenClient(
     if q.result.isCompleted then allocationQueries.remove(q.queryUUID)
     q.result
 
-  private val sweptQueries = new java.util.concurrent.ConcurrentHashMap[UUID, Promise[Boolean]]()
+  private val sweptQueries = new ConcurrentHashMap[UUID, Promise[Boolean]]()
 
   /** Tests only */
   private[aspen] def testingOnlyPendingSweptQueries: Int = sweptQueries.size

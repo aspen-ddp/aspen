@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.common.rebalancing
 
-import io.github.aspen_ddp.aspen.IntegrationTestSuite
+import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
@@ -14,7 +14,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.concurrent.duration.{Duration, HOURS, MILLISECONDS}
+import scala.concurrent.duration.{Duration, HOURS, MILLISECONDS, SECONDS}
 import scala.util.Random
 
 /** Drives SetRebalanceDurableTask directly over a hand-written `pendingTransfers` list, so each
@@ -45,6 +45,10 @@ abstract class SetRebalanceDurableTaskSuiteBase extends IntegrationTestSuite
                           recheckPeriod: Duration = fastPoll): SetRebalanceDurableTask =
     val task = new SetRebalanceDurableTask(DurableTaskPointer(Radicle.pointer), client, setId,
                                            pollPeriod, rng, recheckPeriod)
+    trackTask(task)
+
+  /** `task`, which is stopped when the test ends */
+  protected def trackTask(task: SetRebalanceDurableTask): SetRebalanceDurableTask =
     tasks ::= task
     task
 
@@ -134,6 +138,86 @@ class SetRebalanceDurableTaskSuite extends SetRebalanceDurableTaskSuiteBase:
     yield
       heldBack should be(0)
       task.completed.isCompleted should be(false)
+
+  /** A task whose first pass meets a CatchingUp for store 0 and then takes until `gate` over `last`, its other
+   *  transfer, which then ends as `outcome` of the real step says. The test fires the task's timers itself. */
+  private class LongPass(outcome: (=> Future[Unit]) => Future[Unit]):
+    val last: StoreId = StoreId(PoolId.InitialMetadataPoolId, 0)
+    val poll: Duration = Duration(1, HOURS)
+    val recheck: Duration = Duration(5, SECONDS)
+    val timers = new TestNetwork.HeldTimers(poll, recheck)
+    val gate: Promise[Unit] = Promise[Unit]()
+    @volatile var reachedLast = false
+
+    /** The running task, once its first pass is past the refused transfer */
+    def start(): Future[SetRebalanceDurableTask] =
+      given ExecutionContext = executionContext
+      net.client.heldTimers = Some(timers)
+      net.sweptStores = _ != storeId(1)
+      for
+        _ <- net.createSecondDevice()
+        _ <- writePending(List((storeId(0), boot, net.secondDeviceId), (last, boot, net.secondDeviceId)))
+        task = trackTask(new SetRebalanceDurableTask(DurableTaskPointer(Radicle.pointer), client, setId, poll,
+                 recheckPeriod = recheck):
+                   override private[rebalancing] def advance(t: SetRebalanceDurableTask.Transfer,
+                                                             setState: StorageDeviceSetState,
+                                                             planningState: State.PlanningState): Future[Unit] =
+                     if t._1 == last then
+                       reachedLast = true
+                       gate.future.flatMap(_ => outcome(super.advance(t, setState, planningState)))
+                     else
+                       super.advance(t, setState, planningState))
+        _ <- awaitUntil("the pass to reach its last transfer")(Future.successful(reachedLast))
+      yield task
+
+    /** Lets the pass end */
+    def finish(task: SetRebalanceDurableTask): Future[Unit] =
+      gate.success(())
+      awaitUntil("the pass to end")(Future.successful(task.testingOnlyCompletedPasses == 1))
+
+  for (how, outcome) <- List[(String, (=> Future[Unit]) => Future[Unit])](
+      "ends" -> (step => step),
+      "fails" -> (_ => Future.failed(new Exception("expected by the test")))) do
+    atest(s"a pass that outlasts the recheck period after a CatchingUp asks again one recheck period after it $how"):
+      given ExecutionContext = executionContext
+      val pass = new LongPass(outcome)
+      for
+        task <- pass.start()
+        // A recheck armed at the refusal falls due during the pass
+        _ = pass.timers.fire(pass.recheck)
+        _ <- pass.finish(task)
+        // One timer, not the poll beside it
+        _ = pass.timers.armed should be(List(pass.recheck))
+        _ = net.sweptStores = _ => true
+        _ = pass.timers.fire(pass.recheck)
+        _ <- awaitUntil("the next pass")(Future.successful(task.testingOnlyCompletedPasses == 2))
+        s0 <- statusOf(boot, storeId(0))
+      yield
+        s0 should be(Some(StorageDeviceState.StoreStatus.TransferringOut))
+
+  atest("nothing is armed once the task has completed"):
+    given ExecutionContext = executionContext
+    val pass = new LongPass(step => step)
+    for
+      task <- pass.start()
+      _ <- pass.finish(task)
+      _ <- waitForTransactionsToComplete()
+      _ <- writePending(Nil)
+      _ <- waitForTransactionsToComplete()
+      _ = pass.timers.fire(pass.recheck)
+      _ <- awaitUntil("the next pass")(Future.successful(task.testingOnlyCompletedPasses == 2))
+    yield
+      task.completed.isCompleted should be(true)
+      pass.timers.armed should be(Nil)
+
+  atest("nothing is armed by the end of a pass that met a CatchingUp, once the task was stopped"):
+    given ExecutionContext = executionContext
+    val pass = new LongPass(step => step)
+    for
+      task <- pass.start()
+      _ = task.stop()
+      _ <- pass.finish(task)
+    yield pass.timers.armed should be(Nil)
 
   atest("a transfer held back by an unswept store holds back none of another pool"):
     given ExecutionContext = executionContext

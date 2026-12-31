@@ -18,7 +18,9 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
 import scala.util.Try
 
-/** Hands received client responses and gossip to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
+/** Hands received client responses, host responses, gossip and client messages to the client. Messages for a server are
+  * dropped: see aspen's HostNetworkBridge.
+  */
 class NetworkBridge extends MessageHandler with Logging {
   var oclient: Option[AspenClient] = None
 

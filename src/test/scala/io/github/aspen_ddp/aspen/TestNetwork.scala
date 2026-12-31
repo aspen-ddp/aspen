@@ -138,6 +138,36 @@ object TestNetwork {
         d.reverse
       () => due.foreach(_.run())
 
+  /** Timers a test fires itself: tasks scheduled with one of `delays`, the very object, run only by `fire`
+    * (TClient.heldTimers)
+    */
+  final class HeldTimers(delays: Duration*):
+    private final class Task(val delay: Duration, fn: () => Unit) extends BackgroundTaskManager.ScheduledTask:
+      def cancel(): Unit = take(this)
+      def run(): Unit = fn()
+
+    private var tasks: List[Task] = Nil
+
+    private def take(t: Task): Unit = synchronized:
+      tasks = tasks.filterNot(_ eq t)
+
+    def holds(delay: Duration): Boolean = delays.exists(_ eq delay)
+
+    def schedule(delay: Duration)(fn: => Unit): BackgroundTaskManager.ScheduledTask = synchronized:
+      val t = new Task(delay, () => fn)
+      tasks = t :: tasks
+      t
+
+    /** The delays of the tasks neither cancelled nor fired */
+    def armed: List[Duration] = synchronized(tasks.map(_.delay))
+
+    /** Runs the tasks armed with `delay`, if any, on the caller's thread */
+    def fire(delay: Duration): Unit =
+      val due = synchronized(tasks.filter(_.delay eq delay))
+      due.foreach: t =>
+        take(t)
+        t.run()
+
   /** What the bootstrap host recovers with. The defaults recover nothing: no CRL state, and store-side drivers that
     * never send (TransactionDriver.noErrorRecoveryFactory)
     *
@@ -253,6 +283,9 @@ object TestNetwork {
       * client's own timer: TestNetwork.marksAfterSteps */
     @volatile var markTimers: Option[ManualTimers] = None
 
+    /** Tasks of the client's own timer that a test fires itself */
+    @volatile var heldTimers: Option[HeldTimers] = None
+
     /** Whether missed-update marks are written (HostOptions.recordMissedUpdates). Set before the first mark */
     @volatile var recordMissedUpdates: Boolean = true
 
@@ -269,7 +302,9 @@ object TestNetwork {
         markTimers match
           // The very object the marker schedules with, so no other use of the timer is taken
           case Some(timers) if delay eq MissedUpdateFinalizationAction.errorTimeout => timers.schedule(delay)(fn)
-          case _ => super.schedule(delay)(fn)
+          case _ => heldTimers match
+            case Some(timers) if timers.holds(delay) => timers.schedule(delay)(fn)
+            case _ => super.schedule(delay)(fn)
 
     private object retryTimers extends BackgroundTaskManager(executionContext):
       override def schedule(delay: Duration)(fn: => Unit): BackgroundTaskManager.ScheduledTask =

@@ -1939,7 +1939,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
             "Could not determine which hosts are online. Retry, or use --force to skip the safety check"))
         case true =>
           TransferStarter.startWhenSwept(client, storeId, targetDeviceId, limit = RepairWait, onWait = () =>
-            println("Waiting for the pool's other stores to be repaired (up to 2 minutes)..."))
+            println("Waiting for the pool's other stores to be repaired (up to about 2 minutes)..."))
           .map(result => transferRefusal(result).toLeft(()))
 
     // transferStore atomically writes the store TransferringOut in its current

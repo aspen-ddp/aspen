@@ -1433,13 +1433,15 @@ object Codec extends Logging:
   def encode(o: StoragePoolState.Migration): codec.PoolMigration =
     codec.PoolMigration(
       targetSet = Some(encodeUUID(o.targetSet.uuid)),
-      status = encodePoolMigrationStatus(o.status)
+      status = encodePoolMigrationStatus(o.status),
+      taskId = Some(encodeUUID(o.taskId))
     )
 
   def decode(m: codec.PoolMigration): StoragePoolState.Migration =
     StoragePoolState.Migration(
       StorageDeviceSetId(decodeUUID(m.targetSet.get)),
-      decodePoolMigrationStatus(m.status))
+      decodePoolMigrationStatus(m.status),
+      decodeUUID(m.taskId.get))
 
 
   def encode(o: StoragePoolState): codec.StoragePoolState =
@@ -1497,7 +1499,7 @@ object Codec extends Logging:
       allocationGroups = o.allocationGroups.map(g => encodeUUID(g.uuid)),
       pools = o.pools.map(p => encodeUUID(p.uuid)),
       nextSequence = o.nextSequence,
-      updateTaskRunning = o.updateTaskRunning
+      updateTask = o.updateTask.map(encodeUUID)
     )
 
   def decode(m: codec.StoragePoolGroupState): StoragePoolGroupState =
@@ -1517,7 +1519,7 @@ object Codec extends Logging:
       allocationGroups = m.allocationGroups.map(u => AllocationGroupId(decodeUUID(u))).toList,
       pools = m.pools.map(u => PoolId(decodeUUID(u))).toList,
       nextSequence = m.nextSequence,
-      updateTaskRunning = m.updateTaskRunning)
+      updateTask = m.updateTask.map(decodeUUID))
 
 
   def encodeAllocationGroupMemberType(o: AllocationGroupState.MemberType): codec.AllocationGroupMemberType = o match

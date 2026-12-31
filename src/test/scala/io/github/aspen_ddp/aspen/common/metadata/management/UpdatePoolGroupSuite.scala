@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.HeldPrepares
-import io.github.aspen_ddp.aspen.client.{GossipListener, GroupObjectAllocatorId, ObjectAllocator, SnapshotRead, Transaction}
+import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator, SnapshotRead, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.ObjectAllocatorManager
 import io.github.aspen_ddp.aspen.client.internal.allocation.GroupObjectAllocator
 import io.github.aspen_ddp.aspen.common.DataBuffer
@@ -14,9 +14,7 @@ import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse, TxFinalized
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, DurableTaskPointer, TaskStopped}
-import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
 import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
 import org.scalatest.{Assertion, ParallelTestExecution}
 
@@ -80,9 +78,10 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
         ptr <- client.getStoragePoolGroupPointer(groupId)
         dos <- client.read(ptr)
         group = StoragePoolGroupState(dos)
-        _ = tx.overwrite(ptr, dos.revision, DataBuffer(f(group).copy(updateTaskRunning = true).toBytes))
-        _ <- if group.updateTaskRunning then Future.unit
-             else UpdatePoolGroupDurableTask.prepareSystemTask(client, groupId)
+        taskId = group.updateTask.getOrElse(UUID.randomUUID())
+        _ = tx.overwrite(ptr, dos.revision, DataBuffer(f(group).copy(updateTask = Some(taskId)).toBytes))
+        _ <- if group.updateTask.isDefined then Future.unit
+             else UpdatePoolGroupDurableTask.prepareSystemTask(client, groupId, taskId)
       yield ()
 
   /** A new instance of the one enrolled update task */
@@ -161,7 +160,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       deviceState <- client.getStorageDeviceState(device)
       members <- Future.sequence((group.allocationGroups ++ others).map(client.getAllocationGroupState))
     yield
-      group.updateTaskRunning should be(false)
+      group.updateTask should be(None)
       pools should not be empty
       pools.foreach: pool =>
         pool.allocationGroups should contain theSameElementsAs group.allocationGroups.map(_.uuid)
@@ -217,7 +216,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     yield
       err shouldBe a[TaskStopped]
       between.map(_.allocationGroups) should be(List(List(gained.uuid), Nil, Nil))
-      groupBetween.updateTaskRunning should be(true)
+      groupBetween.updateTask should be(defined)
       first.testingOnlyCompletedPasses should be(1)
       result
 
@@ -235,18 +234,18 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       counts.max should be(1)
       result
 
-  atest("the end of each pool's migration wakes the task for the next, without the poll"):
+  atest("the end of each pool's migration sends the task a message, so the next follows without the poll"):
     given ExecutionContext = executionContext
     for
+      _ <- claimSystemTaskService()
       target <- targetWithSecondDevice("target")
       (groupId, _) <- groupWithPools(3)
       _ <- change(groupId)(_.copy(storageDeviceSet = target))
       task <- startTask(groupId, pollPeriod = 1.hour)
-      // As the SystemTaskRunner of the host that runs the task does
-      _ = client.registerGossipListener(new GossipListener:
-            val messageTypes: Set[UUID] = Set(SystemTaskWakeup.MessageType)
-            def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit = task.onWakeup(byte2uuid(data)))
-      _ <- driveToFinish(task, List(target))
+      taskId <- client.getStoragePoolGroupState(groupId).map(_.updateTask.get)
+      // Passes on the messages to the task, as the SystemTaskExecutorService does
+      _ <- driveToFinish(task, List(target),
+             Future.successful(if takeSystemTaskMessages().contains(taskId) then task.receiveMessage(Array())))
       result <- checkInLine(groupId, net.secondDeviceId)
     yield result
 
@@ -373,7 +372,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       result <- checkInLine(groupId, net.storageDeviceId)
     yield
       afterOne.map(_.allocationGroups) should be(List.fill(3)(List(gained.uuid)))
-      group.updateTaskRunning should be(true)
+      group.updateTask should be(defined)
       result
 
   atest("two instances at once, and one started after the finish, leave every pool in line"):
@@ -586,9 +585,9 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       (groupPtr :: others).foreach(ptr => updates(prepares.head, ptr) should be(true))
       prepares.head.txd.allocatingObjects should contain(enrolled.head._2.id)
       enrolled.map(_._3) should be(List(groupId))
-      group.updateTaskRunning should be(true)
+      group.updateTask should be(enrolled.headOption.map(_._1))
       after.allocationGroups should be(group.allocationGroups :+ further)
-      after.updateTaskRunning should be(true)
+      after.updateTask should be(group.updateTask)
       enrolledAfter should be(enrolled.map(_._1))
 
   atest("assigning updates both groups and enrolls one task, which adds every pool"):
@@ -690,7 +689,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     yield
       group.allocationGroups should be(List(kept))
       group.storageDeviceSet should be(target)
-      group.updateTaskRunning should be(false)
+      group.updateTask should be(None)
       ags.map(_.poolGroups) should be(List(List(groupId), Nil))
       sets.map(_.poolGroups.contains(groupId)) should be(List(false, true))
       enrolled should be(Nil)
@@ -833,7 +832,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     yield
       stalled.map(isMigrating) should be(List(true, false))
       stalled.flatMap(_.stores.map(_.storageDeviceId)).toSet should be(Set(net.storageDeviceId))
-      stalledGroup.updateTaskRunning should be(true)
+      stalledGroup.updateTask should be(defined)
       enrolled.size should be(1)
       result
 

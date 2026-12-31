@@ -1,15 +1,15 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.HeldPrepares
-import io.github.aspen_ddp.aspen.client.{GossipListener, TestTransactions, Transaction}
+import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.TypeFactories
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState,
-                                            StorageDeviceState, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
+                                            StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ReadError, Value}
 import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.rebalancing.{StartResult, TransferStarter}
@@ -18,8 +18,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.compute.DurableTaskFactory
 import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
-import io.github.aspen_ddp.aspen.common.util.byte2uuid
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState, SystemTaskWakeup}
+import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -41,6 +40,9 @@ abstract class MigratePoolToSetSuiteBase extends MigrationTestHarness:
       val task = new MigratePoolToSetDurableTask(
         DurableTaskPointer(enrolled.head._2), client, poolId, pollPeriod, rng, recheckPeriod)
       stopAtEnd(task)
+
+  protected def targetAndStatus(pool: StoragePoolState): Option[(StorageDeviceSetId, StoragePoolState.MigrationStatus)] =
+    pool.migration.map(m => (m.targetSet, m.status))
 
   /** Await the task's completion under a deadline. A bare `task.completed` would hang the whole
    *  suite rather than fail if the loop ever stopped making progress. */
@@ -180,8 +182,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       enrolled <- enrolledTasks()
     yield
       poolState.storageDeviceSet should be(targetSetId)
-      poolState.migration should be(Some(StoragePoolState.Migration(
-        targetSetId, StoragePoolState.MigrationStatus.InProgress)))
+      targetAndStatus(poolState) should be(Some((targetSetId, StoragePoolState.MigrationStatus.InProgress)))
       target.assignedPools should contain(poolId)
       old.assignedPools should not contain poolId
       enrolled.size should be(1)
@@ -261,32 +262,117 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       poolState.stores.size should be(3)
       poolState.stores.foreach: entry =>
         entry.storageDeviceId should be(net.secondDeviceId)
-      poolState.migration should be(Some(StoragePoolState.Migration(
-        targetSetId, StoragePoolState.MigrationStatus.Complete)))
+      targetAndStatus(poolState) should be(Some((targetSetId, StoragePoolState.MigrationStatus.Complete)))
 
-  atest("wake-ups alone drive a migration to its end, and its end wakes the pool group's task"):
+  /** Records `taskId` as the task that updates the pool group, without enrolling one */
+  private def setUpdateTask(groupId: StoragePoolGroupId, taskId: Option[UUID]): Future[Unit] =
+    given ExecutionContext = executionContext
+    client.transactUntilSuccessful: tx =>
+      for
+        ptr <- client.getStoragePoolGroupPointer(groupId)
+        dos <- client.read(ptr)
+      yield tx.overwrite(ptr, dos.revision, DataBuffer(StoragePoolGroupState(dos).copy(updateTask = taskId).toBytes))
+    .flatMap(_ => waitForTransactionsToComplete())
+
+  /** Migrates the bootstrap pool with a task that hardly polls, but gets a message when stores have landed, as the
+    * host that receives them sends. Results in the pool group */
+  private def migrateOnMessages(updateTask: Option[UUID]): Future[StoragePoolGroupId] =
     given ExecutionContext = executionContext
     val poolId = PoolId.BootstrapPoolId
-    @volatile var woken: Set[UUID] = Set()
-    client.registerGossipListener(new GossipListener:
-      val messageTypes: Set[UUID] = Set(SystemTaskWakeup.MessageType)
-      def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit = woken += byte2uuid(data))
     for
-      targetSetId <- targetWithSecondDevice("wake-target")
+      targetSetId <- targetWithSecondDevice("message-target")
+      _ <- claimSystemTaskService()
+      groupId <- client.getStoragePoolState(poolId).map(_.poolGroup)
+      _ <- setUpdateTask(groupId, updateTask)
       _ <- client.migratePoolToSet(poolId, targetSetId)
       _ <- waitForTransactionsToComplete()
-      groupId <- client.getStoragePoolState(poolId).map(_.poolGroup)
       task <- taskForEnrolled(poolId, pollPeriod = Duration(1, HOURS))
       _ <- awaitUntil("the migration to complete"):
              net.completeInFlightTransfers(targetSetId).map: landed =>
-               // As the receiving host does
-               if landed > 0 then task.onWakeup(poolId.uuid)
+               if landed > 0 then task.receiveMessage(Array())
                task.completed.isCompleted
       poolState <- client.getStoragePoolState(poolId)
-      _ <- awaitUntil("the pool group's wake-up")(Future.successful(woken.contains(groupId.uuid)))
     yield
       poolState.stores.map(_.storageDeviceId).toSet should be(Set(net.secondDeviceId))
       poolState.migration.get.status should be(StoragePoolState.MigrationStatus.Complete)
+      groupId
+
+  atest("messages alone drive a migration to its end, which sends one to the pool group's task and no gossip"):
+    given ExecutionContext = executionContext
+    val updateTask = UUID.randomUUID()
+    @volatile var sent: List[UUID] = Nil
+    for
+      _ <- migrateOnMessages(Some(updateTask))
+      _ <- awaitUntil("the message to the pool group's task"):
+             sent = sent ++ takeSystemTaskMessages()
+             Future.successful(sent.nonEmpty)
+    yield
+      sent should be(List(updateTask))
+      net.takeCapturedClientGossip() should be(Nil)
+
+  atest("the end of a migration sends nothing when no task updates the pool group"):
+    given ExecutionContext = executionContext
+    for
+      groupId <- migrateOnMessages(None)
+      _ <- client.getStoragePoolGroupState(groupId)
+      _ <- waitForTransactionsToComplete()
+    yield takeSystemTaskMessages() should be(Nil)
+
+  atest("a migration completes although its pool group cannot be read"):
+    given ExecutionContext = executionContext
+    @volatile var failures = 0
+    for
+      groupId <- client.getStoragePoolState(PoolId.BootstrapPoolId).map(_.poolGroup)
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      targetSetId <- targetWithSecondDevice("unreadable-group")
+      _ <- claimSystemTaskService()
+      _ <- client.migratePoolToSet(PoolId.BootstrapPoolId, targetSetId)
+      _ <- waitForTransactionsToComplete()
+      // Every store answers every read of the pool group with an error
+      groupReads = java.util.concurrent.ConcurrentHashMap.newKeySet[UUID]()
+      _ = net.observeRead = (r: Read) => if r.objectPointer.id == groupPtr.id then groupReads.add(r.readUUID)
+      _ = net.dropClientResponse =
+        case r: ReadResponse if groupReads.contains(r.readUUID) && r.result.isRight =>
+          failures += 1
+          client.receiveClientResponse(r.copy(result = Left(ReadError.ObjectNotFound)))
+          true
+        case _ => false
+      task <- taskForEnrolled(PoolId.BootstrapPoolId)
+      _ <- driveUntilComplete(task, targetSetId, Duration(120000, MILLISECONDS))
+      _ <- awaitUntil("the failed read of the pool group")(Future.successful(failures > 0))
+      poolState <- client.getStoragePoolState(PoolId.BootstrapPoolId)
+    yield
+      poolState.migration.get.status should be(StoragePoolState.MigrationStatus.Complete)
+      takeSystemTaskMessages() should be(Nil)
+
+  atest("a migration records its task, which a retarget keeps and the next migration replaces"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    def recorded() = client.getStoragePoolState(poolId).map(_.migration.get.taskId)
+    for
+      setA <- targetWithSecondDevice("first-target")
+      _ <- client.migratePoolToSet(poolId, setA)
+      _ <- waitForTransactionsToComplete()
+      first <- recorded()
+      enrolledFirst <- enrolledTasks()
+      _ <- client.migratePoolToSet(poolId, bootSetId)
+      _ <- waitForTransactionsToComplete()
+      retargeted <- recorded()
+      task <- taskForEnrolled(poolId)
+      _ <- awaitCompletion(task, limit)
+      _ <- waitForTransactionsToComplete()
+      completed <- recorded()
+      _ <- client.migratePoolToSet(poolId, setA)
+      _ <- waitForTransactionsToComplete()
+      second <- recorded()
+      enrolledSecond <- enrolledTasks()
+    yield
+      enrolledFirst.map(_._1) should be(List(first))
+      retargeted should be(first)
+      completed should be(first)
+      // Nothing here removes the first task's enrollment
+      enrolledSecond.map(_._1).toSet should be(Set(first, second))
+      second should not be first
 
   atest("a start held back only by a store catching up is tried again soon, without a wake-up or the poll"):
     given ExecutionContext = executionContext
@@ -386,8 +472,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       // Every store was already inside the target, so nothing moved.
       poolState.stores.map(_.storageDeviceId).toList should be(
         before.stores.map(_.storageDeviceId).toList)
-      poolState.migration should be(Some(StoragePoolState.Migration(
-        parentId, StoragePoolState.MigrationStatus.Complete)))
+      targetAndStatus(poolState) should be(Some((parentId, StoragePoolState.MigrationStatus.Complete)))
 
   atest("a fresh task instance resumes a migration after the first is stopped"):
     given ExecutionContext = executionContext
@@ -497,8 +582,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       poolState.stores.size should be(3)
       poolState.stores.foreach: entry =>
         entry.storageDeviceId should be(net.storageDeviceId)
-      poolState.migration should be(Some(StoragePoolState.Migration(
-        bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
+      targetAndStatus(poolState) should be(Some((bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
 
   atest("retargeting back with a transfer in flight does not complete until it lands and is moved back"):
     given ExecutionContext = executionContext
@@ -521,8 +605,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       _ <- awaitUntil("two more polling passes")(Future.successful(
              task.completed.isCompleted || task.testingOnlyCompletedPasses >= passes + 2))
       midPool <- client.getStoragePoolState(poolId)
-      _ = midPool.migration should be(Some(StoragePoolState.Migration(
-            bootstrapSetId, StoragePoolState.MigrationStatus.InProgress)))
+      _ = targetAndStatus(midPool) should be(Some((bootstrapSetId, StoragePoolState.MigrationStatus.InProgress)))
 
       _ <- driveUntilCompleteAcross(task, List(setA, bootstrapSetId), Duration(120000, MILLISECONDS))
       poolState <- client.getStoragePoolState(poolId)
@@ -532,8 +615,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       poolState.stores.size should be(3)
       poolState.stores.foreach: entry =>
         entry.storageDeviceId should be(net.storageDeviceId)
-      poolState.migration should be(Some(StoragePoolState.Migration(
-        bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
+      targetAndStatus(poolState) should be(Some((bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
 
   // ---- Two instances, and reads outdated by the time they are used ----------------------
 
@@ -569,8 +651,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       boot <- client.getStorageDeviceState(net.storageDeviceId)
       second <- client.getStorageDeviceState(net.secondDeviceId)
     yield
-      completed.migration should be(Some(StoragePoolState.Migration(
-        bootSetId, StoragePoolState.MigrationStatus.Complete)))
+      targetAndStatus(completed) should be(Some((bootSetId, StoragePoolState.MigrationStatus.Complete)))
       poolState should be(completed)
       boot.stores.filter(_._1.poolId == poolId).values.map(_.status).toList should be(
         List.fill(3)(StorageDeviceState.StoreStatus.Active))
@@ -591,7 +672,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       _ <- client.migratePoolToSet(poolId, setA)
       _ <- client.migratePoolToSet(poolId, bootSetId)
       _ <- waitForTransactionsToComplete()
-      migration = StoragePoolState.Migration(bootSetId, StoragePoolState.MigrationStatus.InProgress)
+      migration <- client.getStoragePoolState(poolId).map(_.migration.get)
 
       completion = HeldPrepares(net)(updates(_, poolPtr))
       task <- taskForEnrolled(poolId)
@@ -647,8 +728,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       poolState <- client.getStoragePoolState(poolId)
     yield
       during.stores(0).storageDeviceId should be(net.secondDeviceId)
-      during.migration should be(Some(StoragePoolState.Migration(
-        bootSetId, StoragePoolState.MigrationStatus.InProgress)))
+      targetAndStatus(during) should be(Some((bootSetId, StoragePoolState.MigrationStatus.InProgress)))
       poolState.stores.map(_.storageDeviceId).toList should be(List.fill(3)(net.storageDeviceId))
       poolState.migration.get.status should be(StoragePoolState.MigrationStatus.Complete)
 

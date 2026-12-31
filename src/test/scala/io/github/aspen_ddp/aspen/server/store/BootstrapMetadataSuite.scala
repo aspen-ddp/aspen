@@ -160,7 +160,7 @@ object BootstrapMetadataSuite extends Matchers:
     pool.isMetadataPool should be(group.isMetadataPool)
     pool.storageDeviceSet should be(group.storageDeviceSet)
     pool.allocationGroups should be(group.allocationGroups.map(_.uuid))
-    group.updateTaskRunning should be(false)
+    group.updateTask should be(None)
 
 class LimitedBootstrapMetadataSuite extends IntegrationTestSuite:
 

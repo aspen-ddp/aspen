@@ -233,7 +233,7 @@ class MainSuite extends CommandLineProgramTests:
     "Contents of user files. Large objects, appended to", RandomAccessReedSolomon(16, 10, 12), None,
     FsifConfig(4096, 200000), maximumStoreSize = 0L, isMetadataPool = false, Some(metadataTrees),
     allocationBitmaps = 25, newSet, List(appFiles), List(1, 2, 3).map(n => PoolId(uuid(100 + n))),
-    nextSequence = 4, updateTaskRunning = true)
+    nextSequence = 4, updateTask = Some(UUID.randomUUID()))
 
   private def fileContentPool(n: Int, set: StorageDeviceSetId = newSet,
                               allocationGroups: List[AllocationGroupId] = List(appFiles),
@@ -246,7 +246,7 @@ class MainSuite extends CommandLineProgramTests:
                               stillIn: Map[PoolId, List[StorageDeviceSetId]] = Map.empty): String =
     Main.formatPoolGroupState(group, pools, allocationGroupNames, setNames, stillIn)
 
-  private def moving(status: StoragePoolState.MigrationStatus) = Some(StoragePoolState.Migration(newSet, status))
+  private def moving(status: StoragePoolState.MigrationStatus) = Some(StoragePoolState.Migration(newSet, status, UUID.randomUUID()))
 
   test("formatPoolGroupState matches the documented sample format"):
     showFileContent(List(fileContentPool(1), fileContentPool(2), fileContentPool(3, set = oldSet))) shouldBe
@@ -288,7 +288,7 @@ class MainSuite extends CommandLineProgramTests:
 
   test("formatPoolGroupState shows that nothing is updating pools that still differ"):
     val pools = List(fileContentPool(1), fileContentPool(2, set = oldSet))
-    showFileContent(pools, fileContent.copy(updateTaskRunning = false)) should include ("\n  Pool Updates:      not running\n")
+    showFileContent(pools, fileContent.copy(updateTask = None)) should include ("\n  Pool Updates:      not running\n")
 
   test("formatPoolGroupState says a group with no pools has none"):
     val out = showFileContent(Nil, fileContent.copy(pools = Nil))
@@ -841,7 +841,7 @@ class MainSuite extends CommandLineProgramTests:
     val s = StoragePoolState(poolId, "mypool", Replication(3, 2), None, Array.empty,
       RocksDBConfig(), setId, fileContentId,
       migration = Some(StoragePoolState.Migration(
-        target, StoragePoolState.MigrationStatus.InProgress)))
+        target, StoragePoolState.MigrationStatus.InProgress, UUID.randomUUID())))
     val out = Main.formatPoolState(s, Some("fast-nvme"))
     out should include ("Migration:")
     out should include ("InProgress")

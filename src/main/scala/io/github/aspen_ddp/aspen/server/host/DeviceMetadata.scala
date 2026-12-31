@@ -6,7 +6,6 @@ import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StoreMoved, StoreOffline}
 import io.github.aspen_ddp.aspen.common.rebalancing.{RebalancingDurableService, RebalancingMessage, TransferComplete}
-import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
 import io.github.aspen_ddp.aspen.server.GossipRetransmitter
 import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -233,8 +232,8 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
           TransferComplete(toDev.storageDeviceSet, storeId, fromDeviceId, toDeviceid)))
 
       // The pool's migration task can go on to its next stores
-      if pool.migration.exists(_.status == StoragePoolState.MigrationStatus.InProgress) then
-        SystemTaskWakeup.send(client, storeId.poolId.uuid)
+      pool.migration.filter(_.status == StoragePoolState.MigrationStatus.InProgress).foreach: migration =>
+        client.sendSystemTaskMessage(migration.taskId, Array())
 
       // Tell every other host (and client) where the store now lives. An Offline entry is announced too, followed
       // by its StoreOffline: the store does live here now, it just does not answer until its device is back in

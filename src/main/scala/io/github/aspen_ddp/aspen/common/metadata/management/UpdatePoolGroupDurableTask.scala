@@ -8,8 +8,7 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.rebalancing.State
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, byte2uuid, runBoundedParallel, uuid2byte}
-import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor, TaskStopped}
-import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
+import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskMessageReceiver, DurableTaskPointer, TaskExecutor, TaskStopped}
 import scribe.Logging
 
 import java.util.UUID
@@ -48,10 +47,11 @@ object UpdatePoolGroupDurableTask extends DurableTaskFactory:
     new UpdatePoolGroupDurableTask(pointer, client, groupId, pollPeriod)
 
   /** Stages the enrollment of an update task for `groupId` in the caller's transaction, which must also change the
-    * pool group and set its `updateTaskRunning`. If that is already set, a task is running that will see the change
+    * pool group and set its `updateTask` to `taskId`. If that is already set, a task is running that will see the change
     */
-  def prepareSystemTask(client: AspenClient, groupId: StoragePoolGroupId)(using tx: Transaction): Future[Unit] =
-    client.prepareSystemDurableTask(typeUUID, Map(GroupIdKey -> uuid2byte(groupId.uuid)))
+  def prepareSystemTask(client: AspenClient, groupId: StoragePoolGroupId, taskId: UUID)
+                       (using tx: Transaction): Future[Unit] =
+    client.prepareSystemDurableTask(typeUUID, Map(GroupIdKey -> uuid2byte(groupId.uuid)), taskId = Some(taskId))
 
   /** What the task does after a pass */
   private enum Next:
@@ -79,9 +79,9 @@ object UpdatePoolGroupDurableTask extends DurableTaskFactory:
   * pool group has changed, or another instance has finished, no outdated change commits. The instance drops the rest of
   * its changes too, and makes another pass.
   *
-  * It finishes by clearing the pool group's `updateTaskRunning` in a transaction that requires the revision its last
-  * pass read. A later change therefore either finds the flag clear and enrolls a new task, or makes this finish
-  * collide, and another pass applies it. A clear flag alone does not end the task: that too waits for a pass that finds
+  * It finishes by clearing the pool group's `updateTask` in a transaction that requires the revision its last
+  * pass read. A later change therefore either finds it clear and enrolls a new task, or makes this finish
+  * collide, and another pass applies it. A cleared one alone does not end the task: that too waits for a pass that finds
   * every pool matching.
   *
   * That last pass uses settled reads. No later transaction checks what it read of the pools, and an ordinary read can
@@ -92,8 +92,8 @@ final class UpdatePoolGroupDurableTask(
     client: AspenClient,
     groupId: StoragePoolGroupId,
     pollPeriod: Duration,
-    recheckPeriod: Duration = SystemTaskWakeup.DefaultRecheckPeriod
-) extends DurableTask with Logging:
+    recheckPeriod: Duration = TaskRecheck.DefaultPeriod
+) extends DurableTask with DurableTaskMessageReceiver with Logging:
 
   import UpdatePoolGroupDurableTask.{Change, ConfirmReadLimit, MaxChangesInARow, Next}
 
@@ -126,12 +126,11 @@ final class UpdatePoolGroupDurableTask(
     pollTask.cancel()
     if !promise.isCompleted then promise.failure(new TaskStopped)
 
-  /** A migration of one of the pools has completed (MigratePoolToSetDurableTask). Whether or not these passes are
-    * dropped, others follow soon */
-  override def onWakeup(subject: UUID): Unit =
-    if subject == groupId.uuid then
-      scheduleRecheck(SystemTaskWakeup.soon(recheckPeriod, pollPeriod))
-      guardedRun()
+  /** A migration of one of the pools has completed (MigratePoolToSetDurableTask): messages to this task mean nothing
+    * else, and are empty. Whether or not these passes are dropped, others follow soon */
+  override def receiveMessage(content: Array[Byte]): Unit =
+    scheduleRecheck(TaskRecheck.soon(recheckPeriod, pollPeriod))
+    guardedRun()
 
   private def scheduleRecheck(period: Duration = pollPeriod): Unit = synchronized:
     if !isStopped && !promise.isCompleted then
@@ -243,13 +242,13 @@ final class UpdatePoolGroupDurableTask(
               logger.warn(s"Update of pool group ${groupId.uuid}: ${change.what} failed, will retry: $err")
               false
 
-  /** Every pool matches `group`, the state `required` names: clears its flag, if set, and completes the task */
+  /** Every pool matches `group`, the state `required` names: clears its `updateTask`, if set, and completes the task */
   private def finish(required: StoragePoolGroupState.Required, group: StoragePoolGroupState): Future[Next] =
     val cleared =
-      if group.updateTaskRunning then
+      if group.updateTask.isDefined then
         client.transact: tx =>
           tx.overwrite(required.pointer, required.revision,
-            DataBuffer(group.copy(updateTaskRunning = false).toBytes))
+            DataBuffer(group.copy(updateTask = None).toBytes))
           Future.unit
       else
         Future.unit

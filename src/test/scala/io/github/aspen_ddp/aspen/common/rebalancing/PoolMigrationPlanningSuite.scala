@@ -96,7 +96,7 @@ class PoolMigrationPlanningSuite extends IntegrationTestSuite:
 
       _ <- setMigration(poolId, Some(StoragePoolState.Migration(
              StorageDeviceSetId(java.util.UUID.randomUUID()),
-             StoragePoolState.MigrationStatus.InProgress)))
+             StoragePoolState.MigrationStatus.InProgress, java.util.UUID.randomUUID())))
       _ <- waitForTransactionsToComplete()
 
       after <- State.getStateForRebalancePlanning(client, setState)
@@ -115,7 +115,7 @@ class PoolMigrationPlanningSuite extends IntegrationTestSuite:
     for
       _ <- setMigration(poolId, Some(StoragePoolState.Migration(
              StorageDeviceSetId(java.util.UUID.randomUUID()),
-             StoragePoolState.MigrationStatus.Complete)))
+             StoragePoolState.MigrationStatus.Complete, java.util.UUID.randomUUID())))
       _ <- waitForTransactionsToComplete()
       setState <- client.getStorageDeviceSetState(setId)
       planning <- State.getStateForRebalancePlanning(client, setState)
@@ -147,7 +147,7 @@ class PoolMigrationPlanningSuite extends IntegrationTestSuite:
                tx.overwrite(setPtr, dos.revision, DataBuffer(updated.toBytes))
       _ <- setMigration(poolId, Some(StoragePoolState.Migration(
              StorageDeviceSetId(java.util.UUID.randomUUID()),
-             StoragePoolState.MigrationStatus.InProgress)))
+             StoragePoolState.MigrationStatus.InProgress, java.util.UUID.randomUUID())))
       _ <- waitForTransactionsToComplete()
 
       taskPtr <- allocateTaskStateObject()

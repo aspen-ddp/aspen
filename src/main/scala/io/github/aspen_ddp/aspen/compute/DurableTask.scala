@@ -31,12 +31,6 @@ trait DurableTask {
     */
   def start(): Unit = ()
 
-  /** Something this task may be waiting for has happened to `subject`, the id of some object (SystemTaskWakeup). Called
-    * for every running system task, so a task ignores subjects that are not its own. Best-effort and possibly repeated,
-    * on any thread: use it only to do sooner what polling would do anyway
-    */
-  def onWakeup(subject: UUID): Unit = ()
-
   @volatile protected var isStopped: Boolean = false
 
   final def stop(): Unit =

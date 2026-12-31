@@ -29,7 +29,8 @@ object StoragePoolState:
   enum MigrationStatus:
     case InProgress, Complete
 
-  case class Migration(targetSet: StorageDeviceSetId, status: MigrationStatus)
+  /** @param taskId the system task that makes the migration, for messages to it. A retargeted migration keeps its task */
+  case class Migration(targetSet: StorageDeviceSetId, status: MigrationStatus, taskId: UUID)
 
   /** The pool no longer records the migration that a store transfer was to be part of: it was retargeted or completed.
     * Permanent for that transfer

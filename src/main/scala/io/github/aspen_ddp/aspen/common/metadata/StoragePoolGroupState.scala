@@ -70,7 +70,7 @@ object StoragePoolGroupState:
   * @param allocationGroups the allocation groups every pool belongs in, each listed once
   * @param pools the pools of the group, in order of creation
   * @param nextSequence the number in the next new pool's name. Never reused
-  * @param updateTaskRunning true while a task is bringing the pools into line with the group
+  * @param updateTask the system task that is bringing the pools into line with the group, if one is
   */
 final case class StoragePoolGroupState(
     groupId: StoragePoolGroupId,
@@ -87,7 +87,7 @@ final case class StoragePoolGroupState(
     allocationGroups: List[AllocationGroupId],
     pools: List[PoolId],
     nextSequence: Int,
-    updateTaskRunning: Boolean
+    updateTask: Option[UUID]
 ):
   def toBytes: Array[Byte] = Codec.encode(this).toByteArray
 

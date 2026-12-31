@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, StopRetrying, Transaction}
-import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.rebalancing.{StartResult, State, TransferBackoff, TransferStarter}
@@ -10,8 +10,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, byte2long, byte2uuid, runBoundedParallel, uuid2byte}
-import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor, TaskStopped}
-import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
+import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskMessageReceiver, DurableTaskPointer, TaskExecutor, TaskStopped}
 import scribe.Logging
 
 import java.util.UUID
@@ -61,16 +60,17 @@ object MigratePoolToSetDurableTask extends DurableTaskFactory:
     val poolId = PoolId(byte2uuid(state(PoolIdKey).value.bytes))
     new MigratePoolToSetDurableTask(pointer, client, poolId, pollPeriod)
 
-  /** Stage enrollment of a migration task for `poolId` inside the caller's transaction. */
-  def prepareSystemTask(client: AspenClient, poolId: PoolId)(using tx: Transaction): Future[Unit] =
-    client.prepareSystemDurableTask(typeUUID, Map(PoolIdKey -> uuid2byte(poolId.uuid)))
+  /** Stage enrollment of a migration task for `poolId` inside the caller's transaction, which must also record `taskId`
+   *  in the pool's migration. */
+  def prepareSystemTask(client: AspenClient, poolId: PoolId, taskId: UUID)(using tx: Transaction): Future[Unit] =
+    client.prepareSystemDurableTask(typeUUID, Map(PoolIdKey -> uuid2byte(poolId.uuid)), taskId = Some(taskId))
 
 
 /** Drives one pool's migration onto its target StorageDeviceSet. Several of the pool's store
  *  transfers may be in flight at once, as many as `TransferSafety` admits; each pass tries every
  *  store that is neither migrated nor already transferring, and anything not admitted now is
  *  revisited on the next poll. It does not wait for the poll in two cases: the host that receives a
- *  store wakes it once the store has landed (`onWakeup`), and while only stores that are catching up
+ *  store sends it a message once the store has landed, and while only stores that are catching up
  *  hold back the next start, it looks again every `recheckPeriod`.
  *
  *  Progress needs no record of its own. Host rewrites `poolState.stores(poolIndex)` to
@@ -99,8 +99,8 @@ class MigratePoolToSetDurableTask(
     poolId: PoolId,
     pollPeriod: Duration,
     rng: Random = new Random(),  // Destination-selection randomness; a test seam.
-    recheckPeriod: Duration = SystemTaskWakeup.DefaultRecheckPeriod
-) extends DurableTask with Logging:
+    recheckPeriod: Duration = TaskRecheck.DefaultPeriod
+) extends DurableTask with DurableTaskMessageReceiver with Logging:
 
   import MigratePoolToSetDurableTask.{MigrationSuperseded, inTransfer}
 
@@ -151,11 +151,11 @@ class MigratePoolToSetDurableTask(
   // Begin driving immediately.
   run()
 
-  /** A store of the pool has landed on its new device. Whether or not this pass is dropped, another follows soon */
-  override def onWakeup(subject: UUID): Unit =
-    if subject == poolId.uuid then
-      recheckSoon()
-      guardedRun()
+  /** A store of the pool has landed on its new device: messages to this task mean nothing else, and are empty. Whether
+   *  or not this pass is dropped, another follows soon */
+  override def receiveMessage(content: Array[Byte]): Unit =
+    recheckSoon()
+    guardedRun()
 
   override protected def onStop(): Unit = synchronized:
     pollTask.cancel()
@@ -168,7 +168,7 @@ class MigratePoolToSetDurableTask(
         run()
 
   /** Brings the next tick forward */
-  private def recheckSoon(): Unit = scheduleRecheck(SystemTaskWakeup.soon(recheckPeriod, pollPeriod))
+  private def recheckSoon(): Unit = scheduleRecheck(TaskRecheck.soon(recheckPeriod, pollPeriod))
 
   private def finishOk(): Unit = synchronized:
     if !promise.isCompleted then
@@ -202,6 +202,13 @@ class MigratePoolToSetDurableTask(
           case _: Throwable => () // nothing left to report with; the next tick is the recovery
 
         Future.unit
+
+  /** Tells the task that updates the pool group, if one runs, that it can go on to its next pool */
+  private def messagePoolGroupTask(groupId: StoragePoolGroupId): Unit =
+    client.getStoragePoolGroupState(groupId).onComplete:
+      case Success(group) => group.updateTask.foreach(client.sendSystemTaskMessage(_, Array()))
+      case Failure(err) =>
+        logger.debug(s"Pool migration ${poolId.uuid}: pool group ${groupId.uuid} not told of its end: $err")
 
   private def driveMigration(): Future[Unit] =
     for
@@ -410,9 +417,8 @@ class MigratePoolToSetDurableTask(
 
     done.transformWith:
       case Success(_) =>
-        // The pool group's update task can go on to its next pool
-        SystemTaskWakeup.send(client, poolState.poolGroup.uuid)
         finishOk()
+        messagePoolGroupTask(poolState.poolGroup)
         Future.unit
 
       case Failure(_: MigrationSuperseded) =>

@@ -731,14 +731,14 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
       PoolId(uuid(20)), "migrating-pool", Replication(3, 2), None,
       Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(21)), StoragePoolGroupId(uuid(9)),
       migration = Some(StoragePoolState.Migration(
-        StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.InProgress))
+        StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.InProgress, uuid(23)))
     )
     val decoded = Codec.decode(Codec.encode(withMigration))
     decoded.migration shouldBe Some(StoragePoolState.Migration(
-      StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.InProgress))
+      StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.InProgress, uuid(23)))
 
     val completed = withMigration.copy(migration = Some(StoragePoolState.Migration(
-      StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.Complete)))
+      StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.Complete, uuid(23))))
     Codec.decode(Codec.encode(completed)).migration.get.status shouldBe
       StoragePoolState.MigrationStatus.Complete
 

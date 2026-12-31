@@ -559,7 +559,7 @@ abstract class BaseAspenClient(
             allocationGroups.distinct,
             pools = Nil,
             nextSequence = 1,
-            updateTaskRunning = false))
+            updateTask = None))
 
   /** Checks the settings of a new pool group on behalf of all its pools, and gives the metadata group their metadata
     * trees go in: `metadataGroup` or the default one, or `None` for metadata pools, whose trees live in the
@@ -711,10 +711,12 @@ abstract class BaseAspenClient(
             case None => Future.unit
             case Some(updated) =>
               // A running task sees this change: its finish requires the revision this overwrites
-              val enroll = !group.updateTaskRunning && group.pools.nonEmpty
+              val enroll = Option.when(group.updateTask.isEmpty && group.pools.nonEmpty)(UUID.randomUUID())
               tx.overwrite(ptr, dos.revision,
-                DataBuffer(updated.copy(updateTaskRunning = group.updateTaskRunning || enroll).toBytes))
-              if enroll then UpdatePoolGroupDurableTask.prepareSystemTask(this, groupId) else Future.unit
+                DataBuffer(updated.copy(updateTask = group.updateTask.orElse(enroll)).toBytes))
+              enroll match
+                case Some(taskId) => UpdatePoolGroupDurableTask.prepareSystemTask(this, groupId, taskId)
+                case None => Future.unit
         yield changed.isDefined
 
       for
@@ -1209,10 +1211,15 @@ abstract class BaseAspenClient(
                 // the start so a store lost mid-migration is rebuilt into the target set
                 // directly (selectDeviceForRebuild uses the pool's set) rather than into the
                 // old set and then migrated again.
+                // A retarget reuses the running task, which holds only the pool id and re-reads its target every
+                // pass. So a task is enrolled only on a first call.
+                val runningTask = poolState.migration
+                  .filter(_.status == StoragePoolState.MigrationStatus.InProgress).map(_.taskId)
+                val taskId = runningTask.getOrElse(UUID.randomUUID())
                 val updatedPool = poolState.copy(
                   storageDeviceSet = targetSetId,
                   migration = Some(StoragePoolState.Migration(
-                    targetSetId, StoragePoolState.MigrationStatus.InProgress)))
+                    targetSetId, StoragePoolState.MigrationStatus.InProgress, taskId)))
                 val poolReqs = List(KeyRevision(StoragePoolState.ConfigKey, vs.revision))
                 val poolOps = List(Insert(StoragePoolState.ConfigKey, updatedPool.encode()))
                 tx.update(poolPtr, None, None, poolReqs, poolOps)
@@ -1236,14 +1243,10 @@ abstract class BaseAspenClient(
                     (sid, _, _) => poolStoreIds.contains(sid))
                 tx.overwrite(previousPtr, previousDos.revision, DataBuffer(newPrevious.toBytes))
 
-                // Enroll only on a first call. A retarget reuses the running task, which holds
-                // only the pool id and re-reads its target every pass.
-                val alreadyRunning = poolState.migration.exists(
-                  _.status == StoragePoolState.MigrationStatus.InProgress)
-                if alreadyRunning then
+                if runningTask.isDefined then
                   Future.unit
                 else
-                  MigratePoolToSetDurableTask.prepareSystemTask(this, poolId)
+                  MigratePoolToSetDurableTask.prepareSystemTask(this, poolId, taskId)
             yield ()
       yield ()
 

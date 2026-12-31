@@ -38,7 +38,7 @@ class StoragePoolGroupCodecSuite extends AnyFunSuite with Matchers:
     allocationGroups = List.fill(2)(AllocationGroupId(UUID.randomUUID())),
     pools = List.fill(3)(PoolId(UUID.randomUUID())),
     nextSequence = 4,
-    updateTaskRunning = true)
+    updateTask = Some(UUID.randomUUID()))
 
   test("a pool group with a RocksDB backend round-trips with every field set"):
     val state = full(RocksDBConfig(Some(50_000)))
@@ -50,7 +50,7 @@ class StoragePoolGroupCodecSuite extends AnyFunSuite with Matchers:
 
   test("a pool group with its optional fields unset round-trips"):
     val state = full(RocksDBConfig()).copy(maxSliceSize = None, metadataGroup = None, isMetadataPool = false,
-      allocationGroups = Nil, pools = Nil, updateTaskRunning = false)
+      allocationGroups = Nil, pools = Nil, updateTask = None)
     StoragePoolGroupState(state.toBytes) should be(state)
 
   test("declaredMaxSliceSize is the smaller of the pool group's and the backend's limits"):
@@ -143,7 +143,7 @@ class StoragePoolGroupSuite extends IntegrationTestSuite:
     yield
       state should be(StoragePoolGroupState(groupId, "file-content", "Contents of files", ida, Some(3000), backend,
         5000L, isMetadataPool = false, metadataGroup = Some(metaId), allocationBitmaps = 7, storageDeviceSet = setId,
-        allocationGroups = List(allocId), pools = Nil, nextSequence = 1, updateTaskRunning = false))
+        allocationGroups = List(allocId), pools = Nil, nextSequence = 1, updateTask = None))
       named should be(groupId)
       listed should contain("file-content" -> groupId)
       set.poolGroups should contain(groupId)

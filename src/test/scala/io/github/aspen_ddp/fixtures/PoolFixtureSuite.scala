@@ -109,7 +109,7 @@ class PoolFixtureSuite extends IntegrationTestSuite with LaggingStores:
       assigned should be(Set(one, two))
       firstAfter should be(Set())
       secondAfter should be(Set(one, two))
-      group.updateTaskRunning should be(false)
+      group.updateTask should be(None)
       pools.map(_.allocationGroups) should be(List.fill(2)(List(second.uuid)))
 
   atest("runPoolGroupUpdate leaves other pool groups alone, and does nothing when no task is enrolled"):

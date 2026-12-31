@@ -150,7 +150,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       targetId <- client.createStorageDeviceSet("target", level = 0, parent = None)
       _ <- waitForTransactionsToComplete()
       _ <- client.migratePoolToSet(poolId, targetId)
-      migration = StoragePoolState.Migration(targetId, StoragePoolState.MigrationStatus.InProgress)
+      migration <- client.getStoragePoolState(poolId).map(_.migration.get)
       result <- TransferStarter.start(client, store0, net.secondDeviceId, Some(migration), () => change(targetId))
                   .map(Right(_)).recover { case e => Left(e) }
       _ <- waitForTransactionsToComplete()
@@ -185,8 +185,9 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
           ptr <- client.getStoragePoolPointer(poolId)
           kvos <- client.read(ptr)
         yield
-          val updated = StoragePoolState(kvos).copy(migration = Some(
-            StoragePoolState.Migration(targetId, StoragePoolState.MigrationStatus.Complete)))
+          val pool = StoragePoolState(kvos)
+          val updated = pool.copy(migration =
+            pool.migration.map(_.copy(status = StoragePoolState.MigrationStatus.Complete)))
           tx.update(ptr, None, None,
             List(KeyValueUpdate.KeyRevision(StoragePoolState.ConfigKey,
               kvos.contents(StoragePoolState.ConfigKey).revision)),

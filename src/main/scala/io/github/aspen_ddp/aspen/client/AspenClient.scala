@@ -368,7 +368,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   /** Assigns a pool group to an allocation group: every pool in it, present and future, becomes a member.
     *
     * One transaction records the assignment. Pools created from then on are members at once, and a system durable task
-    * (UpdatePoolGroupDurableTask) adds the existing ones: the pool group's `updateTaskRunning` is true until it has. Does
+    * (UpdatePoolGroupDurableTask) adds the existing ones: the pool group's `updateTask` is set until it has. Does
     * nothing if the pool group is already assigned to it.
     *
     * Fails with the errors of `AllocationGroupState.checkPoolGroup` if the allocation group would not accept the pools,
@@ -386,7 +386,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   /** Moves a pool group to another storage device set.
     *
     * One transaction records the new set. Pools created from then on are placed there, and a system durable task
-    * (UpdatePoolGroupDurableTask) migrates the existing ones, one at a time: the pool group's `updateTaskRunning` is true
+    * (UpdatePoolGroupDurableTask) migrates the existing ones, one at a time: the pool group's `updateTask` is set
     * until all have moved. The set can be changed again before that, which redirects the pool being migrated. Does
     * nothing if the set is the pool group's current one, even while its pools are still moving there.
     *

@@ -1,21 +1,22 @@
 package io.github.aspen_ddp.aspen
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, RegisteredTypeFactory, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.{Radicle, SizeLimits}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
-import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
                                                   StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.metadata.management.UpdatePoolGroupDurableTask
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.network.ServiceMessage
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, long2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, DurableTaskPointer, ServiceEntry}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.compute.systemtask.{MessageForSystemTask, SystemTaskExecutorService, SystemTaskMessage, SystemTaskServiceState}
 import io.github.aspen_ddp.aspen.server.host.{HostThreading, LockstepThreading}
 import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, RocksDBConfig}
 import org.scalatest.{FutureOutcome, Tag, compatible}
@@ -192,6 +193,32 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
     TieredKeyValueList(client, KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
       .get(Key(SystemTaskExecutorService.ServiceUUID))
       .map(vs => ServiceEntry.decode(vs.get.value.bytes).statePointer)
+
+  /** Records the bootstrap host as the owner of the SystemTaskExecutorService, without running it: messages for the
+    * service are then sent, and captured (`takeSystemTaskMessages`)
+    */
+  private[aspen] def claimSystemTaskService(): Future[Unit] =
+    given ExecutionContext = executionContext
+    val tree = TieredKeyValueList(client, KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
+    val key = Key(SystemTaskExecutorService.ServiceUUID)
+    for
+      _ <- client.transactUntilSuccessful: tx =>
+             given Transaction = tx
+             tree.get(key).map(_.get).flatMap: vs =>
+               val claimed = ServiceEntry.decode(vs.value.bytes).copy(hostId = HostId.BootstrapHostId.uuid,
+                 leaseExpiry = HLCTimestamp(HLCTimestamp.now.asLong + (1.day.toMillis << 16)))
+               tree.set(key, Value(claimed.encode()), PutRequirement.AtRevision(vs.revision))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  /** Removes all captured host messages, and results in the ids of the tasks that those from
+    * `AspenClient.sendSystemTaskMessage` are for */
+  private[aspen] def takeSystemTaskMessages(): List[UUID] =
+    net.takeCapturedHostMessages().collect:
+      case m: ServiceMessage if m.serviceUUID == SystemTaskExecutorService.ServiceUUID =>
+        SystemTaskMessage.decode(m.encodedContent)
+    .collect:
+      case m: MessageForSystemTask => m.taskId
 
   /** What SystemTaskRunner does once an enrolled task has completed */
   private def removeSystemTask(taskId: UUID, statePtr: KeyValueObjectPointer): Future[Unit] =

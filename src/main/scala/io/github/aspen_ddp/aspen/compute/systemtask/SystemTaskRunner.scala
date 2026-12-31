@@ -30,9 +30,6 @@ class SystemTaskRunner(val client: AspenClient,
   private var running: Map[UUID, (DurableTask, KeyValueObjectPointer)] = Map.empty
   @volatile private var stopped = false
 
-  SystemTaskWakeup.listen(client): subject =>
-    synchronized(running.values.map(_._1).toList).foreach(_.onWakeup(subject))
-
   /** Test-only teardown; a Host never shuts down its runner in production. Stopped tasks fail
    *  with TaskStopped and are deregistered by onTaskComplete without having finished, so any
    *  production caller would need to account for tasks left enrolled-but-unregistered. */

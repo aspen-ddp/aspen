@@ -72,7 +72,8 @@ here, not sending messages.
   `allocationBitmaps`. As settings never change, `AllocationGroupState.checkPoolGroup` passing once holds for every
   present and future pool. Other settings need another pool group
 - Changeable: `purpose` (never blank), `allocationGroups`, `storageDeviceSet`. Kept by the system: `pools` (in order of
-  creation), `nextSequence` (never reused) and `updateTaskRunning`
+  creation), `nextSequence` (never reused) and `updateTask` (the
+  id of the update task while one runs)
 - It holds desired state; the pools hold what has taken effect. Likewise `poolGroups` on allocation groups and device
   sets lists what is assigned, while `members` and `assignedPools` list the pools that have followed. The two differ
   while the update task runs, and progress is computed by comparing them, never stored. The running system (data path,
@@ -92,8 +93,8 @@ here, not sending messages.
 #### Changing what a pool group is assigned to
 - `assignPoolGroup`, `unassignPoolGroup` and `movePoolGroupToSet` (`BaseAspenClient.changePoolGroup`) are one transaction
   each: it changes the pool group and the `poolGroups` list of the allocation group or of both sets, sets
-  `updateTaskRunning` and enrolls `UpdatePoolGroupDurableTask`. If the flag is already set, the running task applies the
-  change; a pool group without pools needs no task and its flag stays clear. Every attempt decides this from the state it
+  `updateTask` and enrolls `UpdatePoolGroupDurableTask` under that id. If it is already set, the running task applies the
+  change; a pool group without pools needs no task and gets none. Every attempt decides this from the state it
   overwrites
 - A change already made is a successful no-op, which is also how a retry recognizes its own attempt reported Unknown. As
   no transaction then checks what was read, a settled read confirms it
@@ -161,15 +162,16 @@ restarted instance picks up where a crashed one stopped.
   migration the pass read, checked in every attempt (`StoragePoolState.MigrationChanged`, not retried, no backoff). The
   completion writes that key and guards the state of every device the pool names, which a start changes. Rebalancing
   and `transfer-store` start transfers without that requirement
-- Wake-ups (`compute.systemtask.SystemTaskWakeup`, client gossip that every host's `SystemTaskRunner` passes to its tasks'
-  `onWakeup`): the host that receives a store of a migrating pool wakes the pool's migration task, and a completed
-  migration wakes the pool group's update task. Best-effort, so both tasks still poll. A woken task makes a pass at once
-  and another 5 s later, because the first may be dropped or read old state. The migration task also looks again every
-  5 s while a start is refused with `StartResult.CatchingUp` (see the gate below): without that a wake-up would gain
+- Messages to these tasks (`AspenClient.sendSystemTaskMessage`, forwarded by the `SystemTaskExecutorService` to the host
+  that runs the task): the host that receives a store of a migrating pool sends one to the pool's migration task
+  (`Migration.taskId`), and a completed migration to the pool group's update task (`updateTask`). They are empty and mean
+  "look now". Best-effort, so both tasks still poll. The task makes a pass at once and another 5 s later
+  (`TaskRecheck`), because the first may be dropped or read old state. The migration task also looks again every
+  5 s while a start is refused with `StartResult.CatchingUp` (see the gate below): without that a message would gain
   little, since a store that has just landed counts as catching up for 30 s
 - `UpdatePoolGroupDurableTask`: brings a pool group's existing pools into line with it. Each pass compares every pool with
   the group: allocation groups first (`addPool`/`removePool`), then the device set, by `migratePoolToSet`, one pool at a
-  time. It finishes by clearing `updateTaskRunning` at the group revision its last pass read, so a later change either
+  time. It finishes by clearing `updateTask` at the group revision its last pass read, so a later change either
   enrolls a new task or makes the finish collide and is applied by another pass. The last pass uses settled reads, since
   no transaction checks what it read of the pools. Instances can overlap, and a paused one can resume with outdated
   changes, so each change passes the group state it was worked out from (`StoragePoolGroupState.Required`): every attempt

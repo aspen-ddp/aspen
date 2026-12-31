@@ -717,6 +717,8 @@ enum PoolMigrationStatus {
 message PoolMigration {
   UUID targetSet = 1;
   PoolMigrationStatus status = 2;
+  // the MigratePoolToSetDurableTask
+  UUID taskId = 3;
 }
 
 message StoragePoolState {
@@ -760,7 +762,8 @@ message StoragePoolGroupState {
   repeated UUID allocationGroups = 14;
   repeated UUID pools = 15;
   uint32 nextSequence = 16;
-  bool updateTaskRunning = 17;
+  // the UpdatePoolGroupDurableTask. Absent when none is running
+  UUID updateTask = 17;
 }
 
 enum AllocationGroupMemberType {

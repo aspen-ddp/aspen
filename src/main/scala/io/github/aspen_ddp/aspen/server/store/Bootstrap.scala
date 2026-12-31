@@ -102,7 +102,7 @@ object Bootstrap:
         pool.allocationGroups.map(AllocationGroupId(_)),
         List(pool.poolId),
         nextSequence,
-        updateTaskRunning = false)
+        updateTask = None)
 
     // The bootstrap pool's name has no sequence number, and its group never gets another pool
     val bootstrapPoolGroupState = poolGroupOf(bootstrapPoolState, StoragePoolGroupId.BootstrapPoolGroupId,

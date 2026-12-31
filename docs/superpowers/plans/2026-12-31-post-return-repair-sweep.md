@@ -34,7 +34,7 @@ sweep in parts, tracking which entries it found are not yet repaired. The task a
 - A store reloaded between a request and its sweep, or between a sweep and the next ask: the answer is no. Task 3.
 - The asker runs on the same host as a store it asks about: the reply arrives. Task 1.
 - An object that stays locked: the answer stays no, other pools' sweeps still run, and the log names it. Task 3.
-- A 5-wide pool with one silent host: transfers that the floor allows without that store still start. Task 4.
+- A 9-wide pool with write threshold 5 and one silent host: transfers that the floor allows still start. Task 4.
 
 ---
 
@@ -191,7 +191,7 @@ Behaviour:
 - [ ] Write failing `TransferStarterSuite` tests:
   - An ordinary pool: ErrorTree entries for other stores no longer refuse a start; an unswept other store does,
     with `CatchingUp(Set(store1))`; the store being moved is not asked about.
-  - A pool with writeThreshold 3 and width 6 starts with one store unswept, as the floor allows it.
+  - A pool of width 9 and writeThreshold 5 (floor 7) starts with one store unswept, and is refused with two.
   - A start the floor rules out asks nobody.
   - The bootstrap pool, all stores swept: still refused on an entry, and on a repoint within 30 s.
   - `startWhenSwept` starts once the store is swept, calls `onWait` once, and gives up at its limit.

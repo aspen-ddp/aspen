@@ -6,7 +6,7 @@ import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMess
 import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager, SnapshotReader}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{ClientTransactionDriver, DesignatedLeader, TransactionImpl, TransactionManager}
 import io.github.aspen_ddp.aspen.client.registries.{NamespacedUUIDRegistry, UUIDObjectRegistry}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator, TieredKeyValueList, TieredKeyValueListNode, TreeKind}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator, TieredKeyValueList, TreeKind}
 // Explicit: common.objects also defines a ReadError (an Enumeration object). Only the client
 // one is a type, so the wildcards below would resolve correctly anyway, but name it outright.
 import io.github.aspen_ddp.aspen.client.ReadError
@@ -1195,23 +1195,18 @@ abstract class BaseAspenClient(
   private lazy val settledServicesTkvl =
     TieredKeyValueList(this, KVObjectRootManager(this, Radicle.ServicesTreeKey, radicle, readWith = Some(settledReader)))
 
-  /** The services tree node holding the service's entry, and the entry */
-  private def findDurableService(serviceUUID: UUID): Future[Option[(TieredKeyValueListNode, ServiceEntry)]] =
+  /** The service's entry and its revision */
+  private def findDurableService(serviceUUID: UUID): Future[Option[(ServiceEntry, ObjectRevision)]] =
     given ExecutionContext = clientContext
-    def find(tkvl: TieredKeyValueList): Future[Option[(TieredKeyValueListNode, ServiceEntry)]] =
-      tkvl.getContainingNode(Key(serviceUUID)).map: onode =>
-        for
-          node <- onode
-          vs <- node.get(Key(serviceUUID))
-        yield (node, ServiceEntry.decode(vs.value.bytes))
-
-    find(servicesTkvl).flatMap:
-      case None => find(settledServicesTkvl)
+    val key = Key(serviceUUID)
+    servicesTkvl.get(key).flatMap:
+      case None => settledServicesTkvl.get(key)
       case found => Future.successful(found)
+    .map(_.map(vs => (ServiceEntry.decode(vs.value.bytes), vs.revision)))
 
   override def getDurableServiceState(serviceUUID: UUID): Future[Option[KeyValueObjectPointer]] =
     given ExecutionContext = clientContext
-    findDurableService(serviceUUID).map(_.map((_, entry) => entry.statePointer))
+    findDurableService(serviceUUID).map(_.map((entry, _) => entry.statePointer))
 
   override def prepareRegisterDurableService(typeUUID: UUID,
                                              serviceUUID: UUID,
@@ -1229,15 +1224,23 @@ abstract class BaseAspenClient(
 
   override def prepareUnregisterDurableService(serviceUUID: UUID)(using tx: Transaction): Future[Unit] =
     given ExecutionContext = clientContext
+    val key = Key(serviceUUID)
     findDurableService(serviceUUID).flatMap:
       case None => Future.unit
-      case Some((node, entry)) =>
+      case Some((entry, revision)) =>
         for
           state <- read(entry.statePointer)
-          // Through the node the entry was read from, so the delete requires the entry's revision as read there
-          _ <- node.delete(Key(serviceUUID))
-        yield
-          tx.setRefcount(entry.statePointer, state.refcount, state.refcount.decrement())
+          // Through the tree, which starts over if the node it would join with is removed meanwhile
+          deleted <- servicesTkvl.deleteIfPresent(key, None, List(KeyRevision(key, revision)))
+          _ <-
+            if deleted then
+              tx.setRefcount(entry.statePointer, state.refcount, state.refcount.decrement())
+              Future.unit
+            else
+              // Nothing is staged. The entry is gone, or was found by a settled read and the delete's ordinary read
+              // missed it
+              prepareUnregisterDurableService(serviceUUID)
+        yield ()
 
   override def createSystemDurableTask(taskTypeUUID: UUID,
                                        initialState: Map[Key, Array[Byte]]): Future[Unit] =

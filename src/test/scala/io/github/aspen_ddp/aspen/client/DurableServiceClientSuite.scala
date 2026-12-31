@@ -1,10 +1,12 @@
 package io.github.aspen_ddp.aspen.client
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LaggingStores, PinAudit, TestNetwork}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyAlreadyExists, KeyValueObjectPointer, Value}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.DoesNotExist
+import io.github.aspen_ddp.aspen.common.network.Read
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Insert, Key, KeyAlreadyExists, KeyValueObjectPointer,
+  ObjectId, Value}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
 
 import java.util.UUID
@@ -169,6 +171,72 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
       kept shouldBe Some(renewed)
       state.contents.keySet shouldBe Set(stateKey)
       found shouldBe None
+
+  /** Replaces the services tree with an empty one whose tier-0 nodes have room for one service each */
+  private def useOneEntryNodes(): Future[Unit] =
+    val allocator = PoolObjectAllocatorId(Radicle.poolId)
+    val nodeAllocator = new NodeAllocator(client,
+      List((allocator, 220), (allocator, SinglePoolNodeAllocator.DefaultMaxNodeSize)))
+    for
+      kvos <- client.read(radicle)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        Root.create(client, ByteArrayKeyOrdering, nodeAllocator).map: root =>
+          tx.update(radicle, None, None, List(KeyRevision(Radicle.ServicesTreeKey,
+            kvos.contents(Radicle.ServicesTreeKey).revision)), List(Insert(Radicle.ServicesTreeKey, root.encode())))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  // Removing the only entry of a node reads the node to its right, to join with it. Here that node goes between the
+  // read of its link and the read of the node itself, as its own service is unregistered
+  atest("unregistering survives the removal of the neighboring node"):
+    val id = new UUID(1, 0)
+    val neighborId = new UUID(2, 0)
+    val reading = Promise[Unit]()
+    @volatile var heldRead: Option[UUID] = None
+    var held = List[Read]()
+    val tx = client.newTransaction()
+    for
+      _ <- useOneEntryNodes()
+      ptr <- register(id)
+      _ <- register(neighborId)
+      node <- servicesTkvl.getContainingNode(Key(id)).map(_.get)
+      neighbor <- servicesTkvl.getContainingNode(Key(neighborId)).map(_.get)
+      _ = node.keys shouldBe Set(Key(id))
+      _ = neighbor.keys shouldBe Set(Key(neighborId))
+      neighborPtr = KeyValueObjectPointer(ObjectId(neighbor.nodeUUID), Radicle.poolId)
+
+      // Hold back the unregistration's first read of the neighbor
+      _ = net.observeRead = r =>
+        if heldRead.isEmpty && r.objectPointer.id == neighborPtr.id then
+          heldRead = Some(r.readUUID)
+      _ = net.dropClientRequest =
+        case r: Read if heldRead.contains(r.readUUID) =>
+          held = r :: held
+          reading.trySuccess(())
+          true
+        case _ => false
+      unregistering = client.prepareUnregisterDurableService(id)(using tx)
+      _ <- Future.firstCompletedOf(List(reading.future, unregistering))
+      sawNeighbor = reading.isCompleted
+
+      _ <- unregister(neighborId)
+      gone <- client.read(neighborPtr).failed
+      _ = net.dropClientRequest = _ => false
+      _ = net.observeRead = _ => ()
+      _ = held.foreach(r => net.hostFor(r.toStore).receiveClientRequest(r))
+      _ = handleEvents()
+
+      _ <- unregistering
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      found <- client.getDurableServiceState(id)
+      err <- client.read(ptr).failed
+    yield
+      sawNeighbor shouldBe true
+      gone shouldBe an[InvalidObject]
+      found shouldBe None
+      err shouldBe an[InvalidObject]
 
   atest("a registration no store has applied yet is found"):
     val id = UUID.randomUUID()

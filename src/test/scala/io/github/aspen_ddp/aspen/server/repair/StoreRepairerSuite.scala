@@ -4102,3 +4102,386 @@ class StoreRepairerSuite extends IntegrationTestSuite with ReadOutage with org.s
       err shouldBe a [ReadTimeout]
       endedEarly shouldBe false
       found.isDefined shouldBe true
+
+  // ---- A sweep in parts, which knows what it has not repaired ----------------------------------------------------
+
+  private def errorKey(ptr: ObjectPointer): (RepairTree, Key) = (RepairTree.Error, buildErrorKey(0.toByte, ptr.id))
+
+  /** One part of a sweep of store `i` through the live host, then settle */
+  private def livePart(i: Int, repairer: StoreRepairer, progress: SweepProgress,
+                       deferral: DeferralState = DeferralState()): Future[Boolean] =
+    for
+      _ <- settle()
+      done <- pump(repairer.sweepPart(sid(i), RepairPolicy.Default, deferral, newState(), progress, ScanControl()),
+                   deadline())
+      _ <- settle()
+    yield done
+
+  /** One part of a sweep of store 0 */
+  private def part(repairer: StoreRepairer, progress: SweepProgress, state: StoreRepairState = newState(),
+                   deferral: DeferralState = DeferralState(), control: ScanControl = ScanControl()): Future[Boolean] =
+    within(FiniteDuration(20, SECONDS), "the sweep part"):
+      repairer.sweepPart(storeId, RepairPolicy.Default, deferral, state, progress, control)
+
+  test("a sweep brings a stale object up to date though its entry carries only a newer, joinable miss"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target)
+    val progress = SweepProgress()
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      first <- errorTree.flatMap(_.get(buildErrorKey(2.toByte, kvPtr.id)))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      second <- errorTree.flatMap(_.get(buildErrorKey(2.toByte, kvPtr.id)))
+      newest = second.get.value.bytes
+      // Only the newer transaction is one the store may still join
+      _ = target.mayJoin = (_, start) => start.asLong == ByteBuffer.wrap(newest).getLong
+      done <- livePart(2, repairer, progress)
+      left <- errorEntries(2)
+    yield
+      withClue("the second miss took the entry over: ")(newest should not be first.get.value.bytes)
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+      left should contain (buildErrorKey(2.toByte, kvPtr.id))
+      done shouldBe true
+
+  test("a locked object holds a sweep up until it is unlocked, and its other entries are not revisited"):
+    val target = SeamTarget()
+    @volatile var reads = List[ObjectId]()
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled,
+      testingOnlyBeforeReconcile = (_, ptr) =>
+        synchronized { reads = ptr.id :: reads }
+        Future.unit)
+    val progress = SweepProgress()
+    for
+      locked <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      other <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(locked, List(Insert(k1, Array[Byte](1)))))
+      _ <- missedBy(2)(kvUpdate(other, List(Insert(k1, Array[Byte](1)))))
+      // Their entries stay, so that a second visit would find them
+      _ = target.mayJoin = (_, _) => true
+      _ = target.lockedKeys = Map(locked.id -> Set(k1))
+      first <- livePart(2, repairer, progress)
+      waitsFor = progress.unrepaired
+      walked = RepairTree.values.forall(progress.isFinished)
+      readsFirst = reads
+      _ = reads = Nil
+      _ = target.lockedKeys = Map()
+      second <- livePart(2, repairer, progress)
+    yield
+      first shouldBe false
+      walked shouldBe true
+      waitsFor shouldBe Set((RepairTree.Error, buildErrorKey(2.toByte, locked.id)))
+      readsFirst.count(_ == other.id) shouldBe 1
+      second shouldBe true
+      reads shouldBe List(locked.id)
+      storeKeys(2, locked) shouldBe Set(k0, k1)
+
+  test("an entry rewritten between a sweep's walk and its retry is repaired whole before the sweep completes"):
+    val target = SeamTarget()
+    val repairer = StoreRepairer(client, target, writeHold = WriteHoldPolicy.Disabled)
+    val progress = SweepProgress()
+    val deferral = DeferralState()
+    for
+      kvPtr <- sharedKVObject(Map(k0 -> Value(Array[Byte](0))))
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k1, Array[Byte](1)))))
+      _ = target.lockedKeys = Map(kvPtr.id -> Set(k1))
+      first <- livePart(2, repairer, progress, deferral)
+      narrowed = deferral.size
+      _ <- missedBy(2)(kvUpdate(kvPtr, List(Insert(k2, Array[Byte](2)))))
+      _ = target.lockedKeys = Map()
+      second <- livePart(2, repairer, progress, deferral)
+    yield
+      first shouldBe false
+      narrowed shouldBe 1
+      second shouldBe true
+      storeKeys(2, kvPtr) shouldBe Set(k0, k1, k2)
+
+  test("an entry added behind a sweep's walk does not hold it up"):
+    @volatile var behind: Option[Key] = None
+    val target = RecordingTarget(List(storeId), duringRepair = _ =>
+      // An entry that could not be repaired, below every other
+      behind match
+        case None =>
+          val key = buildErrorKey(0.toByte, ObjectId(new UUID(0, 0)))
+          behind = Some(key)
+          seedErrorEntries(List(key -> Value(Array[Byte](1))))
+        case _ => Future.unit)
+    val progress = SweepProgress()
+    for
+      ptrs <- objectsWithEntries(3)
+      done <- part(StoreRepairer(client, target, maxEntriesPerScan = 1), progress)
+      left <- errorEntries(0)
+    yield
+      done shouldBe true
+      target.repairs shouldBe inWalkOrder(ptrs)
+      left shouldBe behind.toList
+
+  test("a joinable UnackedCommits entry does not hold a sweep up, even if the store holds it live. A live one does"):
+    @volatile var holds, joins = false
+    val target = new RecordingTarget(List(storeId)):
+      override def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = holds
+      override def mayJoinTransaction(sid: StoreId, start: HLCTimestamp): Boolean = joins
+    val repairer = StoreRepairer(client, target)
+    val live = SweepProgress()
+    for
+      ptr <- allocateObjectPointer()
+      key <- seedUnackedEntry(1, List(ptr))
+      _ = joins = true
+      joinable <- part(repairer, SweepProgress())
+      _ = holds = true
+      joinableLive <- part(repairer, SweepProgress())
+      _ = joins = false
+      whileLive <- part(repairer, live)
+      waitsFor = live.unrepaired
+      repairedMeanwhile = target.repairs
+      _ = holds = false
+      afterwards <- part(repairer, live)
+    yield
+      joinable shouldBe true
+      joinableLive shouldBe true
+      whileLive shouldBe false
+      waitsFor shouldBe Set((RepairTree.Unacked, key))
+      repairedMeanwhile shouldBe empty
+      afterwards shouldBe true
+      target.repairs shouldBe List(ptr.id)
+
+  test("an errorTree entry for a fresh object the allocation tree does not list does not hold a sweep up"):
+    @volatile var joins = false
+    val target = new RecordingTarget(List(storeId)):
+      override def mayJoinTransaction(sid: StoreId, start: HLCTimestamp): Boolean = joins
+    val repairer = StoreRepairer(client, target)
+    for
+      _ <- seedErrorEntry(ObjectId(new UUID(9, 9)), Array[Byte](1))
+      young <- part(repairer, SweepProgress())
+      _ = joins = true
+      joinable <- part(repairer, SweepProgress())
+      left <- errorEntries(0)
+    yield
+      young shouldBe true
+      joinable shouldBe true
+      left.size shouldBe 1
+      target.deletions shouldBe empty
+
+  // The rewritten entry hides the miss it was found with. Only a repair, not its new age, settles it
+  test("an entry a sweep found unrepaired and later finds young and unlisted holds it up until it is repaired"):
+    val target = StaleTarget()
+    val repairer = StoreRepairer(client, target)
+    val progress = SweepProgress()
+    for
+      ptr <- objectsWithEntries(1).map(_.head)
+      _ = target.stale = Set(ptr.id)
+      first <- part(repairer, progress)
+      _ = target.stale = Set()
+      pool <- client.getStoragePool(PoolId.BootstrapPoolId)
+      listed <- pool.allocationTree.get(Key(ptr.id.toBytes))
+      _ <- forgetAllocation(ptr.id)
+      second <- part(repairer, progress)
+      waitsFor = progress.unrepaired
+      tx = TestTransactions.replaySafe(client.newRepairTransaction())
+      _ <- pool.allocationTree.set(Key(ptr.id.toBytes), listed.get.value)(using tx)
+      _ <- tx.commit()
+      third <- part(repairer, progress)
+    yield
+      first shouldBe false
+      second shouldBe false
+      waitsFor shouldBe Set(errorKey(ptr))
+      third shouldBe true
+
+  test("a sweep part cancelled midway and followed by another covers every entry once"):
+    val control = ScanControl()
+    @volatile var cancelAt: Option[ObjectId] = None
+    val target = RecordingTarget(List(storeId), duringRepair = id =>
+      if cancelAt.contains(id) then control.cancel()
+      Future.unit)
+    val repairer = StoreRepairer(client, target, maxEntriesPerScan = 1)
+    val progress = SweepProgress()
+    val state = newState()
+    for
+      ptrs <- objectsWithEntries(4)
+      lone <- allocateObjectPointer()
+      _ <- seedUnackedEntry(1, List(lone))
+      ids = inWalkOrder(ptrs)
+      _ = cancelAt = Some(ids(1))
+      first <- part(repairer, progress, state, control = control)
+      repairedFirst = target.repairs
+      finishedFirst = progress.isFinished(RepairTree.Error)
+      second <- part(repairer, progress, state)
+    yield
+      first shouldBe false
+      finishedFirst shouldBe false
+      repairedFirst shouldBe ids.take(2)
+      second shouldBe true
+      target.repairs shouldBe ids :+ lone.id
+
+  test("a sweep part cancelled at its last entry has not finished the walk"):
+    val control = ScanControl()
+    val target = RecordingTarget(List(storeId), duringRepair = _ => { control.cancel(); Future.unit })
+    val progress = SweepProgress()
+    for
+      _ <- objectsWithEntries(1)
+      done <- part(StoreRepairer(client, target), progress, control = control)
+    yield
+      done shouldBe false
+      progress.isFinished(RepairTree.Error) shouldBe false
+
+  test("an ordinary scan between two parts of a sweep leaves the position of both right"):
+    val control = ScanControl()
+    @volatile var cancelAt: Option[(ObjectId, ScanControl)] = None
+    val target = RecordingTarget(List(storeId), duringRepair = id =>
+      cancelAt.filter(_._1 == id).foreach(_._2.cancel())
+      Future.unit)
+    // Every entry stays, so that each walk shows what it covers
+    val joinable = new RepairTarget:
+      export target.{isRepairable, repairableStoreIds, holdsTransaction, snapshot, reconcile, repairDelete}
+      override def mayJoinTransaction(sid: StoreId, start: HLCTimestamp): Boolean = true
+    val repairer = StoreRepairer(client, joinable, maxEntriesPerScan = 1)
+    val progress = SweepProgress()
+    val state = newState()
+    val deferral = DeferralState()
+    for
+      ptrs <- objectsWithEntries(5)
+      ids = inWalkOrder(ptrs)
+      record = StoreRepairer.errorDeferralKey(buildErrorKey(0.toByte, ObjectId(new UUID(0, 0))))
+      _ = deferral.record(record, ReconcileResult(Set(k0), false, false))
+      _ = cancelAt = Some((ids(2), control))
+      first <- part(repairer, progress, state, deferral, control)
+      scanControl = ScanControl()
+      _ = cancelAt = Some((ids(0), scanControl))
+      _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, scanControl, state)
+      _ = cancelAt = None
+      second <- part(repairer, progress, state, deferral)
+      swept = target.repairs
+      recordAfterSweep = deferral.deferredKeys(record)
+      _ <- repairer.scan(storeId, RepairPolicy.Default, deferral, state = state)
+    yield
+      first shouldBe false
+      second shouldBe true
+      swept shouldBe ids.take(3) ++ ids.take(1) ++ ids.drop(3)
+      withClue("a sweep ends no lap of the scans: ")(recordAfterSweep shouldBe Some(Set(k0)))
+      withClue("the scan goes on where the scan before it stopped: "):
+        target.repairs.drop(swept.size) shouldBe ids.drop(1)
+
+  test("an entry whose delete fails because it was rewritten counts as repaired, a malformed one does not"):
+    @volatile var rewritten = false
+    val target = RecordingTarget(List(storeId), duringRepair = id =>
+      if rewritten then
+        Future.unit
+      else
+        rewritten = true
+        seedErrorEntry(id, Array[Byte](2)))
+    val repairer = StoreRepairer(client, target)
+    val progress = SweepProgress()
+    val malformed = buildErrorKey(0.toByte, ObjectId(new UUID(0, 0)))
+    for
+      ptrs <- objectsWithEntries(1)
+      done <- part(repairer, SweepProgress())
+      left <- errorEntries(0)
+      _ <- seedErrorEntries(List(malformed -> Value(Array[Byte](1))))
+      withMalformed <- part(repairer, progress)
+    yield
+      done shouldBe true
+      left shouldBe List(buildErrorKey(0.toByte, ptrs.head.id))
+      withMalformed shouldBe false
+      progress.unrepaired shouldBe Set((RepairTree.Error, malformed))
+
+  test("an entry whose object another repair has claimed holds a sweep up, until that repair has deleted it"):
+    val target = RecordingTarget(List(storeId))
+    val repairer = StoreRepairer(client, target)
+    val progress = SweepProgress()
+    val state = newState()
+    for
+      ptr <- objectsWithEntries(1).map(_.head)
+      claim = state.claims.tryClaim(ptr.id).get
+      first <- part(repairer, progress, state)
+      waitsFor = progress.unrepaired
+      _ = claim.release()
+      _ <- repairer.scan(storeId, RepairPolicy.Default, state = state)
+      repaired = target.repairs
+      second <- part(repairer, progress, state)
+    yield
+      first shouldBe false
+      waitsFor shouldBe Set(errorKey(ptr))
+      second shouldBe true
+      withClue("the missing entry is not repaired again: ")(target.repairs shouldBe repaired)
+
+  test("a UnackedCommits entry running on after its part was cancelled holds the sweep up until it ends"):
+    val held = HeldRepairs()
+    val target = RecordingTarget(List(storeId), duringRepair = held.hold)
+    val repairer = StoreRepairer(client, target)
+    val control = ScanControl()
+    val progress = SweepProgress()
+    val state = newState()
+    for
+      ptr <- allocateObjectPointer()
+      key <- seedUnackedEntry(1, List(ptr))
+      first = part(repairer, progress, state, control = control)
+      _ <- held.begun(1)
+      _ = control.cancel()
+      second <- part(repairer, progress, state)
+      walked = RepairTree.values.forall(progress.isFinished)
+      waitsFor = progress.unrepaired
+      _ = held.endAll()
+      firstDone <- first
+      third <- part(repairer, progress, state)
+    yield
+      second shouldBe false
+      walked shouldBe true
+      waitsFor shouldBe Set((RepairTree.Unacked, key))
+      withClue("a cancelled part never says the sweep is done: ")(firstDone shouldBe false)
+      third shouldBe true
+      target.repairs shouldBe List(ptr.id)
+
+  test("a sweep does not finish on a store that left, or that its pool has moved elsewhere"):
+    val target = RecordingTarget(List(storeId))
+    // Nothing is deleted, so no delete finds out that the store has moved
+    @volatile var atRepair: () => Future[Unit] = () => Future.unit
+    val joinable = new RepairTarget:
+      export target.{isRepairable, repairableStoreIds, holdsTransaction, snapshot, reconcile, repairDelete}
+      override def localDevice(sid: StoreId): Option[StorageDeviceId] = target.localDevice(sid)
+      override def mayJoinTransaction(sid: StoreId, start: HLCTimestamp): Boolean = true
+    val repairer = StoreRepairer(client, joinable, Some(HostId.BootstrapHostId), ownershipRecheck = Duration.Zero,
+                                 testingOnlyBeforeReconcile = (_, _) => atRepair())
+    val left = SweepProgress()
+    for
+      _ <- objectsWithEntries(1)
+      _ = atRepair = () => { target.departed.set(true); Future.unit }
+      afterLeaving <- part(repairer, left)
+      _ = target.departed.set(false)
+      _ = atRepair = () => movePoolEntry(storeId, HostId(new UUID(5, 5)), StorageDeviceId.BootstrapStorageDeviceId)
+      afterMoving <- part(repairer, SweepProgress())
+      elsewhere <- part(repairer, SweepProgress())
+    yield
+      afterLeaving shouldBe false
+      left.isFinished(RepairTree.Error) shouldBe false
+      afterMoving shouldBe false
+      elsewhere shouldBe false
+
+  test("a sweep part whose tree read fails has not finished the walk"):
+    val repairer = StoreRepairer(client, RecordingTarget(List(storeId)), objectReadTimeout = shortReads)
+    val progress = SweepProgress()
+    for
+      _ <- repairer.reads.trees(storeId.poolId)
+      _ <- failureInOutage(part(repairer, progress))
+      finished = RepairTree.values.filter(progress.isFinished).toList
+      done <- part(repairer, progress)
+    yield
+      finished shouldBe empty
+      done shouldBe true
+
+  test("a sweep with more unrepaired entries than it remembers starts over"):
+    val target = StaleTarget()
+    val repairer = StoreRepairer(client, target)
+    val progress = SweepProgress(maxUnrepaired = 2)
+    for
+      ptrs <- objectsWithEntries(3)
+      _ = target.stale = ptrs.map(_.id).toSet
+      first <- part(repairer, progress)
+      startedOver = !RepairTree.values.exists(progress.isFinished)
+      _ = target.stale = Set()
+      before = target.repairs.size
+      second <- part(repairer, progress)
+    yield
+      first shouldBe false
+      startedOver shouldBe true
+      second shouldBe true
+      target.repairs.drop(before).toSet shouldBe ptrs.map(_.id).toSet

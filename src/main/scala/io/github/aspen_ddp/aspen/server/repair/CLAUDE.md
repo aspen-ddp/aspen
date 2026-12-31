@@ -1,6 +1,6 @@
 ### Repair
 - Files: `StoreRepairer.scala` (the scan, sweep and per-entry repair, plus `ScanResult`, `SweepResult`, `ScanControl`), `DeferralState.scala` (per-entry lock-deferral and stale-pass counts), `RepairService.scala` (scheduling), `ScanState`/`RepairPolicy`/`HostRepairLimits` (pacing and limits; `WriteHoldPolicy` lives in `RepairPolicy.scala`), `RepairProofs.scala` (with `HeldProofIds`), `RepairTarget.scala`, `RepairReads.scala` (timed reads),
-  `Lap.scala` (where each tree's walk is), `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
+  `Lap.scala` (where each tree's walk is), `SweepProgress.scala` (what a sweep of the entries has still to do), `StoreRepairState.scala` (what one store's repairs share), `ObjectClaims.scala`, `RepairPermits.scala`,
   `EntryDeleter.scala` (batched entry deletes), `EntrySlots.scala`, `RepairDeadlines.scala`,
   `SuspectSet.scala`, `SuspectRepairs.scala` (repairs out of the scan's order)
 - Inputs: ErrorTree entries for stores that missed `errorTimeout` and UnackedCommits entries
@@ -30,6 +30,21 @@
   an unreadable node does not keep the entries before it waiting. A part that reached an entry keeps the position even
   if no permit was free for it, and so does one that never read. A cancelled scan moves only its own `Lap.Part`: it
   starts no part and finishes no lap, as the next scan may be under way
+- `StoreRepairer.sweepPart` runs a sweep of a store's entries in parts: true only once every entry the sweep found has
+  been repaired (not to be confused with `sweepBootstrapTrees`, which visits tree nodes). It shares `scan`'s walk and
+  entry repairs (`EntryRepairs`), on the laps of its `SweepProgress`, so scans between its parts disturb neither. It
+  never calls `DeferralState.endLap`. Once both walks have finished, each part looks up every entry not yet repaired and
+  tries it again; one that is gone was repaired. A false "complete" can cost a pool its margin, a false "incomplete" only
+  time, so:
+  - every entry handled gets an `EntryVerdict`, and one without is `Unrepaired` (claimed, failed, given up, malformed).
+    `Repaired` means the object's repair was complete, whatever became of the entry's delete
+  - an ErrorTree entry is `TooYoung` only if the AllocationTree does not list its object. The entry of a listed one may
+    carry a new miss and hide an old one. `TooYoung` never settles an entry found `Unrepaired` before, for the same reason
+  - an UnackedCommits entry is `Unrepaired` from when its repair starts, before the lap passes it: it may run on after its
+    part was cancelled, and the next part must not complete without it
+  - a walk finishes, and a part returns true, only if the part is not cancelled and the store is still repairable; the
+    ownership fence is asked again at the end, as a sweep may have deleted nothing
+  - `SweepProgress` remembers 1024 unrepaired entries. With more, the sweep starts over after both walks
 - An UnackedCommits entry counts as handled from the moment its first repair starts (claim and permit held), and from
   then on runs to its end, delete included, even after its scan is cancelled; only the store leaving stops it
   (`repairUnackedObjects`). Its objects go one at a time, so a large or slow entry may not fit in a scan, and resuming at

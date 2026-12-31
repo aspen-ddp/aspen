@@ -57,6 +57,9 @@ object AspenClient:
    *  trees. Raised before any transaction. */
   class NotAMetadataGroup(val groupId: AllocationGroupId)
     extends Exception(s"Allocation group ${groupId.uuid} is not a metadata group")
+  /** A pool was to be created in the pool group of the bootstrap pool, of which there is only ever one. Terminal */
+  class BootstrapPoolGroupIsFull
+    extends Exception("The bootstrap pool group holds only the bootstrap pool: create the pool in another pool group")
 
 /** The primary interface for applications using Aspen object storage: object allocation,
  *  transaction building, and object retrieval.
@@ -360,6 +363,16 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     */
   def setStoragePoolGroupPurpose(groupId: StoragePoolGroupId, purpose: String): Future[Unit]
 
+  /** Creates the next pool of a pool group, in one transaction: it has the group's settings, is placed on the group's
+    * device set, belongs to the allocation groups the pool group is assigned to, and is named `<group>-<number>`.
+    * A number is used once, and only by a creation that succeeds.
+    *
+    * Fails with `BootstrapPoolGroupIsFull` for the bootstrap pool group, with `NoSuchElementException` if there is no
+    * such pool group, and with `AllocationError` if its device set has no devices or its metadata group no pools. A
+    * failed creation changes nothing.
+    */
+  def createStoragePool(groupId: StoragePoolGroupId): Future[PoolId]
+
   def createStorageDeviceSet(name: String, level: Int, parent: Option[StorageDeviceSetId]): Future[StorageDeviceSetId]
 
   /** Register a new host, in a single atomic transaction: a new HostState object is allocated
@@ -592,24 +605,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     given ExecutionContext = this.clientContext
     val poolId = PoolId(UUID.randomUUID())
     for
-      set <- getStorageDeviceSetState(storageDeviceSet)
-      firstIds <- set.selectDevicesForPool(ida.width, this)
-      firstDevices <- Future.sequence(firstIds.map(sid => getStorageDeviceState(sid)))
-      // A device that is shutting down or shut down is never a legal member. Re-select once with
-      // those devices soft-excluded; if selection still has to name one, there is no alternative.
-      skipped = firstIds.zip(firstDevices).collect { case (sid, dev) if !dev.isOperational => sid }.toSet
-      deviceIds <-
-        if skipped.isEmpty then Future.successful(firstIds)
-        else set.selectDevicesForPool(ida.width, this, exclude = skipped)
-      devices <-
-        if skipped.isEmpty then Future.successful(firstDevices)
-        else Future.sequence(deviceIds.map(sid => getStorageDeviceState(sid)))
-      // A tombstoned device's zeroed storageDeviceId would otherwise flow into
-      // StoragePoolState.StoreEntry on the next line and blow up collectDevices' tree lookup
-      // before any downstream guard can run. Report the real id, not the zeroed one.
-      _ = deviceIds.zip(devices).find((_, dev) => dev.isFailed).foreach((sid, _) => throw DeviceFailed(sid))
-      _ = deviceIds.zip(devices).find((_, dev) => !dev.isOperational).foreach((sid, _) => throw DeviceNotOperational(sid))
-      stores = devices.map(dev => StoragePoolState.StoreEntry(dev.hostId, dev.storageDeviceId)).toArray
+      stores <- selectPoolStores(storageDeviceSet, ida.width)
       config = StoragePoolState(
         poolId,
         name,
@@ -625,6 +621,33 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
       _ <- createStoragePool(config, metadataGroup, allocationBitmaps)
     yield
       poolId
+
+  /** Selects the devices of a new pool's `width` stores from the set. Fails with `AllocationError` if it has none, and
+    * with `DeviceFailed` or `DeviceNotOperational` if there is no choice but such a device
+    */
+  protected def selectPoolStores(storageDeviceSet: StorageDeviceSetId,
+                                 width: Int): Future[Array[StoragePoolState.StoreEntry]] =
+    given ExecutionContext = this.clientContext
+    for
+      set <- getStorageDeviceSetState(storageDeviceSet)
+      firstIds <- set.selectDevicesForPool(width, this)
+      firstDevices <- Future.sequence(firstIds.map(sid => getStorageDeviceState(sid)))
+      // A device that is shutting down or shut down is never a legal member. Re-select once with
+      // those devices soft-excluded; if selection still has to name one, there is no alternative.
+      skipped = firstIds.zip(firstDevices).collect { case (sid, dev) if !dev.isOperational => sid }.toSet
+      deviceIds <-
+        if skipped.isEmpty then Future.successful(firstIds)
+        else set.selectDevicesForPool(width, this, exclude = skipped)
+      devices <-
+        if skipped.isEmpty then Future.successful(firstDevices)
+        else Future.sequence(deviceIds.map(sid => getStorageDeviceState(sid)))
+      // A tombstoned device's zeroed storageDeviceId would otherwise flow into
+      // StoragePoolState.StoreEntry on the next line and blow up collectDevices' tree lookup
+      // before any downstream guard can run. Report the real id, not the zeroed one.
+      _ = deviceIds.zip(devices).find((_, dev) => dev.isFailed).foreach((sid, _) => throw DeviceFailed(sid))
+      _ = deviceIds.zip(devices).find((_, dev) => !dev.isOperational).foreach((sid, _) => throw DeviceNotOperational(sid))
+    yield
+      devices.map(dev => StoragePoolState.StoreEntry(dev.hostId, dev.storageDeviceId)).toArray
       
   /** Lets the rebuild of `storeId` finish past objects no peer can supply (rebuild-process 5.5). Sets
    *  `acceptLoss` on the store's Rebuilding entry on the device its pool names, and nudges that device's
@@ -1195,6 +1218,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                                pinned: Boolean = false,
                                taskId: Option[UUID] = None)
                               (using tx: Transaction): Future[Unit]
+
+  /** `prepareSystemDurableTask` for several tasks of one type, each with a fresh id and no pin. A transaction can enroll
+   *  system tasks only once, so one that needs several enrolls them together. An empty list stages nothing */
+  private[aspen] def prepareSystemDurableTasks(taskTypeUUID: UUID, initialStates: List[Map[Key, Array[Byte]]])
+                                              (using tx: Transaction): Future[Unit]
 
   /** Inserts `e` into the system event log's incoming entries, under a fresh random key. Completes when staged in
    *  `tx`; committing is the caller's. A best-effort nudge to the event log service is sent once `tx` commits.

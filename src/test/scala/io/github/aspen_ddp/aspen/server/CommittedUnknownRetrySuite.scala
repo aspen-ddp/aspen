@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StoreMoved}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
@@ -33,7 +33,7 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
   /** The transactions that allocate an object: the creates and the system-task enrollments */
   private def allocates(txd: TransactionDescription): Boolean = txd.allocatingObjects.nonEmpty
 
-  private def touches(ptr: KeyValueObjectPointer)(txd: TransactionDescription): Boolean =
+  private def touches(ptr: ObjectPointer)(txd: TransactionDescription): Boolean =
     txd.allReferencedObjectsSet.exists(_.id == ptr.id)
 
   private def takeNudges(): List[CheckStorageDevice] =
@@ -185,6 +185,37 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
     yield
       net.pendingUnknownCommits should be(0)
       pool.name should be("unknown-pool")
+      nudges.map(_.deviceId) should be(List(StorageDeviceId.BootstrapStorageDeviceId))
+
+  atest("createStoragePool reported Unknown creates one pool, uses one number and nudges its stores' hosts"):
+    given ExecutionContext = executionContext
+    retryCreates()
+    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
+    for
+      _ <- ready()
+      allocationGroupId <- client.createAllocationGroup("joined", 0, ida = Some(Replication(3, 2)))
+      _ <- waitForTransactionsToComplete()
+      groupId <- client.createStoragePoolGroup("unknown", "testing", Replication(3, 2), None, RocksDBConfig(), setId, 0L,
+                   allocationGroups = List(allocationGroupId))
+      _ <- waitForTransactionsToComplete()
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      _ = takeNudges()
+      _ = net.reportCommitAsUnknown(txd => allocates(txd) && touches(groupPtr)(txd))
+      poolId <- client.createStoragePool(groupId)
+      nudges = takeNudges()
+      group <- client.getStoragePoolGroupState(groupId)
+      pool <- client.getStoragePoolState(poolId)
+      listed <- client.listStoragePools()
+      set <- client.getStorageDeviceSetState(setId)
+      allocationGroup <- client.getAllocationGroupState(allocationGroupId)
+    yield
+      net.pendingUnknownCommits should be(0)
+      group.pools should be(List(poolId))
+      group.nextSequence should be(2)
+      pool.name should be("unknown-1")
+      listed.filter(_._1.startsWith("unknown-")) should be(List("unknown-1" -> poolId))
+      set.assignedPools.count(_ == poolId) should be(1)
+      allocationGroup.members.map(_.uuid) should be(List(poolId.uuid))
       nudges.map(_.deviceId) should be(List(StorageDeviceId.BootstrapStorageDeviceId))
 
   atest("a host whose executor root insert is reported Unknown still starts its executor"):

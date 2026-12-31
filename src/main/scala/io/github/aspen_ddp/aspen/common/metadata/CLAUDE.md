@@ -52,13 +52,23 @@ on changes: administration means writing desired state here, not sending message
   group's (`MetadataMembershipMismatch`)
 - All membership checks throw before any state changes
 - Usage propagation: a member's usage or size change enrolls an `UpdateAllocationGroupUsageTask` (in the same
-  transaction) for its parent groups. The task reads the child's current state when it updates each group, so it
+  transaction) for its parent groups. A membership change enrolls one whose child is the changed group itself. A
+  transaction that changes several groups enrolls their tasks together (`prepareSystemTasks`), since it can update the
+  system task tree only once. The task reads the child's current state when it updates each group, so it
   carries no usage; it reads the group before the child so a later change collides instead of being overwritten.
   It cascades to a group's own parents only when usage or maximum size moved by more than 0.5%
 - Bootstrap creates pool `aspen-metadata-1` and group `aspen-default-storage-pool-metadata`; the group id is
   in the Radicle (`DefaultStoragePoolMetadataAllocator`, `AspenClient.getDefaultMetadataGroupId`).
   `createNewStoragePool(..., metadataGroup)` defaults to it; `createNewMetadataPool` and CLI `create-metadata-pool`,
   `create-pool --metadata-group`, `create-allocation-group --metadata` build on it
+
+#### Creating a pool from a pool group
+- `AspenClient.createStoragePool(groupId)` is one transaction: it overwrites the pool group at the revision its settings,
+  number and device selection were read from, so a stale attempt starts again. Only the pool id is chosen outside the
+  retry, and a pool group that lists it says that an attempt reported Unknown committed
+- An attempt with a stale pool group can also fail before its commit (its name is taken: `KeyAlreadyExists`, permanent
+  elsewhere). Such a failure is final only if a settled read finds the pool group unchanged
+- The new pool object is allocated with its allocation groups; `AllocationGroupState.stageNewMember` adds the other side
 
 #### HostState (KV object)
 - Keys: `StateKey` (id, name, address, data/http/store-transfer ports, owned `storageDevices`),

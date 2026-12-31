@@ -102,6 +102,28 @@ object AllocationGroupState:
   def apply(cfg: Array[Byte]): AllocationGroupState = Codec.decode(codec.AllocationGroupState.parseFrom(cfg))
   def apply(dos: DataObjectState): AllocationGroupState = apply(dos.data.getByteArray)
 
+  /** `group` with the pool as a member. Throws the membership errors above if the pool may not join it */
+  private def withPool(group: AllocationGroupState, pool: StoragePoolState): AllocationGroupState =
+    checkMemberMetadata(pool.poolId.uuid, pool.isMetadataPool, group)
+    checkMemberLimit(pool.poolId.uuid, pool.declaredMaxSliceSize, group)
+    checkMemberIda(pool.poolId.uuid, Some(pool.ida), group)
+    group.copy(members = Member.forPool(pool) :: group.members)
+
+  /** Adds `pool`, which the transaction creates, to every allocation group its state lists, and enrolls the usage tasks
+    * for their parents. The pool's object is allocated with that list, so only the allocation groups are updated.
+    */
+  private[aspen] def stageNewMember(client: AspenClient, pool: StoragePoolState)(using tx: Transaction): Future[Unit] =
+    given ExecutionContext = client.clientContext
+    for
+      groups <- Future.sequence(pool.allocationGroups.map: uuid =>
+        for
+          ptr <- client.getAllocationGroupPointer(AllocationGroupId(uuid))
+          dos <- client.read(ptr)
+        yield (ptr, dos.revision, withPool(AllocationGroupState(dos), pool)))
+      _ = groups.foreach((ptr, revision, group) => tx.overwrite(ptr, revision, DataBuffer(group.toBytes)))
+      _ <- prepareSystemUsageTasks(client, groups.map(_._3))
+    yield ()
+
   def addPool(client: AspenClient,
               poolId: PoolId,
               parentId: AllocationGroupId,
@@ -114,17 +136,13 @@ object AllocationGroupState:
       if ps.allocationGroups.contains(parentId.uuid) && ags.members.exists(_.uuid == poolId.uuid) then
         None
       else
-        checkMemberMetadata(ps.poolId.uuid, ps.isMetadataPool, ags)
-        checkMemberLimit(ps.poolId.uuid, ps.declaredMaxSliceSize, ags)
-        checkMemberIda(ps.poolId.uuid, Some(ps.ida), ags)
+        val nags = withPool(ags, ps)
 
         val nps = ps.copy(allocationGroups = parentId.uuid :: ps.allocationGroups)
         val reqs = List(KeyRevision(StoragePoolState.ConfigKey, psKvos.contents(StoragePoolState.ConfigKey).revision))
         val ops = List(Insert(StoragePoolState.ConfigKey, nps.encode()))
 
         tx.update(psPtr, None, None, reqs, ops)
-
-        val nags = ags.copy(members = Member.forPool(ps) :: ags.members)
 
         tx.overwrite(agsPtr, agsDos.revision, DataBuffer(nags.toBytes))
 
@@ -158,23 +176,27 @@ object AllocationGroupState:
 
     modifyPool(client, poolId, parentId, taskExecutor, mod)
 
-  /** Enroll the usage-cascade task for `childUUID` (a pool or child group) atomically within
-   *  the current transaction, when the group has parent groups. Uses the supplied TaskExecutor
-   *  when present, otherwise the system durable task path. */
+  /** Enroll the usage-cascade task for `nags`, whose members this transaction changes, when it has parent groups: they
+   *  record its new usage and size. Uses the supplied TaskExecutor when present, otherwise the system durable task
+   *  path. */
   private def prepareUsageTask(client: AspenClient,
-                              childUUID: UUID,
                               nags: AllocationGroupState,
                               taskExecutor: Option[TaskExecutor])
                              (using tx: Transaction): Future[Unit] =
     given ExecutionContext = client.clientContext
-    if nags.parentGroups.nonEmpty then
-      taskExecutor match
-        case Some(exec) =>
-          UpdateAllocationGroupUsageTask.prepareTask(childUUID, nags.parentGroups.map(_.uuid), exec).map(_ => ())
-        case None =>
-          UpdateAllocationGroupUsageTask.prepareSystemTask(client, childUUID, nags.parentGroups.map(_.uuid))
-    else
-      Future.unit
+    taskExecutor match
+      case Some(exec) if nags.parentGroups.nonEmpty =>
+        UpdateAllocationGroupUsageTask.prepareTask(nags.groupId.uuid, nags.parentGroups.map(_.uuid), exec).map(_ => ())
+      case Some(_) => Future.unit
+      case None => prepareSystemUsageTasks(client, List(nags))
+
+  /** `prepareUsageTask` for every group whose members this transaction changes, on the system durable task path. They
+    * are enrolled together because one transaction can update the task tree only once
+    */
+  private def prepareSystemUsageTasks(client: AspenClient, changed: List[AllocationGroupState])
+                                     (using tx: Transaction): Future[Unit] =
+    UpdateAllocationGroupUsageTask.prepareSystemTasks(client,
+      changed.filter(_.parentGroups.nonEmpty).map(g => g.groupId.uuid -> g.parentGroups.map(_.uuid)))
 
   private def modifyPool(client: AspenClient,
                          poolId: PoolId,
@@ -196,7 +218,7 @@ object AllocationGroupState:
         ps = StoragePoolState(psKvos)
         ags = AllocationGroupState(agsDos)
         _ <- mod(psPtr, psKvos, agsPtr, agsDos, ps, ags, tx) match
-          case Some((_, nags)) => prepareUsageTask(client, poolId.uuid, nags, taskExecutor)
+          case Some((_, nags)) => prepareUsageTask(client, nags, taskExecutor)
           case None            => Future.unit
       yield ()
 
@@ -280,7 +302,7 @@ object AllocationGroupState:
         child = AllocationGroupState(childDos)
         parent = AllocationGroupState(parentDos)
         _ <- mod(childPtr, childDos, parentPtr, parentDos, child, parent, tx) match
-          case Some((_, nparent)) => prepareUsageTask(client, childId.uuid, nparent, taskExecutor)
+          case Some((_, nparent)) => prepareUsageTask(client, nparent, taskExecutor)
           case None               => Future.unit
       yield ()
 

@@ -43,12 +43,11 @@ object UpdateAllocationGroupUsageTask extends DurableTaskFactory:
     require(allocationGroups.nonEmpty)
     taskExecutor.prepareTask(UpdateAllocationGroupUsageTask, initialState(childUUID, allocationGroups).toList)
 
-  def prepareSystemTask(client: AspenClient,
-                        childUUID: UUID,
-                        allocationGroups: List[UUID])
-                       (using tx: Transaction): Future[Unit] =
-    require(allocationGroups.nonEmpty)
-    client.prepareSystemDurableTask(typeUUID, initialState(childUUID, allocationGroups))
+  /** `prepareTask` for each (child, allocation groups) pair, as system tasks. A transaction calls it at most once */
+  def prepareSystemTasks(client: AspenClient, children: List[(UUID, List[UUID])])
+                        (using tx: Transaction): Future[Unit] =
+    require(children.forall(_._2.nonEmpty))
+    client.prepareSystemDurableTasks(typeUUID, children.map(initialState))
 
   private def initialState(childUUID: UUID, allocationGroups: List[UUID]): Map[Key, Array[Byte]] = Map(
     ChildUUIDKey        -> uuid2byte(childUUID),

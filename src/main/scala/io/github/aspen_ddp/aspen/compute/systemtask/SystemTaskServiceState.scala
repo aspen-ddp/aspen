@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.compute.systemtask
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
@@ -46,6 +46,14 @@ object SystemTaskServiceState:
     val key = Key(uuid2byte(taskId))
     if pinned then tree.prepareSetPinned(key, Value(taskStatePtr.toArray), PutRequirement.Checked)
     else tree.set(key, Value(taskStatePtr.toArray))
+
+  /** `enrollInTx`, unpinned, for several (task id, task state object) pairs. Two `enrollInTx` calls in one transaction
+   *  would update a shared tree node twice, which fails */
+  def enrollAllInTx(client: AspenClient,
+                    statePtr: KeyValueObjectPointer,
+                    tasks: List[(UUID, KeyValueObjectPointer)])(using tx: Transaction): Future[Unit] =
+    tkvl(client, statePtr).prepareUpdates(
+      tasks.map((taskId, taskStatePtr) => TKVLInsert(Key(uuid2byte(taskId)), Value(taskStatePtr.toArray))), Nil)
 
   /** Whether `taskId` is enrolled */
   def contains(client: AspenClient,

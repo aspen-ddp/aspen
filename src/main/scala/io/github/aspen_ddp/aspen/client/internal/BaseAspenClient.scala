@@ -684,148 +684,229 @@ abstract class BaseAspenClient(
       else
         prepare(tx)
 
+  override def createStoragePool(groupId: StoragePoolGroupId): Future[PoolId] =
+    if groupId == StoragePoolGroupId.BootstrapPoolGroupId then
+      Future.failed(AspenClient.BootstrapPoolGroupIsFull())
+    else
+      val poolId = PoolId(UUID.randomUUID())
+
+      def onFailure(err: Throwable): Future[Unit] = err match
+        case _: PoolGroupChanged => Future.unit
+        case _ => StopRetrying.unlessCollision(err)
+
+      runCreate(onFailure): tx =>
+        given Transaction = tx
+        for
+          groupPtr <- getStoragePoolGroupPointer(groupId)
+          groupDos <- read(groupPtr)
+          group = StoragePoolGroupState(groupDos)
+          nudges <-
+            // An earlier attempt committed but was reported Unknown (paxos-transactions 10.11). Staging nothing, the
+            // empty transaction succeeds
+            if group.pools.contains(poolId) then
+              createdPoolNudges(poolId)
+            else
+              // A group read that is out of date can fail the attempt before its commit would, for one because another
+              // creation has taken the name
+              stageNextPool(poolId, groupPtr, groupDos.revision, group).recoverWith: err =>
+                settledReader.read(groupPtr).flatMap: now =>
+                  Future.failed(if now.revision == groupDos.revision then err else PoolGroupChanged(err))
+        yield nudges
+      .map: nudges =>
+        nudges.foreach(sendBestEffortHostMessage)
+        poolId
+
+  /** An attempt to create a pool failed, with `cause`, after reading a state of its pool group that has since changed */
+  private final class PoolGroupChanged(cause: Throwable) extends Exception("The pool group changed", cause)
+
+  /** Stages the creation of the next pool of `group`, whose state was read at `revision`: the transaction commits only
+    * if the pool group is unchanged. The result is as for `stagePool`
+    */
+  private def stageNextPool(poolId: PoolId, groupPtr: DataObjectPointer, revision: ObjectRevision,
+                            group: StoragePoolGroupState)(using tx: Transaction): Future[List[CheckStorageDevice]] =
+    for
+      stores <- selectPoolStores(group.storageDeviceSet, group.ida.width)
+      pool = StoragePoolState(
+        poolId,
+        s"${group.name}-${group.nextSequence}",
+        group.ida,
+        group.maxSliceSize,
+        stores,
+        group.backendConfig,
+        group.storageDeviceSet,
+        maximumStoreSize = group.maximumStoreSize,
+        allocationGroups = group.allocationGroups.map(_.uuid),
+        isMetadataPool = group.isMetadataPool,
+        poolGroup = Some(group.groupId))
+      nudges <- stagePool(pool, group.metadataGroup, group.allocationBitmaps)
+      _ <- AllocationGroupState.stageNewMember(this, pool)
+    yield
+      val updated = group.copy(pools = group.pools :+ poolId, nextSequence = group.nextSequence + 1)
+      tx.overwrite(groupPtr, revision, DataBuffer(updated.toBytes))
+      nudges
+
+  /** The nudges of a pool that already exists: each device holding one of its stores */
+  private def poolNudges(stores: Array[StoragePoolState.StoreEntry]): Future[List[CheckStorageDevice]] =
+    Future.sequence(stores.map(_.storageDeviceId).distinct.toList.map: deviceId =>
+      getStorageDeviceState(deviceId).map(st => CheckStorageDevice(st.hostId, clientId, deviceId)))
+
+  /** `poolNudges` for a pool its pool group lists. The settled reads find the pool even where no store has applied its
+    * creation yet, though one has applied the pool group's part of it
+    */
+  private def createdPoolNudges(poolId: PoolId): Future[List[CheckStorageDevice]] =
+    val pools = TieredKeyValueList(this,
+      KVObjectRootManager(this, Radicle.StoragePoolsTreeKey, radicle, readWith = Some(settledReader)))
+    for
+      vs <- pools.get(Key(poolId.uuid))
+      kvos <- settledReader.read(KeyValueObjectPointer(vs.get.value.bytes))
+      nudges <- poolNudges(StoragePoolState(kvos).stores)
+    yield nudges
+
+  // Only a collision is retried: a taken pool name (KeyAlreadyExists), a failed device and an
+  // allocation failure are all permanent. The test client's runCreate performs a single
+  // attempt regardless.
   override protected def createStoragePool(config: StoragePoolState,
                                            metadataGroup: Option[AllocationGroupId],
                                            allocationBitmaps: Int): Future[PoolId] =
+    runIdempotentCreate(storagePoolsTree, config.poolId.uuid, poolNudges(config.stores)): tx =>
+      stagePool(config, metadataGroup, allocationBitmaps)(using tx)
+    .map: nudges =>
+      nudges.foreach(sendBestEffortHostMessage)
+      config.poolId
+
+  /** Stages the creation of the pool `config` describes: its object and metadata trees, its registration, its stores'
+    * device entries and its device set's `assignedPools`. The result is the nudges to send once the transaction commits.
+    *
+    * @param metadataGroup,allocationBitmaps as for `createStoragePool`
+    */
+  private def stagePool(config: StoragePoolState,
+                        metadataGroup: Option[AllocationGroupId],
+                        allocationBitmaps: Int)(using tx: Transaction): Future[List[CheckStorageDevice]] =
     // Metadata pools' trees live in the bootstrap pool, every other pool's in a metadata group
     require(config.isMetadataPool == metadataGroup.isEmpty,
       s"Pool ${config.name}: isMetadataPool=${config.isMetadataPool} but metadataGroup=$metadataGroup")
-    // Only a collision is retried: a taken pool name (KeyAlreadyExists), a failed device and an
-    // allocation failure are all permanent. The test client's runCreate performs a single
-    // attempt regardless.
-    // The nudges of a pool found created by an attempt reported Unknown: each device holding one of its stores
-    def createdPoolNudges(): Future[List[CheckStorageDevice]] =
-      Future.sequence(config.stores.map(_.storageDeviceId).distinct.toList.map: deviceId =>
-        getStorageDeviceState(deviceId).map(st => CheckStorageDevice(st.hostId, clientId, deviceId)))
 
-    val fStaged = runIdempotentCreate(storagePoolsTree, config.poolId.uuid, createdPoolNudges()): tx =>
-      given Transaction = tx
+    // The allocator for the trees' root nodes and the NodeAllocator their later nodes come from
+    def treeAllocators(): Future[(ObjectAllocator, NodeAllocator)] = metadataGroup match
+      case None =>
+        getStoragePool(radicle.poolId).map: radiclePool =>
+          (radiclePool.allocator, SinglePoolNodeAllocator.forPool(this, radiclePool))
+      case Some(groupId) =>
+        val allocatorId = GroupObjectAllocatorId(groupId)
+        getAllocator(allocatorId).map: groupAllocator =>
+          val maxNodeSize = NodeAllocator.fittingNodeSize(SinglePoolNodeAllocator.DefaultMaxNodeSize,
+            NodeAllocator.nodeSizeLimit(groupAllocator, TreeKind.KeyValueObjects))
+          (groupAllocator, new NodeAllocator(this, List((allocatorId, maxNodeSize))))
 
-      // The allocator for the trees' root nodes and the NodeAllocator their later nodes come from
-      def treeAllocators(): Future[(ObjectAllocator, NodeAllocator)] = metadataGroup match
-        case None =>
-          getStoragePool(radicle.poolId).map: radiclePool =>
-            (radiclePool.allocator, SinglePoolNodeAllocator.forPool(this, radiclePool))
-        case Some(groupId) =>
-          val allocatorId = GroupObjectAllocatorId(groupId)
-          getAllocator(allocatorId).map: groupAllocator =>
-            val maxNodeSize = NodeAllocator.fittingNodeSize(SinglePoolNodeAllocator.DefaultMaxNodeSize,
-              NodeAllocator.nodeSizeLimit(groupAllocator, TreeKind.KeyValueObjects))
-            (groupAllocator, new NodeAllocator(this, List((allocatorId, maxNodeSize))))
-
-      def createPoolObj(alloc: ObjectAllocator): Future[KeyValueObjectPointer] =
-        for
-          (treeAlloc, nodeAllocator) <- treeAllocators()
-          errTreeRoot <- treeAlloc.allocateKeyValueObject(Map())
-          allocTreeRoot <- treeAlloc.allocateKeyValueObject(Map())
-          unackedRoot <- treeAlloc.allocateKeyValueObject(Map())
-
-          poolConfig = config.encode()
-          errorTree = Root(0, ByteArrayKeyOrdering, Some(errTreeRoot), nodeAllocator).encode()
-          allocTree = Root(0, ByteArrayKeyOrdering, Some(allocTreeRoot), nodeAllocator).encode()
-          unackedTree = Root(0, ByteArrayKeyOrdering, Some(unackedRoot), nodeAllocator).encode()
-
-          // An FSIF pool selects FsifIndexAllocationStrategy and gets its zeroed index bitmaps from the same
-          // metadata allocator as the trees
-          strategyEntries <- config.backendConfig match
-            case FsifConfig(_, segmentCount) =>
-              FsifIndexAllocationStrategy.prepareBitmaps(segmentCount, allocationBitmaps, treeAlloc)
-            case _ => Future.successful(Map[Key, Value]())
-
-          poolPtr <- alloc.allocateKeyValueObject(Map(
-            StoragePoolState.ConfigKey -> Value(poolConfig),
-            StoragePoolState.ErrorTreeKey -> Value(errorTree),
-            StoragePoolState.AllocationTreeKey -> Value(allocTree),
-            StoragePoolState.UnackedCommitsTreeKey -> Value(unackedTree)
-          ) ++ strategyEntries)
-        yield
-          poolPtr
-
-      case class DeviceUpdate(storageDeviceId: StorageDeviceId,
-                              pointer: KeyValueObjectPointer,
-                              kvos: KeyValueObjectState,
-                              stores: List[StoreId],
-                              state: StorageDeviceState)
-
-      def collectDevices(stores: Array[StoragePoolState.StoreEntry]): List[Future[DeviceUpdate]] =
-        val devMap = stores.zipWithIndex.foldLeft(Map[StorageDeviceId, List[StoreId]]()): (m, tpl) =>
-          val (entry, poolIndex) = tpl
-          val storeId = StoreId(config.poolId, poolIndex.toByte)
-          val l = m.get(entry.storageDeviceId) match
-            case None => storeId :: Nil
-            case Some(lst) => storeId :: lst
-          m + (entry.storageDeviceId -> l)
-
-        devMap.map { (storageDeviceId, stores) =>
-          for
-            devPtr <- client.getStorageDevicePointer(storageDeviceId)
-            devKvos <- client.read(devPtr)
-          yield
-            DeviceUpdate(storageDeviceId, devPtr, devKvos, stores, StorageDeviceState(devKvos))
-        }.toList
-
-      def stageDeviceUpdate(du: DeviceUpdate): CheckStorageDevice =
-        // collectDevices re-reads device state on every retry attempt, so this catches a device
-        // tombstoned after createNewStoragePool's pre-flight check. The partially staged
-        // transaction (allocated objects, staged puts) is discarded by transact's abort on
-        // failure, as at createStorageDevice (lines 298-302). No test covers this guard because
-        // deterministically staging the tombstone-during-retry race is not worth contorting the
-        // suite for.
-        if du.state.isFailed then
-          throw AspenClient.DeviceFailed(du.storageDeviceId)
-
-        if !du.state.isOperational then
-          throw AspenClient.DeviceNotOperational(du.storageDeviceId)
-
-        val updates = du.stores.map { storeId =>
-          storeId -> StorageDeviceState.StoreEntry(
-            StorageDeviceState.StoreStatus.Initializing,
-            None
-          )
-        }.toMap
-
-        val newState = du.state.copy(stores = du.state.stores ++ updates)
-
-        val reqs = List(KeyRevision(StorageDeviceState.StateKey, du.kvos.contents(StorageDeviceState.StateKey).revision))
-        val ops = List(Insert(StorageDeviceState.StateKey, newState.encode()))
-
-        tx.update(du.pointer, None, None, reqs, ops)
-
-        // Built here, sent by the map below once the transaction has committed. Registering
-        // this on tx.result instead would send it from a task the returned future does not
-        // wait on: tx.commit() hands back the same promise as tx.result, so a caller that
-        // exits the moment this future completes could lose the message.
-        CheckStorageDevice(
-          du.state.hostId,
-          clientId,
-          du.storageDeviceId
-        )
-
+    def createPoolObj(alloc: ObjectAllocator): Future[KeyValueObjectPointer] =
       for
-        bsPool <- getStoragePool(PoolId.BootstrapPoolId)
-        poolPtr <- createPoolObj(bsPool.allocator)
-        _ <- storagePoolsTree.preparePut(config.poolId.uuid, poolPtr)
-        _ <- namespacedRegistry.prepareRegisterObject(Namespaces.Pool, config.name, config.poolId.uuid)
-        devUpdates <- Future.sequence(collectDevices(config.stores))
-        setPtr <- getStorageDeviceSetPointer(config.storageDeviceSet)
-        setDos <- read(setPtr)
+        (treeAlloc, nodeAllocator) <- treeAllocators()
+        errTreeRoot <- treeAlloc.allocateKeyValueObject(Map())
+        allocTreeRoot <- treeAlloc.allocateKeyValueObject(Map())
+        unackedRoot <- treeAlloc.allocateKeyValueObject(Map())
+
+        poolConfig = config.encode()
+        errorTree = Root(0, ByteArrayKeyOrdering, Some(errTreeRoot), nodeAllocator).encode()
+        allocTree = Root(0, ByteArrayKeyOrdering, Some(allocTreeRoot), nodeAllocator).encode()
+        unackedTree = Root(0, ByteArrayKeyOrdering, Some(unackedRoot), nodeAllocator).encode()
+
+        // An FSIF pool selects FsifIndexAllocationStrategy and gets its zeroed index bitmaps from the same
+        // metadata allocator as the trees
+        strategyEntries <- config.backendConfig match
+          case FsifConfig(_, segmentCount) =>
+            FsifIndexAllocationStrategy.prepareBitmaps(segmentCount, allocationBitmaps, treeAlloc)
+          case _ => Future.successful(Map[Key, Value]())
+
+        poolPtr <- alloc.allocateKeyValueObject(Map(
+          StoragePoolState.ConfigKey -> Value(poolConfig),
+          StoragePoolState.ErrorTreeKey -> Value(errorTree),
+          StoragePoolState.AllocationTreeKey -> Value(allocTree),
+          StoragePoolState.UnackedCommitsTreeKey -> Value(unackedTree)
+        ) ++ strategyEntries)
       yield
-        val nudges = devUpdates.map(stageDeviceUpdate)
+        poolPtr
 
-        // Record the pool in the device set's assignedPools (reverse of the pool's
-        // storageDeviceSet reference). Idempotent so transaction retries are safe.
-        val setState = StorageDeviceSetState(setDos)
-        if !setState.assignedPools.contains(config.poolId) then
-          val updatedSet = setState.copy(assignedPools = config.poolId :: setState.assignedPools)
-          tx.overwrite(setPtr, setDos.revision, DataBuffer(updatedSet.toBytes))
+    case class DeviceUpdate(storageDeviceId: StorageDeviceId,
+                            pointer: KeyValueObjectPointer,
+                            kvos: KeyValueObjectState,
+                            stores: List[StoreId],
+                            state: StorageDeviceState)
 
-        // Each retry attempt builds its own list and only the successful attempt's value
-        // reaches the map below, so a retried transaction cannot double-send.
-        nudges
+    def collectDevices(stores: Array[StoragePoolState.StoreEntry]): List[Future[DeviceUpdate]] =
+      val devMap = stores.zipWithIndex.foldLeft(Map[StorageDeviceId, List[StoreId]]()): (m, tpl) =>
+        val (entry, poolIndex) = tpl
+        val storeId = StoreId(config.poolId, poolIndex.toByte)
+        val l = m.get(entry.storageDeviceId) match
+          case None => storeId :: Nil
+          case Some(lst) => storeId :: lst
+        m + (entry.storageDeviceId -> l)
 
-    fStaged.map: nudges =>
-      nudges.foreach(sendBestEffortHostMessage)
-      config.poolId
+      devMap.map { (storageDeviceId, stores) =>
+        for
+          devPtr <- client.getStorageDevicePointer(storageDeviceId)
+          devKvos <- client.read(devPtr)
+        yield
+          DeviceUpdate(storageDeviceId, devPtr, devKvos, stores, StorageDeviceState(devKvos))
+      }.toList
+
+    def stageDeviceUpdate(du: DeviceUpdate): CheckStorageDevice =
+      // collectDevices re-reads device state on every retry attempt, so this catches a device
+      // tombstoned after createNewStoragePool's pre-flight check. The partially staged
+      // transaction (allocated objects, staged puts) is discarded by transact's abort on
+      // failure, as at createStorageDevice (lines 298-302). No test covers this guard because
+      // deterministically staging the tombstone-during-retry race is not worth contorting the
+      // suite for.
+      if du.state.isFailed then
+        throw AspenClient.DeviceFailed(du.storageDeviceId)
+
+      if !du.state.isOperational then
+        throw AspenClient.DeviceNotOperational(du.storageDeviceId)
+
+      val updates = du.stores.map { storeId =>
+        storeId -> StorageDeviceState.StoreEntry(
+          StorageDeviceState.StoreStatus.Initializing,
+          None
+        )
+      }.toMap
+
+      val newState = du.state.copy(stores = du.state.stores ++ updates)
+
+      val reqs = List(KeyRevision(StorageDeviceState.StateKey, du.kvos.contents(StorageDeviceState.StateKey).revision))
+      val ops = List(Insert(StorageDeviceState.StateKey, newState.encode()))
+
+      tx.update(du.pointer, None, None, reqs, ops)
+
+      // Built here, sent by the caller once the transaction has committed. Registering
+      // this on tx.result instead would send it from a task the returned future does not
+      // wait on: tx.commit() hands back the same promise as tx.result, so a caller that
+      // exits the moment this future completes could lose the message.
+      CheckStorageDevice(
+        du.state.hostId,
+        clientId,
+        du.storageDeviceId
+      )
+
+    for
+      bsPool <- getStoragePool(PoolId.BootstrapPoolId)
+      poolPtr <- createPoolObj(bsPool.allocator)
+      _ <- storagePoolsTree.preparePut(config.poolId.uuid, poolPtr)
+      _ <- namespacedRegistry.prepareRegisterObject(Namespaces.Pool, config.name, config.poolId.uuid)
+      devUpdates <- Future.sequence(collectDevices(config.stores))
+      setPtr <- getStorageDeviceSetPointer(config.storageDeviceSet)
+      setDos <- read(setPtr)
+    yield
+      val nudges = devUpdates.map(stageDeviceUpdate)
+
+      // Record the pool in the device set's assignedPools (reverse of the pool's
+      // storageDeviceSet reference). Idempotent so transaction retries are safe.
+      val setState = StorageDeviceSetState(setDos)
+      if !setState.assignedPools.contains(config.poolId) then
+        val updatedSet = setState.copy(assignedPools = config.poolId :: setState.assignedPools)
+        tx.overwrite(setPtr, setDos.revision, DataBuffer(updatedSet.toBytes))
+
+      // Each retry attempt builds its own list and only the successful attempt's value
+      // is sent, so a retried transaction cannot double-send.
+      nudges
 
   // ---- Misc plumbing ----
 
@@ -1070,39 +1151,61 @@ abstract class BaseAspenClient(
                                        (using tx: Transaction): Future[Unit] =
     given ExecutionContext = clientContext
 
-    // Sanity check: the type must resolve to a DurableTaskFactory.
-    typeRegistry.getType[DurableTaskFactory](taskTypeUUID) match
-      case None =>
-        Future.failed(StopRetrying(
-          new IllegalArgumentException(s"prepareSystemDurableTask: no DurableTaskFactory registered for $taskTypeUUID")))
-      case Some(_) =>
-        val taskId = fixedTaskId.getOrElse(UUID.randomUUID())
+    if typeRegistry.getType[DurableTaskFactory](taskTypeUUID).isEmpty then
+      noSuchTaskType(taskTypeUUID)
+    else
+      val taskId = fixedTaskId.getOrElse(UUID.randomUUID())
 
-        val taskContent: Map[Key, Value] =
-          (initialState + (SimpleTaskExecutor.TaskTypeKey -> uuid2byte(taskTypeUUID)))
-            .map((k, v) => k -> Value(v))
-
-        def enroll(statePtr: KeyValueObjectPointer): Future[Unit] =
-          for
-            pool <- getStoragePool(Radicle.poolId)
-            allocator = new PoolObjectAllocator(this, pool)
-            taskStatePtr <- allocator.allocateKeyValueObject(taskContent)
-            _ <- SystemTaskServiceState.enrollInTx(this, statePtr, taskId, taskStatePtr, pinned)
-          yield ()
-
-        // Sent whether this attempt enrolled the task or found it enrolled by one reported Unknown, whose own
-        // tx.result failed: the wake-up is best effort and idempotent
-        tx.result.foreach: _ =>
-          sendServiceMessage(SystemTaskExecutorService.ServiceUUID,
-            SystemTaskMessage.encode(NewSystemTaskAdded(taskId)))
-
+      def enroll(statePtr: KeyValueObjectPointer): Future[Unit] =
         for
-          statePtr <- systemTaskServiceStatePointer()
-          enrolled <-
-            if fixedTaskId.isDefined then SystemTaskServiceState.contains(this, statePtr, taskId)
-            else Future.successful(false)
-          _ <- if enrolled then Future.unit else enroll(statePtr)
+          taskStatePtr <- allocateSystemTask(taskTypeUUID, initialState)
+          _ <- SystemTaskServiceState.enrollInTx(this, statePtr, taskId, taskStatePtr, pinned)
         yield ()
+
+      // Sent whether this attempt enrolled the task or found it enrolled by one reported Unknown, whose own
+      // tx.result failed: the wake-up is best effort and idempotent
+      announceSystemTask(taskId)
+
+      for
+        statePtr <- systemTaskServiceStatePointer()
+        enrolled <-
+          if fixedTaskId.isDefined then SystemTaskServiceState.contains(this, statePtr, taskId)
+          else Future.successful(false)
+        _ <- if enrolled then Future.unit else enroll(statePtr)
+      yield ()
+
+  override private[aspen] def prepareSystemDurableTasks(taskTypeUUID: UUID, initialStates: List[Map[Key, Array[Byte]]])
+                                                       (using tx: Transaction): Future[Unit] =
+    given ExecutionContext = clientContext
+    if initialStates.isEmpty then
+      Future.unit
+    else if typeRegistry.getType[DurableTaskFactory](taskTypeUUID).isEmpty then
+      noSuchTaskType(taskTypeUUID)
+    else
+      for
+        statePtr <- systemTaskServiceStatePointer()
+        tasks <- Future.sequence(initialStates.map: state =>
+          allocateSystemTask(taskTypeUUID, state).map(UUID.randomUUID() -> _))
+        _ <- SystemTaskServiceState.enrollAllInTx(this, statePtr, tasks)
+      yield
+        tasks.foreach((taskId, _) => announceSystemTask(taskId))
+
+  private def noSuchTaskType(taskTypeUUID: UUID): Future[Nothing] =
+    Future.failed(StopRetrying(
+      new IllegalArgumentException(s"prepareSystemDurableTask: no DurableTaskFactory registered for $taskTypeUUID")))
+
+  /** Allocates the state object of a new system task */
+  private def allocateSystemTask(taskTypeUUID: UUID, initialState: Map[Key, Array[Byte]])
+                                (using tx: Transaction): Future[KeyValueObjectPointer] =
+    val taskContent: Map[Key, Value] =
+      (initialState + (SimpleTaskExecutor.TaskTypeKey -> uuid2byte(taskTypeUUID))).map((k, v) => k -> Value(v))
+    getStoragePool(Radicle.poolId).flatMap: pool =>
+      new PoolObjectAllocator(this, pool).allocateKeyValueObject(taskContent)
+
+  /** Wakes the system task service for `taskId` once the transaction commits */
+  private def announceSystemTask(taskId: UUID)(using tx: Transaction): Unit =
+    tx.result.foreach: _ =>
+      sendServiceMessage(SystemTaskExecutorService.ServiceUUID, SystemTaskMessage.encode(NewSystemTaskAdded(taskId)))
 
   def getSystemAttribute(key: String): Option[String] = attributes.get(key)
   def setSystemAttribute(key: String, value: String): Unit = attributes += key -> value

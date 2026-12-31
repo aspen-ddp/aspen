@@ -38,6 +38,10 @@ object StoragePoolState:
     * updates it missed in transit (TransferSafety, CATCHING UP) */
   def getStoreRepointKey(poolIndex: Byte): Key = Key(s"rp${poolIndex}")
 
+  /** The smaller of a pool's own slice limit and its backend's, or whichever one is set, or `None` when neither is */
+  private[metadata] def declaredMaxSliceSize(maxSliceSize: Option[Int], backendConfig: BackendConfig): Option[Int] =
+    (maxSliceSize.toList ++ backendConfig.maxSliceSize.toList).minOption
+
   def apply(cfg: Array[Byte]): StoragePoolState = Codec.decode(codec.StoragePoolState.parseFrom(cfg))
 
   def apply(kvos: KeyValueObjectState): StoragePoolState = StoragePoolState(kvos.contents(ConfigKey).value.bytes)
@@ -73,7 +77,7 @@ final case class StoragePoolState(
     * whichever one is set, or `None` when neither is. This is what allocation group membership compares; it does
     * not include the global object cap.
     */
-  def declaredMaxSliceSize: Option[Int] = (maxSliceSize.toList ++ backendConfig.maxSliceSize.toList).minOption
+  def declaredMaxSliceSize: Option[Int] = StoragePoolState.declaredMaxSliceSize(maxSliceSize, backendConfig)
 
   /** The slice limit every store of this pool actually enforces: `declaredMaxSliceSize`, clamped so no object
     * exceeds the global cap (`SizeLimits.MaxObjectBytes`). Always `Some`. Both inputs are fixed at pool creation,

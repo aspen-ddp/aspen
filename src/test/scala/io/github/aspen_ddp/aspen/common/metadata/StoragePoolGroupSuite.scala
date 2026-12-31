@@ -1,19 +1,26 @@
 package io.github.aspen_ddp.aspen.common.metadata
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
-import io.github.aspen_ddp.aspen.client.AspenClient
-import io.github.aspen_ddp.aspen.client.internal.allocation.FsifIndexPartition
+import io.github.aspen_ddp.aspen.client.{AllocationError, AspenClient}
+import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, ReedSolomon, Replication}
-import io.github.aspen_ddp.aspen.common.objects.KeyAlreadyExists
+import io.github.aspen_ddp.aspen.common.metadata.management.UpdateAllocationGroupUsageTask
+import io.github.aspen_ddp.aspen.common.network.{Read, TxMessage, TxPrepare}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry}
+import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
 import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig, RocksDBConfig}
 import org.scalatest.Assertion
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import java.util.UUID
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.reflect.ClassTag
 
 class StoragePoolGroupCodecSuite extends AnyFunSuite with Matchers:
@@ -304,3 +311,319 @@ class StoragePoolGroupSuite extends IntegrationTestSuite:
       before.purpose should be("before")
       after should be(before.copy(purpose = "after"))
       again should be(after)
+
+/** Creating pools from a pool group (AspenClient.createStoragePool) */
+class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
+
+  private val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
+  private val ida = Replication(3, 2)
+
+  private def tclient: TestNetwork.TClient = client.asInstanceOf[TestNetwork.TClient]
+
+  /** Creates retry as in production, and at once, so a test waits on events only */
+  private def retryCreates(): Unit =
+    tclient.retryCreates = true
+    tclient.immediateRetries = true
+
+  private def createGroup(name: String,
+                          maxSliceSize: Option[Int] = None,
+                          backendConfig: BackendConfig = RocksDBConfig(),
+                          storageDeviceSet: StorageDeviceSetId = setId,
+                          metadataGroup: Option[AllocationGroupId] = None,
+                          allocationBitmaps: Option[Int] = None,
+                          allocationGroups: List[AllocationGroupId] = Nil): Future[StoragePoolGroupId] =
+    given ExecutionContext = executionContext
+    for
+      groupId <- client.createStoragePoolGroup(name, "testing", ida, maxSliceSize, backendConfig, storageDeviceSet,
+        5000L, metadataGroup = metadataGroup, allocationBitmaps = allocationBitmaps, allocationGroups = allocationGroups)
+      _ <- waitForTransactionsToComplete()
+    yield groupId
+
+  private def createAllocationGroup(name: String,
+                                    level: Int = 0,
+                                    maxSliceSize: Option[Int] = None,
+                                    isMetadataGroup: Boolean = false): Future[AllocationGroupId] =
+    given ExecutionContext = executionContext
+    for
+      groupId <- client.createAllocationGroup(name, level, maxSliceSize, IDAPolicy.ExactMatch, Some(ida), isMetadataGroup)
+      _ <- waitForTransactionsToComplete()
+    yield groupId
+
+  private def createDeviceSet(name: String): Future[StorageDeviceSetId] =
+    given ExecutionContext = executionContext
+    client.createStorageDeviceSet(name, 0, None).flatMap(id => waitForTransactionsToComplete().map(_ => id))
+
+  /** A creation attempt's prepares, held back from the stores: the attempt has made all its reads, and doesn't commit
+    * until `release` */
+  private class HeldAttempt(groupPtr: ObjectPointer):
+    private var prepares: List[TxPrepare] = Nil
+    private val allHeld = Promise[Unit]()
+
+    /** Completes once the attempt has sent every store its prepare */
+    val held: Future[Unit] = allHeld.future
+
+    net.dropTxMessage = (msg: TxMessage) => msg match
+      case p: TxPrepare if p.fromClient && !allHeld.isCompleted && creates(p) =>
+        prepares = p :: prepares
+        if prepares.size == p.txd.allDataStores.size then allHeld.success(())
+        true
+      case _ => false
+
+    private def creates(p: TxPrepare): Boolean =
+      p.txd.allocatingObjects.nonEmpty && p.txd.allReferencedObjectsSet.exists(_.id == groupPtr.id)
+
+    def release(): Unit =
+      val ps = prepares.reverse
+      prepares = Nil
+      ps.foreach(net.deliverTransactionMessage)
+
+  /** Moves the pool group between device sets as one transaction, as an operator's change does */
+  private def moveGroup(groupId: StoragePoolGroupId, from: StorageDeviceSetId, to: StorageDeviceSetId): Future[Unit] =
+    given ExecutionContext = executionContext
+    client.transact: tx =>
+      for
+        groupPtr <- client.getStoragePoolGroupPointer(groupId)
+        fromPtr <- client.getStorageDeviceSetPointer(from)
+        toPtr <- client.getStorageDeviceSetPointer(to)
+        groupDos <- client.read(groupPtr)
+        fromDos <- client.read(fromPtr)
+        toDos <- client.read(toPtr)
+      yield
+        val fromSet = StorageDeviceSetState(fromDos)
+        val toSet = StorageDeviceSetState(toDos)
+        tx.overwrite(groupPtr, groupDos.revision,
+          DataBuffer(StoragePoolGroupState(groupDos).copy(storageDeviceSet = to).toBytes))
+        tx.overwrite(fromPtr, fromDos.revision,
+          DataBuffer(fromSet.copy(poolGroups = fromSet.poolGroups.filter(_ != groupId)).toBytes))
+        tx.overwrite(toPtr, toDos.revision, DataBuffer(toSet.copy(poolGroups = groupId :: toSet.poolGroups).toBytes))
+
+  /** Checks that creating a pool in `groupId` fails, for good, with an `E`, and that it changed nothing */
+  private def refused[E <: Throwable: ClassTag](groupId: StoragePoolGroupId): Future[Assertion] =
+    given ExecutionContext = executionContext
+    def snapshot() =
+      for
+        group <- client.getStoragePoolGroupState(groupId)
+        pools <- client.listStoragePools()
+        set <- client.getStorageDeviceSetState(group.storageDeviceSet)
+      yield (group, pools, set)
+    retryCreates()
+    for
+      before <- snapshot()
+      err <- within(20.seconds, "The refusal")(client.createStoragePool(groupId).failed)
+      _ <- waitForTransactionsToComplete()
+      after <- snapshot()
+    yield
+      err shouldBe an[E]
+      after should be(before)
+
+  atest("pools are numbered in order and have the group's settings and assignments"):
+    given ExecutionContext = executionContext
+    val backend = FsifConfig(4096, 1000)
+    for
+      first <- createAllocationGroup("first", maxSliceSize = Some(2000))
+      second <- createAllocationGroup("second", maxSliceSize = Some(2000))
+      groupId <- createGroup("file-content", Some(3000), backendConfig = backend, allocationBitmaps = Some(7),
+        allocationGroups = List(first, second))
+      one <- client.createStoragePool(groupId)
+      members <- Future.sequence(List(first, second).map(client.getAllocationGroupState))
+      _ <- waitForTransactionsToComplete()
+      two <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      group <- client.getStoragePoolGroupState(groupId)
+      pools <- Future.sequence(List(one, two).map(client.getStoragePoolState))
+      kvos <- client.getStoragePoolPointer(two).flatMap(client.read)
+      listed <- client.listStoragePools()
+      set <- client.getStorageDeviceSetState(setId)
+      device <- client.getStorageDeviceState(StorageDeviceId.BootstrapStorageDeviceId)
+    yield
+      // Members as soon as the creation returned
+      members.map(_.members) should be(
+        List.fill(2)(List(AllocationGroupState.Member(AllocationGroupState.MemberType.Pool, one.uuid, 0L, 5000L))))
+      group.pools should be(List(one, two))
+      group.nextSequence should be(3)
+      val stores = Array.fill(3)(StoragePoolState.StoreEntry(device.hostId, net.storageDeviceId))
+      pools should be(List(one -> "file-content-1", two -> "file-content-2").map: (id, name) =>
+        StoragePoolState(id, name, ida, Some(3000), stores, backend, setId, 0L, 5000L, List(first.uuid, second.uuid),
+          poolGroup = Some(groupId)))
+      FsifIndexAllocationStrategy.decodeConfig(
+        kvos.contents(StoragePoolState.AllocationStrategyConfigKey).value.bytes)._2.size should be(7)
+      listed should contain allOf ("file-content-1" -> one, "file-content-2" -> two)
+      set.assignedPools should contain allOf (one, two)
+      device.stores.keySet.count(_.poolId == two) should be(3)
+
+  atest("a pool group for metadata pools creates metadata pools"):
+    given ExecutionContext = executionContext
+    for
+      poolId <- client.createStoragePool(StoragePoolGroupId.MetadataPoolGroupId)
+      _ <- waitForTransactionsToComplete()
+      pool <- client.getStoragePoolState(poolId)
+      alloc <- client.getAllocationGroupState(AllocationGroupId.DefaultMetadataGroupId)
+    yield
+      pool.name should be("aspen-metadata-2")
+      pool.isMetadataPool should be(true)
+      alloc.members.map(_.uuid) should contain(poolId.uuid)
+
+  atest("two pools created at once get different numbers"):
+    given ExecutionContext = executionContext
+    retryCreates()
+    for
+      allocId <- createAllocationGroup("shared")
+      groupId <- createGroup("racing", allocationGroups = List(allocId))
+      ids <- within(20.seconds, "The creations")(
+        Future.sequence(List.fill(2)(client.createStoragePool(groupId))))
+      _ <- waitForTransactionsToComplete()
+      group <- client.getStoragePoolGroupState(groupId)
+      names <- Future.sequence(group.pools.map(client.getStoragePoolState(_).map(_.name)))
+      alloc <- client.getAllocationGroupState(allocId)
+    yield
+      group.pools should contain theSameElementsAs ids
+      names should be(List("racing-1", "racing-2"))
+      group.nextSequence should be(3)
+      alloc.members.map(_.uuid) should contain theSameElementsAs ids.map(_.uuid)
+
+  // The second creation finds the name it was about to use taken, which only means the pool group it read is out of date
+  atest("a pool created after another creation read the pool group makes that one start again"):
+    given ExecutionContext = executionContext
+    retryCreates()
+    @volatile var overtaken = false
+    for
+      groupId <- createGroup("overtaken")
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      setPtr <- client.getStorageDeviceSetPointer(setId)
+      first = new HeldAttempt(groupPtr)
+      fone = client.createStoragePool(groupId)
+      _ <- within(20.seconds, "The first attempt")(first.held)
+      // The second creation reads the device set once it has read the pool group. The first commits just then
+      _ = net.observeRead = (r: Read) =>
+        if !overtaken && r.objectPointer.id == setPtr.id then
+          overtaken = true
+          first.release()
+      two <- within(20.seconds, "The second creation")(client.createStoragePool(groupId))
+      one <- fone
+      _ <- waitForTransactionsToComplete()
+      group <- client.getStoragePoolGroupState(groupId)
+      second <- client.getStoragePoolState(two)
+    yield
+      overtaken should be(true)
+      group.pools should be(List(one, two))
+      second.name should be("overtaken-2")
+
+  atest("a device set change committed before an attempt that read the old one puts the pool on the new set"):
+    given ExecutionContext = executionContext
+    retryCreates()
+    for
+      _ <- net.createSecondDevice()
+      newSet <- createDeviceSet("new-set")
+      _ <- StorageDeviceSetState.moveDevice(client, net.secondDeviceId, newSet)
+      _ <- waitForTransactionsToComplete()
+      groupId <- createGroup("moving")
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      attempt = new HeldAttempt(groupPtr)
+      fpool = client.createStoragePool(groupId)
+      _ <- within(20.seconds, "The first attempt")(attempt.held)
+      _ <- moveGroup(groupId, setId, newSet)
+      _ = attempt.release()
+      poolId <- within(20.seconds, "The creation")(fpool)
+      _ <- waitForTransactionsToComplete()
+      pool <- client.getStoragePoolState(poolId)
+      group <- client.getStoragePoolGroupState(groupId)
+      oldState <- client.getStorageDeviceSetState(setId)
+      newState <- client.getStorageDeviceSetState(newSet)
+      oldDevice <- client.getStorageDeviceState(net.storageDeviceId)
+    yield
+      pool.name should be("moving-1")
+      pool.storageDeviceSet should be(newSet)
+      pool.stores.map(_.storageDeviceId).toSet should be(Set(net.secondDeviceId))
+      group.pools should be(List(poolId))
+      newState.assignedPools should be(List(poolId))
+      oldState.assignedPools should not contain poolId
+      oldDevice.stores.keySet.map(_.poolId) should not contain poolId
+
+  atest("a new pool's size reaches the parents of every allocation group it joins"):
+    given ExecutionContext = executionContext
+    for
+      children <- createAllocationGroup("a").flatMap(a => createAllocationGroup("b").map(b => List(a, b)))
+      parents <- createAllocationGroup("over-a", 1).flatMap(a => createAllocationGroup("over-b", 1).map(b => List(a, b)))
+      _ <- AllocationGroupState.addGroup(client, children.head, parents.head)
+      _ <- AllocationGroupState.addGroup(client, children(1), parents(1))
+      groupId <- createGroup("nested", allocationGroups = children)
+      _ <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      before <- Future.sequence(parents.zip(children).map(memberSize))
+      ran <- runEnrolledUsageTasks()
+      _ <- waitForTransactionsToComplete()
+      after <- Future.sequence(parents.zip(children).map(memberSize))
+    yield
+      before should be(List(0L, 0L))
+      ran should be(2)
+      after should be(List(5000L, 5000L))
+
+  // The usage tasks of AllocationGroupState.addPool and addGroup, which pool creation shares
+  atest("adding a pool or a child group to an allocation group reaches the group's parents"):
+    given ExecutionContext = executionContext
+    for
+      groupId <- createGroup("loose")
+      poolId <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      withParent <- createAllocationGroup("with-parent")
+      parent <- createAllocationGroup("parent", 1)
+      filled <- createAllocationGroup("filled")
+      middle <- createAllocationGroup("middle", 1)
+      top <- createAllocationGroup("top", 2)
+      _ <- AllocationGroupState.addGroup(client, withParent, parent)
+      _ <- AllocationGroupState.addPool(client, poolId, withParent)
+      _ <- AllocationGroupState.addPool(client, poolId, filled)
+      _ <- AllocationGroupState.addGroup(client, middle, top)
+      _ <- AllocationGroupState.addGroup(client, filled, middle)
+      _ <- waitForTransactionsToComplete()
+      ran <- runEnrolledUsageTasks()
+      _ <- waitForTransactionsToComplete()
+      parentSize <- memberSize(parent, withParent)
+      topSize <- memberSize(top, middle)
+    yield
+      ran should be(2)
+      parentSize should be(5000L)
+      topSize should be(5000L)
+
+  /** The size `parent` has on record for its member group `child` */
+  private def memberSize(parent: AllocationGroupId, child: AllocationGroupId): Future[Long] =
+    given ExecutionContext = executionContext
+    client.getAllocationGroupState(parent).map(_.members.find(_.uuid == child.uuid).get.maximumSize)
+
+  /** Runs every enrolled system task, all of which must be UpdateAllocationGroupUsageTasks, and gives their number: no
+    * host here runs the system task service */
+  private def runEnrolledUsageTasks(): Future[Int] =
+    given ExecutionContext = executionContext
+    val services = TieredKeyValueList(client, KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
+    for
+      executor <- net.smgr.getTaskExecutor()
+      vs <- services.get(Key(SystemTaskExecutorService.ServiceUUID))
+      enrolled <- SystemTaskServiceState.scan(client, ServiceEntry.decode(vs.get.value.bytes).statePointer)
+      _ <- Future.sequence(enrolled.map: (_, ptr) =>
+        client.read(ptr).flatMap: kvos =>
+          UpdateAllocationGroupUsageTask.createTask(client, DurableTaskPointer(ptr), kvos.revision, kvos.contents,
+            executor).completed)
+    yield enrolled.size
+
+  atest("no pool is created on a device set without devices"):
+    given ExecutionContext = executionContext
+    for
+      emptySet <- createDeviceSet("empty-set")
+      groupId <- createGroup("homeless", storageDeviceSet = emptySet)
+      result <- refused[AllocationError](groupId)
+    yield result
+
+  atest("no pool is created when its metadata group has no pools"):
+    given ExecutionContext = executionContext
+    for
+      emptyGroup <- createAllocationGroup("empty-metadata", isMetadataGroup = true)
+      groupId <- createGroup("treeless", metadataGroup = Some(emptyGroup))
+      result <- refused[AllocationError](groupId)
+    yield result
+
+  atest("the bootstrap pool group takes no second pool"):
+    refused[AspenClient.BootstrapPoolGroupIsFull](StoragePoolGroupId.BootstrapPoolGroupId)
+
+  atest("an unknown pool group is refused"):
+    given ExecutionContext = executionContext
+    client.createStoragePool(StoragePoolGroupId(UUID.randomUUID())).failed.map(_ shouldBe a[NoSuchElementException])

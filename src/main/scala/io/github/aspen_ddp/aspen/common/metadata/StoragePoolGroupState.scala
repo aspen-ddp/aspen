@@ -62,4 +62,4 @@ final case class StoragePoolGroupState(
   def toBytes: Array[Byte] = Codec.encode(this).toByteArray
 
   /** `StoragePoolState.declaredMaxSliceSize` of every pool in the group: what allocation group membership compares */
-  def declaredMaxSliceSize: Option[Int] = (maxSliceSize.toList ++ backendConfig.maxSliceSize.toList).minOption
+  def declaredMaxSliceSize: Option[Int] = StoragePoolState.declaredMaxSliceSize(maxSliceSize, backendConfig)

@@ -1,8 +1,13 @@
 # SQLite on Aspen
 
-This document sketches how SQLite could store its databases in Aspen, so that each SQLite commit is one Aspen
-transaction. It is a guide for future work: none of it exists yet. Statements about SQLite and third-party projects
-were written from memory and should be checked against current documentation before implementation.
+**This has been built: the project aspen-sqlite**, in a repository of its own, normally checked out beside this one
+(`../aspen-sqlite`). It is a Scala library with a VFS in the JVM (Option A below), copy-on-write pages and true
+snapshots. Its `docs/Design.md` describes what was built and why. An application can add its own updates and
+requirements to the Aspen transaction of an SQL commit.
+
+This document is the sketch that came before, kept for the options not taken and those still open: a sidecar, commits
+across databases, shard splitting. What it says about SQLite was corrected where that project found it wrong. Its
+statements about other projects were written from memory and are not checked.
 
 ## Why
 
@@ -36,10 +41,11 @@ register it. `jextract` can generate the bindings.
 * VFS methods are synchronous, so each upcall blocks on an Aspen future. SQLite must run on its own threads, never on
   a client callback thread
 * Serves JVM applications only
-* Existing JNI wrappers (e.g. xerial sqlite-jdbc) embed SQLite but are believed not to accept a VFS written in Java;
-  verify before ruling them out
+* The xerial sqlite-jdbc driver works with a VFS written in Scala, its Java classes unmodified: its native library is
+  built again with the `sqlite3_*` functions exported, and the VFS is registered in that same library through the FFM
+  API. aspen-sqlite does this, so applications have full JDBC
 
-### Option B: native VFS plus an Aspen sidecar (recommended first step)
+### Option B: native VFS plus an Aspen sidecar
 
 A small VFS written in C or Rust forwards page reads and commits over a Unix socket (shared memory for page payloads,
 if needed) to a local JVM daemon that runs AspenClient. Loaded as a SQLite loadable extension or via `LD_PRELOAD`,
@@ -61,17 +67,24 @@ AmoebaFS: SQLite's documentation warns that NFS locking is unreliable.
 
 ### Batch atomic writes replace the journal
 
-If the VFS's `xDeviceCharacteristics` reports `SQLITE_IOCAP_BATCH_ATOMIC`, SQLite skips the rollback journal and
-brackets each commit's page writes with the file controls `SQLITE_FCNTL_BEGIN_ATOMIC_WRITE` and
-`SQLITE_FCNTL_COMMIT_ATOMIC_WRITE` (`SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE` on abort). The mechanism was added for
-F2FS. The VFS buffers dirty pages between the two calls and submits them as one Aspen transaction on commit, so
-SQLite's atomicity is Aspen's atomicity.
+This needs an SQLite compiled with `SQLITE_ENABLE_BATCH_ATOMIC_WRITE`. The option is off by default, so a stock
+library always uses the journal. With it, if the VFS's `xDeviceCharacteristics` reports `SQLITE_IOCAP_BATCH_ATOMIC`,
+SQLite skips the rollback journal and brackets each commit's page writes with the file controls
+`SQLITE_FCNTL_BEGIN_ATOMIC_WRITE` and `SQLITE_FCNTL_COMMIT_ATOMIC_WRITE` (`SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE` on
+abort). The mechanism was added for F2FS. The VFS buffers dirty pages between the two calls and submits them as one
+Aspen transaction on commit, so SQLite's atomicity is Aspen's atomicity.
 
 * Check the journal-mode interaction: batch atomic writes apply in rollback-journal modes, not WAL. The VFS should
   refuse or ignore WAL (`xShmMap` unimplemented)
-* Writes outside a batch (e.g. the first write of a new database, `VACUUM`, large transactions that exceed SQLite's
-  limits for the batch) must still be handled correctly; find out exactly when SQLite falls back to the journal
-* A failed Aspen commit maps to `SQLITE_BUSY` (collision) or `SQLITE_IOERR` (anything else)
+* SQLite falls back to the journal when changed pages have to leave its page cache before the commit (`PRAGMA
+  cache_spill=OFF` prevents that), with `PRAGMA synchronous=OFF`, when a commit covers several databases (see
+  [Cross-database atomic commits](#cross-database-atomic-commits)), and when the batch fails with an I/O error.
+  `VACUUM` does use a batch. A new database is best created with its first page in place, so that SQLite never sees an
+  empty file
+* A failed Aspen commit, for whatever reason, maps to `SQLITE_BUSY_SNAPSHOT`, on which SQLite rolls back. After a
+  plain `SQLITE_BUSY` it keeps the transaction open though it has closed its in-memory journal, and the next write
+  crashes the process. After an I/O error it tries again with a journal file. The real cause has to reach the
+  application another way
 
 ### Object layout
 
@@ -125,7 +138,7 @@ alternatives for SQL on Aspen.
 
 * **No leader.** The root requirement is an optimistic lock, so any sidecar on any host may commit to any database.
   There is no election, lease or failover; a host that dies mid-commit leaves either a committed transaction or
-  nothing. Concurrent writers on different hosts only collide, one aborting with `SQLITE_BUSY`
+  nothing. Concurrent writers on different hosts only collide, and one of them fails
 * **Writer affinity, for speed only.** SQLite already serializes writers within one sidecar, so contention reaches
   Aspen only between hosts. Routing a database's writing clients to one sidecar where convenient (a hint in the
   database directory, say) keeps collisions rare. Correctness never depends on the routing, so a stale hint costs
@@ -148,7 +161,7 @@ SQLite:
 * **The root still changes**: its page table and changed-page list record every commit, unless they are split into
   per-page objects, which costs reads and allocations elsewhere
 * **SQLite's locks become fiction.** Each writer believes it holds RESERVED/EXCLUSIVE; conflicts appear only as
-  `SQLITE_BUSY` at commit, after the whole transaction ran
+  a failed commit, after the whole transaction ran
 
 Removing those hot spots means virtualizing SQLite's file format (page allocation, the header, rowid assignment),
 which is most of the work of a native engine (`sql.md`) for little of its payoff. Worth a measurement once the
@@ -183,14 +196,14 @@ connections in one sidecar:
 
 * Each database's `SQLITE_FCNTL_COMMIT_ATOMIC_WRITE` hands its buffered page set to the group and blocks
 * When every member has arrived, the sidecar submits one Aspen transaction. If it commits, every member returns
-  `SQLITE_OK`; if it aborts, every member fails (`SQLITE_BUSY` for a collision), and SQLite rolls each back through
-  `SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE`
+  `SQLITE_OK`; if it aborts, every member fails with `SQLITE_BUSY_SNAPSHOT`, and SQLite rolls each back
 * The group is declared through the sidecar's own API (begin group, list members, commit), since SQLite has no notion
   of it across connections
 * With `ATTACH` on one connection, SQLite coordinates a multi-database commit with a super-journal (formerly the
-  master journal). Whether batch atomic writes still apply per file then, and whether the VFS can instead treat the
-  super-journal's deletion (SQLite's commit point) as the moment to submit one Aspen transaction, needs checking in
-  SQLite's source
+  master journal), and **does not use batch atomic writes then**: every file is committed with a rollback journal of its
+  own. So the group has to be made of separate connections, unless the VFS handles journals and treats the
+  super-journal's deletion (SQLite's commit point) as the moment to submit one Aspen transaction. aspen-sqlite makes
+  attached databases read-only
 
 **Reading across databases.** A query that must see several databases at one moment reads their roots with
 `AspenClient.readSnapshot`; with copy-on-write pages, those roots are a consistent snapshot of all of them. Without
@@ -214,6 +227,9 @@ the default commit.
 
 ## Suggested phases
 
+These were for starting with the sidecar. aspen-sqlite started with step 8 and has the parts of steps 3 and 5 that
+suit it.
+
 1. Baseline: stock SQLite on amoebadisk; record commit latency and read throughput
 2. Sidecar (Option B), one page per object, batch atomic writes, validate-at-end reads, no cache. Run SQLite's own
    test suite (or a relevant subset) against the VFS for correctness
@@ -227,10 +243,9 @@ the default commit.
 
 ## Open questions
 
-* Exactly when SQLite bypasses batch atomic writes, and how the VFS must handle those writes
 * How to make a late-detected inconsistent read acceptable to SQLite under validate-at-end
 * Whether a database's root, page table and pages should share a pool (simplest) or split hot metadata from bulk
   pages
 * Database lifecycle: create, delete (refcount the whole page set), copy (cheap with copy-on-write: share pages)
-* Multi-database commits under `ATTACH`: how SQLite's super-journal interacts with batch atomic writes, and whether
-  the VFS can map the whole commit onto one Aspen transaction
+* Multi-database commits under `ATTACH`: whether a VFS that handles journals can map the whole commit onto one Aspen
+  transaction

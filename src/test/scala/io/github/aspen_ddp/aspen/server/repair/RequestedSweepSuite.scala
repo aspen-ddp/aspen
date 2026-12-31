@@ -42,11 +42,17 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
     var instances: Map[StoreId, AnyRef] = List(store, other, bootstrapStore).map(_ -> new Object).toMap
     var unrepairable: Set[StoreId] = Set()
     var awaiting: Set[StoreId] = Set()
+    /** Fails the next question whether a store is repairable */
+    var failNext = false
 
     def reload(storeId: StoreId): Unit = instances += storeId -> new Object
 
     def repairableStoreIds: List[StoreId] = instances.keys.filter(isRepairable).toList
-    def isRepairable(storeId: StoreId): Boolean = instances.contains(storeId) && !unrepairable(storeId)
+    def isRepairable(storeId: StoreId): Boolean =
+      if failNext then
+        failNext = false
+        throw RuntimeException("no answer")
+      instances.contains(storeId) && !unrepairable(storeId)
     override def loadedInstance(storeId: StoreId): Option[AnyRef] = instances.get(storeId)
     override def awaitsGrowthScan(storeId: StoreId): Boolean = awaiting(storeId)
     def holdsTransaction(sid: StoreId, txid: TransactionId): Boolean = false
@@ -351,6 +357,107 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
     f.tasks.advance(100.seconds)
     f.parts.size shouldBe 1
 
+  test("a warning names what the sweep waits for now"):
+    val f = Fixture(limit = 1)
+    // The other store's part holds the only turn from 30 s on
+    f.onPart = part => if part.storeId == other then Promise[Boolean]().future else Future.successful(false)
+    val warnings = Lines(Level.Warn)
+    LogCapture.during(sweepLogger, warnings):
+      f.ask(store)
+      f.ask(other)
+      f.tasks.advance(90.seconds)
+    f.parts.map(_.storeId) shouldBe Vector(store, other)
+    // Other suites log here too
+    val ours = warnings.lines.filter(_.contains(store.toString))
+    ours.size shouldBe 1
+    ours.head should include ("its turn")
+
+  test("a question to the host that throws does not end a sweep"):
+    val f = Fixture()
+    f.ask()
+    f.target.failNext = true
+    f.tasks.advance(30.seconds)
+    f.target.failNext shouldBe false
+    f.parts shouldBe empty
+    // The next is cut off, and what follows it at once throws
+    f.onPart = _ => Promise[Boolean]().future
+    f.tasks.advance(5.seconds)
+    f.parts.size shouldBe 1
+    f.onPart = _ => Future.successful(true)
+    f.tasks.advance(RepairService.ScanDeadline - 1.milli)
+    f.target.failNext = true
+    f.tasks.advance(1.milli)
+    f.target.failNext shouldBe false
+    f.parts.size shouldBe 1
+    f.tasks.advance(5.seconds)
+    f.ask() shouldBe true
+
+  // ---- A sweep that took too long -------------------------------------------------------------------------------
+
+  // What the store missed after the walk passed its key is marked behind it
+  test("a sweep that completes long after its walk does not count, and another follows at once"):
+    val f = Fixture()
+    neverRepaired(f, ObjectId(UUID(7, 7)))
+    f.ask()
+    f.tasks.advance(160.seconds)
+    val second = Promise[Boolean]()
+    val first = f.parts.head.progress
+    f.onPart = part => if part.progress eq first then Future.successful(true) else second.future
+    f.tasks.advance(5.seconds)
+    f.ask() shouldBe false
+    withClue("without another 30 s: ")(f.parts.last.at shouldBe f.parts.head.at + 131_000)
+    f.parts.last.progress should not be first
+    f.scans.size shouldBe 1
+    second.success(true)
+    f.ask() shouldBe true
+
+  test("a sweep counts if it completes 2 minutes after its first part began, and not later"):
+    RequestedSweeps.MaxSweepAge shouldBe 2.minutes
+    for (late, sweeps) <- List(0.millis -> 1, 1.milli -> 2) do
+      val f = Fixture()
+      f.onPart = _ => Future.successful(false)
+      f.ask()
+      // Its last part begins 115 s after its first
+      f.tasks.advance(144.seconds)
+      val end = Promise[Boolean]()
+      f.onPart = part => if part.progress eq f.parts.head.progress then end.future else Future.successful(true)
+      f.tasks.advance(6.seconds + late)
+      end.success(true)
+      f.parts.map(_.progress).distinct.size shouldBe sweeps
+      f.ask() shouldBe true
+
+  test("a bootstrap store whose tree nodes took too long has nodes and entries swept again"):
+    val f = Fixture()
+    val clean = SweepResult(nodes = 3, reconciled = 0, incomplete = 0, walkComplete = true)
+    f.onTreeSweep = () => Future.successful(clean.copy(incomplete = 1))
+    f.ask(bootstrapStore)
+    f.tasks.advance(154.seconds)
+    f.parts shouldBe empty
+    val again = Promise[SweepResult]()
+    f.treeSweeps = Vector()
+    f.onTreeSweep = () => if f.treeSweeps.size == 1 then Future.successful(clean) else again.future
+    f.tasks.advance(1.second)
+    f.treeSweeps.size shouldBe 2
+    f.parts.size shouldBe 1
+    f.ask(bootstrapStore) shouldBe false
+    again.success(clean)
+    f.parts.size shouldBe 2
+    f.parts.map(_.progress).distinct.size shouldBe 2
+    f.ask(bootstrapStore) shouldBe true
+
+  test("a sweep that took too long is not repeated once no one asks"):
+    val f = Fixture()
+    f.onPart = _ => Future.successful(false)
+    f.ask()
+    f.tasks.advance(294.seconds)
+    val end = Promise[Boolean]()
+    f.onPart = _ => end.future
+    f.tasks.advance(10.seconds)
+    val before = f.parts.size
+    end.success(true)
+    f.parts.size shouldBe before
+    f.svc.testingOnlyRequestedSweeps shouldBe empty
+
   // ---- Requests nobody asks about any more ----------------------------------------------------------------------
 
   test("a request not asked about for 5 minutes is dropped, with one line. The next ask starts a new one"):
@@ -427,10 +534,11 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
 
   test("a part under way when its request is 5 minutes old goes on, and completes the sweep"):
     val f = Fixture()
-    f.onPart = _ => Future.successful(false)
+    // Its first part, so that the sweep is not too old by the end
+    f.target.awaiting = Set(store)
     f.ask()
-    // Parts follow each other after 5 s: the last one before the 5 minutes are over begins at 295 s
     f.tasks.advance(294.seconds)
+    f.target.awaiting = Set()
     val end = Promise[Boolean]()
     f.onPart = _ => end.future
     f.tasks.advance(1.second)

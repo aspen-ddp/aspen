@@ -14,7 +14,7 @@ import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.{Future, Promise}
-import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS, SECONDS}
+import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
 import scala.util.{Success, Try}
 
 class HostRepairTargetSuite extends IntegrationTestSuite:
@@ -173,26 +173,26 @@ class HostRepairTargetSuite extends IntegrationTestSuite:
     val tasks = ClockedTasks()
     val svc = new RepairService(client, net.smgr.hostId, net.smgr, tasks, () => tasks.now)
     val stores = net.smgr.repairableStoreIds
-    val limit = System.nanoTime() + FiniteDuration(20, SECONDS).toNanos
+    val asked = tasks.now
+    val limit = System.nanoTime() + FiniteDuration(60, SECONDS).toNanos
 
-    // The parts' retries and the end of the scans they wait for go by the tests' clock
+    // The sweeps' waits and deadlines go by the test's clock, so it stands still while work is under way: a slow
+    // machine must not make a deadline pass
     def untilSwept(): Future[Unit] =
-      if stores.forall(svc.isSwept) then
+      val swept = stores.map(svc.isSwept)
+      if swept.contains(true) then
+        withClue("no store is swept before its 30 s have passed: ")(tasks.now - asked should be >= 30_000L)
+      if !swept.contains(false) then
         Future.unit
       else if System.nanoTime() > limit then
-        Future.failed(AssertionError("the stores were not swept"))
+        Future.failed(AssertionError(s"the stores were not swept: $swept"))
       else
-        Future { Thread.sleep(1); net.handleEvents(); tasks.advance(FiniteDuration(20, MILLISECONDS)) }
-          .flatMap(_ => untilSwept())
+        Future:
+          Thread.sleep(1)
+          net.handleEvents()
+          if svc.testingOnlyIdle then tasks.advance(FiniteDuration(1, SECONDS))
+        .flatMap(_ => untilSwept())
 
     stores should not be empty
-    val swept = for
-      _ <- client.read(radicle, "warm up")
-      first = stores.map(svc.isSwept)
-      _ = tasks.advance(FiniteDuration(29, SECONDS))
-      early = stores.map(svc.isSwept)
-      _ <- untilSwept()
-    yield
-      first.toSet shouldBe Set(false)
-      early.toSet shouldBe Set(false)
+    val swept = client.read(radicle, "warm up").flatMap(_ => untilSwept()).map(_ => succeed)
     swept.andThen(_ => svc.cancel())

@@ -310,7 +310,7 @@ host answers at once, from memory:
 isSwept(S):                                       -- on the control thread: no blocking, no I/O
   S not repairable here: drop its request and completed sweep; no
   instance = the Store object loaded now          -- a new one with every load, compared by reference
-  a sweep of this instance completed <= 60 s ago: yes
+  a sweep of this instance completed <= 60 s ago, and was not too old then: yes
   a request for this instance: note that it was asked about now
   none: record one at R = now (monotonic clock); scan S now, unless a scan is under way;
                                 run the sweep from R + 30 s (TransferSafety.SettleAfterPoolChange)
@@ -321,7 +321,9 @@ sweep, from R + 30 s, in parts, each with a permit of the sweeps' own gate and n
   wait while S is a rebuilt store whose inherited-growth scan has not succeeded (10.3)
   bootstrap pool only: sweepBootstrapTrees (10.1), until a run is owned, walkComplete and has incomplete == 0
   StoreRepairer.sweepPart, until it returns true
-  S still repairable and the same instance: completed
+  S still repairable and the same instance:
+      <= 2 minutes since the first part began (RequestedSweeps.MaxSweepAge): completed
+      else: begin another at once, from the start (tree nodes and entries), under the same request
 ```
 
 `sweepPart` walks all of the store's entries once, first the ErrorTree and then the UnackedCommits tree, over as many
@@ -344,6 +346,10 @@ repaired at S:
   counts. A reload is noticed at any moment, as the instance is read before R and compared after the last part. A
   network cut is not noticed, but what it made S miss before R is covered.
 
+**How old it may be.** A sweep says nothing of what S missed after R: such misses may be marked behind the walk. One that
+stayed open for long, for an entry that could not be repaired, could so complete just after a cut and say yes although
+all that S missed during the cut is unrepaired. So it does not count if it took more than 2 minutes.
+
 Two kinds of entry are too young to be repaired, and are passed over:
 
 - An UnackedCommits entry whose transaction S may still join. Its key is the transaction, so it never stands for another
@@ -358,6 +364,8 @@ Two kinds of entry are too young to be repaired, and are passed over:
 - A mark that could not be written by R + 30 s is not covered. Marks are retried until they succeed, so this takes
   metadata trees that cannot be written, which the sweep can normally not read then either.
 - An ordinary miss after R may be left. The next transfer can leave its object with one copy too few.
+- So may the misses of a network cut that falls within the sweep's own 2 minutes, or within the 60 s for which it counts.
+- A store whose every full sweep takes longer than 2 minutes is never swept, and holds up its pool's transfers.
 - An unlisted object's ErrorTree entry aged between 30 s and 60 s (or whatever `minErrorEntryAgeForDeletion` is set to) is
   passed over although it may be from before R. It matters only if the object is live, so only if the finalization of its
   allocation has been stuck for over 30 s.
@@ -1507,7 +1515,10 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
 
 - **What a requested sweep does not cover**: 4.6, Limits.
 - **Bootstrap tree sweep staleness window** (10.1): a missed untracked write to the bootstrap pool's own trees stays
-  unhealed until the store's next sweep, about one `bootstrapSweepInterval` (60 s) plus a tick.
+  unhealed until the store's next sweep, about one `bootstrapSweepInterval` (60 s) plus a tick. It is longer while a
+  requested sweep (4.6) of the store works through a large backlog: parts cut off after 90 s follow each other at once, so
+  the ticks keep finding one under way, and neither the periodic scans nor the periodic tree-node sweep of the store run
+  until the backlog's walk has ended. The requested sweep has swept the tree nodes itself before it began the entries.
 - **Many unreadable objects** (12.8): each holds a slot of its scan and one of the host's permits for one or two
   `ObjectReadTimeout`s a pass, once a lap and, for a suspect, again after each cooldown, which slows the other repairs
   of the host.

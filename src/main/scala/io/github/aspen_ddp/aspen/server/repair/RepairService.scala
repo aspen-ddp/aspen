@@ -108,6 +108,9 @@ class RepairService(client: AspenClient,
     */
   def isSwept(storeId: StoreId): Boolean = requestedSweeps.isSwept(storeId)
 
+  /** Whether no scan or sweep of any store is under way */
+  private[repair] def testingOnlyIdle: Boolean = underWay.isEmpty
+
   private[repair] def testingOnlyRequestedSweeps: Set[StoreId] = requestedSweeps.testingOnlyStores
 
   private[repair] def testingOnlyMarkSwept(storeId: StoreId): Unit = requestedSweeps.testingOnlyMarkSwept(storeId)

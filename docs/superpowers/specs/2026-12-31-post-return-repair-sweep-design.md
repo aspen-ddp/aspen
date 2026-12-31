@@ -94,6 +94,10 @@ store swept?", it answers at once:
   backlog, and 30 s later the sweep starts by itself, outside the 30 s tick. Later requests join it;
 - no, and nothing is started, if the store is not repairable or not owned here.
 
+A sweep that completes more than 2 minutes after it began does not count, and another begins at once under the same request:
+the store may have been cut off meanwhile without being loaded again, and its misses since are marked behind the walk. A
+store whose every full sweep takes longer is never swept.
+
 A request that nobody has asked about for 5 minutes is dropped before its next part would start.
 
 Loading a store clears both, so a request made before a store landed, or before its host restarted, never counts.

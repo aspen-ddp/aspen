@@ -48,13 +48,16 @@
   - `SweepProgress` remembers 1024 unrepaired entries. With more, the sweep starts over after both walks
 - Requested sweeps (`RequestedSweeps`, repair-process 4.6): a host asked by `StoreSweptQuery` answers with
   `RepairService.isSwept`, on its control thread: yes if a requested sweep of the store completed within `SweptFor`
-  (60 s). Otherwise it records a request (later asks join it), scans the store now, and sweeps it from 30 s after
+  (60 s), itself within `RequestedSweeps.MaxSweepAge` of its first part. Otherwise it records a request (later asks join it), scans the store now, and sweeps it from 30 s after
   the request on (`TransferSafety.SettleAfterPoolChange`, checked on the service's clock: the timer alone proves nothing).
   A false yes can cost data, a false no only time, so:
   - a request and a completed sweep belong to one `RepairTarget.loadedInstance` (the `Store` object), compared by
     reference, read before the request's time and compared again after the last part. A store loaded again, not
     repairable, or recorded elsewhere by its pool drops its request
-  - only the Boolean of `sweepPart` completes a sweep, never `SweepProgress.complete`. Each request has a new `SweepProgress`
+  - only the Boolean of `sweepPart` completes a sweep, never `SweepProgress.complete`. Each sweep has a new `SweepProgress`
+  - a sweep that completes more than `MaxSweepAge` (2 min) after its first part began does not count: the store may have been
+    cut off meanwhile without a reload, and its misses since are marked behind the walk. Another begins at once under the
+    same request, tree nodes included, without a new 30 s wait
   - a bootstrap store also needs a `sweepBootstrapTrees` run, begun after the 30 s, with `SweepResult.allCurrent`. It runs
     first, as the walk reads those trees. A rebuilt store's sweep waits for its inherited-growth scan (`awaitsGrowthScan`)
   - parts: the next follows at once after a cut-off one (`ScanDeadline`), 1 s later when only found entries are left to

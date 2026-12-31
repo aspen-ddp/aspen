@@ -10,11 +10,13 @@ import scribe.Logging
 
 import scala.concurrent.duration.{Duration, DurationInt, DurationLong, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
 
 /** Sweeps a host's stores on request, and answers whether a store is swept: whether a sweep that began at least
-  * `SettleAfterPoolChange` after it was asked for has completed, no more than `SweptFor` ago. By then every update the
-  * store missed before the request has its mark, so the sweep has repaired it (repair-process 4.6).
+  * `SettleAfterPoolChange` after it was asked for has completed, within `MaxSweepAge` of its start and no more than
+  * `SweptFor` ago. By then every update the store missed before the request has its mark, so the sweep has repaired it
+  * (repair-process 4.6).
   *
   * A wrong yes can cost a pool its margin, a wrong no only time. So a request and a completed sweep hold only for the
   * instance of the store they were made for (`RepairTarget.loadedInstance`): one loaded since may have missed more.
@@ -115,13 +117,23 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
       if dropped then requests -= request.storeId
       dropped
     if abandoned then
-      val left = request.progress.unrepaired.headOption.fold("")((tree, key) => s", with ${describe(tree, key)} unrepaired")
+      val left = request.sweep.progress.unrepaired.headOption
+        .fold("")((tree, key) => s", with ${describe(tree, key)} unrepaired")
       logger.info(s"Gave up the requested sweep of ${request.storeId}$left: no one has asked about it for " +
                   s"${AbandonedAfter.toMinutes} minutes")
     current && !abandoned
 
   private def after(delay: FiniteDuration, request: Request)(f: Request => Unit): Unit =
-    backgroundTasks.schedule(delay)(f(request))
+    backgroundTasks.schedule(delay)(orLater(request)(f))
+
+  /** Runs `f`, and if it throws, runs it again later: nothing else would go on with the request */
+  private def orLater(request: Request)(f: Request => Unit): Unit =
+    try
+      f(request)
+    catch
+      case NonFatal(err) =>
+        logger.error(s"Requested sweep of ${request.storeId} failed, trying again: $err", err)
+        after(RetryDelay, request)(f)
 
   /** The permit is given back whatever comes of `f` */
   private def withPermit[T](f: => Future[T]): Future[T] =
@@ -147,13 +159,14 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
       if early > 0 then
         after(early.millis, request)(proceed)
       else
+        request.waitsFor = ItsTurn
         // Asked again once the permit has come: a queued request for one cannot be withdrawn
         withPermit(if isWanted(request) then turn(request) else Future.successful(None))
           .onComplete(goOn(request, _))
 
   private def goOn(request: Request, next: Try[Option[FiniteDuration]]): Unit = next match
     case Success(None) => ()
-    case Success(Some(Duration.Zero)) => proceed(request)
+    case Success(Some(Duration.Zero)) => orLater(request)(proceed)
     case Success(Some(delay)) => after(delay, request)(proceed)
     case Failure(err) =>
       logger.warn(s"Requested sweep of ${request.storeId} failed, trying again: $err")
@@ -174,28 +187,29 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
       // It has yet to write marks of what the rebuilt store may lack
       notNow("its inherited-growth scan")
     else
-      work.ifIdle(storeId)(if request.treesSwept then entries(request) else treeNodes(request))
-        .getOrElse(notNow("a scan of it to end"))
+      work.ifIdle(storeId):
+        val sweep = request.sweep
+        if sweep.began.isEmpty then sweep.began = Some(clock())
+        if sweep.treesSwept then entries(request, sweep) else treeNodes(request, sweep)
+      .getOrElse(notNow("a scan of it to end"))
 
-  private def treeNodes(request: Request): Future[Option[FiniteDuration]] =
+  private def treeNodes(request: Request, sweep: Sweep): Future[Option[FiniteDuration]] =
     request.waitsFor = "a clean sweep of its bootstrap tree nodes"
     work.sweepTreeNodes(request.storeId).flatMap:
       case PartEnd.Complete =>
-        request.treesSwept = true
+        sweep.treesSwept = true
         Future.successful(Some(Duration.Zero))
       case _ => unlessMoved(request)(RetryDelay)
 
-  private def entries(request: Request): Future[Option[FiniteDuration]] =
+  private def entries(request: Request, sweep: Sweep): Future[Option[FiniteDuration]] =
     request.waitsFor = "the sweep of its entries"
-    work.sweepEntries(request.storeId, request.progress).flatMap:
-      case PartEnd.Complete =>
-        complete(request)
-        Future.successful(None)
+    work.sweepEntries(request.storeId, sweep.progress).flatMap:
+      case PartEnd.Complete => Future.successful(complete(request, sweep))
       case PartEnd.CutOff => Future.successful(Some(Duration.Zero))
       case PartEnd.Failed => Future.successful(Some(RetryDelay))
       case PartEnd.Incomplete =>
         unlessMoved(request):
-          if RepairTree.values.forall(request.progress.isFinished) then EntryRetryDelay else RetryDelay
+          if RepairTree.values.forall(sweep.progress.isFinished) then EntryRetryDelay else RetryDelay
 
   /** `delay`, or None, with the request dropped, if the store's pool records it elsewhere */
   private def unlessMoved(request: Request)(delay: FiniteDuration): Future[Option[FiniteDuration]] =
@@ -206,19 +220,37 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
         drop(request)
         None
 
-  private def complete(request: Request): Unit =
-    // Asked after the work: a store loaded again meanwhile is not the one it was done for
-    if isCurrent(request) then
-      val now = clock()
-      synchronized:
-        if isServed(request) then
+  /** The sweep has completed. It counts unless it took too long. Then the request needs another, at once: its
+    * wait is over
+    *
+    * @return as for `turn`
+    */
+  private def complete(request: Request, sweep: Sweep): Option[FiniteDuration] =
+    // Both asked after the work: a store loaded again meanwhile is not the one it was done for
+    val current = isCurrent(request)
+    val now = clock()
+    val took = now - sweep.began.getOrElse(now)
+    if !current then
+      None
+    else if took > MaxSweepAge.toMillis then
+      logger.info(s"The requested sweep of ${request.storeId} took ${took / 1000} s, too long to count. It is swept " +
+                  "again")
+      request.sweep = Sweep(request.storeId)
+      Some(Duration.Zero)
+    else
+      val recorded = synchronized:
+        val served = isServed(request)
+        if served then
           requests -= request.storeId
           completed += request.storeId -> Completed(request.instance, now)
-      logger.info(s"Store ${request.storeId} is swept, ${(now - request.at) / 1000} s after it was asked for")
+        served
+      if recorded then
+        logger.info(s"Store ${request.storeId} is swept, ${(now - request.at) / 1000} s after it was asked for")
+      None
 
   private def warn(request: Request): Unit =
     if isCurrent(request) then
-      val unrepaired = request.progress.unrepaired
+      val unrepaired = request.sweep.progress.unrepaired
       val examples = unrepaired.iterator.take(MaxNamed).map(describe).mkString(", ")
       val left = if unrepaired.isEmpty then "" else s". Entries not repaired: ${unrepaired.size}, among them $examples"
       logger.warn(s"Store ${request.storeId} is not swept yet, ${(clock() - request.at) / 1000} s after it was asked " +
@@ -254,6 +286,11 @@ private[repair] object RequestedSweeps:
   /** A request that no one has asked about for this long is dropped. Whoever wants the answer asks every few seconds */
   val AbandonedAfter: FiniteDuration = 5.minutes
 
+  /** A sweep that completes later than this after its first part began does not count. It says nothing of what the store
+    * missed behind its walk, and the store may have been cut off meanwhile without being loaded again
+    */
+  val MaxSweepAge: FiniteDuration = 2.minutes
+
   /** Until the next part, when only entries already found are left to repair */
   private val EntryRetryDelay: FiniteDuration = 1.second
 
@@ -261,6 +298,8 @@ private[repair] object RequestedSweeps:
   private val RetryDelay: FiniteDuration = 5.seconds
 
   private val WarnEvery: FiniteDuration = 1.minute
+
+  private val ItsTurn = "its turn among the host's requested sweeps"
 
   /** How many unrepaired entries a warning names */
   private val MaxNamed = 3
@@ -272,14 +311,20 @@ private[repair] object RequestedSweeps:
     /** When it was last asked about. Under the lock of RequestedSweeps */
     var lastAsked: Long = at
     val sweepFrom: Long = at + SettleTime.toMillis
+    /** The one under way. Another follows only one that took too long */
+    @volatile var sweep: Sweep = Sweep(storeId)
+    /** For the log */
+    @volatile var waitsFor: String = ItsTurn
+
+  private final class Sweep(storeId: StoreId):
+    /** When its first part began, by the monotonic clock, in milliseconds */
+    @volatile var began: Option[Long] = None
     /** Its own, as an abandoned sweep's work may still end */
     val progress: SweepProgress = SweepProgress()
     /** Writes to the bootstrap pool's own trees leave no entries, so its stores must sweep the nodes too. They go
       * first, as the walk of the entries reads those trees
       */
     @volatile var treesSwept: Boolean = storeId.poolId != PoolId.BootstrapPoolId
-    /** For the log */
-    @volatile var waitsFor: String = "its turn among the host's requested sweeps"
 
   private final class Completed(val instance: AnyRef, at: Long):
     def countsAt(now: Long): Boolean = now - at <= RepairService.SweptFor.toMillis

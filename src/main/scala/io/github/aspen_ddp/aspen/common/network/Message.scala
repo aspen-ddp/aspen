@@ -61,6 +61,22 @@ object ClientGossip:
   /** The most `data` a message may carry, in bytes. Every message goes to every host and every client. */
   val MaxDataSize: Int = 8 * 1024
 
+/** An application's message from one client directly to another that listens (`AspenClient.sendClientMessage`).
+  * `toClient` is the client it is meant for: another process that has taken over the address drops it.
+  */
+final case class ClientMessage(toClient: ClientId, messageType: UUID, data: Array[Byte]) extends Message:
+  override def equals(other: Any): Boolean = other match
+    case o: ClientMessage =>
+      toClient == o.toClient && messageType == o.messageType && java.util.Arrays.equals(data, o.data)
+    case _ => false
+
+  override def hashCode(): Int =
+    java.util.Objects.hash(toClient.uuid, messageType, java.util.Arrays.hashCode(data))
+
+object ClientMessage:
+  /** The most `data` a message may carry, in bytes */
+  val MaxDataSize: Int = 8 * 1024
+
 /** Asks a host for the endpoint it holds for `hostId`. Answered over the connection it arrived on. */
 final case class HostEndpointQuery(hostId: HostId) extends Message
 

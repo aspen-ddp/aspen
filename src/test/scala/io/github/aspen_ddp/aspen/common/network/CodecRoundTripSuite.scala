@@ -912,6 +912,11 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
       val m = ClientGossip(UUID.randomUUID(), UUID.randomUUID(), Array.tabulate[Byte](size)(_.toByte))
       Codec.decodeGossip(Codec.encodeGossip(m)) shouldBe Right(m)
 
+  test("ClientMessage round trips"):
+    for size <- List(0, 1, ClientMessage.MaxDataSize) do
+      val m = ClientMessage(ClientId(UUID.randomUUID()), UUID.randomUUID(), Array.tabulate[Byte](size)(_.toByte))
+      Codec.decode(Codec.encode(m)) shouldBe m
+
   test("HostEndpointChanged round trips"):
     val m = HostEndpointChanged(HostId(UUID.randomUUID()), "10.1.2.3", 4000, 4001, 4002, HLCTimestamp(12345))
     Codec.decodeGossip(Codec.encodeGossip(m)) shouldBe Right(m)

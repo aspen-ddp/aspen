@@ -563,6 +563,20 @@ message ClientGossip {
   bytes data = 3;
 }
 
+message ClientMessage {
+  UUID toClient = 1;
+  UUID messageType = 2;
+  bytes data = 3;
+}
+
+// Stored by applications, as bytes: client.ClientEndpoint
+message ClientEndpoint {
+  UUID clientId = 1;
+  UUID certificateId = 2;
+  string address = 3;
+  uint32 port = 4;
+}
+
 message HostOnlineStatus {
   repeated UUID online = 1;
   repeated UUID offline = 2;
@@ -638,6 +652,7 @@ message Message {
     AdmitWrites admit_writes = 42;
     WritesDrained writes_drained = 43;
     ReleaseWriteHold release_write_hold = 44;
+    ClientMessage client_message = 45;
   }
   UUID to_host = 100; // Intended destination HostId. Absent when the sender did not say
 }

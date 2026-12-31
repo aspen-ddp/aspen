@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.network
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.aspen.client.StoragePool
+import io.github.aspen_ddp.aspen.client.{ClientEndpoint, StoragePool}
 import scribe.Logging
 import io.github.aspen_ddp.aspen.codec
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
@@ -1149,6 +1149,29 @@ object Codec extends Logging:
 
   def decode(m: codec.ClientGossip): ClientGossip =
     ClientGossip(decodeUUID(m.messageId.get), decodeUUID(m.messageType.get), m.data.toByteArray)
+
+
+  def encode(o: ClientMessage): codec.ClientMessage =
+    codec.ClientMessage(
+      toClient = Some(encodeUUID(o.toClient.uuid)),
+      messageType = Some(encodeUUID(o.messageType)),
+      data = com.google.protobuf.ByteString.copyFrom(o.data)
+    )
+
+  def decode(m: codec.ClientMessage): ClientMessage =
+    ClientMessage(ClientId(decodeUUID(m.toClient.get)), decodeUUID(m.messageType.get), m.data.toByteArray)
+
+
+  def encode(o: ClientEndpoint): codec.ClientEndpoint =
+    codec.ClientEndpoint(
+      clientId = Some(encodeUUID(o.clientId.uuid)),
+      certificateId = Some(encodeUUID(o.certificateId)),
+      address = o.address,
+      port = o.port
+    )
+
+  def decode(m: codec.ClientEndpoint): ClientEndpoint =
+    ClientEndpoint(ClientId(decodeUUID(m.clientId.get)), decodeUUID(m.certificateId.get), m.address, m.port)
 
 
   def encode(o: HostEndpointChanged): codec.HostEndpointChanged =

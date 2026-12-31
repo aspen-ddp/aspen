@@ -165,9 +165,9 @@ restarted instance picks up where a crashed one stopped.
   that runs the task): the host that receives a store of a migrating pool sends one to the pool's migration task
   (`Migration.taskId`), and a completed migration to the pool group's update task (`updateTask`). They are empty and mean
   "look now". Best-effort, so both tasks still poll. The task makes a pass at once and another 5 s later
-  (`TaskRecheck`), because the first may be dropped or read old state. The migration task also looks again every
-  5 s while a start is refused with `StartResult.CatchingUp` (see the gate below): without that a message would gain
-  little, since a store that has just landed counts as catching up for 30 s
+  (`TaskRecheck`), because the first may be dropped or read old state. The migration task, and
+  the rebalance task too, also looks again every 5 s while a start is refused with `StartResult.CatchingUp` (see the
+  gate below): the first ask is normally refused, and a sweep that nobody asks about soon enough is dropped or outdated
 - `UpdatePoolGroupDurableTask`: brings a pool group's existing pools into line with it. Each pass compares every pool with
   the group: allocation groups first (`addPool`/`removePool`), then the device set, by `migratePoolToSet`, one pool at a
   time. It finishes by clearing `updateTask` at the group revision its last pass read, so a later change either
@@ -178,14 +178,20 @@ restarted instance picks up where a crashed one stopped.
   makes another pass at once, or waits for the poll after 10 such passes in a row
 - Catching-up gate (`TransferStarter.start`, the one entry point for rebalance, migration and `transfer-store`): a
   transfer is admitted only if `TransferSafety.isSafe` still holds with every other store of the pool that is
-  catching up counted offline (`TransferStarter.catchingUp`): one whose pool repoint key (`rp<index>`,
-  `StoragePoolState.getStoreRepointKey`, written with the PoolRepointed step of `DeviceMetadata`) is younger than
-  `TransferSafety.SettleAfterPoolChange` (30 s), or that has ErrorTree or UnackedCommits entries. A transferred store
+  catching up counted offline (`TransferStarter.catchingUp`): one whose host, asked by `AspenClient.isStoreSwept`,
+  does not say within 5 s that it has completed a requested repair sweep (`server/repair/CLAUDE.md`). All are asked at
+  once; the first ask starts the sweeps, about 30 s later. Repair entries alone do not matter: under steady writes there
+  always are some. Only the bootstrap pool must also pass the old, stricter check, as landing a transfer needs its
+  objects: no store whose pool repoint key (`rp<index>`, `StoragePoolState.getStoreRepointKey`, written with the
+  PoolRepointed step of `DeviceMetadata`) is younger than `TransferSafety.SettleAfterPoolChange` (30 s), or that has
+  ErrorTree or UnackedCommits entries. A transferred store
   always misses at least its own repoint write, so moving a second store before the first caught up can leave a
   pool's objects decidable only through a store in transit (seen with the bootstrap pool on a 3-host cluster: every
   Radicle read hung). Refused only for that reason is `CatchingUp`; unknown
-  (the check timed out, `CatchingUpReadTimeout`, 30 s) is `Rejected`. Callers poll again.
-  The floor is checked first without them, so a transfer it rules out (most passes of a polling task) reads no trees
+  (the pool cannot be read, or not within `CatchingUpReadTimeout`, 30 s) is `Rejected`. The tasks poll again;
+  `transfer-store` waits up to 2 minutes (`TransferStarter.startWhenSwept`). The floor is checked first without them, so
+  a transfer it rules out (most passes of a polling task) asks nobody, and again on fresh state after the answers.
+  A TestNetwork's client answers from `TestNetwork.sweptStores` (default: all swept), not its hosts
 - `FailedStorageDeviceDurableTask`: step 1 tombstones the device (leaves its set and host, status Failed, ids
   zeroed); step 2 moves one store per pass to a device from its pool's set, marked Rebuilding. The tombstone's store
   map is the work list. It skips entries that are stale bookkeeping (TransferringIn, or the pool no longer names this

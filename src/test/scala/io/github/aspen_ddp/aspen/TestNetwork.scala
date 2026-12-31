@@ -684,10 +684,30 @@ class TestNetwork(executionContext: ExecutionContext,
       clientDrivers = d :: clientDrivers
     d
 
+  /** What the client is told when it asks whether a store has completed a repair sweep (AspenClient.isStoreSwept). The
+    * hosts are not asked: a real answer needs 30 s */
+  @volatile var sweptStores: StoreId => Boolean = _ => true
+
+  /** The answers of sweptStores come once this has completed */
+  @volatile var sweptAnswersAfter: Future[Unit] = Future.unit
+
+  private var sweptAsks: List[(HostId, StoreId)] = Nil
+
+  /** Remove and return who was asked whether which store is swept, oldest first */
+  def takeSweptAsks(): List[(HostId, StoreId)] = synchronized:
+    val taken = sweptAsks.reverse
+    sweptAsks = Nil
+    taken
+
   val client: TClient = new TClient(executionContext, cliMessenger, radicle, ida, userTypeFactories,
     clientDriverFactory,
     if hostOptions.clientStatusCache then new TransactionStatusCache() else TransactionStatusCache.NoCache,
-    hostOptions.clientSlowOps)
+    hostOptions.clientSlowOps):
+    override private[aspen] def isStoreSwept(hostId: HostId, storeId: StoreId): Future[Boolean] =
+      TestNetwork.this.synchronized:
+        sweptAsks = (hostId, storeId) :: sweptAsks
+      val swept = sweptStores(storeId)
+      sweptAnswersAfter.map(_ => swept)(using clientContext)
   client.recordMissedUpdates = hostOptions.recordMissedUpdates
   FinalizerFactory.client = client
 

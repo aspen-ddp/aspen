@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.common.config.ClientConfig.BootstrapEndpoint
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.rebalancing.StartResult
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.util.YamlFormat
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
@@ -44,6 +45,13 @@ class MainSuite extends CommandLineProgramTests:
       uuid => s"uuid:$uuid",
       n => Future.successful(s"name:$n"))
     Await.result(f, Duration(1, SECONDS)) shouldBe "name:mypool"
+
+  test("transfer-store names the stores that were not repaired in time, and offers --force"):
+    val poolId = PoolId(UUID.randomUUID())
+    val message = Main.transferRefusal(StartResult.CatchingUp(Set(StoreId(poolId, 2), StoreId(poolId, 1)))).get
+    message should include (s"${StoreId(poolId, 1)}, ${StoreId(poolId, 2)}")
+    message should include ("--force")
+    Main.transferRefusal(StartResult.Started) shouldBe None
 
   test("formatHostState renders identity, ports, and device list"):
     val hostId = HostId(UUID.fromString("11111111-1111-1111-1111-111111111111"))

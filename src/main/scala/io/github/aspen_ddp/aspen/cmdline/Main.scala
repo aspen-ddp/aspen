@@ -6,7 +6,7 @@ import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventLogEntry, EventLog
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.*
 import io.github.aspen_ddp.aspen.common.config.{BootstrapConfig, ClientConfig}
-import io.github.aspen_ddp.aspen.common.rebalancing.{RebalancingDurableService, StartResult, TransferSafety, TransferStarter}
+import io.github.aspen_ddp.aspen.common.rebalancing.{RebalancingDurableService, StartResult, TransferStarter}
 import io.netty.handler.codec.quic.Quic
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.{QuicConfig, QuicNet, TlsCredentials}
 import io.github.aspen_ddp.aspen.common.network.*
@@ -66,6 +66,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
   /** How long transfer-store waits for the hosts' online state before giving up on the safety check. */
   val LivenessTimeout: Duration = Duration(10, SECONDS)
+
+  /** How long transfer-store waits for the pool's other stores to be repaired before it gives up */
+  private val RepairWait: FiniteDuration = FiniteDuration(2, MINUTES)
 
   // event-log waits this much past the read's own timeout, which fails the read first (with a message, not a trace)
   val EventLogAwaitMargin: FiniteDuration = FiniteDuration(10, SECONDS)
@@ -1861,6 +1864,25 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         case Failure(err) => reportError(err)
   }
 
+  /** Why transfer-store did not start the transfer, or None if it did */
+  private[cmdline] def transferRefusal(result: StartResult): Option[String] = result match
+    case StartResult.Started => None
+    case StartResult.Rejected => Some(
+      "The transfer is not safe right now: the store is not Active, the destination host is " +
+      "offline, moving it would take the pool below its redundancy floor, or the pool's state could not be read. " +
+      "Use --force to transfer anyway")
+    case StartResult.CatchingUp(behind) => Some(
+      "The transfer is not safe right now: these stores of the pool may still be missing updates, as their repair has " +
+      s"not finished or their host does not answer: ${behind.toList.sortBy(_.poolIndex).mkString(", ")}. " +
+      "Retry later, or use --force to transfer anyway")
+    // --force is not suggested: it skips this check, but the store still would not fit
+    case StartResult.NoRoom => Some(
+      "The target device does not have room for the store beside the stores it is already receiving. " +
+      "Choose another device")
+    case StartResult.RolledBack => Some(
+      "A competing transfer took the pool to its redundancy floor, so this transfer was " +
+      "rolled back. Retry later, or use --force to transfer anyway")
+
   def transfer_store(session: ClientSession,
                      storeName: String,
                      targetDeviceIdStr: String,
@@ -1906,21 +1928,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
           Future.successful(Left(
             "Could not determine which hosts are online. Retry, or use --force to skip the safety check"))
         case true =>
-          TransferStarter.start(client, storeId, targetDeviceId).map:
-            case StartResult.Started => Right(())
-            case StartResult.Rejected | StartResult.CatchingUp(_) => Left(
-              "The transfer is not safe right now: the store is not Active, the destination host is " +
-              "offline, moving it would take the pool below its redundancy floor, or another store of the pool " +
-              "is still catching up on updates it missed (it moved less than " +
-              s"${TransferSafety.SettleAfterPoolChange.toSeconds} s ago, or has repair entries). " +
-              "Use --force to transfer anyway")
-            // --force is not suggested: it skips this check, but the store still would not fit
-            case StartResult.NoRoom => Left(
-              "The target device does not have room for the store beside the stores it is already receiving. " +
-              "Choose another device")
-            case StartResult.RolledBack => Left(
-              "A competing transfer took the pool to its redundancy floor, so this transfer was " +
-              "rolled back. Retry later, or use --force to transfer anyway")
+          TransferStarter.startWhenSwept(client, storeId, targetDeviceId, limit = RepairWait, onWait = () =>
+            println("Waiting for the pool's other stores to be repaired (up to 2 minutes)..."))
+          .map(result => transferRefusal(result).toLeft(()))
 
     // transferStore atomically writes the store TransferringOut in its current
     // device's entry and TransferringIn in the target device's, then nudges the destination
@@ -1967,7 +1977,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                                   safeStart
     yield result
 
-    Await.ready(f, Duration(30, SECONDS)).value.get match
+    val limit = if force then Duration(30, SECONDS) else Duration(60, SECONDS) + RepairWait
+
+    Await.ready(f, limit).value.get match
       case Success(Right(_)) =>
         println(f"Store Transfer Initiated: Store: ${storeName} -> Device: ${targetDeviceIdStr}")
         0

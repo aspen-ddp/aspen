@@ -8,12 +8,13 @@ import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDevice
                                             StorageDeviceState, fixed_ids}
 import io.github.aspen_ddp.aspen.common.metadata.management.FailedStorageDeviceTestHarness
 import io.github.aspen_ddp.aspen.common.objects.Insert
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.concurrent.duration.{Duration, MILLISECONDS}
+import scala.concurrent.duration.{Duration, HOURS, MILLISECONDS}
 import scala.util.Random
 
 /** Drives SetRebalanceDurableTask directly over a hand-written `pendingTransfers` list, so each
@@ -23,7 +24,6 @@ abstract class SetRebalanceDurableTaskSuiteBase extends IntegrationTestSuite
 
   protected val setId: StorageDeviceSetId = StorageDeviceSetId.BootstrapStorageDeviceSetId
   protected val boot: StorageDeviceId = StorageDeviceId.BootstrapStorageDeviceId
-  protected val pollPeriod: Duration = Duration(50, MILLISECONDS)
 
   protected type Transfer = (StoreId, StorageDeviceId, StorageDeviceId)
 
@@ -40,9 +40,11 @@ abstract class SetRebalanceDurableTaskSuiteBase extends IntegrationTestSuite
 
   /** The task is constructed and driven directly, as RebalancingDurableService does. Its task
    *  pointer is only an identity, so any KV pointer serves. */
-  protected def startTask(rng: Random = new Random()): SetRebalanceDurableTask =
+  protected def startTask(rng: Random = new Random(),
+                          pollPeriod: Duration = fastPoll,
+                          recheckPeriod: Duration = fastPoll): SetRebalanceDurableTask =
     val task = new SetRebalanceDurableTask(DurableTaskPointer(Radicle.pointer), client, setId,
-                                           pollPeriod, rng)
+                                           pollPeriod, rng, recheckPeriod)
     tasks ::= task
     task
 
@@ -116,6 +118,37 @@ class SetRebalanceDurableTaskSuite extends SetRebalanceDurableTaskSuiteBase:
       remaining shouldBe empty
       dst should be(Some(StorageDeviceState.StoreStatus.Active))
       src should be(None)
+
+  atest("a transfer held back only by an unswept store is tried again soon, without a wake-up or the poll"):
+    given ExecutionContext = executionContext
+    val s0 = storeId(0)
+    for
+      _ <- net.createSecondDevice()
+      _ <- writePending(List((s0, boot, net.secondDeviceId)))
+      _ = net.sweptStores = _ != storeId(1)
+      task = startTask(pollPeriod = Duration(1, HOURS))
+      _ <- awaitPasses(task.testingOnlyCompletedPasses, 3)
+      heldBack <- countTransferringOut(boot)
+      _ = net.sweptStores = _ => true
+      _ <- awaitUntil("the transfer to start")(countTransferringOut(boot).map(_ == 1))
+    yield
+      heldBack should be(0)
+      task.completed.isCompleted should be(false)
+
+  atest("a transfer held back by an unswept store holds back none of another pool"):
+    given ExecutionContext = executionContext
+    val other = StoreId(PoolId.InitialMetadataPoolId, 0)
+    for
+      _ <- net.createSecondDevice()
+      _ <- writePending(List((storeId(0), boot, net.secondDeviceId), (other, boot, net.secondDeviceId)))
+      _ = net.sweptStores = _ != storeId(1)
+      task = startTask(pollPeriod = Duration(1, HOURS), recheckPeriod = Duration(1, HOURS))
+      _ <- awaitUntil("the first pass")(Future.successful(task.testingOnlyCompletedPasses == 1))
+      held <- statusOf(boot, storeId(0))
+      started <- statusOf(boot, other)
+    yield
+      held should be(Some(StorageDeviceState.StoreStatus.Active))
+      started should be(Some(StorageDeviceState.StoreStatus.TransferringOut))
 
   atest("a pending transfer to a tombstoned device gets a new destination and completes"):
     given ExecutionContext = executionContext

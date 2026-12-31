@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.common.rebalancing
 import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState}
+import io.github.aspen_ddp.aspen.common.metadata.management.TaskRecheck
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, runBoundedParallel}
@@ -62,7 +63,8 @@ object SetRebalanceDurableTask:
 /** Drives one storage-device-set rebalance to completion. Several store transfers may be in
  *  flight at once, as many as `TransferSafety` admits. Progress is the set's `pendingTransfers`
  *  list, which is drained as each transfer completes. Blocked transfers (below the floor,
- *  offline, backing off, no usable destination) are skipped and revisited on the next poll.
+ *  offline, backing off, no usable destination) are skipped and revisited on the next poll, or
+ *  after `recheckPeriod` while one is held back only by stores that are catching up.
  *  Extends DurableTask for stop()/isStopped; it is constructed and driven directly by
  *  RebalancingDurableService (not via SimpleTaskExecutor). */
 class SetRebalanceDurableTask(
@@ -70,7 +72,8 @@ class SetRebalanceDurableTask(
     val client: AspenClient,
     val setId: StorageDeviceSetId,
     pollPeriod: Duration,
-    rng: Random = new Random()  // Destination-selection randomness; a test seam.
+    rng: Random = new Random(),  // Destination-selection randomness; a test seam.
+    recheckPeriod: Duration = TaskRecheck.DefaultPeriod
 ) extends DurableTask with Logging:
   import SetRebalanceDurableTask.{Phase, Transfer}
 
@@ -119,11 +122,14 @@ class SetRebalanceDurableTask(
     pollTask.cancel()
     if !promise.isCompleted then promise.failure(new TaskStopped)
 
-  private def scheduleRecheck(): Unit = synchronized:
+  private def scheduleRecheck(period: Duration = pollPeriod): Unit = synchronized:
     if !isStopped && !promise.isCompleted then
       pollTask.cancel()
-      pollTask = client.backgroundTaskManager.schedule(pollPeriod):
+      pollTask = client.backgroundTaskManager.schedule(period):
         run()
+
+  /** Brings the next tick forward */
+  private def recheckSoon(): Unit = scheduleRecheck(TaskRecheck.soon(recheckPeriod, pollPeriod))
 
   private def finishOk(): Unit = synchronized:
     if !promise.isCompleted then
@@ -229,8 +235,13 @@ class SetRebalanceDurableTask(
             logger.info(s"Rebalance set $setId: start of $storeId was rolled back; backing off")
             backoff.failed(storeId)
             Future.unit
-          case Success(StartResult.Rejected | StartResult.CatchingUp(_)) =>
+          case Success(StartResult.Rejected) =>
             // Not admissible right now; the poll re-evaluates.
+            Future.unit
+          case Success(StartResult.CatchingUp(_)) =>
+            // The other stores are being repaired. Asked again well before the poll, they stay requested and their
+            // sweeps still count.
+            recheckSoon()
             Future.unit
           case Success(StartResult.NoRoom) =>
             // Something else filled the destination after planning. Pick another now rather

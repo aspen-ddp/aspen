@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.HeldPrepares
-import io.github.aspen_ddp.aspen.client.{TestTransactions, Transaction}
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.Radicle
@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.TypeFactories
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState,
                                             StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ReadError, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.rebalancing.{StartResult, TransferStarter}
@@ -138,19 +138,6 @@ abstract class MigratePoolToSetSuiteBase extends MigrationTestHarness:
               p.future.flatMap(_ => loop())
       yield result
     loop()
-
-  /** Adds (or removes) an entry of `storeId` in its pool's ErrorTree, as a missed update (or its repair) would */
-  protected def setBehind(storeId: StoreId, behind: Boolean): Future[Unit] =
-    given ExecutionContext = executionContext
-    val key = Key(Array[Byte](storeId.poolIndex, 7))
-    for
-      pool <- client.getStoragePool(storeId.poolId)
-      tx = TestTransactions.withoutMissedUpdateTracking(TestTransactions.replaySafe(client.newTransaction()))
-      _ <- if behind then pool.errorTree.set(key, Value(Array[Byte](1)))(using tx)
-           else pool.errorTree.delete(key)(using tx)
-      _ <- tx.commit()
-      _ <- waitForTransactionsToComplete()
-    yield ()
 
 /** Default Replication(3, 2): floor min(2 + 2, 3 - 1) = 2, so one store of the pool may be in
  *  flight at a time. */
@@ -384,13 +371,13 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       _ <- waitForTransactionsToComplete()
       _ <- net.completeInFlightTransfers(targetSetId)
       _ <- waitForTransactionsToComplete()
-      _ <- setBehind(arrived, true)
+      _ = net.sweptStores = _ != arrived
       _ <- client.migratePoolToSet(poolId, targetSetId)
       _ <- waitForTransactionsToComplete()
       task <- taskForEnrolled(poolId, pollPeriod = Duration(1, HOURS))
       _ <- awaitPasses(task.testingOnlyCompletedPasses, 3)
       heldBack <- countTransferringOut(net.storageDeviceId)
-      _ <- setBehind(arrived, false)
+      _ = net.sweptStores = _ => true
       _ <- awaitUntil("a transfer to start")(countTransferringOut(net.storageDeviceId).map(_ == 1))
     yield heldBack should be(0)
 
@@ -400,7 +387,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
     val behind = StoreId(poolId, 1)
     for
       targetSetId <- targetWithSecondDevice("behind-moves-target")
-      _ <- setBehind(behind, true)
+      _ = net.sweptStores = _ != behind
       _ <- client.migratePoolToSet(poolId, targetSetId)
       _ <- waitForTransactionsToComplete()
       task <- taskForEnrolled(poolId, pollPeriod = Duration(1, HOURS), recheckPeriod = Duration(1, HOURS))

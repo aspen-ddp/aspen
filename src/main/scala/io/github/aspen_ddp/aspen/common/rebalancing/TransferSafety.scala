@@ -31,15 +31,22 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
  *  that commits). Taking a second store offline before repair has healed the first can leave an
  *  object below the read threshold until the second returns, and for the bootstrap pool that
  *  return itself needs those objects (the repoint reads and writes the bootstrap pool), so
- *  the system deadlocks. `TransferStarter` therefore counts stores it finds catching up as
- *  offline (`catchingUp`): a store repointed within `SettleAfterPoolChange` (before the
- *  missed-update marks of its transit are written), or one with repair entries. */
+ *  the system deadlocks. A host restart, a rebuild or a network cut leaves a store behind in the
+ *  same way, and nobody can say reliably that a store was away.
+ *
+ *  `TransferStarter` therefore asks the hosts of the pool's other stores whether each has completed
+ *  a repair sweep that began at least `SettleAfterPoolChange` after it was asked for, and counts
+ *  every store whose host does not say yes as offline (`catchingUp`). Such a sweep has repaired all
+ *  that the store missed before. Entries added since are of normal operation and do not matter:
+ *  under steady writes a pool's trees are never empty. The bootstrap pool, whose objects a transfer
+ *  needs in order to land, must pass a stricter check as well: no store repointed within
+ *  `SettleAfterPoolChange`, and none with repair entries. */
 object TransferSafety:
 
-  /** How long after a transfer's repoint its store counts as catching up whatever the repair trees
-   *  say: covers the transaction horizon plus `MaxStartLead` (22 s), past which every update the
-   *  store missed in transit has been marked in the pool's ErrorTree or UnackedCommits tree,
-   *  where `TransferStarter.catchingUp` sees it. */
+  /** How long an update a store missed may take to be marked in the pool's ErrorTree or
+   *  UnackedCommits tree: covers the transaction horizon plus `MaxStartLead` (22 s). A requested
+   *  repair sweep begins this long after the request, so it sees every earlier miss. A store of the
+   *  bootstrap pool counts as catching up for this long after a transfer's repoint. */
   val SettleAfterPoolChange: FiniteDuration = 30.seconds
 
   /** Minimum number of online stores a pool must keep while transfers are in progress:

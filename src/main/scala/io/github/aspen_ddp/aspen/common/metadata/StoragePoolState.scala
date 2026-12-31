@@ -41,8 +41,8 @@ object StoragePoolState:
   def getStoreUsageKey(poolIndex: Byte): Key = Key(s"sz${poolIndex}")
 
   /** Written (empty) by the transaction that repoints the pool at a store's new device at the end of a transfer, so
-    * its timestamp says when the store came online there: rebalancing waits for such a store to catch up on the
-    * updates it missed in transit (TransferSafety, CATCHING UP) */
+    * its timestamp says when the store came online there: in the bootstrap pool the next transfer waits for such a
+    * store to catch up on the updates it missed in transit (TransferSafety, CATCHING UP) */
   def getStoreRepointKey(poolIndex: Byte): Key = Key(s"rp${poolIndex}")
 
   /** The smaller of a pool's own slice limit and its backend's, or whichever one is set, or `None` when neither is */

@@ -7,18 +7,20 @@ import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, Stora
                                             StorageDeviceState}
 import io.github.aspen_ddp.aspen.client.TestTransactions
 import io.github.aspen_ddp.aspen.common.metadata.StoragePoolState
+import io.github.aspen_ddp.aspen.common.metadata.management.FailedStorageDeviceTestHarness
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.store.StoreId
 
-import scala.concurrent.{ExecutionContext, Future}
-import scala.concurrent.duration.{Duration, MILLISECONDS}
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.{Duration, DurationInt, MILLISECONDS}
 
 /** TransferStarter tests shared by every pool shape. Both concrete suites have three stores on the
  *  bootstrap device and a floor of 2 (`min(writeThreshold + 2, width - 1)`), so exactly one
  *  transfer is admissible at a time. */
-abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
+abstract class TransferStarterSuiteBase extends IntegrationTestSuite with FailedStorageDeviceTestHarness:
 
   protected val poolId: PoolId = PoolId.BootstrapPoolId
   protected val sourceId: StorageDeviceId = StorageDeviceId.BootstrapStorageDeviceId
@@ -32,10 +34,6 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ <- net.createThirdDevice()
       _ <- waitForTransactionsToComplete()
     yield ()
-
-  protected def statusOf(deviceId: StorageDeviceId, storeId: StoreId): Future[Option[StorageDeviceState.StoreStatus]] =
-    given ExecutionContext = executionContext
-    client.getStorageDeviceState(deviceId).map(_.stores.get(storeId).map(_.status))
 
   atest("start returns Started and leaves the source TransferringOut"):
     given ExecutionContext = executionContext
@@ -59,7 +57,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ = net.offlineHostIds = Set(host)
       after = client.offlineHosts()
       // Unaffected by a host the registry has never heard of
-      _ = net.offlineHostIds = Set(host, HostId(java.util.UUID.randomUUID()))
+      _ = net.offlineHostIds = Set(host, HostId(UUID.randomUUID()))
       withUnknown = client.offlineHosts()
     yield
       before should be(Set.empty)
@@ -241,7 +239,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       result should be(StartResult.Started)
 
   /** Writes the repoint key a completed transfer of `storeId` leaves in its pool's state, as of now */
-  private def markRepointed(storeId: StoreId): Future[Unit] =
+  protected def markRepointed(storeId: StoreId): Future[Unit] =
     given ExecutionContext = executionContext
     val key = StoragePoolState.getStoreRepointKey(storeId.poolIndex)
     client.transactUntilSuccessful: tx =>
@@ -256,7 +254,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
         tx.update(ptr, None, None, List(req), List(Insert(key, Array[Byte]())))
 
   /** Puts an entry for `storeId` in its pool's ErrorTree, as a missed update would */
-  private def addErrorEntry(storeId: StoreId): Future[Unit] =
+  protected def addErrorEntry(storeId: StoreId): Future[Unit] =
     given ExecutionContext = executionContext
     for
       pool <- client.getStoragePool(storeId.poolId)
@@ -265,7 +263,18 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ <- tx.commit()
     yield ()
 
-  atest("start is refused as CatchingUp while another store of the pool came online on a new device within the settle period"):
+  atest("the bootstrap pool is refused as CatchingUp while another store is not swept"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ = net.sweptStores = _ != store1
+      result <- TransferStarter.start(client, store0, net.secondDeviceId)
+      src <- statusOf(sourceId, store0)
+    yield
+      result should be(StartResult.CatchingUp(Set(store1)))
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+
+  atest("the bootstrap pool, all stores swept: refused as CatchingUp while another store came online on a new device within the settle period"):
     given ExecutionContext = executionContext
     for
       _ <- setup()
@@ -278,7 +287,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       result should be(StartResult.CatchingUp(Set(store1)))
       src should be(Some(StorageDeviceState.StoreStatus.Active))
 
-  atest("start is refused as CatchingUp while another store of the pool has a repair entry"):
+  atest("the bootstrap pool, all stores swept: refused as CatchingUp while another store has a repair entry"):
     given ExecutionContext = executionContext
     for
       _ <- setup()
@@ -298,11 +307,156 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ <- addErrorEntry(store0)
       _ <- markRepointed(store0)
       _ <- waitForTransactionsToComplete()
+      _ = net.sweptStores = _ != store0
       result <- TransferStarter.start(client, store0, net.secondDeviceId)
     yield
       result should be(StartResult.Started)
 
 class TransferStarterSuite extends TransferStarterSuiteBase:
+
+  private val WidePool = "a pool of width 9 and writeThreshold 5 starts with one store unswept, and is refused with two"
+
+  // Floor min(5 + 2, 9 - 1) = 7
+  override def testIdaFor(name: String): IDA = if name == WidePool then Replication(9, 5) else testIda
+
+  /** A store of a pool other than the bootstrap pool, all of whose stores are Active on the bootstrap device */
+  private def ordinary(i: Int): StoreId = StoreId(PoolId.InitialMetadataPoolId, i.toByte)
+
+  private def asked(stores: StoreId*): Set[(HostId, StoreId)] = stores.map(HostId.BootstrapHostId -> _).toSet
+
+  atest("an ordinary pool starts whatever repair entries its other stores have, once those are swept"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ <- addErrorEntry(ordinary(1))
+      _ <- addErrorEntry(ordinary(2))
+      _ <- markRepointed(ordinary(1))
+      _ <- waitForTransactionsToComplete()
+      result <- TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+    yield
+      result should be(StartResult.Started)
+      net.takeSweptAsks().toSet should be(asked(ordinary(1), ordinary(2)))
+
+  atest("an ordinary pool is refused as CatchingUp while another store is not swept; the store to move is not asked about"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ = net.sweptStores = sid => sid != ordinary(1) && sid != ordinary(0)
+      result <- TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      src <- statusOf(sourceId, ordinary(0))
+    yield
+      result should be(StartResult.CatchingUp(Set(ordinary(1))))
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+      net.takeSweptAsks().toSet should be(asked(ordinary(1), ordinary(2)))
+
+  atest(WidePool):
+    given ExecutionContext = executionContext
+    val two = Set(ordinary(3), ordinary(4))
+    for
+      _ <- setup()
+      _ = net.sweptStores = !two.contains(_)
+      refused <- TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+      _ = net.sweptStores = _ != ordinary(3)
+      started <- TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+    yield
+      refused should be(StartResult.CatchingUp(two))
+      started should be(StartResult.Started)
+
+  atest("a start the floor rules out asks nobody"):
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      _ <- client.transferStore(ordinary(1), net.thirdDeviceId)
+      _ <- waitForTransactionsToComplete()
+      result <- TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+    yield
+      result should be(StartResult.Rejected)
+      net.takeSweptAsks() should be(Nil)
+
+  atest("each store is asked about at the host the pool names for it"):
+    given ExecutionContext = executionContext
+    val other = HostId(UUID.randomUUID())
+    for
+      _ <- setup()
+      ptr <- client.getStoragePoolPointer(ordinary(0).poolId)
+      _ <- client.transactUntilSuccessful: tx =>
+             client.read(ptr).map: kvos =>
+               val pool = StoragePoolState(kvos)
+               pool.stores(1) = pool.stores(1).copy(hostId = other)
+               tx.update(ptr, None, None,
+                 List(KeyValueUpdate.KeyRevision(StoragePoolState.ConfigKey,
+                   kvos.contents(StoragePoolState.ConfigKey).revision)),
+                 List(Insert(StoragePoolState.ConfigKey, pool.encode())))
+      _ <- waitForTransactionsToComplete()
+      _ <- TransferStarter.catchingUp(client, ordinary(0))
+    yield net.takeSweptAsks().toSet should be(Set(other -> ordinary(1), HostId.BootstrapHostId -> ordinary(2)))
+
+  atest("which stores are catching up is unknown when the pool cannot be read"):
+    TransferStarter.catchingUp(client, StoreId(PoolId(UUID.randomUUID()), 0)).map(_ should be(None))
+
+  atest("all stores are asked at once, and a transfer started before they answer is seen"):
+    given ExecutionContext = executionContext
+    val answers = Promise[Unit]()
+    var asks = Set[(HostId, StoreId)]()
+    for
+      _ <- setup()
+      _ = net.sweptAnswersAfter = answers.future
+      starting = TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+      _ <- awaitUntil("both other stores to be asked about"):
+             asks ++= net.takeSweptAsks()
+             Future.successful(asks == asked(ordinary(1), ordinary(2)))
+      _ <- client.transferStore(ordinary(1), net.thirdDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ = answers.success(())
+      result <- starting
+    yield
+      // Not RolledBack: it was never started
+      result should be(StartResult.Rejected)
+
+  atest("startWhenSwept starts once the other stores are swept, and says once that it waits"):
+    given ExecutionContext = executionContext
+    var waits = 0
+    val asks = new java.util.concurrent.atomic.AtomicInteger
+    for
+      _ <- setup()
+      // Two asks an attempt: the third attempt finds both swept
+      _ = net.sweptStores = _ => asks.incrementAndGet() > 4
+      result <- TransferStarter.startWhenSwept(client, ordinary(0), net.secondDeviceId, 1.milli, 1.minute,
+                  () => waits += 1)
+    yield
+      result should be(StartResult.Started)
+      waits should be(1)
+      asks.get should be(6)
+
+  atest("startWhenSwept gives up at its limit with the stores it waited for"):
+    given ExecutionContext = executionContext
+    var waits = 0
+    for
+      _ <- setup()
+      _ = net.sweptStores = _ != ordinary(1)
+      result <- TransferStarter.startWhenSwept(client, ordinary(0), net.secondDeviceId, 1.milli, 20.millis,
+                  () => waits += 1)
+      src <- statusOf(sourceId, ordinary(0))
+    yield
+      result should be(StartResult.CatchingUp(Set(ordinary(1))))
+      waits should be(1)
+      net.takeSweptAsks().size should be >= 4
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+
+  atest("startWhenSwept stops waiting at any other result"):
+    given ExecutionContext = executionContext
+    var waits = 0
+    for
+      _ <- setup()
+      _ = net.sweptStores = _ => false
+      result <- within(30.seconds, "startWhenSwept"):
+                  TransferStarter.startWhenSwept(client, ordinary(0), net.secondDeviceId, 1.milli, 1.hour, () =>
+                    waits += 1
+                    client.transferStore(ordinary(1), net.thirdDeviceId))
+    yield
+      result should be(StartResult.Rejected)
+      waits should be(1)
 
   private class FakeClock(var t: Long):
     def now(): Long = t

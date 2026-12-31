@@ -86,7 +86,7 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
     val m = send(from, endpointOf(to), 4)
     next(to) shouldBe m
 
-  test("a restarted client hears messages to its new endpoint"):
+  test("a restarted client hears messages to its new endpoint, and not those to its old one"):
     val port = freeUdpPort()
     val creds = credentials()
     val from = fx.client()
@@ -95,9 +95,14 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
     val m1 = send(from, old)
     next(first) shouldBe m1
     first.net.closeForTests()
+    eventually("the connection to the stopped client is forgotten")(from.net.peerConnectionsForTests == 0)
     val second = listener(port, creds)
+    send(from, old)
+    from.net.awaitPendingMessagesSent(LoadProbe.scale(5.seconds)) shouldBe true
+    eventually("the message to the old endpoint has a connection")(second.net.inboundConnectionCount == 1)
     val m2 = send(from, endpointOf(second), 4)
     next(second) shouldBe m2
+    second.handler.total shouldBe 0
 
   test("a message for another client, or with too much data, is dropped"):
     val to = listener(cfg = patient)
@@ -124,16 +129,18 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
     ch.closeFuture().await(AwaitMillis) shouldBe true
     to.handler.total shouldBe 0
 
-  test("a store response sent back over a connection to a peer client is not delivered and closes it"):
+  test("nothing sent back over a connection to a peer client is delivered, and it closes the connection"):
     val certificateId = UUID.randomUUID()
     val peer = QuicTestPeer.server(QuicTls.serverContext(credentials(certificateId)), patient)
     peers ::= peer
-    val from = fx.client(cfg = patient)
-    send(from, ClientEndpoint(ClientId(UUID.randomUUID()), certificateId, "127.0.0.1", peer.localAddress.getPort))
-    peer.awaitReceived()
-    QuicTestPeer.sendStream(peer.connections.peek(), forgedResponse(from.net.clientId))
-    eventually("the connection is forgotten")(from.net.peerConnectionsForTests == 0)
-    from.handler.total shouldBe 0
+    for reply <- List[ClientId => Message](forgedResponse, message(_)) do
+      val from = fx.client(cfg = patient)
+      peer.connections.clear()
+      send(from, ClientEndpoint(ClientId(UUID.randomUUID()), certificateId, "127.0.0.1", peer.localAddress.getPort))
+      peer.awaitReceived()
+      QuicTestPeer.sendStream(peer.connections.peek(), reply(from.net.clientId))
+      eventually("the connection is forgotten")(from.net.peerConnectionsForTests == 0)
+      from.handler.total shouldBe 0
 
   test("a frame larger than a message can need closes the connection"):
     val to = listener(cfg = patient)
@@ -166,7 +173,7 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
     to.net.inboundConnectionCount shouldBe 1
 
   test("a send to an address nobody listens on returns and leaves nothing behind"):
-    val from = fx.client(cfg = fx.config.copy(handshakeTimeout = 200.millis))
+    val from = fx.client(cfg = fx.config.copy(handshakeTimeout = LoadProbe.scale(1.second)))
     val nowhere = ClientEndpoint(ClientId(UUID.randomUUID()), UUID.randomUUID(), "127.0.0.1", freeUdpPort())
     noException should be thrownBy send(from, nowhere)
     from.net.peerConnectionsForTests shouldBe 1
@@ -185,7 +192,7 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
 
   test("a peer that crashed is forgotten, and sends to it throw nothing"):
     val to = listener()
-    val from = fx.client(cfg = fx.config.copy(handshakeTimeout = 200.millis))
+    val from = fx.client()
     val endpoint = endpointOf(to)
     val m = send(from, endpoint)
     next(to) shouldBe m

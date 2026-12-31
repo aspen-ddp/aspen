@@ -27,6 +27,9 @@
 - `ClientGossip` is the one `Gossip` message applications send (`AspenClient.sendGossip`); the others are hosts'
   announcements. It reaches the client through `MessageHandler.onClientGossipReceived`, on hosts too, and is never
   retransmitted by `GossipRetransmitter`
+- `ClientMessage` goes directly from one client to another that listens (`AspenClient.sendClientMessage`), never through
+  a host. It reaches the client through `MessageHandler.onClientMessageReceived`. It names the intended `ClientId`, so a
+  process that took over an address drops its predecessor's messages
 - Low-level networking dealing with things like network endpoints, transport protocols, and the like are mostly 
   handled by the networking plugin.
 - The Network Layer is pluggable via `common.network.NetworkPlugin`. QUIC is the only plugin

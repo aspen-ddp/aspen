@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.aspen.common.network.implementations.quic
 
 import io.netty.util.ResourceLeakDetector
-import io.github.aspen_ddp.aspen.client.{AspenClient, GossipListener, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ClientEndpoint, ClientListenConfig, ClientMessageListener,
+  GossipListener, Transaction}
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Main}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.Replication
@@ -77,6 +78,11 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
 
   /** Bootstraps a system into a temp directory, starts its host, opens a client, runs `fn`, and tears it all down */
   private def withSystem(fn: (AspenClient, Main.RunningHost) => Unit): Unit =
+    withListeningSystem(None)((client, host, _) => fn(client, host))
+
+  /** As `withSystem`, with the client listening as `listen` says. `fn` also gets the session, to open more clients */
+  private def withListeningSystem(listen: Option[ClientListenConfig])
+                                 (fn: (AspenClient, Main.RunningHost, ClientSession) => Unit): Unit =
     val tmp = os.temp.dir(prefix = "aspen-quic-e2e")
     try
       val (dataPort, httpPort, storeTransferPort) = freePorts()
@@ -94,13 +100,13 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
         host.network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe QuicConfig().eventLoopThreads
 
         val session = ClientSession.open(tmp / "aspen-client-config.yaml", None)
-        val (client, network, _) = ClientSession.createAspenClient(session)
+        val (client, network, _) = ClientSession.createAspenClient(session, clientListen = listen)
         try
           network shouldBe a [QuicNet]
           network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe 1 // a client command's single loop
           network.startIoThread(client)
           awaitLoadFloors(host.host)
-          fn(client, host)
+          fn(client, host, session)
         finally
           stopClient(client, network)
       finally
@@ -198,6 +204,51 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     roundTrip(0): (client, dp) =>
       Await.result(client.readRange(dp, 4096, Some(4096)), Timeout).data.size shouldBe 0
       Await.result(client.readRanges(dp, List((0, 512), (8192, 512))), Timeout).map(_.data.size) shouldBe List(0, 0)
+
+  test("a client and a host's client reach a listening client at the endpoint it stored in Aspen"):
+    val listen = ClientListenConfig("127.0.0.1", QuicNetFixture.freeUdpPort())
+    withListeningSystem(Some(listen)): (client, running, session) =>
+      given ExecutionContext = client.clientContext
+
+      val messageType = UUID.randomUUID()
+      val heard = new java.util.concurrent.LinkedBlockingQueue[Seq[Byte]]()
+      client.registerClientMessageListener(new ClientMessageListener:
+        val messageTypes: Set[UUID] = Set(messageType)
+        def onClientMessageReceived(t: UUID, data: Array[Byte]): Unit = heard.add(data.toSeq))
+
+      // The host updates the Radicle too, so a commit can collide with it and abort.
+      // As in roundTrip, each attempt has a key of its own
+      def publish(n: Int): Future[Key] =
+        val key = Key(UUID.randomUUID())
+        client.transact: tx =>
+          tx.replaySafe("test")
+          tx.update(Radicle.pointer, None, None, List(KeyValueUpdate.DoesNotExist(key)),
+            List(Insert(key, client.clientEndpoint.get.toArray)))
+          Future.successful(key)
+        .recoverWith:
+          case _: io.github.aspen_ddp.aspen.client.TransactionAborted if n < 5 => publish(n + 1)
+      val key = Await.result(publish(1), Timeout)
+
+      def published(c: AspenClient): ClientEndpoint =
+        var found: Option[ClientEndpoint] = None
+        QuicNetFixture.eventually("the endpoint can be read", Timeout.toMillis):
+          found = Await.result(c.read(Radicle.pointer), Timeout).contents.get(key)
+            .map(v => ClientEndpoint.fromArray(v.value.bytes))
+          found.isDefined
+        found.get
+
+      def shouldReach(c: AspenClient, data: Byte): Unit =
+        c.sendClientMessage(published(c), messageType, Array(data))
+        heard.poll(Timeout.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS) shouldBe Seq(data)
+
+      val (other, network, _) = ClientSession.createAspenClient(session)
+      try
+        network.startIoThread(other)
+        other.clientEndpoint shouldBe None
+        shouldReach(other, 1)
+      finally
+        stopClient(other, network)
+      shouldReach(running.client, 2)
 
   test("gossip travels between a client and a client inside a host"):
     withSystem: (client, running) =>

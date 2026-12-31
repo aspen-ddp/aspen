@@ -758,7 +758,8 @@ system is bootstrapped.
 
 Hosts use a gossip protocol to track which of them are online and to spread news such as a DataStore having moved.
 Applications may use it to send small, best-effort messages to all other clients, to invalidate caches for example. See
-“Gossip” in the [Usage Guide](UsageGuide.md#gossip).
+“Gossip” in the [Usage Guide](UsageGuide.md#gossip). A client may also listen for messages that other clients send
+directly to it. See “[Client-to-Client Messages](UsageGuide.md#client-to-client-messages)”.
 
 Most people that have spent much time with real-world, large-scale distributed systems realize that 
 you can’t rely on direct communication with network endpoints for correctness. Machines go offline, 

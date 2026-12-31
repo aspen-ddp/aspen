@@ -76,6 +76,7 @@ functions.
 * Provides the ability to register DurableTasks
 * Provides a BackgroundTaskManager for scheduling polling operations and other periodic operations
 * Sends and receives [gossip](#gossip): small best-effort messages to every other client
+* Sends and receives [client-to-client messages](#client-to-client-messages): the same, directly to one other client
 * Writes to and reads from the [system event log](#system-event-log)
 
 AspenClient also provides a few convenience mechanisms that continually retry operations in the
@@ -373,6 +374,64 @@ block for long, since the client's own reads and transactions run on the same fe
 client.
 
 This example runs as a test (`src/test/scala/io/github/aspen_ddp/aspen/examples/GossipSuite.scala`).
+
+### Client-to-Client Messages
+A client can send a small message directly to another client that listens for them. Long-lived clients, such as the
+gateways of one service, use this to tell each other to look for new state now rather than at their next poll. Unlike
+[gossip](#gossip), which every host and every client receives, a message goes only to the client it is sent to. Use
+gossip for rare news of interest to everyone, and these messages for frequent news to peers you know.
+
+A client listens only if it is created with a `ClientListenConfig`, which names the address and UDP port other clients
+reach it at. It then has a `ClientEndpoint`. Store it in Aspen wherever your application keeps track of its clients:
+
+```scala
+val (client, network, radicle) = ClientSession.createAspenClient(session,
+  clientListen = Some(ClientListenConfig("gateway-1.example.com", 4100)))
+
+val bytes = client.clientEndpoint.get.toArray // store these, and read them back with ClientEndpoint.fromArray
+```
+
+Any client can send to that endpoint, whether or not it listens itself, and so can the clients inside hosts:
+
+```scala
+// One fixed random UUID per message type, the same in every process
+val WorkAdded = UUID.fromString("0d6c1b7e-3a52-4d0b-9f0e-6f1f5c1d2a94")
+
+// The guarantee: work is found within 30 seconds, whether or not a message arrives
+client.backgroundTaskManager.scheduleNonConcurrentPollingTask("work queue", 30.seconds):
+  takeWork()
+
+// The shortcut: a message has this client look now. takeWork may run while an earlier call still does
+client.registerClientMessageListener(new ClientMessageListener:
+  val messageTypes: Set[UUID] = Set(WorkAdded)
+  def onClientMessageReceived(messageType: UUID, data: Array[Byte]): Unit =
+    takeWork())
+
+// Call only after the transaction that added the work has committed. `peers` are the endpoints the clients of this
+// service have stored in Aspen. Our own may be among them: a message to it is dropped
+def announceWork(peers: List[ClientEndpoint]): Unit =
+  peers.foreach(client.sendClientMessage(_, WorkAdded, Array[Byte]()))
+```
+
+Delivery is best-effort, and code using these messages has to be written with that in mind:
+
+* **Messages can be lost, delayed and reordered, and the sender is never told.** Keep polling as the guarantee. A message
+  only makes the news arrive sooner.
+* **An endpoint is valid for one run of the client.** Publish it again at every start. Messages to an old one are lost.
+* **Send only after the transaction commits.** A receiver acting on an earlier message would re-read the old state.
+* **Prefer messages that say "re-read this" to ones carrying new values.** A late value would put old state back.
+* **Combine bursts.** One message can announce many changes. While 1024 messages wait for a client's listeners or run in
+  them, further ones are dropped.
+* **Peers need an open UDP path to the listening port.** Nothing is relayed. Behind a port mapping, give the outside port
+  as `advertisedPort`.
+* **Any client with credentials for the system can send any message type.** Treat the data as untrusted input.
+* **Messages are limited to 8 KiB of data.** `sendClientMessage` refuses more.
+* **A short-lived process must let its messages leave before it exits**, by calling
+  `NetworkPlugin.awaitPendingMessagesSent` and then `shutdown`.
+
+Listeners run on the client's ExecutionContext, under the same rules as gossip listeners.
+
+This example runs as a test (`src/test/scala/io/github/aspen_ddp/aspen/examples/ClientMessageSuite.scala`).
 
 ### System Event Log
 Every Aspen system contains an event log that applications can write to and read from. An event consists of a timestamp,

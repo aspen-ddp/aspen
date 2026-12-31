@@ -102,23 +102,29 @@ object ClientSession:
   private def createClientNetwork(bootstrapConfig: BootstrapConfig.Config,
                                   onRefresh: (String, BootstrapConfig.Config) => Unit,
                                   tls: TlsCredentials,
-                                  onetworkCacheDir: Option[os.Path]): (NetworkBridge, NetworkPlugin) =
+                                  onetworkCacheDir: Option[os.Path],
+                                  clientListen: Option[ClientListenConfig]): (NetworkBridge, NetworkPlugin) =
     val bridge = new NetworkBridge
     val cache: NetworkCache = onetworkCacheDir match
       case Some(dir) => NetworkCache.open(dir, bootstrapConfig.aspenSystemId)
       case None => NetworkCache.NoCache
     requireQuic(Quic.isAvailable, Quic.unavailabilityCause())
     val net = new QuicNet(bootstrapConfig, onRefresh, None, None, HeartbeatPeriod, bridge, tls, ClientQuicConfig,
-      networkCache = cache)
+      networkCache = cache, clientListen = clientListen)
     onetwork = Some(net)
     (bridge, net)
 
   /** Builds the client every client command uses. Bootstrap configs the network refreshes while
    *  the client runs -- amoebafs runs indefinitely -- keep the cached host list current too.
+   *
+   *  With `clientListen` the client listens for messages from other clients (`AspenClient.sendClientMessage`) and has a
+   *  `clientEndpoint`. A java.net.BindException reports a port already in use.
    */
   def createAspenClient(session: ClientSession,
                         onetworkCacheDir: Option[os.Path] = None,
-                        userTypeFactories: List[RegisteredTypeFactory] = Nil): (AspenClient, NetworkPlugin, KeyValueObjectPointer) =
+                        userTypeFactories: List[RegisteredTypeFactory] = Nil,
+                        clientListen: Option[ClientListenConfig] = None)
+      : (AspenClient, NetworkPlugin, KeyValueObjectPointer) =
     // Compared against what was last written rather than what the session started with, so a
     // host set that moves and then moves back is written both times. Refreshes are serialized
     // on the reference so two cannot both compare against the same stale config.
@@ -132,7 +138,7 @@ object ClientSession:
                                      session.clientConfig.credentials.certificate,
                                      session.clientConfig.credentials.privateKey)
 
-    val (bridge, network) = createClientNetwork(session.bootstrapConfig, onRefresh, tls, onetworkCacheDir)
+    val (bridge, network) = createClientNetwork(session.bootstrapConfig, onRefresh, tls, onetworkCacheDir, clientListen)
     buildClient(session.bootstrapConfig, bridge, network, userTypeFactories, startStallDetectors = true)
 
   /** Builds a client on an existing network and connects `bridge` to it. Hosts use this with their own network. */

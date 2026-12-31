@@ -25,6 +25,11 @@
 - Client gossip: a client sends `ClientGossip` to all its relays, since one may have died unnoticed, on the caller's
   thread so that `awaitPendingMessagesSent` covers it. Arriving directly at a host it is a submission: the host spreads
   it through membership and to its subscribers. Other gossip arriving directly at a host is ignored
+- Client-to-client connections (`QuicConnection.peerClient`): a client given a `ClientListenConfig` binds a server port,
+  and `QuicNet.peerConnections` holds outbound connections by `ClientEndpoint`. Peers are trusted less than hosts: only
+  the listening end accepts messages, only `ClientMessage`, in frames of at most `PeerFrameBytes`; anything else closes
+  the connection, or a peer could forge store responses. No keepalives, so unused ones close at the idle timeout. Losses
+  are logged at debug
 - Stale host endpoint repair: after `peerQueryDelay` (2 min) of failed dials to a host reported online, it asks
   `peerQueryFanout` (3) peers (clients ask their relays). Newer answers replace the entry.
 - Envelopes carry the intended HostId. A host receiving one meant for another HostId drops it and replies `WrongHost`

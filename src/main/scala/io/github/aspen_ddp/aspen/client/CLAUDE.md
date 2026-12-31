@@ -56,6 +56,13 @@
   make things faster; a cache invalidated by gossip also needs an expiry time. Every message reaches every host and
   client, so use it for rare events only. User rules: `docs/UsageGuide.md` "Gossip", kept compiling by `examples/GossipSuite`
 
+### Client-to-client messages
+- `sendClientMessage(endpoint, messageType, data)` and `registerClientMessageListener`: small (8 KiB) best-effort
+  messages directly to one listening client. A client listens when created with a `ClientListenConfig`, and its
+  `clientEndpoint` (address, certificate UUID and per-process `ClientId`) is a value applications store themselves:
+  there is no directory of clients. `ClientMessageDispatcher` drops messages past 1024 waiting ones. User rules:
+  `docs/UsageGuide.md` "Client-to-Client Messages", kept compiling by `examples/ClientMessageSuite`
+
 ### System event log
 - `logSystemEvent`, `prepareSystemEventLogEntry(ies)` (inside the caller's transaction), `readSystemEvents(from, to,
   limit, timeout)` (one deadline for the whole read, default 60 s, failing `SystemEventLogReadTimeout`),

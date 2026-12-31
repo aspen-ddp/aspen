@@ -9,6 +9,10 @@
   `ASPEN_SYSTEM`, then an upward search for `aspen-client-config.yaml`. No persistent "current system", by design
 - Transaction rules every caller must follow (pin rule, one update per object, store new pointers) are in the root
   CLAUDE.md; builder internals in `internal/transaction/CLAUDE.md`
+- Pools are managed only through pool groups: `createStoragePoolGroup`, `createStoragePool(groupId)`,
+  `assignPoolGroup`/`unassignPoolGroup`, `movePoolGroupToSet`, `setStoragePoolGroupPurpose`, and lookup by name, state
+  and list. Assigning and moving complete once recorded; existing pools follow in the background
+  (`common/metadata/CLAUDE.md`)
 - Object size: every object is capped at 8 MiB (`common.SizeLimits.MaxObjectBytes`), on top of any pool or group
   `maxSliceSize`. `StoragePool.maxObjectSize`/`ObjectAllocator.maxObjectSize` are always `Some`, never above the
   cap; `TransactionBuilder` throws `ObjectSizeLimitExceeded` past it, and for a new KV object checks its initial
@@ -39,13 +43,13 @@
   `docs/diagnosing-slow-operations.md`; mechanism: `internal/CLAUDE.md`
 
 ### Name registries
-- `client.registries.Registry` (name-to-id maps such as pool, group and device-set names, each a TKVL). `get`
-  confirms a miss with a settled read (`settledReader` through `KVObjectRootManager.readWith`): an ordinary read can
-  miss a registration that committed but no store has applied, as when the registering process learned the commit
+- `client.registries.Registry` (name-to-id maps such as pool, pool-group, group and device-set names, each a TKVL).
+  `get` confirms a miss with a settled read (`settledReader` through `KVObjectRootManager.readWith`): an ordinary read
+  can miss a registration that committed but no store has applied, as when the registering process learned the commit
   from the votes and exited before the leader resolved it, and another process looks the name up at once (seen with
   `aspen create-pool` followed by a lookup). A hit costs nothing more; a true miss waits out the lock holders of the
-  node its first replies showed. `scan` (all lists of pools, hosts, groups and device sets) always reads settled, as it
-  cannot tell a miss
+  node its first replies showed. `scan` (all lists of pools, pool groups, hosts, allocation groups and device sets)
+  always reads settled, as it cannot tell a miss
 - `prepareUnregister` (`AspenClient.prepareUnregisterId`) removes a name inside the caller's transaction, only while it
   holds the expected value: a settled read decides, and the delete (through the ordinary tree) requires the revision
   read, which is the pin. There is no non-transactional form

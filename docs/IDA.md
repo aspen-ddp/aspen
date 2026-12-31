@@ -2,8 +2,8 @@
 
 Every StoragePool has an Information Dispersal Algorithm, or IDA. The IDA decides how each object in the pool is
 turned into the *slices* that the pool's DataStores hold, and how the object is put back together when it is read.
-The IDA is fixed when the pool is created, so it is worth choosing carefully. This guide explains the three IDAs
-Aspen offers, compares them, and then describes how each one encodes objects.
+The IDA is fixed when the pool's pool group is created, so it is worth choosing carefully. This guide explains the
+three IDAs Aspen offers, compares them, and then describes how each one encodes objects.
 
 * [Choosing an IDA](#choosing-an-ida): the summary, for readers who only want the recommendation
 * [Forward Error Correction](#a-primer-on-forward-error-correction) and
@@ -308,8 +308,8 @@ whole set of slices is restored and gathered.
 
 #### Choosing the cell size
 
-The cell size is set when the pool is created (`--cell-size`, default 16, minimum 8 so the trailer fits in one cell).
-It trades space against CPU:
+The cell size is set when the pool group is created (`--cell-size`, default 16, minimum 8 so the trailer fits in one
+cell). It trades space against CPU:
 
 * Each object wastes up to a row of space, `width * cellSize` bytes in total, so small cells suit small objects. See
   the table [above](#object-size-and-randomaccessreedsolomon).

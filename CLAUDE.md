@@ -41,6 +41,9 @@ Further design docs: `docs/superpowers/specs/archive/` (dated designs), `docs/sa
   format, identified by index within their StoragePool. Backends are pluggable: RocksDB, in-memory Map, FSIF
 - **StoragePools**: identified by UUID, a fixed IDA, and exactly IDA-width DataStores. Objects allocated in the pool
   are dispersed across its stores
+- **StoragePoolGroups**: the operators' layer over pools. A pool group fixes the settings of all its pools, and names
+  the allocation groups and device set they are assigned to. Every pool is created in one. Changed assignments reach
+  existing pools through a durable task. The data path reads only the pools' own state
 - **AllocationGroups**: allocate from member pools and child groups. `maxSliceSize` is the source of truth for
   object-size limits below the global 8 MiB cap (`common.SizeLimits.MaxObjectBytes`), which every pool and group
   also enforces (the 8 MiB and 32 MiB per-store transaction caps come from the current implementation, mainly the

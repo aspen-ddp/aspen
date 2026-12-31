@@ -1,10 +1,11 @@
 ### System metadata objects
 These are the persisted state objects for pools, pool groups, allocation groups, hosts, storage devices and device
 sets. Each kind has a tree in the Radicle (`StoragePoolsTreeKey`, `StoragePoolGroupsTreeKey`,
-`AllocationGroupsTreeKey`, `HostsTreeKey`, `StorageDevicesTreeKey`, `StorageDeviceSetsTreeKey`), and all of them live in the bootstrap pool. Every one is protobuf-encoded through
-`Codec`. Changes are read-modify-write transactions guarded by a `KeyRevision` on the state key (KV objects) or by
-the object revision (DataObjects), so a racing writer aborts rather than overwrites. Hosts poll these objects and act
-on changes: administration means writing desired state here, not sending messages.
+`AllocationGroupsTreeKey`, `HostsTreeKey`, `StorageDevicesTreeKey`, `StorageDeviceSetsTreeKey`), and all of them live
+in the bootstrap pool. Every one is protobuf-encoded through `Codec`. Changes are read-modify-write transactions
+guarded by a `KeyRevision` on the state key (KV objects) or by the object revision (DataObjects), so a racing writer
+aborts rather than overwrites. Hosts poll these objects and act on changes: administration means writing desired state
+here, not sending messages.
 
 #### Fixed ids (`fixed_ids`)
 - Radicle `UUID(0,0)`, bootstrap pool `(0,1)`, bootstrap device `(0,2)`, bootstrap host `(0,3)`, bootstrap device
@@ -28,6 +29,7 @@ on changes: administration means writing desired state here, not sending message
   limit converted through the IDA and capped at `MaxObjectBytes`
 - `isMetadataPool` is fixed at creation. `allocationGroups` lists the groups the pool belongs to (kept in step with
   the groups' member lists by `AllocationGroupState.addPool`/`removePool`)
+- `poolGroup` is the pool group it belongs to, for life. The pool keeps its own copy of the settings and assignments
 - `storageDeviceSet` is the set its stores are placed in; `migration` (`InProgress`, then `Complete`, which persists
   as the record of the last migration) tracks a move to another set by `MigratePoolToSetDurableTask`
 - Metadata layout: an ordinary pool's ErrorTree/AllocationTree/UnackedCommits trees live in a metadata pool reached
@@ -61,6 +63,22 @@ on changes: administration means writing desired state here, not sending message
   in the Radicle (`DefaultStoragePoolMetadataAllocator`, `AspenClient.getDefaultMetadataGroupId`).
   `createStoragePoolGroup(..., metadataGroup)` defaults to it; its `isMetadataPool` and CLI
   `create-pool-group --metadata`, `create-pool-group --metadata-group`, `create-allocation-group --metadata` build on it
+
+#### StoragePoolGroupState (DataObject)
+- The settings and assignments shared by a group of pools, entered once by the operator. Registry namespace
+  `pool-group`. Every pool belongs to exactly one, and there is no other way to create, assign or migrate a pool
+- Fixed at creation: `name`, `ida`, `maxSliceSize`, `backendConfig`, `maximumStoreSize`, `isMetadataPool`,
+  `metadataGroup` (resolved to an id even when defaulted; `None` when the pools' trees live in the bootstrap pool) and
+  `allocationBitmaps`. As settings never change, `AllocationGroupState.checkPoolGroup` passing once holds for every
+  present and future pool. Other settings need another pool group
+- Changeable: `purpose` (never blank), `allocationGroups`, `storageDeviceSet`. Kept by the system: `pools` (in order of
+  creation), `nextSequence` (never reused) and `updateTaskRunning`
+- It holds desired state; the pools hold what has taken effect. Likewise `poolGroups` on allocation groups and device
+  sets lists what is assigned, while `members` and `assignedPools` list the pools that have followed. The two differ
+  while the update task runs, and progress is computed by comparing them, never stored. The running system (data path,
+  allocation, rebalancing, repair) reads only the pools' side and must not come to depend on the pool group
+- Bootstrap creates `aspen-bootstrap`, whose only pool ever is the bootstrap pool (`BootstrapPoolGroupIsFull`), and
+  `aspen-metadata`, which holds `aspen-metadata-1` and accepts more
 
 #### Creating a pool from a pool group
 - `AspenClient.createStoragePool(groupId)` is one transaction: it overwrites the pool group at the revision its settings,
@@ -118,8 +136,8 @@ on changes: administration means writing desired state here, not sending message
 #### StorageDeviceSetState (DataObject)
 - Hierarchical grouping of physical storage, parallel to AllocationGroupState. `level` 0 holds `memberDevices`
   only; `level` >= 1 holds `memberSets` only. `parent` is documented but not enforced or maintained
-- `assignedPools` lists the pools placed in it; `pendingTransfers` (store, from, to) is the set's rebalance plan
-  (`common.rebalancing.SetRebalanceDurableTask`)
+- `assignedPools` lists the pools placed in it, `poolGroups` the pool groups assigned to it; `pendingTransfers` (store,
+  from, to) is the set's rebalance plan (`common.rebalancing.SetRebalanceDurableTask`)
 - Only level-0 sets hold devices: `moveDevice` moves a device between level-0 sets in one transaction (device state,
   target set, old set; self-healing if the old set did not list it) and refuses a tombstoned device
 - Selection walks downward: `selectDevicesForPool` (level 1+ spreads the request round-robin across member sets),

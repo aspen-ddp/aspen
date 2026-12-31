@@ -447,6 +447,7 @@ metadata needed to define and operate the system. Specifically, that metadata in
 * Host Machines
 * Storage Devices
 * Storage Pools
+* Storage Pool Groups
 * Storage Device Sets
 * Allocation Groups
 
@@ -456,7 +457,8 @@ UUIDs.
 
 Bootstrapping also creates a second pool, “aspen-metadata-1”, and an Allocation Group
 containing it, “aspen-default-storage-pool-metadata”. They hold the trees that track the content of all the other
-pools. See Metadata Pools below.
+pools. See [Metadata Pools](#metadata-pools) below. Each of the two pools belongs to a Storage Pool Group of its own,
+“aspen-bootstrap” and “aspen-metadata”.
 
 #### Host Machines
 Storing the list of hosts that comprise the system within the system itself does lead to a 
@@ -501,6 +503,7 @@ nothing is moved off of a Hung device automatically.
 
 #### Storage Pools
 The metadata entries for StoragePools contain the following items:
+* Storage Pool Group Id the pool belongs to
 * IDA
 * Optional maximum slice size (fixed at creation)
 * Storage Device Set Id the pool is assigned to
@@ -524,7 +527,7 @@ Maximum DataStore size and current usage is a fuzzy issue. The only hard limit i
 cannot exceed the size of the physical media backing them. In Aspen, DataStores are either completely 
 healthy or completely lost. There is no concept of partial failure, it’s all or nothing. So 
 DataStores cannot logically straddle physical media. The “maximum size” in the StoragePool’s metadata 
-is a soft limit and it can be changed on the fly.
+is a soft limit. Like the pool's other settings, it is fixed by the pool's Storage Pool Group.
 
 In practical terms, DataStores should generally be kept small compared to the size of the backing 
 media. 10% is a good rule of thumb. The reason for this is to facilitate rebalancing efforts where 
@@ -547,12 +550,12 @@ entry of at most half a CRL file, so the per-store cap sets the minimum size of 
 [Implementation](#implementation)). They could be raised in future releases; they are not limits of the design.
 
 Below the 8 MiB cap, limits are expressed per slice. `maxSliceSize` is the most any one DataStore holds for one
-object. A pool may declare one at creation (`createNewStoragePool`, or `--max-slice-size` on `create-pool`), and its
-backend may impose its own, such as an FSIF pool's segment size. Each store enforces the smaller of the two, read from
-its own config file. An allocation group may declare one too (`createAllocationGroup`, or `--max-slice-size` on
-`create-allocation-group`). A group's limit is a floor its members must meet: a pool or group may join only if it has
-no limit or one at least as large, so an allocation sized for the group fits whichever member is chosen. An
-unlimited group accepts only unlimited members. All of these limits are fixed at creation.
+object. A pool may declare one, which comes from its pool group (`createStoragePoolGroup`, or `--max-slice-size` on
+`create-pool-group`), and its backend may impose its own, such as an FSIF pool's segment size. Each store enforces the
+smaller of the two, read from its own config file. An allocation group may declare one too (`createAllocationGroup`, or
+`--max-slice-size` on `create-allocation-group`). A group's limit is a floor its members must meet: a pool or group may
+join only if it has no limit or one at least as large, so an allocation sized for the group fits whichever member is
+chosen. An unlimited group accepts only unlimited members. All of these limits are fixed at creation.
 
 Pools and allocators report the largest object they accept as `maxObjectSize`. It is exact to the byte, at most
 8 MiB, and derived from the slice limit by the IDA (`k` is the read threshold):
@@ -595,18 +598,18 @@ There are three reasons for this arrangement.
   traffic would grow with the size of the whole system.
 * **Scaling and placing metadata independently.** Metadata pools are organized into metadata Allocation Groups, which
   accept only metadata pools and other metadata groups. When a pool is created, its trees are allocated from the
-  default metadata group unless another is specified. As the system grows, metadata capacity is added by creating
-  another metadata pool and adding it to the group. Metadata pools can be placed on faster devices than the data they
-  describe, since they take a write for every allocation. A separate group can also keep a site's metadata at that
-  site.
+  default metadata group unless its pool group names another. As the system grows, metadata capacity is added by
+  creating another metadata pool in a pool group that is assigned to the metadata group. Metadata pools can be placed
+  on faster devices than the data they describe, since they take a write for every allocation. A separate group can
+  also keep a site's metadata at that site.
 * **Ending missed-update chains.** Recording a missed update is itself a transaction, and that transaction can miss a
   store too. The layout is a strict hierarchy, so an error tree entry about a pool is always written one level closer
   to the bootstrap pool. A chain of missed updates therefore walks downward and ends at the bootstrap pool. Only there
   does a pool's tree live in the pool itself, so only there is missed-update tracking turned off (see
   [Recovering From Missed Transactions](#recovering-from-missed-transactions)). Allowing a pool's trees in the same pool,
   or in a cycle of pools, could produce an endless chain of entries. Every path that could build such a layout is
-  refused: whether a pool or group is for metadata is fixed when it is created, and a pool or group may join only a
-  group of the same kind.
+  refused: whether a pool group or allocation group is for metadata is fixed when it is created, and a pool or group
+  may join only a group of the same kind.
 
 Metadata pools are as critical as the pools that depend on them. Without its metadata, a pool cannot record new
 allocations or rebuild a lost DataStore, so metadata pools should be protected at least as well as the data they
@@ -647,6 +650,25 @@ mixing IDAs is almost always a mistake. `AllowAll` groups accept any member.
 Allocation groups track the approximate usage of all group members and employs a weighted selection 
 method when choosing a pool or group to allocate an object from. Pools and groups that are relatively 
 empty will receive proportionately more allocations than those that are more full.
+
+#### Storage Pool Groups
+Pools are fixed in width and small compared to the devices that hold them, so a system needs many, and more are created
+as it grows. A StoragePoolGroup lets the operators manage them together. It holds:
+* A description of what the pools are for
+* The settings of its pools: IDA, slice and store size limits, backend, and whether they are metadata pools
+* The AllocationGroups and the StorageDeviceSet the pools are assigned to
+* The list of its pools
+
+Every pool is created in a pool group and stays in it. The settings are fixed when the pool group is created, so all
+of its pools are always alike. A pool group with other settings may be assigned to the same AllocationGroup if that
+group's IDA and slice size rules allow it.
+
+The assignments may be changed. The pool group records what is wanted, and each pool's own metadata what has
+taken effect. A DurableTask compares the two and brings the existing pools into line, migrating at most one pool at a
+time to a new StorageDeviceSet. New pools follow the change from the start.
+
+Only the management of pools uses pool groups. Reads, transactions, allocation, rebalancing and repair work with the
+pools themselves.
 
 ### Durable Services
 DurableTasks are good for defining multi-step operations that can recover from crashes. However, 
@@ -725,11 +747,11 @@ robust against the destruction of individual trees.
 
 In Botany, the radicle is the first part of the seedling to emerge from the seed. Correspondingly in 
 Aspen, the Radicle is the root object from which all others can be found. The Radicle stores the root 
-node for the HostMachine, StorageDevice, StoragePool, StorageDeviceSet, and AllocationGroup TKVL 
-trees along with a TKVLs for a general purpose NameRegistry which maps namespaced names to UUIDs and 
-a general purpose ObjectRegistry which maps UUIDs to ObjectPointers. Applications built on top of 
-Aspen may use these two registries to obtain references to their distributed data structures without 
-needing to modify the Radicle directly.
+node for the HostMachine, StorageDevice, StoragePool, StoragePoolGroup, StorageDeviceSet, and 
+AllocationGroup TKVL trees along with a TKVLs for a general purpose NameRegistry which maps namespaced names to UUIDs
+and a general purpose ObjectRegistry which maps UUIDs to ObjectPointers. Applications built on top of Aspen may use
+these two registries to obtain references to their distributed data structures without needing to modify the Radicle
+directly.
 
 # Implementation
 Several languages were tried for implementing Aspen but Scala ultimately won out in the end. The 

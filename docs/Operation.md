@@ -41,12 +41,11 @@ pool with the same IDA, `aspen-metadata-1`, which keeps track of the content of 
 pools you create later (see [Metadata Pools](#metadata-pools)). This is the basis from
 which the deployment will grow. To expand the system, add new hosts and new storage devices.
 
-The `<address>` argument is needed to facilitate the expansion of the system. It is combined with
-the host's `http-port` (default 4751, `--http-port`) to form the first entry in the client config's
-list of bootstrap hosts. The `<ida-type> <read-threshold> <write-threshold> <width>` arguments define
-the IDA of the bootstrap storage pool. More information on this can be found below in the section
-that describes creating new storage pools. A good general-purpose choice would be a read-threshold of
-10, a write-threshold of 12, and a width of 16.
+The `<address>` argument is needed to facilitate the expansion of the system. It is combined with the host's
+`http-port` (default 4751, `--http-port`) to form the first entry in the client config's list of bootstrap hosts. The
+`<ida-type> <read-threshold> <write-threshold> <width>` arguments define the IDA of the bootstrap storage pool. More
+information on this can be found below in [Storage Pools and Pool Groups](#storage-pools-and-pool-groups). A good
+general-purpose choice would be a read-threshold of 10, a write-threshold of 12, and a width of 16.
 
 To add a new host, copy `aspen-client-config.yaml` (see below) to the
 machine to be added and invoke the `aspen add-host` command. The CLI fetches the current bootstrap
@@ -149,18 +148,17 @@ application that appears to be stuck is usually waiting for a pool that has too 
 
 ## Operation
 
-Once the system is bootstrapped, the storage pools, allocation groups, and storage device
-sets will need to be created to support the application and runtime environment. How best
+Once the system is bootstrapped, the storage device sets, allocation groups, and pool groups
+will need to be created to support the application and runtime environment. How best
 to set up and manage this is currently and open-ended question. Given that Aspen is
 presently in the late alpha/early-beta stage, there isn't much practical experience 
 to guide decisions so a few trailblazers will be needed to figure this out.
 
-The rest of this section walks through the everyday tasks of growing a system: running hosts, adding
-hosts and storage devices, organizing devices into sets, and creating the pools and allocation groups
-your application stores its data in. The examples build a small system step by step. They assume the
-client config written by `bootstrap` has been copied to `~/aspen/aspen-client-config.yaml` on every
-machine you run commands from, and that commands are run from `~/aspen`, where client commands find
-it on their own (see "Selecting a system" above).
+The rest of this section walks through the everyday tasks of growing a system: running hosts, adding hosts and storage
+devices, organizing devices into sets, and creating the allocation groups and pools your application stores its data
+in. The examples build a small system step by step. They assume the client config written by `bootstrap` has been
+copied to `~/aspen/aspen-client-config.yaml` on every machine you run commands from, and that commands are run from
+`~/aspen`, where client commands find it on their own (see "Selecting a system" above).
 
 Most commands print the UUID of whatever they create. Names are usually more convenient, and most
 commands accept either. The `list-*` and `show-*` commands are useful for checking your work as you go:
@@ -170,6 +168,7 @@ aspen list-hosts
 aspen show-host bootstrap-host
 aspen list-devices bootstrap-host
 aspen list-device-sets 
+aspen list-pool-groups 
 aspen list-pools 
 aspen list-allocation-groups 
 ```
@@ -279,7 +278,7 @@ them may be found below.
 ### Storage Device Sets
 
 A storage device set is a named group of storage devices. Sets let you decide where each storage pool
-keeps its data. A pool is created on a set and spreads its DataStores across that set's devices. Sets are
+keeps its data. A pool is placed on a set and spreads its DataStores across that set's devices. Sets are
 usually organized by the kind of storage, by location, or by both. For example:
 
 * `ssd`: the fast NVMe drives, for the upper tiers of B-trees and other hot data
@@ -290,7 +289,7 @@ Sets have a **level**:
 * **Level 0** sets contain storage devices directly. Every device belongs to exactly one level-0 set.
   Level-0 sets are also where automatic rebalancing happens: Aspen moves DataStores between the devices
   in a level-0 set to keep their usage even.
-* **Level 1 and above** contain other sets of a lower level. A pool created on a higher-level set spreads
+* **Level 1 and above** contain other sets of a lower level. A pool placed on a higher-level set spreads
   its DataStores across all the sets inside it. For example, a level-1 set `us-hdd` that contains
   `sacramento-hdd`, `austin-hdd`, and `boston-hdd` lets one pool keep a copy of its data at each site.
 
@@ -359,9 +358,27 @@ changed in the `aspen-storage-device-config.yaml` file in the device's directory
 are created, which a running host does as soon as it finds the device. To change them, register the device while its
 host is stopped and edit the file before starting the host again.
 
-### Creating a Storage Pool
+### Storage Pools and Pool Groups
 
-A storage pool is where objects are actually stored. Each pool has:
+A storage pool is where objects are actually stored. Its DataStores should be small compared to the devices that hold
+them, so a system needs many pools, and more of them as it grows. Pools that hold the same kind of data
+should all have the same settings.
+
+A **pool group** takes care of that. You enter the settings once, when you create the pool group, and then create
+pools in it with a command that needs nothing but its name. A pool group also records what its pools are for, which
+allocation groups they belong to, and which devices they are on. Every pool belongs to exactly one pool group, and
+stays in it for good.
+
+The usual order for setting up storage for an application is:
+
+1. Create a storage device set and add devices to it, as described above.
+2. Create an [allocation group](#allocation-groups), which is what the application allocates its objects from.
+3. [Create a pool group](#creating-a-pool-group) on the device set, assigned to the allocation group.
+4. [Create the first pool](#creating-pools) in it.
+
+When more room is needed, months later perhaps, only step 4 is repeated.
+
+A pool group decides the following for all of its pools:
 
 * **An IDA**, which decides how each object is protected against data loss:
   * `replication`: every DataStore holds a full copy of each object. Simple and fast, but uses the most space.
@@ -381,7 +398,7 @@ A storage pool is where objects are actually stored. Each pool has:
   threshold and the width is how many DataStores can be unavailable while writes keep working. The gap
   between the read threshold and the write threshold is how many more can be lost for good without losing
   the most recent writes.
-* **A storage device set**: where the pool's DataStores live.
+* **A storage device set**: where the pools' DataStores live.
 * **A backend**: how the DataStores keep the objects on disk. `rocksdb` is the default and suits most pools.
   `fsif` is meant for large numbers of similarly sized data objects. See [FSIF Pools](#fsif-pools).
 
@@ -391,21 +408,6 @@ environment. Everything will work just fine on the bootstrap host with a single 
 If in doubt, a good general-purpose IDA is ReedSolomon with a read-threshold of 10, a write-threshold 
 of 12, and a width of 16.
 
-The command is `create-pool <pool-name> <ida-type> <width> <read-threshold> <write-threshold>
-<device-set-name> [maximum-store-size]`:
-
-```shell
-# Erasure coded across 16 SSDs: any 10 pieces rebuild an object, writes need 12
-aspen create-pool app-index reed-solomon 16 10 12 ssd
-
-# Five full copies on the HDD set: writes need 4, so a new object survives the loss of one of those
-aspen create-pool app-meta replication 5 3 4 hdd
-
-# Appendable, range-readable bulk data, with a soft 100 GiB per-store size limit
-aspen create-pool app-bulk random-access-reed-solomon 16 10 12 hdd \
-    107374182400
-```
-
 Note that the IDA choice needs to be guided by a blend of application design choices and operational
 environment considerations. Just because the chosen IDA provides random-access-reed-solomon, an
 application won't automatically be able to take advantage of the random-access capabilities of the
@@ -413,96 +415,31 @@ pool unless it is designed to do so. And, conversely, using a random-access-reed
 pools that will host large numbers of small objects, and KeyValue objects in particular, will almost
 always be a mistake. Make sure to read the [IDA guide](IDA.md) to understand the tradeoffs involved.
 
-Options:
-
-* `--max-slice-size <bytes>` caps how much of any one object a single DataStore holds, which in turn
-  caps the object size the pool accepts (see "Object Size Limits" in the [Usage Guide](UsageGuide.md)).
-  It is fixed when the pool is created.
-* `--cell-size <bytes>` sets the row cell size for `random-access-reed-solomon` (default 16).
-* `--metadata-group <group-name>` chooses the metadata group that keeps track of the pool's content. See
-  [Metadata Pools](#metadata-pools).
-* `--backend`, `--max-object-size`, `--segment-count` and `--allocation-bitmaps` select and size the backend. See
-  [FSIF Pools](#fsif-pools).
-
-Whatever the limits, no object may exceed 8 MiB, and no transaction may send more than 32 MiB to a single DataStore.
+Whatever the settings, no object may exceed 8 MiB, and no transaction may send more than 32 MiB to a single DataStore.
 Clients reject transactions over either cap when building them (see "Object Size Limits" in the
 [Usage Guide](UsageGuide.md)). Both caps come from the current implementation and could be raised in the future;
 they are not limits of the system's design.
-
-A pool works best when its set has at least as many devices, on as many different hosts, as its width.
-If there are fewer, some devices hold more than one of the pool's DataStores, so losing one device
-costs the pool more than one DataStore. A set with no devices cannot hold a pool at all. A pool can be
-moved to a different set later with `migrate-pool`.
-
-#### FSIF Pools
-
-An `fsif` DataStore is a flat file divided into fixed-size segments, each holding one object. It handles appends and
-small writes into large objects efficiently, which makes it the backend of choice for virtual disks and the
-content of files. It must be told how large the objects may be and how many of them each DataStore can hold:
-
-```shell
-# Objects of up to 5 MiB, at most 200,000 of them. Each DataStore uses up to about 100 GB
-aspen create-pool app-files random-access-reed-solomon 16 10 12 hdd \
-    --backend fsif --max-object-size 5242880 --segment-count 200000
-```
-
-Both values are fixed when the pool is created. Every object occupies a whole segment however small it is, so don't
-use these pools for objects of widely varying sizes. Key-value objects work but are inefficient. The file grows as needed
-and shrinks again when objects are deleted. If the device runs out of space, the DataStore holds its writes until
-space is available and continues to serve reads.
-
-The segments in use are recorded in several bitmap objects in the pool's metadata group. Each allocation uses one of
-them, chosen at random, and each deletion the one its object came from. Transactions that use the same one may wait for
-each other or be retried. `--allocation-bitmaps <n>` sets their number, from 1 to 256 (default 25, and never more than
-the segment count). It is also fixed when the pool is created. A higher number helps when many clients allocate and
-delete at once, but in a nearly full pool an allocation may have to
-read up to all of them, one after another, to find a free segment.
-
-The segment size is also an object size limit. An allocation group must therefore be created with a compatible
-`--max-slice-size` before an `fsif` pool can join it (see below).
-
-#### Metadata Pools
-
-Aspen records every object allocated from a pool, and every update that one of its DataStores missed, in trees that are
-stored outside of the pool. They are kept in metadata pools, which hold nothing else. `bootstrap` creates one, and
-the allocation group `aspen-default-storage-pool-metadata` which contains it. New pools use that group unless
-`--metadata-group` names another.
-
-Nothing further is needed to get started. As the system grows, add more metadata pools to the group. Place them on fast
-devices, since every allocation in the system writes to them:
-
-```shell
-aspen create-metadata-pool app-metadata-1 replication 5 3 4 ssd
-aspen add-pool-to-group app-metadata-1 aspen-default-storage-pool-metadata
-```
-
-`create-metadata-pool` takes the same arguments as `create-pool` except for `--metadata-group`, and it does not support the
-`fsif` backend. Separate metadata groups may be created with `create-allocation-group --metadata`, for example to keep
-the metadata of a site's pools at that site. Metadata pools can only join metadata groups and ordinary pools can only join
-ordinary groups.
-
-Protect metadata pools at least as well as the pools that depend on them. Without its metadata, a pool can't
-record new allocations or rebuild a lost DataStore.
 
 ### Allocation Groups
 
 An application can allocate new objects directly from a pool, but pools fill up and a single pool limits
 how far the data can spread. An **allocation group** lets the application allocate from a named group
 instead, and Aspen picks a pool inside the group for each new object. Emptier pools get proportionally
-more of the new objects. This gives you room to grow: when the group is getting full, create another
-pool and add it to the group. The application keeps allocating from the same group name and never needs
-to know.
+more of the new objects. This gives you room to grow: when the group is getting full,
+[create another pool](#creating-pools). The application keeps allocating from the same group name and never
+needs to know.
 
 Like device sets, groups have a **level**:
 
-* **Level 0** groups contain storage pools.
+* **Level 0** groups contain storage pools. The pools join by way of their pool group, which is assigned to the
+  allocation group.
 * **Level 1 and above** contain other groups of a lower level. For example, a level-1 group could combine
   a level-0 group of pools in each data center.
 
 A group is normally created with an IDA, and only pools and groups with exactly that IDA (the same type,
 width, and thresholds) may join it. This stops a pool with weaker protection from being added by
 mistake. The command is `create-allocation-group <name> <level> <ida-type> <width> <read-threshold>
-<write-threshold>`, with the IDA arguments in the same order as `create-pool`:
+<write-threshold>`, with the IDA arguments in the same order as `create-pool-group`:
 
 ```shell
 # A group for the erasure-coded index pools
@@ -525,13 +462,20 @@ Options:
   ```shell
   aspen create-allocation-group app-files 0 random-access-reed-solomon 16 10 12 \
       --max-slice-size 524288
-  aspen add-pool-to-group app-files app-files
   ```
 
 * `--metadata` creates a metadata group (see [Metadata Pools](#metadata-pools)).
-* `--cell-size <bytes>` is used with `random-access-reed-solomon`, as for `create-pool`.
+* `--cell-size <bytes>` is used with `random-access-reed-solomon`, as for `create-pool-group`.
 
 The group's IDA, policy, and size limit are fixed when it is created.
+
+Groups are nested with `add-group-to-group <source-group> <destination-group>`. The destination must have a higher
+level than the source:
+
+```shell
+aspen create-allocation-group app-index-global 1 reed-solomon 16 10 12
+aspen add-group-to-group app-index app-index-global
+```
 
 Applications allocate from a group by looking up its id and asking the client for its allocator:
 
@@ -542,30 +486,203 @@ for
 yield allocator
 ```
 
-### Adding Pools to Allocation Groups
+### Creating a Pool Group
 
-Add a pool to a group with `add-pool-to-group <pool-name> <group-name>`:
-
-```shell
-aspen add-pool-to-group app-index app-index
-```
-
-When the group's pools start filling up, create another pool and add it. New allocations start using it
-right away and favor it while it is emptier than the others:
+The command is `create-pool-group <name> <ida-type> <width> <read-threshold> <write-threshold> <device-set>
+[maximum-store-size]`. Here `app-index` is the allocation group created above:
 
 ```shell
-aspen create-pool app-index-2 reed-solomon 16 10 12 ssd
-aspen add-pool-to-group app-index-2 app-index
+# Erasure coded across 16 SSDs: any 10 pieces rebuild an object, writes need 12
+aspen create-pool-group index-content reed-solomon 16 10 12 ssd \
+    --purpose "Search index of the app" --allocation-group app-index
+
+# Five full copies on the HDD set: writes need 4, so a new object survives the loss of one of those
+aspen create-pool-group app-settings replication 5 3 4 hdd \
+    --purpose "Settings and user accounts"
+
+# Appendable, range-readable bulk data, with a soft 100 GiB per-store size limit
+aspen create-pool-group app-bulk random-access-reed-solomon 16 10 12 hdd 107374182400 \
+    --purpose "Uploaded videos"
 ```
 
-Adding fails with a clear error if the pool's IDA does not match the group's or its size limit is not
-compatible with the group's. Groups are nested the same way with `add-group-to-group <source-group> <destination-group>`.
-The destination must have a higher level than the source:
+Options:
+
+* `--purpose <text>` says what the pools are for. It is required, so that whoever runs the system later can tell. Change
+  it with `set-pool-group-purpose <pool-group> <text>`.
+* `--allocation-group <name>` assigns the pool group to an allocation group. It may be repeated, and can also be done
+  later (see [Assigning a Pool Group](#assigning-a-pool-group-to-an-allocation-group)).
+* `--max-slice-size <bytes>` caps how much of any one object a single DataStore holds, which in turn
+  caps the object size the pools accept (see "Object Size Limits" in the [Usage Guide](UsageGuide.md)).
+* `--cell-size <bytes>` sets the row cell size for `random-access-reed-solomon` (default 16).
+* `--metadata` makes the pools metadata pools, and `--metadata-group <group-name>` chooses the metadata group that keeps
+  track of ordinary pools' content. See [Metadata Pools](#metadata-pools).
+* `--backend`, `--max-object-size`, `--segment-count` and `--allocation-bitmaps` select and size the backend. See
+  [FSIF Pools](#fsif-pools).
+
+**The settings are fixed when the pool group is created.** Only its purpose, its allocation groups and its device set
+can be changed afterwards. To use other settings, see [Using Different Settings](#using-different-settings). A pool
+group can't be renamed or deleted.
+
+`bootstrap` creates two pool groups for the pools it creates: `aspen-bootstrap`, which can never have a second pool,
+and `aspen-metadata`.
+
+### Creating Pools
+
+A new pool group has no pools. Create the first one, and every later one, with `create-pool <pool-group>`:
 
 ```shell
-aspen create-allocation-group app-index-global 1 reed-solomon 16 10 12
-aspen add-group-to-group app-index app-index-global
+aspen create-pool index-content
 ```
+
+The command prints the new pool's name and UUID. Pools are named after their pool group and numbered in order:
+`index-content-1`, `index-content-2` and so on. A new pool has the pool group's settings, is placed on its device set,
+and belongs to all of its allocation groups from the start.
+
+When the pools start filling up, run the same command again. New allocations start using the new pool within about 20
+seconds, and favor it while it is emptier than the others.
+
+A pool works best when its set has at least as many devices, on as many different hosts, as its width.
+If there are fewer, some devices hold more than one of the pool's DataStores, so losing one device
+costs the pool more than one DataStore. A set with no devices cannot hold a pool at all.
+
+### FSIF Pools
+
+An `fsif` DataStore is a flat file divided into fixed-size segments, each holding one object. It handles appends and
+small writes into large objects efficiently, which makes it the backend of choice for virtual disks and the
+content of files. It must be told how large the objects may be and how many of them each DataStore can hold:
+
+```shell
+# Objects of up to 5 MiB, at most 200,000 of them. Each DataStore uses up to about 100 GB
+aspen create-pool-group file-content random-access-reed-solomon 16 10 12 hdd \
+    --backend fsif --max-object-size 5242880 --segment-count 200000 \
+    --purpose "Contents of user files" --allocation-group app-files
+aspen create-pool file-content
+```
+
+Both values are fixed when the pool group is created. Every object occupies a whole segment however small it is, so
+don't use these pools for objects of widely varying sizes. Key-value objects work but are inefficient. The file grows
+as needed and shrinks again when objects are deleted. If the device runs out of space, the DataStore holds its writes
+until space is available and continues to serve reads.
+
+The segments in use are recorded in several bitmap objects in the pool's metadata group. Each allocation uses one of
+them, chosen at random, and each deletion the one its object came from. Transactions that use the same one may wait
+for each other or be retried. `--allocation-bitmaps <n>` sets their number, from 1 to 256 (default 25, and never more
+than the segment count). It is also fixed when the pool group is created. A higher number helps when many clients
+allocate and delete at once, but in a nearly full pool an allocation may have to read up to all of them, one after
+another, to find a free segment.
+
+The segment size is also an object size limit. An allocation group must therefore be created with a compatible
+`--max-slice-size` before a pool group of `fsif` pools can be assigned to it (see
+[Allocation Groups](#allocation-groups)).
+
+### Assigning a Pool Group to an Allocation Group
+
+A pool group can be assigned to any number of allocation groups, when it is created or later:
+
+```shell
+aspen create-allocation-group video-uploads 0 random-access-reed-solomon 16 10 12
+aspen assign-pool-group app-bulk video-uploads
+
+# Undo the assignment
+aspen unassign-pool-group app-bulk video-uploads
+```
+
+Assigning fails with a clear error, and changes nothing, if the pool group's IDA does not match the allocation group's
+or its size limit is not compatible with the allocation group's.
+
+Both commands return once the change is recorded. Pools created from then on follow it at once. Existing pools are
+updated in the background, even if hosts restart in the meantime. That work may take up to about two minutes to start.
+`show-pool-group` shows how far it is.
+
+**Unassigning only stops new allocations.** The objects already in the pools stay where they are and remain in use.
+Clients cache the allocation group, so they may keep allocating from a pool for about 20 seconds after it was removed.
+
+### Moving a Pool Group to Other Devices
+
+To move all pools of a pool group to another device set, from old hardware to new for example, create the set, add
+devices to it, and move the pool group:
+
+```shell
+aspen create-device-set hdd-2026 0
+aspen create-storage-device /srv/aspen/host-b disk7 hdd-2026    # And the other new devices
+aspen move-pool-group-to-set file-content hdd-2026
+```
+
+This command also returns once the change is recorded. New pools are placed on the new set at once. The existing pools
+are moved in the background, **one pool at a time**, and stay in use while they move. The work may take up to about two
+minutes to start, and moving a pool takes a while even if it holds little data. `show-pool-group` shows the progress:
+
+```
+Pool Group: file-content
+  Purpose:           Contents of user files
+  IDA:               RandomAccessReedSolomon 16/10/12
+  Backend:           fsif, 200000 segments
+  Max Store Size:    unbounded
+  Metadata Group:    aspen-default-storage-pool-metadata
+  Device Set:        hdd-2026          1 of 3 pools moved
+  Allocation Groups: app-files         3 of 3 pools added
+  Pools:
+    file-content-1   hdd-2026
+    file-content-2   hdd, moving to hdd-2026
+    file-content-3   hdd, moving to hdd-2026
+```
+
+If a pool can't move, because the new devices are full for example, it keeps trying and the pools after it wait. Make
+room by adding devices to the set, or choose another set by running `move-pool-group-to-set` again. That is allowed at
+any time, and may also name the original set. Pools that have already moved then move again.
+
+`show-pool` lists the devices that hold each of a single pool's DataStores.
+
+### Using Different Settings
+
+To use other settings for new data, such as another backend or a larger segment count, create a second pool group and
+assign it to the same allocation group. The application allocates from both and notices nothing:
+
+```shell
+aspen create-pool-group file-content-dense random-access-reed-solomon 16 10 12 hdd-2026 \
+    --backend fsif --max-object-size 5242880 --segment-count 400000 \
+    --purpose "Contents of user files, on devices of 20 TB and up" --allocation-group app-files
+aspen create-pool file-content-dense
+```
+
+The allocation group accepts the second pool group only under its own rules: the IDA must be the same, unless the
+group was created with `--allow-any-ida`, and the size limit must be compatible. To change the IDA of an application's
+data, it therefore has to allocate from another allocation group.
+
+To stop filling the old pools, unassign the old pool group from the allocation group. Their objects stay where they are.
+
+### Metadata Pools
+
+Aspen records every object allocated from a pool, and every update that one of its DataStores missed, in trees that are
+stored outside of the pool. They are kept in metadata pools, which hold nothing else. `bootstrap` creates one,
+`aspen-metadata-1`, in the pool group `aspen-metadata`. That pool group is assigned to the allocation group
+`aspen-default-storage-pool-metadata`. New pools keep their trees there unless their pool group was created with
+`--metadata-group` naming another.
+
+Nothing further is needed to get started. As the system grows, add more metadata pools. If the bootstrap IDA suits them,
+one command is enough:
+
+```shell
+aspen create-pool aspen-metadata
+```
+
+Place metadata pools on fast devices, since every allocation in the system writes to them. `aspen-metadata` starts out
+on the `bootstrap` set and can be moved like any other pool group. For metadata pools with other settings, create a
+pool group with `--metadata`:
+
+```shell
+aspen create-pool-group fast-metadata replication 5 3 4 ssd --metadata \
+    --purpose "Metadata pools on SSDs" --allocation-group aspen-default-storage-pool-metadata
+aspen create-pool fast-metadata
+```
+
+`--metadata` can't be combined with `--metadata-group` or the `fsif` backend. Leave out `--max-slice-size` too, as
+`aspen-default-storage-pool-metadata` has no size limit and accepts only pools without one. Separate metadata groups
+may be created with `create-allocation-group --metadata`, for example to keep the metadata of a site's pools at that
+site. Metadata pools can only join metadata groups and ordinary pools can only join ordinary groups.
+
+Protect metadata pools at least as well as the pools that depend on them. Without its metadata, a pool can't
+record new allocations or rebuild a lost DataStore.
 
 ### Moving Data Between Devices
 
@@ -581,12 +698,8 @@ only starts as many transfers at once as the pools involved can tolerate.
   aspen system-rebalance-period disabled
   ```
 
-* **Migrating a pool** moves all of its DataStores to another device set, from HDD to SSD for example. `show-pool`
-  shows the progress:
-
-  ```shell
-  aspen migrate-pool app-meta ssd
-  ```
+* **Moving a pool group** moves all of its pools to another device set, from HDD to SSD for example. See
+  [Moving a Pool Group to Other Devices](#moving-a-pool-group-to-other-devices).
 
 * **Transferring a single DataStore** to a specific device is occasionally useful. The DataStore is named by the pool's UUID
   and the store's index within the pool. The command refuses a transfer that would leave the pool with too few online

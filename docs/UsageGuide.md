@@ -307,11 +307,16 @@ to the group's; otherwise joining fails with `MemberIDAMismatch` before any stat
 is the one it was created with, so an `AllowAll` child cannot join an `ExactMatch` group. An `AllowAll` group has
 no IDA and accepts any member.
 
+Pools join through their pool group, which holds the settings they all share. The same checks are made once, when the
+pool group is assigned to the allocation group, and a refused assignment changes nothing.
+
 * **Client**: `createAllocationGroup(name, level, maxSliceSize, idaPolicy = ExactMatch, ida = Some(ida))`, or
   `idaPolicy = IDAPolicy.AllowAll` with no `ida`. Any other combination throws `IllegalArgumentException`.
 * **CLI**: `create-allocation-group <name> <level> <ida-type> <width> <read-threshold> <write-threshold>`, taking
-  the same IDA arguments and `--cell-size` as `create-pool`, or `create-allocation-group <name> <level>
+  the same IDA arguments and `--cell-size` as `create-pool-group`, or `create-allocation-group <name> <level>
   --allow-any-ida`.
+* **Assigning a pool group**: `assignPoolGroup(poolGroupId, allocationGroupId)`, or `assign-pool-group <pool-group>
+  <allocation-group>`. See [Creating a Pool Group](Operation.md#creating-a-pool-group) in the Operation guide.
 
 A TKVL tier's `maxNodeSize` may never exceed what its allocator can store, and violating this fails loudly
 with `NodeSizeExceedsAllocatorLimit` naming the tier, requested size and limit. For a tier allocating from a

@@ -13,7 +13,7 @@ import io.netty.handler.codec.quic.{EpollQuicUtils, QuicChannel, QuicChannelOpti
   SegmentedDatagramPacketAllocator}
 import io.netty.util.{AttributeKey, NetUtil}
 import io.netty.util.concurrent.Future as NFuture
-import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.client.{AspenClient, ClientEndpoint, ClientListenConfig}
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.common.metadata.{HostId}
 import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
@@ -60,6 +60,16 @@ object QuicNet:
   /** How many hosts a client with no relays hands its gossip to */
   private val GossipHostsWithoutRelays = 3
 
+  /** The largest frame accepted on a connection between clients: a full `ClientMessage`, with room for its envelope */
+  private val PeerFrameBytes: Long = ClientMessage.MaxDataSize + 1024L
+
+  /** What an outbound connection is dialed to.
+    *
+    * @param certificateId      the UUID the peer's certificate must carry
+    * @param onWrongCertificate told what it carried instead, on the connection's loop
+    */
+  private final case class DialTarget(address: String, port: Int, certificateId: UUID, onWrongCertificate: String => Unit)
+
   /** A client's gossip subscription on a relay host: the connection it arrived on and when its lease runs out */
   private final case class Subscription(conn: QuicConnection, expiresNanos: Long)
 
@@ -84,6 +94,10 @@ object QuicNet:
     def sendHostMessage(msg: HostMessage): Unit = net.sendToHostId(msg.toHost, msg)
 
     override def sendClientGossip(msg: ClientGossip): Unit = net.sendClientGossip(msg)
+
+    override def clientEndpoint: Option[ClientEndpoint] = net.clientEndpoint
+
+    override def sendClientMessage(to: ClientEndpoint, msg: ClientMessage): Unit = net.sendToPeerClient(to, msg)
 
     def dropCacheForStore(storeId: StoreId): Unit = net.metadataManager.dropStoreMapping(storeId)
 
@@ -143,6 +157,13 @@ object QuicNet:
   * so a relay that has died unnoticed does not lose it, and each spreads it independently (see `sendClientGossip` and
   * `spreadClientGossip`). Receivers drop the repeats by message id.
   *
+  * Client-to-client messages: a client-mode net given a `ClientListenConfig` also binds a server channel, and any net
+  * can send a `ClientMessage` to its `ClientEndpoint` (see `sendToPeerClient`). Both ends mark such a connection
+  * `QuicConnection.peerClient`. Peers are trusted less than hosts: the listening end accepts only `ClientMessage`s on
+  * it, the dialing end accepts nothing, frames are limited to `PeerFrameBytes`, and anything else closes the connection
+  * (see `peerMessage`). These connections send no keepalives, so an unused one closes at the idle timeout and leaves
+  * `peerConnections`; the next send dials again.
+  *
   * Construction order matters: `MetadataManager`'s constructor calls `createHostEntry` for each bootstrap host, so
   * everything the send path uses (loops, channels, maps) is initialized above `metadataManager`. `membership` is
   * created before the channels are bound, since `dispatch` reads it, but is only started at the very end.
@@ -183,6 +204,7 @@ object QuicNet:
   *                    plugin's resolver threads, never on a caller or an event loop. Replaceable for tests.
   * @param storeAvailabilityCacheFile host mode: where store availability is saved across restarts
   * @param networkCache persists the store and host maps across restarts; seeds, and is written through by, MetadataManager
+  * @param clientListen client mode only: listen for messages from other clients
   */
 class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
               onBootstrapConfigRefreshed: (String, BootstrapConfig.Config) => Unit,
@@ -194,13 +216,22 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
               config: QuicConfig = QuicConfig(),
               resolveHost: String => InetAddress = QuicNet.blockingResolve,
               storeAvailabilityCacheFile: Option[os.Path] = None,
-              networkCache: NetworkCache = NetworkCache.NoCache) extends NetworkPlugin with Logging:
+              networkCache: NetworkCache = NetworkCache.NoCache,
+              clientListen: Option[ClientListenConfig] = None) extends NetworkPlugin with Logging:
 
   import QuicNet.*
 
   val clientId: ClientId = oclientId.getOrElse(ClientId(UUID.randomUUID()))
 
   logger.debug(s"QuicNet Client ID: ${clientId.uuid.toString}")
+
+  require(ohost.isEmpty || clientListen.isEmpty, "a host does not listen for client messages")
+
+  /** Where other clients reach this one, if it listens */
+  private val clientEndpoint: Option[ClientEndpoint] = clientListen.map: c =>
+    val certificateId = CertificateVerifier.extractId(tls.certificate).getOrElse(
+      throw new IllegalArgumentException("the certificate has no urn:uuid subject alternative name"))
+    ClientEndpoint(clientId, certificateId, c.advertisedAddress, c.advertisedPort.getOrElse(c.port))
 
   private val idleTimeout: Duration = config.idleTimeout.getOrElse(heartbeatPeriod * 3)
 
@@ -233,6 +264,9 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
   /** Outbound connections, and inbound ones until they close. Membership is how `closeForTests` finds them. */
   private val liveConnections = ConcurrentHashMap.newKeySet[QuicConnection]()
   private val inboundConnections = ConcurrentHashMap.newKeySet[QuicConnection]()
+
+  /** The outbound connection to each client we send `ClientMessage`s to. An entry goes when its connection closes */
+  private val peerConnections = new ConcurrentHashMap[ClientEndpoint, QuicConnection]()
 
   /** Most recent connection each client's `ClientRequest`s arrived on. Written on loops, read by any sender. */
   private val clientRouteMap = new ConcurrentHashMap[ClientId, QuicConnection]()
@@ -343,9 +377,15 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
 
     override def initChannel(ch: QuicStreamChannel): Unit =
       val conn = ch.parent().attr(ConnectionKey).get()
-      ch.pipeline().addLast(new StreamFrameDecoder(
-        m => dispatch(conn, m),
-        reason => logger.warn(s"QUIC stream protocol error from ${remoteOf(ch.parent())}: $reason")))
+      if conn.peerClient then
+        ch.pipeline().addLast(new StreamFrameDecoder(
+          m => dispatch(conn, m),
+          reason => rejectPeer(conn, reason),
+          maxFrameBytes = PeerFrameBytes))
+      else
+        ch.pipeline().addLast(new StreamFrameDecoder(
+          m => dispatch(conn, m),
+          reason => logger.warn(s"QUIC stream protocol error from ${remoteOf(ch.parent())}: $reason")))
 
   /** Per-connection handler on the `QuicChannel` pipeline: keepalive receive, and attach for inbound connections */
   private final class ConnectionHandler(conn: QuicConnection, inbound: Boolean) extends ChannelInboundHandlerAdapter:
@@ -383,7 +423,8 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     override def isSharable: Boolean = true
 
     override def initChannel(ch: QuicChannel): Unit =
-      val conn = new QuicConnection(ch.eventLoop(), config, inboundClosed, sendBudget = sendBudget)
+      val conn = new QuicConnection(ch.eventLoop(), config, inboundClosed, sendBudget = sendBudget,
+        peerClient = ohost.isEmpty) // only clients dial a listening client
       liveConnections.add(conn)
       inboundConnections.add(conn)
       // The peer's datagram-extension event fires before channelActive, so pipelineHandler goes in now
@@ -484,14 +525,15 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
       probe.close()
 
   private val (clientChannels, serverChannels): (Array[Channel], Array[Channel]) = initOrAbort:
-    ohost.foreach((_, port) => probeDataPort(port))
+    val listenPort = ohost.map(_._2).orElse(clientListen.map(_.port))
+    listenPort.foreach(probeDataPort)
     val clientSsl = QuicTls.clientContext(tls)
     val clients = loops.map: loop =>
       val codec = config.applyTo(new QuicClientCodecBuilder(), idleTimeout, discoverPmtu).sslContext(clientSsl).build()
       bind(loop, codec, new InetSocketAddress(0), reusePort = false)
-    val servers = ohost match
+    val servers = listenPort match
       case None => Array.empty[Channel]
-      case Some((_, port)) =>
+      case Some(port) =>
         val serverSsl = QuicTls.serverContext(tls)
         if useEpoll then
           // One dispatcher shared by every SO_REUSEPORT channel, so packets reach the codec owning their connection
@@ -763,6 +805,8 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
 
   private[quic] def outboundConnectionCount: Int = liveConnections.asScala.count(c => !inboundConnections.contains(c))
 
+  private[quic] def peerConnectionsForTests: Int = peerConnections.size
+
   private[quic] def clientRoutes: Int = clientRouteMap.size
 
   private[quic] def inboundConnectionLoops: Set[EventLoop] = inboundConnections.asScala.map(_.loop).toSet
@@ -954,13 +998,13 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
       if cur != null && !cur.isClosed then
         result = cur
       else
-        val parent = clientChannels(Math.floorMod(nextDialIndex.getAndIncrement(), clientChannels.length))
+        val parent = nextDialChannel()
         val conn = new QuicConnection(parent.eventLoop(), config, c => outboundClosed(entry, c), c => outboundActive(entry, c),
           sendBudget)
         if entry.connection.compareAndSet(cur, conn) then
           liveConnections.add(conn)
           try
-            startDial(entry, conn, parent)
+            startDial(targetOf(entry), conn, parent)
           catch
             case e: RejectedExecutionException =>
               liveConnections.remove(conn)
@@ -969,6 +1013,54 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
           result = conn
     result
 
+  /** The client channel, and with it the loop, of the next connection dialed */
+  private def nextDialChannel(): Channel =
+    clientChannels(Math.floorMod(nextDialIndex.getAndIncrement(), clientChannels.length))
+
+  private def targetOf(entry: QuicHostEntry): DialTarget =
+    DialTarget(entry.address, entry.dataPort, entry.hostId.uuid, markWrong(entry, _))
+
+  /** Any thread. Sends `msg` to the client listening at `to`, over the connection to it or a new one. Failures are
+    * ordinary, since clients come and go, and are logged at debug.
+    */
+  private def sendToPeerClient(to: ClientEndpoint, msg: ClientMessage): Unit =
+    if shuttingDown then
+      droppedAfterShutdown(msg)
+    else
+      try peerConnectionFor(to).submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT))
+      catch case NonFatal(e) => logger.debug(s"QUIC send to client ${to.clientId.uuid} failed: $e")
+
+  /** The open connection to `to`, or a new one dialed by whichever caller installs it */
+  private def peerConnectionFor(to: ClientEndpoint): QuicConnection =
+    var result: QuicConnection = null
+    while result == null do
+      val cur = peerConnections.get(to)
+      if cur != null && !cur.isClosed then
+        result = cur
+      else
+        val parent = nextDialChannel()
+        val conn = new QuicConnection(parent.eventLoop(), config, c => peerClosed(to, c), sendBudget = sendBudget,
+          peerClient = true)
+        val installed =
+          if cur == null then peerConnections.putIfAbsent(to, conn) == null
+          else peerConnections.replace(to, cur, conn)
+        if installed then
+          liveConnections.add(conn)
+          try
+            startDial(DialTarget(to.address, to.port, to.certificateId,
+              why => logger.debug(s"Not sending to client ${to.clientId.uuid} at ${to.address}:${to.port}: $why")),
+              conn, parent)
+          catch
+            case e: RejectedExecutionException =>
+              peerClosed(to, conn)
+              throw e
+          result = conn
+    result
+
+  private def peerClosed(to: ClientEndpoint, conn: QuicConnection): Unit =
+    peerConnections.remove(to, conn)
+    connectionClosed(conn)
+
   /** Dials `conn` on its loop. An IP literal is used as is. A host name is resolved on `resolverPool` first, never
     * on the caller (which may hold `MetadataManager`'s lock) or a loop; meanwhile `conn` collects messages in its
     * pre-handshake queue. A failed resolution, or one that takes longer than the handshake timeout, fails the
@@ -976,27 +1068,27 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     *
     * @throws RejectedExecutionException if the loop or the resolver pool has shut down
     */
-  private def startDial(entry: QuicHostEntry, conn: QuicConnection, parent: Channel): Unit =
+  private def startDial(target: DialTarget, conn: QuicConnection, parent: Channel): Unit =
     val loop = parent.eventLoop()
-    ipLiteral(entry.address) match
+    ipLiteral(target.address) match
       case Some(ip) =>
-        val address = new InetSocketAddress(ip, entry.dataPort)
-        loop.execute(() => dial(entry, conn, parent, address))
+        val address = new InetSocketAddress(ip, target.port)
+        loop.execute(() => dial(target, conn, parent, address))
       case None =>
-        val name = entry.address
+        val name = target.address
         val guard = loop.schedule((() =>
           conn.handshakeFailed(new TimeoutException(s"resolving QUIC host address $name timed out"))): Runnable,
           config.handshakeTimeout.toMillis, TimeUnit.MILLISECONDS)
         try
           resolverPool.execute: () =>
             val resolved =
-              try Right(new InetSocketAddress(resolveHost(name), entry.dataPort))
+              try Right(new InetSocketAddress(resolveHost(name), target.port))
               catch case NonFatal(e) => Left(e)
             try
               loop.execute: () =>
                 guard.cancel(false)
                 resolved match
-                  case Right(address) => dial(entry, conn, parent, address)
+                  case Right(address) => dial(target, conn, parent, address)
                   case Left(e) => conn.handshakeFailed(e)
             catch case _: RejectedExecutionException => () // the loop is gone and with it the connection
         catch
@@ -1006,14 +1098,14 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
 
   // ---- Loop side -----------------------------------------------------------------------------------------------
 
-  private def dial(entry: QuicHostEntry, conn: QuicConnection, parent: Channel, address: InetSocketAddress): Unit =
+  private def dial(target: DialTarget, conn: QuicConnection, parent: Channel, address: InetSocketAddress): Unit =
     if !conn.isClosed then
-      connect(entry, conn, parent, address)
+      connect(target, conn, parent, address)
 
-  /** Connects `conn` to `address`. With `config.verifyPeerIdentity`, a peer whose certificate is not for `entry`'s
-    * HostId is never attached, so nothing queued behind the handshake reaches it: see `markWrong`.
+  /** Connects `conn` to `address`. With `config.verifyPeerIdentity`, a peer whose certificate is not
+    * `target`'s is never attached, so nothing queued behind the handshake reaches it. For a host see `markWrong`.
     */
-  private def connect(entry: QuicHostEntry, conn: QuicConnection, parent: Channel, address: InetSocketAddress): Unit =
+  private def connect(target: DialTarget, conn: QuicConnection, parent: Channel, address: InetSocketAddress): Unit =
     val handler = new ConnectionHandler(conn, inbound = false)
     try
       val bootstrap = QuicChannel.newBootstrap(parent)
@@ -1032,12 +1124,12 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
         guard.cancel(false)
         if r.isSuccess then
           val ch = r.getNow
-          val peerId = if config.verifyPeerIdentity then peerCertificateId(ch) else Some(entry.hostId.uuid)
-          if peerId.contains(entry.hostId.uuid) then
+          val peerId = if config.verifyPeerIdentity then peerCertificateId(ch) else Some(target.certificateId)
+          if peerId.contains(target.certificateId) then
             conn.attach(ch)
           else
             ch.close()
-            markWrong(entry, s"its certificate is for ${peerId.getOrElse("no UUID")}")
+            target.onWrongCertificate(s"its certificate is for ${peerId.getOrElse("no UUID")}")
             conn.close()
         else
           conn.handshakeFailed(r.cause())
@@ -1388,6 +1480,36 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     */
   private def dispatch(conn: QuicConnection, received: QuicMessageCodec.Received): Unit =
     val msg = received.msg
+    if conn != null && conn.peerClient then
+      peerMessage(conn, msg)
+    else
+      dispatchTrusted(conn, received)
+
+  /** On `conn`'s loop. A message on a connection between clients. Only `ClientMessage`s, and only on the listening end,
+    * are accepted: anything else could be forged, such as a store's response, and closes the connection.
+    */
+  private def peerMessage(conn: QuicConnection, msg: Message): Unit = msg match
+    case m: ClientMessage if inboundConnections.contains(conn) =>
+      if m.toClient != clientId then
+        logger.debug(s"Dropping a message for client ${m.toClient.uuid}, which had this address before")
+      else if m.data.length > ClientMessage.MaxDataSize then
+        logger.debug(s"Dropping a client message of ${m.data.length} bytes: it is over the limit")
+      else
+        try messageHandler.onClientMessageReceived(m)
+        catch case NonFatal(e) => logger.error(s"Error handling a client message: $e", e)
+    case other => rejectPeer(conn, s"unexpected ${other.getClass.getSimpleName}")
+
+  /** On `conn`'s loop. Closes a connection between clients once the read that called this is over: closing it at once
+    * would tear down the stream decoder still working on that read.
+    */
+  private def rejectPeer(conn: QuicConnection, reason: String): Unit =
+    val remote = Option(conn.attachedChannel).map(remoteOf).getOrElse("(unattached)")
+    logger.debug(s"Closing the QUIC connection with client $remote: $reason")
+    try conn.loop.execute(() => conn.close())
+    catch case _: RejectedExecutionException => () // shutting down
+
+  private def dispatchTrusted(conn: QuicConnection, received: QuicMessageCodec.Received): Unit =
+    val msg = received.msg
     try
       val wrongFor = for
         (ourId, _) <- ohost
@@ -1427,6 +1549,9 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
         // Forwarded by a relay. A host takes gossip only from membership, which also carries it between hosts.
         if membership.isEmpty then
           applyGossip(g)
+
+      case _: ClientMessage =>
+        logger.debug("Dropping a client message that did not come over a connection between clients")
 
       case m: HostOnlineStatus =>
         if membership.isEmpty then

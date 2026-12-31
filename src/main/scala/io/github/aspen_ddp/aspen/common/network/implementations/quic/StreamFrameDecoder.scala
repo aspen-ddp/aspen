@@ -11,10 +11,14 @@ import scala.util.control.NonFatal
   *
   * One instance per inbound stream (not sharable). Releases every inbound ByteBuf it is given. Section payloads are
   * copied exactly once, directly from the inbound buffers into plain heap arrays.
+  *
+  * @param maxFrameBytes a frame whose length field exceeds this is a protocol error, found before anything is allocated
+  *                      for the frame. Hosts are trusted not to need it; see `QuicNet.PeerFrameBytes`
   */
 class StreamFrameDecoder(onMessage: QuicMessageCodec.Received => Unit,
                          onProtocolError: String => Unit,
-                         private[quic] val allocSection: Int => Array[Byte] = n => new Array[Byte](n))
+                         private[quic] val allocSection: Int => Array[Byte] = n => new Array[Byte](n),
+                         maxFrameBytes: Long = Long.MaxValue)
   extends ChannelInboundHandlerAdapter with Logging:
 
   private enum State:
@@ -69,6 +73,8 @@ class StreamFrameDecoder(onMessage: QuicMessageCodec.Received => Unit,
       lengths = null
       if pl < MinPrefixSize || pl > Int.MaxValue then
         fail(ctx, s"Invalid prefix length $pl")
+      else if frameLen > maxFrameBytes then
+        fail(ctx, s"Frame length $frameLen exceeds the limit of $maxFrameBytes")
       else if 4L + pl > frameLen then
         fail(ctx, s"Frame length $frameLen too small for prefix length $pl")
       else

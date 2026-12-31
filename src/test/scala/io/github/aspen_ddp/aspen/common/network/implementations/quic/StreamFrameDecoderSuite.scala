@@ -234,6 +234,24 @@ class StreamFrameDecoderSuite extends AnyFunSuite with Matchers with BeforeAndAf
     h.msgs shouldBe empty
     h.finish()
 
+  test("a frame over the size limit fails before anything is allocated for it, and one at the limit decodes"):
+    val arr = frameBytes(prepare)
+    val frameLen = arr.length.toLong - QuicMessageCodec.FrameLengthSize
+    var allocated = 0
+    def harness(limit: Long) = new Harness((m, e) => new StreamFrameDecoder(m, e, n =>
+      allocated += 1
+      new Array[Byte](n), maxFrameBytes = limit))
+    val over = harness(frameLen - 1)
+    over.feed(arr, 0, arr.length)
+    over.errs.size shouldBe 1
+    over.msgs shouldBe empty
+    allocated shouldBe 0
+    over.finish()
+    val at = harness(frameLen)
+    at.feed(arr, 0, arr.length)
+    at.msgs.toList shouldBe List(prepare)
+    at.finish()
+
   test("channelInactive mid-frame releases everything"):
     val arr = frameBytes(prepare)
     Seq(5, 20, arr.length - 3).foreach: k =>

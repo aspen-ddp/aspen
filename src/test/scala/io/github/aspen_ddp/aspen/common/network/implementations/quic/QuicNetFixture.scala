@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.network.implementations.quic
 
 import io.github.aspen_ddp.aspen.{TestNetwork, TestTLS}
-import io.github.aspen_ddp.aspen.client.{DataObjectState, KeyValueObjectState}
+import io.github.aspen_ddp.aspen.client.{ClientListenConfig, DataObjectState, KeyValueObjectState}
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.Replication
@@ -71,15 +71,17 @@ final class QuicNetFixture(val config: QuicConfig = QuicConfig(gossip = GossipCo
 
   def client(cfg: QuicConfig = config, creds: TlsCredentials = credentials(),
              resolve: String => InetAddress = QuicNet.blockingResolve,
-             networkCache: NetworkCache = NetworkCache.NoCache): Node =
-    node(Some(ClientId(UUID.randomUUID())), None, cfg, creds, resolve, networkCache)
+             networkCache: NetworkCache = NetworkCache.NoCache,
+             listen: Option[ClientListenConfig] = None): Node =
+    node(Some(ClientId(UUID.randomUUID())), None, cfg, creds, resolve, networkCache, listen)
 
   private def node(oclientId: Option[ClientId], ohost: Option[(HostId, Int)], cfg: QuicConfig,
                    creds: TlsCredentials, resolve: String => InetAddress = QuicNet.blockingResolve,
-                   networkCache: NetworkCache = NetworkCache.NoCache): Node =
+                   networkCache: NetworkCache = NetworkCache.NoCache,
+                   listen: Option[ClientListenConfig] = None): Node =
     val handler = new RecordingHandler
     val net = new QuicNet(bootstrap, (_, _) => (), oclientId, ohost, heartbeatPeriod, handler, creds, cfg, resolve,
-      networkCache = networkCache)
+      networkCache = networkCache, clientListen = listen)
     if ohost.isDefined then
       net.startIoThread(new DirectoryClient(directory))
     synchronized:
@@ -217,6 +219,7 @@ object QuicNetFixture:
     val txMessages = new LinkedBlockingQueue[Delivery[TxMessage]]()
     val hostMessages = new LinkedBlockingQueue[Delivery[HostMessage]]()
     val clientGossip = new LinkedBlockingQueue[Delivery[ClientGossip]]()
+    val clientMessages = new LinkedBlockingQueue[Delivery[ClientMessage]]()
 
     private def name = Thread.currentThread().getName
 
@@ -225,8 +228,10 @@ object QuicNetFixture:
     def onTransactionMessageReceived(msg: TxMessage): Unit = txMessages.add(Delivery(msg, name))
     def onHostMessageReceived(msg: HostMessage): Unit = hostMessages.add(Delivery(msg, name))
     def onClientGossipReceived(msg: ClientGossip): Unit = clientGossip.add(Delivery(msg, name))
+    override def onClientMessageReceived(msg: ClientMessage): Unit = clientMessages.add(Delivery(msg, name))
 
-    def total: Int = clientResponses.size + clientRequests.size + txMessages.size + hostMessages.size + clientGossip.size
+    def total: Int = clientResponses.size + clientRequests.size + txMessages.size + hostMessages.size + clientGossip.size +
+      clientMessages.size
 
   /** Takes exactly `n` deliveries from `q`, failing if they do not all arrive within `timeoutMillis` */
   def await[M](q: LinkedBlockingQueue[Delivery[M]], n: Int, timeoutMillis: Long = AwaitMillis): List[Delivery[M]] =

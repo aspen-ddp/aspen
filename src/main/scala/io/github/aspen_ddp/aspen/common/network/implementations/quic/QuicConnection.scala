@@ -39,12 +39,16 @@ import scala.util.control.NonFatal
   * Liveness hooks (all on `loop`): `onActive` runs once the connection is attached and the pre-handshake queue
   * has been written, which is where the owner sends its initial heartbeat and starts keepalive (`startKeepalive`).
   * The keepalive timer is cancelled when the connection closes.
+  *
+  * @param peerClient whether the connection is between two clients (see `QuicNet`). An unreachable or slow client is an
+  *                   ordinary event, so what is lost or delayed on it is logged at debug
   */
 final class QuicConnection(val loop: EventLoop,
                            config: QuicConfig,
                            onClosed: QuicConnection => Unit,
                            onActive: QuicConnection => Unit = _ => (),
-                           sendBudget: SendBudget = null) extends Logging:
+                           sendBudget: SendBudget = null,
+                           val peerClient: Boolean = false) extends Logging:
   import QuicConnection.*
 
   private val pool = if sendBudget != null then sendBudget else new SendBudget(config.sendBudgetBytes)
@@ -233,9 +237,12 @@ final class QuicConnection(val loop: EventLoop,
     if now - last >= DropLogIntervalNanos && lastDropLog.compareAndSet(last, now) then
       val n = dropsSinceLog.getAndSet(0)
       val mib = 1024 * 1024
-      logger.warn(s"QUIC connection ${remoteName}: dropped $n message(s) since last report (latest: $reason, " +
+      report(s"QUIC connection ${remoteName}: dropped $n message(s) since last report (latest: $reason, " +
         s"$size bytes). Queued on this connection: ${queuedBytes.get() / mib} MiB handed off, ${pendingTotal / mib} MiB " +
         s"on streams, ceiling ${ceiling / mib} MiB. Host: ${pool.usedBytes / mib} of ${pool.capacity / mib} MiB")
+
+  private def report(text: String): Unit =
+    if peerClient then logger.debug(text) else logger.warn(text)
 
   private def remoteName: String =
     val ch = channel
@@ -474,7 +481,7 @@ final class QuicConnection(val loop: EventLoop,
     pendingTotal -= size
     pool.add(-size)
     delayReport.completed(slot.index, delayNanos, System.nanoTime())
-      .foreach(text => logger.warn(s"QUIC connection $remoteName: $text"))
+      .foreach(text => report(s"QUIC connection $remoteName: $text"))
     if !f.isSuccess then
       // Netty releases the message of a failed write, except when its stream channel throws anything but an
       // UnsupportedOperationException while copying a frame with heap components to direct memory (e.g. an

@@ -14,7 +14,8 @@ import io.github.aspen_ddp.aspen.client.*
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{AppendableIDA, IDA}
 import io.github.aspen_ddp.aspen.common.metadata.*
-import io.github.aspen_ddp.aspen.common.metadata.management.{FailedStorageDeviceDurableTask, MigratePoolToSetDurableTask}
+import io.github.aspen_ddp.aspen.common.metadata.management.{FailedStorageDeviceDurableTask, MigratePoolToSetDurableTask,
+                                                             UpdatePoolGroupDurableTask}
 import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -596,6 +597,87 @@ abstract class BaseAspenClient(
           // Also how a retry finds that an attempt reported Unknown had committed: the empty transaction succeeds
           if group.purpose != purpose then
             tx.overwrite(ptr, dos.revision, DataBuffer(group.copy(purpose = purpose).toBytes))
+
+  override def assignPoolGroup(groupId: StoragePoolGroupId, allocationGroupId: AllocationGroupId): Future[Unit] =
+    changePoolGroup(groupId): group =>
+      getAllocationGroupPointer(allocationGroupId).flatMap: ptr =>
+        if group.allocationGroups.contains(allocationGroupId) then
+          Future.successful(None)
+        else
+          read(ptr).map: dos =>
+            val target = AllocationGroupState(dos)
+            AllocationGroupState.checkPoolGroup(group, target)
+            summon[Transaction].overwrite(ptr, dos.revision,
+              DataBuffer(target.copy(poolGroups = groupId :: target.poolGroups).toBytes))
+            Some(group.copy(allocationGroups = group.allocationGroups :+ allocationGroupId))
+
+  override def unassignPoolGroup(groupId: StoragePoolGroupId, allocationGroupId: AllocationGroupId): Future[Unit] =
+    changePoolGroup(groupId): group =>
+      getAllocationGroupPointer(allocationGroupId).flatMap: ptr =>
+        if !group.allocationGroups.contains(allocationGroupId) then
+          Future.successful(None)
+        else
+          read(ptr).map: dos =>
+            val target = AllocationGroupState(dos)
+            summon[Transaction].overwrite(ptr, dos.revision,
+              DataBuffer(target.copy(poolGroups = target.poolGroups.filter(_ != groupId)).toBytes))
+            Some(group.copy(allocationGroups = group.allocationGroups.filter(_ != allocationGroupId)))
+
+  override def movePoolGroupToSet(groupId: StoragePoolGroupId, targetSetId: StorageDeviceSetId): Future[Unit] =
+    changePoolGroup(groupId): group =>
+      if group.storageDeviceSet == targetSetId then
+        Future.successful(None)
+      else
+        for
+          targetPtr <- getStorageDeviceSetPointer(targetSetId)
+          targetDos <- read(targetPtr)
+          previousPtr <- getStorageDeviceSetPointer(group.storageDeviceSet)
+          previousDos <- read(previousPtr)
+        yield
+          val tx = summon[Transaction]
+          val target = StorageDeviceSetState(targetDos)
+          val previous = StorageDeviceSetState(previousDos)
+          tx.overwrite(targetPtr, targetDos.revision,
+            DataBuffer(target.copy(poolGroups = groupId :: target.poolGroups).toBytes))
+          tx.overwrite(previousPtr, previousDos.revision,
+            DataBuffer(previous.copy(poolGroups = previous.poolGroups.filter(_ != groupId)).toBytes))
+          Some(group.copy(storageDeviceSet = targetSetId))
+
+  /** Changes what a pool group is assigned to, in one transaction that also enrolls the task that brings its pools into
+    * line, unless one is running or there are no pools.
+    *
+    * @param change given the pool group, stages the change of the other objects involved and results in the changed pool
+    *               group. If the pool group already is as wanted, it stages nothing and results in `None`
+    */
+  private def changePoolGroup(groupId: StoragePoolGroupId)
+                             (change: Transaction ?=> StoragePoolGroupState => Future[Option[StoragePoolGroupState]])
+  : Future[Unit] =
+    transactUntilSuccessfulWithRecovery(StopRetrying.unlessCollision): tx =>
+      given Transaction = tx
+
+      /** False if there was nothing to do */
+      def stage(ptr: DataObjectPointer, reader: ObjectReader): Future[Boolean] =
+        for
+          dos <- reader.read(ptr)
+          group = StoragePoolGroupState(dos)
+          changed <- change(group)
+          _ <- changed match
+            case None => Future.unit
+            case Some(updated) =>
+              // A running task sees this change: its finish requires the revision this overwrites
+              val enroll = !group.updateTaskRunning && group.pools.nonEmpty
+              tx.overwrite(ptr, dos.revision,
+                DataBuffer(updated.copy(updateTaskRunning = group.updateTaskRunning || enroll).toBytes))
+              if enroll then UpdatePoolGroupDurableTask.prepareSystemTask(this, groupId) else Future.unit
+        yield changed.isDefined
+
+      for
+        ptr <- getStoragePoolGroupPointer(groupId)
+        staged <- stage(ptr, this)
+        // Nothing is staged, so no transaction checks what was read, and an ordinary read can miss a committed change.
+        // Also how a retry finds that an attempt reported Unknown had committed: the empty transaction succeeds
+        _ <- if staged then Future.unit else stage(ptr, settledReader)
+      yield ()
 
   override def createHost(name: String,
                           address: String,

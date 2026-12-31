@@ -3,9 +3,10 @@ package io.github.aspen_ddp.aspen.server
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.Radicle
+import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
+                                                  StoragePoolGroupState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StoreMoved}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -217,6 +218,48 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       set.assignedPools.count(_ == poolId) should be(1)
       allocationGroup.members.map(_.uuid) should be(List(poolId.uuid))
       nudges.map(_.deviceId) should be(List(StorageDeviceId.BootstrapStorageDeviceId))
+
+  atest("a change of a pool group's assignments reported Unknown is made once and enrolls one task"):
+    given ExecutionContext = executionContext
+    val tclient = client.asInstanceOf[TestNetwork.TClient]
+    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
+    for
+      _ <- ready()
+      allocationGroupId <- client.createAllocationGroup("assigned", 0, ida = Some(Replication(3, 2)))
+      targetId <- client.createStorageDeviceSet("target", level = 0, parent = None)
+      groupId <- client.createStoragePoolGroup("unknown", "testing", Replication(3, 2), None, RocksDBConfig(), setId, 0L)
+      _ <- waitForTransactionsToComplete()
+      _ <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      // Before the retry, the task enrolled by the attempt finishes: a retry that made the change again would enroll
+      // another
+      _ = tclient.beforeRetry = _ =>
+        client.transactUntilSuccessful: tx =>
+          client.read(groupPtr).map: dos =>
+            val group = StoragePoolGroupState(dos)
+            group.updateTaskRunning should be(true)
+            tx.overwrite(groupPtr, dos.revision, DataBuffer(group.copy(updateTaskRunning = false).toBytes))
+      unknown = (change: () => Future[Unit]) =>
+        net.reportCommitAsUnknown(txd => allocates(txd) && touches(groupPtr)(txd))
+        for
+          _ <- change()
+          _ <- waitForTransactionsToComplete()
+          enrolled <- enrolledTasks()
+          group <- client.getStoragePoolGroupState(groupId)
+          allocationGroup <- client.getAllocationGroupState(allocationGroupId)
+          target <- client.getStorageDeviceSetState(targetId)
+        yield
+          net.pendingUnknownCommits should be(0)
+          group.updateTaskRunning should be(false)
+          (enrolled.size, group.allocationGroups, allocationGroup.poolGroups, group.storageDeviceSet, target.poolGroups)
+      assigned <- unknown(() => client.assignPoolGroup(groupId, allocationGroupId))
+      unassigned <- unknown(() => client.unassignPoolGroup(groupId, allocationGroupId))
+      moved <- unknown(() => client.movePoolGroupToSet(groupId, targetId))
+    yield
+      assigned should be((1, List(allocationGroupId), List(groupId), setId, Nil))
+      unassigned should be((2, Nil, Nil, setId, Nil))
+      moved should be((3, Nil, Nil, targetId, List(groupId)))
 
   atest("a host whose executor root insert is reported Unknown still starts its executor"):
     given ExecutionContext = executionContext

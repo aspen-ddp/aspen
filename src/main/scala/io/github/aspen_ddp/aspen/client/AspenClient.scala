@@ -363,6 +363,36 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     */
   def setStoragePoolGroupPurpose(groupId: StoragePoolGroupId, purpose: String): Future[Unit]
 
+  /** Assigns a pool group to an allocation group: every pool in it, present and future, becomes a member.
+    *
+    * One transaction records the assignment. Pools created from then on are members at once, and a system durable task
+    * (UpdatePoolGroupDurableTask) adds the existing ones: the pool group's `updateTaskRunning` is true until it has. Does
+    * nothing if the pool group is already assigned to it.
+    *
+    * Fails with the errors of `AllocationGroupState.checkPoolGroup` if the allocation group would not accept the pools,
+    * and with `NoSuchElementException` if either group doesn't exist. A failed call changes nothing.
+    */
+  def assignPoolGroup(groupId: StoragePoolGroupId, allocationGroupId: AllocationGroupId): Future[Unit]
+
+  /** Undoes `assignPoolGroup`, in the same way: the existing pools are removed from the allocation group by the task.
+    * Nothing more is allocated from them through it, once clients have noticed. The objects they hold are unaffected.
+    * Does nothing if the pool group is not assigned to it. Fails with `NoSuchElementException` if either group doesn't
+    * exist
+    */
+  def unassignPoolGroup(groupId: StoragePoolGroupId, allocationGroupId: AllocationGroupId): Future[Unit]
+
+  /** Moves a pool group to another storage device set.
+    *
+    * One transaction records the new set. Pools created from then on are placed there, and a system durable task
+    * (UpdatePoolGroupDurableTask) migrates the existing ones, one at a time: the pool group's `updateTaskRunning` is true
+    * until all have moved. The set can be changed again before that, which redirects the pool being migrated. Does
+    * nothing if the set is the pool group's current one, even while its pools are still moving there.
+    *
+    * Fails with `NoSuchElementException` if the pool group or the set doesn't exist. A set without devices is accepted,
+    * but no pool can move to it until it has some.
+    */
+  def movePoolGroupToSet(groupId: StoragePoolGroupId, targetSetId: StorageDeviceSetId): Future[Unit]
+
   /** Creates the next pool of a pool group, in one transaction: it has the group's settings, is placed on the group's
     * device set, belongs to the allocation groups the pool group is assigned to, and is named `<group>-<number>`.
     * A number is used once, and only by a creation that succeeds.

@@ -1,20 +1,23 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.HeldPrepares
-import io.github.aspen_ddp.aspen.client.{SnapshotRead, Transaction}
+import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator, SnapshotRead, Transaction}
+import io.github.aspen_ddp.aspen.client.internal.ObjectAllocatorManager
+import io.github.aspen_ddp.aspen.client.internal.allocation.GroupObjectAllocator
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.TypeFactories
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, StorageDeviceId, StorageDeviceSetId,
-                                                  StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
+                                                  StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse, TxFinalized, TxMessage, TxPrepare, TxResolved}
-import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectPointer, ReadError}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, DurableTaskPointer, TaskStopped}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
+import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
 import org.scalatest.{Assertion, ParallelTestExecution}
 
 import java.util.UUID
@@ -37,7 +40,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
   private var startedMigrations: Set[UUID] = Set()
 
   /** A pool group on the bootstrap set with `count` pools, whose stores are all in service */
-  private def groupWithPools(count: Int, allocationGroups: List[AllocationGroupId] = Nil)
+  private def groupWithPools(count: Int, allocationGroups: List[AllocationGroupId] = Nil, name: String = "group")
   : Future[(StoragePoolGroupId, List[PoolId])] =
     given ExecutionContext = executionContext
     def createPools(groupId: StoragePoolGroupId, left: Int): Future[Unit] =
@@ -48,17 +51,21 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
           .flatMap(_ => waitForTransactionsToComplete())
           .flatMap(_ => createPools(groupId, left - 1))
     for
-      groupId <- client.createStoragePoolGroup("group", "testing", ida, None, RocksDBConfig(), bootSet,
+      groupId <- client.createStoragePoolGroup(name, "testing", ida, None, RocksDBConfig(), bootSet,
         5000L, allocationGroups = allocationGroups)
       _ <- waitForTransactionsToComplete()
       _ <- createPools(groupId, count)
       pools <- client.getStoragePoolGroupState(groupId).map(_.pools)
-      // What the host does once it has created the stores
-      _ <- setDeviceState(net.storageDeviceId): ds =>
-        ds.stores.keys.filter(sid => pools.contains(sid.poolId)).foldLeft(ds): (state, sid) =>
-          state.setStoreEntry(sid, StorageDeviceState.StoreStatus.Active, None)
-      _ <- waitForTransactionsToComplete()
+      _ <- putInService(pools, net.storageDeviceId)
     yield (groupId, pools)
+
+  /** What the host of `device` does once it has created the stores of `pools` there */
+  private def putInService(pools: List[PoolId], device: StorageDeviceId): Future[Unit] =
+    given ExecutionContext = executionContext
+    setDeviceState(device): ds =>
+      ds.stores.keys.filter(sid => pools.contains(sid.poolId)).foldLeft(ds): (state, sid) =>
+        state.setStoreEntry(sid, StorageDeviceState.StoreStatus.Active, None)
+    .flatMap(_ => waitForTransactionsToComplete())
 
   private def createAllocationGroup(name: String): Future[AllocationGroupId] =
     given ExecutionContext = executionContext
@@ -541,3 +548,356 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     yield
       task.testingOnlyCompletedPasses should be(2 * most)
       task.completed.isCompleted should be(false)
+
+  // ---- The calls that change a pool group ----
+
+  /** What the calls change: the pool group, `allocationGroups`, `sets` and the enrolled update tasks */
+  private def recorded(groupId: StoragePoolGroupId, allocationGroups: List[AllocationGroupId],
+                       sets: List[StorageDeviceSetId])
+  : Future[(StoragePoolGroupState, List[AllocationGroupState], List[StorageDeviceSetState], List[UUID])] =
+    given ExecutionContext = executionContext
+    for
+      _ <- waitForTransactionsToComplete()
+      group <- client.getStoragePoolGroupState(groupId)
+      ags <- Future.sequence(allocationGroups.map(client.getAllocationGroupState))
+      setStates <- Future.sequence(sets.map(client.getStorageDeviceSetState))
+      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+    yield (group, ags, setStates, enrolled.map(_._1))
+
+  /** Makes the first change to an idle pool group with a pool and checks that it was one transaction, which updates
+    * the pool group and `others` and enrolls the task. Then checks that a further change enrolls no other
+    */
+  private def firstChange(groupId: StoragePoolGroupId, others: List[ObjectPointer], further: AllocationGroupId)
+                         (change: => Future[Unit]): Future[Assertion] =
+    given ExecutionContext = executionContext
+    for
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      _ = net.recordTxMessage =
+        case p: TxPrepare => updates(p, groupPtr) || others.exists(updates(p, _))
+        case _ => false
+      _ <- change
+      _ <- waitForTransactionsToComplete()
+      prepares = net.takeRecordedTxMessages().collect { case p: TxPrepare => p }
+      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+      group <- client.getStoragePoolGroupState(groupId)
+      _ <- client.assignPoolGroup(groupId, further)
+      (after, _, _, enrolledAfter) <- recorded(groupId, Nil, Nil)
+    yield
+      prepares.map(_.transactionId).toSet.size should be(1)
+      (groupPtr :: others).foreach(ptr => updates(prepares.head, ptr) should be(true))
+      prepares.head.txd.allocatingObjects should contain(enrolled.head._2.id)
+      enrolled.map(_._3) should be(List(groupId.uuid))
+      group.updateTaskRunning should be(true)
+      after.allocationGroups should be(group.allocationGroups :+ further)
+      after.updateTaskRunning should be(true)
+      enrolledAfter should be(enrolled.map(_._1))
+
+  atest("assigning updates both groups and enrolls one task, which adds every pool"):
+    given ExecutionContext = executionContext
+    for
+      first <- createAllocationGroup("first")
+      further <- createAllocationGroup("further")
+      (groupId, _) <- groupWithPools(2)
+      ptr <- client.getAllocationGroupPointer(first)
+      _ <- firstChange(groupId, List(ptr), further)(client.assignPoolGroup(groupId, first))
+      (group, ags, _, _) <- recorded(groupId, List(first, further), Nil)
+      task <- startTask(groupId)
+      _ <- finished(task)
+      result <- checkInLine(groupId, net.storageDeviceId)
+    yield
+      group.allocationGroups should be(List(first, further))
+      ags.map(_.poolGroups) should be(List(List(groupId), List(groupId)))
+      result
+
+  atest("unassigning updates both groups and enrolls one task, which removes every pool"):
+    given ExecutionContext = executionContext
+    for
+      first <- createAllocationGroup("first")
+      further <- createAllocationGroup("further")
+      (groupId, _) <- groupWithPools(2, List(first))
+      ptr <- client.getAllocationGroupPointer(first)
+      _ <- firstChange(groupId, List(ptr), further)(client.unassignPoolGroup(groupId, first))
+      (group, ags, _, _) <- recorded(groupId, List(first, further), Nil)
+      task <- startTask(groupId)
+      _ <- finished(task)
+      result <- checkInLine(groupId, net.storageDeviceId, first)
+    yield
+      group.allocationGroups should be(List(further))
+      ags.map(_.poolGroups) should be(List(Nil, List(groupId)))
+      result
+
+  atest("moving updates the group and both sets and enrolls one task, which moves every pool"):
+    given ExecutionContext = executionContext
+    for
+      further <- createAllocationGroup("further")
+      target <- targetWithSecondDevice("target")
+      (groupId, _) <- groupWithPools(2)
+      setPtrs <- Future.sequence(List(bootSet, target).map(client.getStorageDeviceSetPointer))
+      _ <- firstChange(groupId, setPtrs, further)(client.movePoolGroupToSet(groupId, target))
+      (group, _, sets, _) <- recorded(groupId, Nil, List(bootSet, target))
+      task <- startTask(groupId)
+      _ <- driveToFinish(task, List(target))
+      result <- checkInLine(groupId, net.secondDeviceId)
+    yield
+      group.storageDeviceSet should be(target)
+      sets.map(_.poolGroups.contains(groupId)) should be(List(false, true))
+      sets.last.poolGroups should be(List(groupId))
+      result
+
+  atest("a change already made succeeds, changes nothing and enrolls nothing, whether or not the task runs"):
+    given ExecutionContext = executionContext
+    def repeatAll(groupId: StoragePoolGroupId, assigned: AllocationGroupId, other: AllocationGroupId,
+                  set: StorageDeviceSetId): Future[Unit] =
+      for
+        _ <- client.assignPoolGroup(groupId, assigned)
+        _ <- client.unassignPoolGroup(groupId, other)
+        _ <- client.movePoolGroupToSet(groupId, set)
+      yield ()
+    for
+      assigned <- createAllocationGroup("assigned")
+      other <- createAllocationGroup("other")
+      target <- targetWithSecondDevice("target")
+      (groupId, _) <- groupWithPools(1, List(assigned))
+      read = () => recorded(groupId, List(assigned, other), List(bootSet, target))
+      idle <- read()
+      _ <- repeatAll(groupId, assigned, other, bootSet)
+      idleAfter <- read()
+      // The pool has yet to follow these
+      _ <- client.unassignPoolGroup(groupId, assigned)
+      _ <- client.assignPoolGroup(groupId, other)
+      _ <- client.movePoolGroupToSet(groupId, target)
+      running <- read()
+      _ <- repeatAll(groupId, other, assigned, target)
+      runningAfter <- read()
+    yield
+      idle._4 should be(Nil)
+      idleAfter should be(idle)
+      running._1.allocationGroups should be(List(other))
+      running._1.storageDeviceSet should be(target)
+      running._4.size should be(1)
+      runningAfter should be(running)
+
+  atest("changes to a pool group without pools are made without the task"):
+    given ExecutionContext = executionContext
+    for
+      kept <- createAllocationGroup("kept")
+      lost <- createAllocationGroup("lost")
+      target <- targetWithSecondDevice("target")
+      (groupId, _) <- groupWithPools(0, List(lost))
+      _ <- client.assignPoolGroup(groupId, kept)
+      _ <- client.unassignPoolGroup(groupId, lost)
+      _ <- client.movePoolGroupToSet(groupId, target)
+      (group, ags, sets, enrolled) <- recorded(groupId, List(kept, lost), List(bootSet, target))
+    yield
+      group.allocationGroups should be(List(kept))
+      group.storageDeviceSet should be(target)
+      group.updateTaskRunning should be(false)
+      ags.map(_.poolGroups) should be(List(List(groupId), Nil))
+      sets.map(_.poolGroups.contains(groupId)) should be(List(false, true))
+      enrolled should be(Nil)
+
+  atest("an assignment to an allocation group that would not accept the pools fails and changes nothing"):
+    given ExecutionContext = executionContext
+    for
+      otherIda <- client.createAllocationGroup("other-ida", 0, ida = Some(Replication(5, 3)))
+      _ <- waitForTransactionsToComplete()
+      (groupId, _) <- groupWithPools(1)
+      read = () => recorded(groupId, List(otherIda, AllocationGroupId.DefaultMetadataGroupId), List(bootSet))
+      before <- read()
+      idaErr <- client.assignPoolGroup(groupId, otherIda).failed
+      metadataErr <- client.assignPoolGroup(groupId, AllocationGroupId.DefaultMetadataGroupId).failed
+      after <- read()
+    yield
+      idaErr shouldBe an[AllocationGroupState.MemberIDAMismatch]
+      metadataErr shouldBe an[AllocationGroupState.MetadataMembershipMismatch]
+      after should be(before)
+
+  atest("changes that name an unknown pool group, allocation group or device set fail and change nothing"):
+    given ExecutionContext = executionContext
+    val noGroup = StoragePoolGroupId(UUID.randomUUID())
+    val noAllocationGroup = AllocationGroupId(UUID.randomUUID())
+    val noSet = StorageDeviceSetId(UUID.randomUUID())
+    for
+      known <- createAllocationGroup("known")
+      target <- targetWithSecondDevice("target")
+      (groupId, _) <- groupWithPools(1)
+      read = () => recorded(groupId, List(known), List(bootSet, target))
+      before <- read()
+      errors <- Future.sequence(List(
+        client.assignPoolGroup(noGroup, known),
+        client.assignPoolGroup(groupId, noAllocationGroup),
+        client.unassignPoolGroup(noGroup, known),
+        client.unassignPoolGroup(groupId, noAllocationGroup),
+        client.movePoolGroupToSet(noGroup, target),
+        client.movePoolGroupToSet(groupId, noSet)).map(_.failed))
+      after <- read()
+    yield
+      errors.foreach(_ shouldBe a[NoSuchElementException])
+      after should be(before)
+
+  atest("of two changes made at once, the one that commits second finds the task enrolled"):
+    given ExecutionContext = executionContext
+    for
+      one <- createAllocationGroup("one")
+      two <- createAllocationGroup("two")
+      (groupId, _) <- groupWithPools(1)
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      held = HeldPrepares(net)(updates(_, groupPtr))
+      slow = client.assignPoolGroup(groupId, one)
+      _ <- withTimeout(held.held, limit, "The first assignment")
+      _ <- client.assignPoolGroup(groupId, two)
+      _ = held.release()
+      _ <- slow
+      // Fails unless exactly one task is enrolled
+      task <- startTask(groupId)
+      _ <- finished(task)
+      group <- client.getStoragePoolGroupState(groupId)
+      result <- checkInLine(groupId, net.storageDeviceId)
+    yield
+      group.allocationGroups should contain theSameElementsAs List(one, two)
+      result
+
+  // Nothing later checks the state a call that finds nothing to do has read
+  atest("a call that finds nothing to do has not missed a committed change that no store has applied yet"):
+    given ExecutionContext = executionContext
+    @volatile var outcomes: List[TxMessage] = Nil
+    @volatile var waiting = false
+    for
+      allocationGroup <- createAllocationGroup("assigned")
+      (groupId, _) <- groupWithPools(0)
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      changing = new AtomicReference[Option[TxPrepare]](None)
+      _ = net.dropTxMessage =
+        case p: TxPrepare =>
+          if updates(p, groupPtr) then changing.compareAndSet(None, Some(p))
+          false
+        case m @ (_: TxResolved | _: TxFinalized) if changing.get.exists(_.transactionId == m.transactionId) =>
+          outcomes ::= m
+          true
+        case _ => false
+      _ <- withTimeout(client.assignPoolGroup(groupId, allocationGroup), limit, "The assignment")
+      unapplied <- client.getStoragePoolGroupState(groupId)
+      _ = net.observeRead = (r: Read) =>
+        if r.objectPointer.id == groupPtr.id && r.awaitCommit.nonEmpty then waiting = true
+      undo = client.unassignPoolGroup(groupId, allocationGroup)
+      _ <- awaitUntil("the call to wait for the assignment", limit)(Future.successful(waiting || undo.isCompleted))
+      _ = undo.isCompleted should be(false)
+      _ = net.dropTxMessage = _ => false
+      _ = outcomes.reverse.foreach(net.deliverTransactionMessage)
+      _ <- withTimeout(undo, limit, "The undo")
+      (group, ags, _, _) <- recorded(groupId, List(allocationGroup), Nil)
+    yield
+      unapplied.allocationGroups should be(Nil)
+      group.allocationGroups should be(Nil)
+      ags.head.poolGroups should be(Nil)
+
+  atest("a pool created after a change but before the task runs ends in line like the others"):
+    given ExecutionContext = executionContext
+    for
+      allocationGroup <- createAllocationGroup("assigned")
+      target <- targetWithSecondDevice("target")
+      (groupId, List(older)) <- groupWithPools(1): @unchecked
+      _ <- client.assignPoolGroup(groupId, allocationGroup)
+      _ <- client.movePoolGroupToSet(groupId, target)
+      newer <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      _ <- putInService(List(newer), net.secondDeviceId)
+      before <- states(List(older, newer))
+      task <- startTask(groupId)
+      _ <- driveToFinish(task, List(target))
+      group <- client.getStoragePoolGroupState(groupId)
+      members <- client.getAllocationGroupState(allocationGroup).map(_.members.map(_.uuid))
+      result <- checkInLine(groupId, net.secondDeviceId)
+    yield
+      before.map(_.allocationGroups) should be(List(Nil, List(allocationGroup.uuid)))
+      group.pools should be(List(older, newer))
+      members should contain theSameElementsAs List(older.uuid, newer.uuid)
+      result
+
+  atest("a move to a set without devices stalls, and moving back completes"):
+    given ExecutionContext = executionContext
+    for
+      empty <- client.createStorageDeviceSet("empty", level = 0, parent = None)
+      (groupId, pools) <- groupWithPools(2)
+      _ <- client.movePoolGroupToSet(groupId, empty)
+      task <- startTask(groupId)
+      _ <- driveUntil("the first pool's migration to start", List(bootSet))(
+             client.getStoragePoolState(pools.head).map(isMigrating))
+      _ <- awaitPasses(task.testingOnlyCompletedPasses, 3)
+      stalled <- states(pools)
+      stalledGroup <- client.getStoragePoolGroupState(groupId)
+      _ = task.completed.isCompleted should be(false)
+      _ <- client.movePoolGroupToSet(groupId, bootSet)
+      _ <- driveToFinish(task, List(bootSet))
+      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+      result <- checkInLine(groupId, net.storageDeviceId)
+    yield
+      stalled.map(isMigrating) should be(List(true, false))
+      stalled.flatMap(_.stores.map(_.storageDeviceId)).toSet should be(Set(net.storageDeviceId))
+      stalledGroup.updateTaskRunning should be(true)
+      enrolled.size should be(1)
+      result
+
+  atest("after an unassignment existing objects stay readable and new ones go to other pools"):
+    given ExecutionContext = executionContext
+    // The harness's host never picks a new pool's stores up itself
+    def serve(poolId: PoolId): Future[Unit] =
+      val loads = (0 until ida.width).toList.map: i =>
+        net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), None, Some(ida))
+      handleEvents()
+      Future.sequence(loads).flatMap(_ => waitForTransactionsToComplete())
+    def allocate(allocator: ObjectAllocator, content: Byte): Future[DataObjectPointer] =
+      client.transactUntilSuccessful: tx =>
+        given Transaction = tx
+        tx.replaySafe("test")
+        allocator.allocateDataObject(DataBuffer(Array(content)))
+    def allocateMany(allocator: ObjectAllocator, left: Int): Future[List[DataObjectPointer]] =
+      if left == 0 then
+        Future.successful(Nil)
+      else
+        for
+          ptr <- allocate(allocator, left.toByte)
+          rest <- allocateMany(allocator, left - 1)
+        yield ptr :: rest
+    for
+      allocationGroup <- createAllocationGroup("shared")
+      (leaving, List(leavingPool)) <- groupWithPools(1, List(allocationGroup), "leaving"): @unchecked
+      _ <- serve(leavingPool)
+      // Allocators keep the allocation group's state for a while (20 s in the client's own manager). This one reads
+      // it again at every use, and answers from what it had until the read completes
+      manager = new ObjectAllocatorManager(client, Duration.Zero)
+      allocator <- manager.getAllocator(GroupObjectAllocatorId(allocationGroup))
+      existing <- allocate(allocator, 42)
+      (_, List(stayingPool)) <- groupWithPools(1, List(allocationGroup), "staying"): @unchecked
+      _ <- serve(stayingPool)
+      _ <- client.unassignPoolGroup(leaving, allocationGroup)
+      task <- startTask(leaving)
+      _ <- finished(task)
+      _ <- checkInLine(leaving, net.storageDeviceId)
+      cached = () => allocator.asInstanceOf[GroupObjectAllocator].state.members.map(_.uuid)
+      _ <- awaitUntil("the allocator to see the change", limit)(Future.successful(cached() == List(stayingPool.uuid)))
+      created <- allocateMany(allocator, 10)
+      _ <- waitForTransactionsToComplete()
+      content <- client.read(existing)
+      createdContent <- client.read(created.head)
+    yield
+      existing.poolId should be(leavingPool)
+      created.map(_.poolId).toSet should be(Set(stayingPool))
+      content.data.getByteArray should be(Array[Byte](42))
+      createdContent.data.getByteArray should be(Array[Byte](10))
+
+  atest("the bootstrap pool group can be assigned and moved"):
+    given ExecutionContext = executionContext
+    val groupId = StoragePoolGroupId.BootstrapPoolGroupId
+    for
+      allocationGroup <- createAllocationGroup("assigned")
+      target <- targetWithSecondDevice("target")
+      _ <- client.assignPoolGroup(groupId, allocationGroup)
+      _ <- client.movePoolGroupToSet(groupId, target)
+      (group, ags, sets, enrolled) <- recorded(groupId, List(allocationGroup), List(bootSet, target))
+    yield
+      group.allocationGroups should be(List(allocationGroup))
+      group.storageDeviceSet should be(target)
+      ags.head.poolGroups should be(List(groupId))
+      sets.map(_.poolGroups.contains(groupId)) should be(List(false, true))
+      enrolled.size should be(1)

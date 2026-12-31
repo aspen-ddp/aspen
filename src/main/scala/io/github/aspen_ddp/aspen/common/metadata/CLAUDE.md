@@ -70,6 +70,15 @@ on changes: administration means writing desired state here, not sending message
   elsewhere). Such a failure is final only if a settled read finds the pool group unchanged
 - The new pool object is allocated with its allocation groups; `AllocationGroupState.stageNewMember` adds the other side
 
+#### Changing what a pool group is assigned to
+- `assignPoolGroup`, `unassignPoolGroup` and `movePoolGroupToSet` (`BaseAspenClient.changePoolGroup`) are one transaction
+  each: it changes the pool group and the `poolGroups` list of the allocation group or of both sets, sets
+  `updateTaskRunning` and enrolls `UpdatePoolGroupDurableTask`. If the flag is already set, the running task applies the
+  change; a pool group without pools needs no task and its flag stays clear. Every attempt decides this from the state it
+  overwrites
+- A change already made is a successful no-op, which is also how a retry recognizes its own attempt reported Unknown. As
+  no transaction then checks what was read, a settled read confirms it
+
 #### HostState (KV object)
 - Keys: `StateKey` (id, name, address, data/http/store-transfer ports, owned `storageDevices`),
   `TaskExecutorRootKey` (the host's DurableTask executor root, inserted by the Host on first start),

@@ -107,10 +107,19 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
   /** Ends both walks */
   private def walkAll(progress: SweepProgress): Unit = RepairTree.values.foreach(progress.finished)
 
-  private class Warnings extends LogHandler:
+  private class Lines(level: Level) extends LogHandler:
     var lines: Vector[String] = Vector()
     override def log(record: LogRecord): Unit = synchronized:
-      if record.level == Level.Warn then lines = lines :+ record.messages.map(_.logOutput.plainText).mkString
+      if record.level == level then lines = lines :+ record.messages.map(_.logOutput.plainText).mkString
+
+  private val sweepLogger = classOf[RequestedSweeps].getName
+
+  /** Has every part leave the ErrorTree entry of `id` unrepaired, with both walks finished */
+  private def neverRepaired(f: Fixture, id: ObjectId): Unit =
+    f.onPart = part =>
+      walkAll(part.progress)
+      part.progress.record(RepairTree.Error, Key(store.poolIndex +: id.toBytes), EntryVerdict.Unrepaired)
+      Future.successful(false)
 
   // ---- The request and its answer --------------------------------------------------------------------------------
 
@@ -253,14 +262,9 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
   test("with only retries left the next part follows after 1 s, and a warning a minute names what is not repaired"):
     val f = Fixture()
     val object1 = ObjectId(UUID(7, 7))
-    val key = Key(store.poolIndex +: object1.toBytes)
-    f.onPart = part =>
-      walkAll(part.progress)
-      part.progress.record(RepairTree.Error, key, EntryVerdict.Unrepaired)
-      Future.successful(false)
-    val warnings = Warnings()
-    val logger = classOf[RequestedSweeps].getName
-    LogCapture.during(logger, warnings):
+    neverRepaired(f, object1)
+    val warnings = Lines(Level.Warn)
+    LogCapture.during(sweepLogger, warnings):
       f.ask()
       f.tasks.advance(30.seconds)
       f.parts.size shouldBe 1
@@ -346,6 +350,96 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
     f.target.unrepairable = Set()
     f.tasks.advance(100.seconds)
     f.parts.size shouldBe 1
+
+  // ---- Requests nobody asks about any more ----------------------------------------------------------------------
+
+  test("a request not asked about for 5 minutes is dropped, with one line. The next ask starts a new one"):
+    RequestedSweeps.AbandonedAfter shouldBe 5.minutes
+    val f = Fixture()
+    // Its own, as other suites log here too
+    val id = ObjectId(UUID.randomUUID())
+    neverRepaired(f, id)
+    val warnings = Lines(Level.Warn)
+    val infos = Lines(Level.Info)
+    LogCapture.during(sweepLogger, warnings):
+      LogCapture.during(sweepLogger, infos):
+        def warned = warnings.lines.count(_.contains(id.toString))
+        def dropped = infos.lines.filter(_.contains(id.toString))
+        f.ask()
+        f.tasks.advance(299.seconds)
+        val before = f.parts.size
+        before should be > 200
+        warned shouldBe 4
+        dropped shouldBe empty
+        f.tasks.advance(1.second)
+        f.parts.size shouldBe before
+        f.svc.testingOnlyRequestedSweeps shouldBe empty
+        dropped.size shouldBe 1
+        dropped.head should include (store.toString)
+        f.tasks.advance(10.minutes)
+        f.parts.size shouldBe before
+        warned shouldBe 4
+        dropped.size shouldBe 1
+        f.tasks.pending shouldBe empty
+
+        f.onPart = _ => Future.successful(true)
+        f.ask() shouldBe false
+        f.tasks.advance(29_999.millis)
+        f.parts.size shouldBe before
+        f.tasks.advance(1.milli)
+        f.parts.size shouldBe before + 1
+        f.parts.last.progress should not be f.parts.head.progress
+        f.ask() shouldBe true
+
+  test("a request asked about every minute goes on"):
+    val f = Fixture()
+    neverRepaired(f, ObjectId(UUID(7, 7)))
+    f.ask()
+    for _ <- 1 to 12 do
+      f.tasks.advance(1.minute)
+      f.ask() shouldBe false
+    val before = f.parts.size
+    f.tasks.advance(1.second)
+    f.parts.size shouldBe before + 1
+    f.parts.map(_.progress).distinct.size shouldBe 1
+
+  test("a request abandoned before its sweep could start is dropped without a part"):
+    val f = Fixture()
+    f.target.awaiting = Set(store)
+    f.ask()
+    f.tasks.advance(5.minutes)
+    f.target.awaiting = Set()
+    f.tasks.advance(1.minute)
+    f.parts shouldBe empty
+
+  test("a request abandoned while it waits for its turn starts no part"):
+    val f = Fixture(limit = 1)
+    val end = Promise[Boolean]()
+    f.onPart = _ => end.future
+    f.ask(other)
+    f.ask(store)
+    f.tasks.advance(30.seconds)
+    // The turn is held without a deadline passing: the clock alone moves on
+    f.tasks.skip(5.minutes)
+    f.partsOf(store) shouldBe empty
+    end.success(true)
+    f.partsOf(store) shouldBe empty
+
+  test("a part under way when its request is 5 minutes old goes on, and completes the sweep"):
+    val f = Fixture()
+    f.onPart = _ => Future.successful(false)
+    f.ask()
+    // Parts follow each other after 5 s: the last one before the 5 minutes are over begins at 295 s
+    f.tasks.advance(294.seconds)
+    val end = Promise[Boolean]()
+    f.onPart = _ => end.future
+    f.tasks.advance(1.second)
+    val last = f.parts.last
+    f.tasks.advance(30.seconds)
+    f.parts.last shouldBe last
+    last.control.cancelled shouldBe false
+    end.success(true)
+    f.ask() shouldBe true
 
   // ---- Beside other work ----------------------------------------------------------------------------------------
 

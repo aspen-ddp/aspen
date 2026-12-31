@@ -61,7 +61,8 @@
     retry, else 5 s later. Each holds a permit of `sweepPermits` (as many as `maxConcurrentStoreScans`), given back in between
   - a store has one scan or part at a time (`RepairService.ifIdle`). A tick passes over a store with a part or a request's
     scan under way, which stays due. Neither ever moves the store's `ScanState` or `sweepDue`
-  - nothing drops a request because no one asks any more: it is retried until it completes, or the store leaves
+  - a request no one has asked about for `RequestedSweeps.AbandonedAfter` (5 min; callers ask every 5 s) is dropped, with
+    one info line, before its next part would start. A part under way is not interrupted, and may still complete the sweep
 - An UnackedCommits entry counts as handled from the moment its first repair starts (claim and permit held), and from
   then on runs to its end, delete included, even after its scan is cancelled; only the store leaving stops it
   (`repairUnackedObjects`). Its objects go one at a time, so a large or slow entry may not fit in a scan, and resuming at

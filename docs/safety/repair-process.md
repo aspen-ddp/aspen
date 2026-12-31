@@ -311,11 +311,13 @@ isSwept(S):                                       -- on the control thread: no b
   S not repairable here: drop its request and completed sweep; no
   instance = the Store object loaded now          -- a new one with every load, compared by reference
   a sweep of this instance completed <= 60 s ago: yes
-  no request for this instance: record one at R = now (monotonic clock); scan S now, unless a scan is under way;
+  a request for this instance: note that it was asked about now
+  none: record one at R = now (monotonic clock); scan S now, unless a scan is under way;
                                 run the sweep from R + 30 s (TransferSafety.SettleAfterPoolChange)
   no
 sweep, from R + 30 s, in parts, each with a permit of the sweeps' own gate and no scan of S beside it:
-  drop the request if S is not repairable here, is another instance, or its pool records it elsewhere
+  drop the request if S is not repairable here, is another instance, or its pool records it elsewhere,
+    or, before a part starts, if no one has asked about it for 5 minutes (RequestedSweeps.AbandonedAfter)
   wait while S is a rebuilt store whose inherited-growth scan has not succeeded (10.3)
   bootstrap pool only: sweepBootstrapTrees (10.1), until a run is owned, walkComplete and has incomplete == 0
   StoreRepairer.sweepPart, until it returns true
@@ -324,7 +326,9 @@ sweep, from R + 30 s, in parts, each with a permit of the sweeps' own gate and n
 
 `sweepPart` walks all of the store's entries once, first the ErrorTree and then the UnackedCommits tree, over as many
 parts as that takes, and then retries those not repaired until each is (`SweepProgress`). An entry it cannot repair
-holds up the pool's transfers. What a sweep waits for is logged at warn once a minute.
+holds up the pool's transfers. What a sweep waits for is logged at warn once a minute. Callers ask every 5 s while they
+want an answer, so the 5 minutes end only sweeps nobody waits for. A part under way then is not interrupted, and still
+completes the sweep if it returns true. The next ask starts a new request, with its own 30 s.
 
 **What a completed sweep proves.** Every update that S missed before R, and whose mark was written by R + 30 s, is
 repaired at S:

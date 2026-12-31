@@ -61,13 +61,16 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
             (false, None)
           else if completed.get(storeId).exists(c => (c.instance eq instance) && c.countsAt(now)) then
             (true, None)
-          else if requests.get(storeId).exists(_.instance eq instance) then
-            (false, None)
           else
-            val request = Request(storeId, instance, now)
-            completed -= storeId
-            requests += storeId -> request
-            (false, Some(request))
+            requests.get(storeId).filter(_.instance eq instance) match
+              case Some(joined) =>
+                joined.lastAsked = now
+                (false, None)
+              case None =>
+                val request = Request(storeId, instance, now)
+                completed -= storeId
+                requests += storeId -> request
+                (false, Some(request))
         begun.foreach(begin)
         swept
 
@@ -100,6 +103,23 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
     if !repairableInstance(request.storeId).exists(_ eq request.instance) then drop(request)
     isServed(request)
 
+  /** Whether the request's next part may start: it still stands, and someone has asked about it lately. Drops it if
+    * not. Not asked while a part is under way, which may still complete the sweep
+    */
+  private def isWanted(request: Request): Boolean =
+    val current = isCurrent(request)
+    val now = clock()
+    // In one step with the check, so that an ask meanwhile either renews the request or starts another
+    val abandoned = synchronized:
+      val dropped = current && isServed(request) && now - request.lastAsked >= AbandonedAfter.toMillis
+      if dropped then requests -= request.storeId
+      dropped
+    if abandoned then
+      val left = request.progress.unrepaired.headOption.fold("")((tree, key) => s", with ${describe(tree, key)} unrepaired")
+      logger.info(s"Gave up the requested sweep of ${request.storeId}$left: no one has asked about it for " +
+                  s"${AbandonedAfter.toMinutes} minutes")
+    current && !abandoned
+
   private def after(delay: FiniteDuration, request: Request)(f: Request => Unit): Unit =
     backgroundTasks.schedule(delay)(f(request))
 
@@ -121,14 +141,14 @@ private[repair] final class RequestedSweeps(target: RepairTarget, backgroundTask
 
   /** Starts the sweep's next part, or its first once its time has come */
   private def proceed(request: Request): Unit =
-    if isCurrent(request) then
+    if isWanted(request) then
       // The timer alone does not prove that the time has passed
       val early = request.sweepFrom - clock()
       if early > 0 then
         after(early.millis, request)(proceed)
       else
         // Asked again once the permit has come: a queued request for one cannot be withdrawn
-        withPermit(if isCurrent(request) then turn(request) else Future.successful(None))
+        withPermit(if isWanted(request) then turn(request) else Future.successful(None))
           .onComplete(goOn(request, _))
 
   private def goOn(request: Request, next: Try[Option[FiniteDuration]]): Unit = next match
@@ -231,6 +251,9 @@ private[repair] object RequestedSweeps:
   /** How long a sweep waits after its request: until every earlier miss of the store has its mark */
   private val SettleTime: FiniteDuration = TransferSafety.SettleAfterPoolChange
 
+  /** A request that no one has asked about for this long is dropped. Whoever wants the answer asks every few seconds */
+  val AbandonedAfter: FiniteDuration = 5.minutes
+
   /** Until the next part, when only entries already found are left to repair */
   private val EntryRetryDelay: FiniteDuration = 1.second
 
@@ -246,6 +269,8 @@ private[repair] object RequestedSweeps:
     * @param at when that was, by the monotonic clock, in milliseconds
     */
   private final class Request(val storeId: StoreId, val instance: AnyRef, val at: Long):
+    /** When it was last asked about. Under the lock of RequestedSweeps */
+    var lastAsked: Long = at
     val sweepFrom: Long = at + SettleTime.toMillis
     /** Its own, as an abandoned sweep's work may still end */
     val progress: SweepProgress = SweepProgress()

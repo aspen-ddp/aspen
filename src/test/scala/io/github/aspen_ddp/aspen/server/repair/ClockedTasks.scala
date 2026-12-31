@@ -39,5 +39,8 @@ class ClockedTasks extends BackgroundTaskManager(ExecutionContext.parasitic):
       task.fn()
     millis.set(until)
 
+  /** Moves the clock on by `by` without running what is due */
+  def skip(by: FiniteDuration): Unit = millis.addAndGet(by.toMillis)
+
   /** Runs the task due next without moving the clock: a timer that fires early */
   def fireEarly(): Unit = take(_ => true).foreach(_.fn())

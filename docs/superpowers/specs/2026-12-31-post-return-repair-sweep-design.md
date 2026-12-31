@@ -94,6 +94,8 @@ store swept?", it answers at once:
   backlog, and 30 s later the sweep starts by itself, outside the 30 s tick. Later requests join it;
 - no, and nothing is started, if the store is not repairable or not owned here.
 
+A request that nobody has asked about for 5 minutes is dropped before its next part would start.
+
 Loading a store clears both, so a request made before a store landed, or before its host restarted, never counts.
 
 Requested sweeps obey the host's repair permits and object claims. They have a gate of their own, as large as the limit on

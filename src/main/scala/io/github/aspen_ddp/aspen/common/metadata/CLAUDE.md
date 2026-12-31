@@ -189,9 +189,9 @@ restarted instance picks up where a crashed one stopped.
   transferred store always misses at least its own repoint write, so moving a second store before the first caught up
   can leave a pool's objects decidable only through a store in transit (seen with the bootstrap pool on a 3-host
   cluster: every Radicle read hung). Refused only for that reason is `CatchingUp`; unknown (the pool cannot be read, or
-  not within `CatchingUpReadTimeout`, 30 s) is `Rejected`. The tasks poll again; `transfer-store` waits up to 2 minutes
-  (`TransferStarter.startWhenSwept`). The floor is checked first without them, so a transfer it rules out (most passes
-  of a polling task) asks nobody, and again on fresh state after the answers. A store whose placement (pool entry,
+  not within `CatchingUpReadTimeout`, 30 s) is `Rejected`. The tasks poll again; `transfer-store` waits about 2 minutes
+  at most (`TransferStarter.startWhenSwept`). The floor is checked first without them, so a transfer it rules out (most
+  passes of a polling task) asks nobody, and again on fresh state after the answers. A store whose placement (pool entry,
   repoint key revision) changed since it was asked about counts as catching up. A TestNetwork's client answers from
   `TestNetwork.sweptStores` (default: all swept), not its hosts
 - `FailedStorageDeviceDurableTask`: step 1 tombstones the device (leaves its set and host, status Failed, ids

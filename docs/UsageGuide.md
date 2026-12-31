@@ -73,7 +73,7 @@ functions.
 * Creates ObjectAllocator instances for allocating new objects from groups of StoragePools
   (Read the [Architecture](Architecture.md) for more information on why this is important)
 * Provides registries for storing and retrieving the ObjectPointers to your application's root objects
-* Provides the ability to register DurableTasks
+* Provides the ability to register DurableTasks and [DurableServices](#durable-services)
 * Provides a BackgroundTaskManager for scheduling polling operations and other periodic operations
 * Sends and receives [gossip](#gossip): small best-effort messages to every other client
 * Sends and receives [client-to-client messages](#client-to-client-messages): the same, directly to one other client
@@ -276,6 +276,38 @@ contention. Thus it is well suited to concurrent updates.
   `prepareUpdates` to change multiple keys in a single transaction.
 * `DataObjectTKVL` is a variant that stores its nodes in DataObjects. It is more compact but transactions updating the same
   node do conflict, even if the keys differ. Use it for trees that have a single writer or are rarely updated.
+
+### Durable Services
+A [DurableService](Architecture.md#durable-services) always runs on one host, and moves to another if that host fails.
+`prepareRegisterDurableService` registers one as part of your own transaction, so the service and the objects it works on
+are created together or not at all. It returns a pointer to the service's state object, which you may store in your own
+objects:
+
+```scala
+// The id is chosen outside of the retried block: it is the same for every attempt
+def createQueue(root: KeyValueObjectPointer, serviceId: UUID): Future[Unit] =
+  client.transactUntilSuccessfulWithRecovery(StopRetrying.unlessCollision): tx =>
+    given Transaction = tx
+    client.getDurableServiceState(serviceId).flatMap:
+      case Some(_) => Future.unit // an earlier attempt committed
+      case None =>
+        for
+          kvos <- client.read(root)
+          state <- client.prepareRegisterDurableService(QueueService.typeUUID, serviceId, Map(RootKey -> root.toArray))
+        yield
+          tx.update(root, Some(kvos.revision), None, Nil, List(Insert(ServiceStateKey, state.toArray)))
+```
+
+`prepareUnregisterDurableService` removes the service and its state object in the same way, and `getDurableServiceState`
+finds the state object of a service by its id.
+
+* **Registering an id twice fails** with `KeyAlreadyExists`. Unregistering an unknown id does nothing.
+* **Register or unregister at most one service per transaction.**
+* **The service may run on for a while after it is unregistered.** Its host only notices at its next scan of the
+  services, so the service must tolerate its objects being gone.
+* **Every host needs the service's `DurableServiceFactory`.** See
+  [Loading Your Types into Hosts](#loading-your-types-into-hosts).
+* **Prefer few services.** Hosts scan all of them, and each one's lease is renewed every few seconds.
 
 ### Object Size Limits
 * **8 MiB per object.** No object may be larger, in any pool.

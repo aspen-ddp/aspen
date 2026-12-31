@@ -1088,6 +1088,46 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
         sendHostMessage(ServiceMessage(hostId, clientId, serviceUUID, encodedContent))
       case None => ()
 
+  /** Stages the registration of a DurableService into the caller's transaction, and yields the pointer to its state
+   *  object: a KeyValueObject allocated in the bootstrap pool, holding `initialState`. Once the transaction commits, a
+   *  host with a DurableServiceFactory registered for `typeUUID` claims the service and runs it. The type is not checked
+   *  here: until a host has its factory, the service only waits.
+   *
+   *  Commit and retry are the caller's. The registration pins the transaction: it requires the revision of the services
+   *  tree node it writes, so registrations collide with each other and suit rare use only. A transaction can register
+   *  or unregister at most one service, as all of them may share that node.
+   *
+   *  Fails with KeyAlreadyExists, aborting the transaction, if `serviceUUID` is registered. A registration made
+   *  concurrently fails the commit with TransactionAborted instead, and the retry then fails with KeyAlreadyExists, which
+   *  a caller must not retry forever (`StopRetrying.unlessCollision`). After a TransactionOutcomeUnknown,
+   *  the retry may find the caller's own registration: look for it with `getDurableServiceState`.
+   */
+  def prepareRegisterDurableService(typeUUID: UUID,
+                                    serviceUUID: UUID,
+                                    initialState: Map[Key, Array[Byte]])
+                                   (using tx: Transaction): Future[KeyValueObjectPointer]
+
+  /** Stages the removal of a DurableService into the caller's transaction: its registration and its state object. Objects
+   *  the state refers to are the caller's to delete. Commit and retry are the caller's.
+   *
+   *  A host running the service is not told. It stops the service at its next scan, so until then the service may still
+   *  run, without its state object.
+   *
+   *  The removal pins the transaction, and requires the registration as read: if the owning host renews its lease
+   *  (every few seconds), or another host claims the service, before the commit, the commit fails with TransactionAborted
+   *  and a retry reads the registration again. Fails with InvalidObject if a concurrent removal deletes the state object
+   *  between the two reads; a retry then finds the id unknown.
+   *
+   *  An id that is not registered is no failure, so that a retry after a TransactionOutcomeUnknown succeeds: nothing is
+   *  staged, and so nothing pins the transaction. A settled read confirms it (`getDurableServiceState`). A transaction
+   *  can register or unregister at most one service.
+   */
+  def prepareUnregisterDurableService(serviceUUID: UUID)(using tx: Transaction): Future[Unit]
+
+  /** The state object of a registered DurableService, or None if `serviceUUID` is not registered. None is confirmed with
+   *  a settled read (`settledReader`), so it reflects every registration committed before the call. */
+  def getDurableServiceState(serviceUUID: UUID): Future[Option[KeyValueObjectPointer]]
+
   /** Create and enroll a system-level DurableTask, executed by the SystemTaskExecutorService
    *  on some host. Retries until the task object is created and enrolled. The returned Future
    *  completes at enrollment; there is no task-completion notification.

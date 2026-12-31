@@ -1,7 +1,6 @@
 package io.github.aspen_ddp.aspen.compute.impl
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
-import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.metadata.HostId
@@ -259,15 +258,7 @@ class SimpleDurableServiceExecutor(
         case None =>
           client.transact: tx =>
             given Transaction = tx
-            for
-              pool      <- client.getStoragePool(Radicle.poolId)
-              allocator  = new PoolObjectAllocator(client, pool)
-              statePtr  <- allocator.allocateKeyValueObject(initialState.map((k, v) => k -> Value(v)))
-              entry      = ServiceEntry(typeUUID, ServiceEntry.UnclaimedHostId, HLCTimestamp.Zero, statePtr)
-              // The services tree node's revision pins the transaction: a replay after unregisterService would
-              // otherwise register the service again, pointing at its freed state object
-              _         <- servicesTkvl.prepareSetPinned(serviceKey, Value(entry.encode()), PutRequirement.MustNotExist)
-            yield ()
+            client.prepareRegisterDurableService(typeUUID, serviceUUID, initialState).map(_ => ())
 
   override def unregisterService(serviceUUID: UUID): Future[Unit] =
     // If this host owns the service, shut it down immediately (before the transaction)
@@ -277,18 +268,10 @@ class SimpleDurableServiceExecutor(
         service.shutdown()
       ownedServices -= serviceUUID
 
-    val serviceKey = Key(serviceUUID)
-
-    servicesTkvl.get(serviceKey).flatMap:
-      case None => Future.unit  // already gone
-      case Some(vs) =>
-        val entry = ServiceEntry.decode(vs.value.bytes)
-        client.read(entry.statePointer).flatMap: stateKvos =>
-          client.retryStrategy.retryUntilSuccessful:
-            client.transact: tx =>
-              given Transaction = tx
-              for _ <- servicesTkvl.delete(serviceKey)(using tx) yield
-                tx.setRefcount(entry.statePointer, stateKvos.refcount, stateKvos.refcount.decrement())
+    // Unregistering an unknown id stages nothing, so this succeeds if the service is already gone
+    client.transactUntilSuccessful: tx =>
+      given Transaction = tx
+      client.prepareUnregisterDurableService(serviceUUID)
 
 object SimpleDurableServiceExecutor:
 

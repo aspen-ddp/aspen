@@ -54,6 +54,17 @@
   holds the expected value: a settled read decides, and the delete (through the ordinary tree) requires the revision
   read, which is the pin. There is no non-transactional form
 
+### Durable services
+- `prepareRegisterDurableService` / `prepareUnregisterDurableService` stage a DurableService's registration (its state
+  object, in the bootstrap pool, and its services tree entry) or removal into the caller's transaction;
+  `SimpleDurableServiceExecutor.registerService` / `unregisterService` use them too. Commit and retry are the caller's.
+  Both pin: registration by the tree node's revision (`prepareSetPinned`, so a replay after an unregistration adds
+  nothing), removal by the entry's revision as read, so a lease renewal or claim before the commit aborts it. One
+  service per transaction: two could update one tree node twice
+- A registered id fails registration with `KeyAlreadyExists`. An unknown id is no failure of an unregistration, which
+  then stages nothing and pins nothing. That, and a None from `getDurableServiceState`, is confirmed with a settled read,
+  as in the name registries. The owning host stops a removed service at its next scan
+
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to
   every other client, clients inside hosts included. They can be lost, repeated, late or reordered, so they may only

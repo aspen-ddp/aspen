@@ -332,6 +332,12 @@ class DurableServiceSuite extends IntegrationTestSuite:
       exec.shutdown()
       vs shouldBe None
 
+  atest("unregisterService of an unknown service does nothing"):
+    val exec = makeExecutor()
+    exec.unregisterService(UUID.randomUUID()).map: _ =>
+      exec.shutdown()
+      succeed
+
   atest("deliverMessage routes to the owning service's receiveMessage"):
     given ExecutionContext = executionContext
     val svcUUID = UUID.randomUUID()

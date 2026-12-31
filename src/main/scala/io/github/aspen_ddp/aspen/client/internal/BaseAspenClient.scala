@@ -6,7 +6,7 @@ import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMess
 import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager, SnapshotReader}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{ClientTransactionDriver, DesignatedLeader, TransactionImpl, TransactionManager}
 import io.github.aspen_ddp.aspen.client.registries.{NamespacedUUIDRegistry, UUIDObjectRegistry}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator, TieredKeyValueList, TreeKind}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, PutRequirement, Root, SinglePoolNodeAllocator, TieredKeyValueList, TieredKeyValueListNode, TreeKind}
 // Explicit: common.objects also defines a ReadError (an Enumeration object). Only the client
 // one is a type, so the wildcards below would resolve correctly anyway, but name it outright.
 import io.github.aspen_ddp.aspen.client.ReadError
@@ -23,7 +23,7 @@ import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolicy, uuid2byte}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, ServiceEntry}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import io.github.aspen_ddp.aspen.compute.systemtask.{MessageForSystemTask, NewSystemTaskAdded, SystemTaskExecutorService, SystemTaskMessage, SystemTaskServiceState}
@@ -1190,6 +1190,54 @@ abstract class BaseAspenClient(
       case Some(vs) =>
         val entry = ServiceEntry.decode(vs.value.bytes)
         if entry.isClaimed then Some(HostId(entry.hostId)) else None
+
+  /** The services tree read with settled reads, to confirm that a service is not registered (as Registry.get does) */
+  private lazy val settledServicesTkvl =
+    TieredKeyValueList(this, KVObjectRootManager(this, Radicle.ServicesTreeKey, radicle, readWith = Some(settledReader)))
+
+  /** The services tree node holding the service's entry, and the entry */
+  private def findDurableService(serviceUUID: UUID): Future[Option[(TieredKeyValueListNode, ServiceEntry)]] =
+    given ExecutionContext = clientContext
+    def find(tkvl: TieredKeyValueList): Future[Option[(TieredKeyValueListNode, ServiceEntry)]] =
+      tkvl.getContainingNode(Key(serviceUUID)).map: onode =>
+        for
+          node <- onode
+          vs <- node.get(Key(serviceUUID))
+        yield (node, ServiceEntry.decode(vs.value.bytes))
+
+    find(servicesTkvl).flatMap:
+      case None => find(settledServicesTkvl)
+      case found => Future.successful(found)
+
+  override def getDurableServiceState(serviceUUID: UUID): Future[Option[KeyValueObjectPointer]] =
+    given ExecutionContext = clientContext
+    findDurableService(serviceUUID).map(_.map((_, entry) => entry.statePointer))
+
+  override def prepareRegisterDurableService(typeUUID: UUID,
+                                             serviceUUID: UUID,
+                                             initialState: Map[Key, Array[Byte]])
+                                            (using tx: Transaction): Future[KeyValueObjectPointer] =
+    given ExecutionContext = clientContext
+    for
+      pool <- getStoragePool(Radicle.poolId)
+      statePtr <- new PoolObjectAllocator(this, pool).allocateKeyValueObject(initialState.map((k, v) => k -> Value(v)))
+      entry = ServiceEntry(typeUUID, ServiceEntry.UnclaimedHostId, HLCTimestamp.Zero, statePtr)
+      // The services tree node's revision pins the transaction: a replay after the service is unregistered would
+      // otherwise register it again, pointing at its freed state object
+      _ <- servicesTkvl.prepareSetPinned(Key(serviceUUID), Value(entry.encode()), PutRequirement.MustNotExist)
+    yield statePtr
+
+  override def prepareUnregisterDurableService(serviceUUID: UUID)(using tx: Transaction): Future[Unit] =
+    given ExecutionContext = clientContext
+    findDurableService(serviceUUID).flatMap:
+      case None => Future.unit
+      case Some((node, entry)) =>
+        for
+          state <- read(entry.statePointer)
+          // Through the node the entry was read from, so the delete requires the entry's revision as read there
+          _ <- node.delete(Key(serviceUUID))
+        yield
+          tx.setRefcount(entry.statePointer, state.refcount, state.refcount.decrement())
 
   override def createSystemDurableTask(taskTypeUUID: UUID,
                                        initialState: Map[Key, Array[Byte]]): Future[Unit] =

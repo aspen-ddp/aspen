@@ -26,7 +26,7 @@ import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, SlowOpPolic
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, ServiceEntry}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import io.github.aspen_ddp.aspen.compute.systemtask.{NewSystemTaskAdded, SystemTaskExecutorService, SystemTaskMessage, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.compute.systemtask.{MessageForSystemTask, NewSystemTaskAdded, SystemTaskExecutorService, SystemTaskMessage, SystemTaskServiceState}
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -1361,6 +1361,16 @@ abstract class BaseAspenClient(
       .recover(_ => ()) // Best effort. An aborted transaction has nothing to announce
     announcements.add(announced)
     announced.onComplete(_ => announcements.remove(announced))
+
+  override def sendSystemTaskMessage(taskId: UUID, content: Array[Byte]): Unit =
+    if content.length > MessageForSystemTask.MaxContentSize then
+      throw new IllegalArgumentException(
+        s"A system task message is limited to ${MessageForSystemTask.MaxContentSize} bytes, not ${content.length}")
+    given ExecutionContext = clientContext
+    // Encoding copies the content, so the caller may reuse its array
+    val encoded = SystemTaskMessage.encode(MessageForSystemTask(taskId, content))
+    Future.unit.flatMap(_ => sendServiceMessage(SystemTaskExecutorService.ServiceUUID, encoded)).failed.foreach: err =>
+      logger.debug(s"Failed to send a message to system task $taskId: $err")
 
   /** The system task wake-ups whose transaction or sending is still under way */
   private val announcements = ConcurrentHashMap.newKeySet[Future[Unit]]()

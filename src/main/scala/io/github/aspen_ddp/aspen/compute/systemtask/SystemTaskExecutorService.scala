@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.compute.systemtask
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState}
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
+import io.github.aspen_ddp.aspen.common.network.{DeliverSystemTaskMessage, ExecuteSystemTask}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.network.ServiceMessage
@@ -82,6 +82,15 @@ class SystemTaskExecutorService(val client: AspenClient,
     SystemTaskMessage.decode(msg.encodedContent) match
       case NewSystemTaskAdded(_)  => reconcile()
       case SystemTaskComplete(id) => synchronized { tracking -= id }
+      case MessageForSystemTask(id, content) => forward(id, content)
+
+  /** Passes a message on to the host the task was last assigned to. Dropped if the task is not tracked: it has finished,
+    * or is only now being dispatched and will read the current state as it starts */
+  private def forward(taskId: UUID, content: Array[Byte]): Unit =
+    synchronized(tracking.get(taskId)) match
+      case Some(track) =>
+        client.sendBestEffortHostMessage(DeliverSystemTaskMessage(track.assignedHost, client.clientId, taskId, content))
+      case None => logger.debug(s"Dropped a message for system task $taskId, which is not tracked")
 
   private def refreshHostsIfNeeded(): Future[List[HostId]] =
     val now = System.nanoTime()

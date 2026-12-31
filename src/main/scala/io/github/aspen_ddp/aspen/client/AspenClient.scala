@@ -1111,6 +1111,21 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                                taskId: Option[UUID] = None)
                               (using tx: Transaction): Future[Unit]
 
+  /** Sends a small message to the system task `taskId`, on whichever host it runs. The task gets it if its class mixes in
+   *  [[io.github.aspen_ddp.aspen.compute.DurableTaskMessageReceiver]]. To know the id, choose it when creating the task
+   *  (`prepareSystemDurableTask`).
+   *
+   *  Best-effort: it returns at once, the message can be lost, and the sender is never told. Messages are not kept for a
+   *  task that is not running.
+   *  - To announce a change made by a transaction, send only after the transaction commits. The task could otherwise
+   *    re-read the old state.
+   *  - It goes to the SystemTaskExecutorService, which passes it on to the task's host.
+   *  - A process that exits soon after may never send it: finding the service's host takes a read.
+   *
+   *  @throws IllegalArgumentException if `content` is larger than 8 KiB
+   */
+  def sendSystemTaskMessage(taskId: UUID, content: Array[Byte]): Unit
+
   /** Completes, never with a failure, once the wake-up messages for all system tasks enrolled so far have been handed to
    *  the network or given up. A process about to exit awaits it, with a limit, before
    *  `NetworkPlugin.awaitPendingMessagesSent`: a message lost with the process leaves its task to wait for the

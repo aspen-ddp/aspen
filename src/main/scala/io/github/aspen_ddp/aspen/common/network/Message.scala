@@ -176,6 +176,24 @@ final case class ExecuteSystemTask(
                                     taskStatePointer: KeyValueObjectPointer
                                   ) extends HostMessage
 
+/** A message for a system task (`AspenClient.sendSystemTaskMessage`), sent by the SystemTaskExecutorService to the host it
+  * assigned the task to. That host drops it if it does not run the task.
+  */
+final case class DeliverSystemTaskMessage(
+                                           toHost: HostId,
+                                           fromClient: ClientId,
+                                           taskId: UUID,
+                                           content: Array[Byte]
+                                         ) extends HostMessage:
+  override def equals(other: Any): Boolean = other match
+    case o: DeliverSystemTaskMessage =>
+      toHost == o.toHost && fromClient == o.fromClient && taskId == o.taskId &&
+        java.util.Arrays.equals(content, o.content)
+    case _ => false
+
+  override def hashCode(): Int =
+    java.util.Objects.hash(toHost, fromClient, taskId, java.util.Arrays.hashCode(content))
+
 
 sealed abstract class TxMessage extends Message {
   val to: StoreId

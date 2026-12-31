@@ -14,3 +14,8 @@ class SystemTaskMessageSuite extends AnyFunSuite with Matchers:
   test("SystemTaskComplete round-trips"):
     val m = SystemTaskComplete(UUID.randomUUID())
     SystemTaskMessage.decode(SystemTaskMessage.encode(m)) shouldBe m
+
+  test("MessageForSystemTask round-trips, also without content"):
+    List(Array[Byte](1, 2, 3), Array[Byte]()).foreach: content =>
+      val m = MessageForSystemTask(UUID.randomUUID(), content)
+      SystemTaskMessage.decode(SystemTaskMessage.encode(m)) shouldBe m

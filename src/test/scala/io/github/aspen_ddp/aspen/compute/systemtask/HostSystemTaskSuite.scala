@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
+import io.github.aspen_ddp.aspen.common.network.{DeliverSystemTaskMessage, ExecuteSystemTask}
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
 
@@ -14,7 +14,7 @@ import scala.concurrent.duration.{Duration, MILLISECONDS}
 
 class HostSystemTaskSuite extends IntegrationTestSuite:
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = List(CountingSystemTask)
+  override def userTypeFactories: List[RegisteredTypeFactory] = List(CountingSystemTask, MessageRecordingTask)
 
   private def serviceStatePtr(): Future[io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer] =
     given ExecutionContext = executionContext
@@ -43,6 +43,24 @@ class HostSystemTaskSuite extends IntegrationTestSuite:
       finalScan <- SystemTaskServiceState.scan(client, statePtr)
     yield
       finalScan shouldBe empty
+
+  atest("Host passes a message to the task it runs"):
+    given ExecutionContext = executionContext
+    def sendUntilHeard(taskId: java.util.UUID): Future[Unit] =
+      net.smgr.receiveHostMessage(
+        DeliverSystemTaskMessage(HostId.BootstrapHostId, client.clientId, taskId, Array[Byte](1)))
+      net.handleEvents()
+      if MessageRecordingTask.received(client).nonEmpty then Future.unit
+      else sleep(Duration(50, MILLISECONDS)).flatMap(_ => sendUntilHeard(taskId))
+    for
+      statePtr <- serviceStatePtr()
+      _ <- client.createSystemDurableTask(MessageRecordingTask.typeUUID, Map())
+      (taskId, taskStatePtr) <- SystemTaskServiceState.scan(client, statePtr).map(_.head)
+      _ = net.smgr.receiveHostMessage(
+            ExecuteSystemTask(HostId.BootstrapHostId, client.clientId, taskId, taskStatePtr))
+      _ <- within(scala.concurrent.duration.FiniteDuration(60, "s"), "The message")(sendUntilHeard(taskId))
+    yield
+      MessageRecordingTask.received(client).toSet should be(Set(List[Byte](1)))
 
   private def driveEmpty(statePtr: io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer,
                          timeout: Duration): Future[Unit] =

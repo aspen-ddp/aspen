@@ -2,15 +2,16 @@ package io.github.aspen_ddp.aspen.compute.systemtask
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
+import io.github.aspen_ddp.aspen.common.network.{DeliverSystemTaskMessage, ExecuteSystemTask}
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
-import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor}
+import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskMessageReceiver, DurableTaskPointer, TaskExecutor}
 import scribe.Logging
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 /** Per-host transient executor for system tasks. Runs assigned tasks reconstructed from their
  *  durable state object; does NOT persist them to any per-host executor. If this host dies, the
@@ -44,6 +45,15 @@ class SystemTaskRunner(val client: AspenClient,
   def receive(msg: ExecuteSystemTask): Unit =
     if synchronized(!stopped && !running.contains(msg.taskId)) then
       start(msg.taskId, msg.taskStatePointer)
+
+  /** Hands a message to the task it is for, if that task runs here and receives messages */
+  def receive(msg: DeliverSystemTaskMessage): Unit =
+    synchronized(running.get(msg.taskId)) match
+      case Some((task: DurableTaskMessageReceiver, _)) =>
+        try task.receiveMessage(msg.content)
+        catch case NonFatal(err) => logger.warn(s"System task ${msg.taskId} failed to handle a message", err)
+      case Some(_) => logger.debug(s"Dropped a message for system task ${msg.taskId}, which receives none")
+      case None => logger.debug(s"Dropped a message for system task ${msg.taskId}, which does not run here")
 
   private def start(taskId: UUID, taskStatePtr: KeyValueObjectPointer): Unit =
     client.read(taskStatePtr).foreach: kvos =>

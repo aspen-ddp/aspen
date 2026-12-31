@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.metadata.HostState
-import io.github.aspen_ddp.aspen.common.network.{ExecuteSystemTask, HostEndpointChanged, ServiceMessage, StoreMoved}
+import io.github.aspen_ddp.aspen.common.network.{DeliverSystemTaskMessage, ExecuteSystemTask, HostEndpointChanged, ServiceMessage, StoreMoved}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
@@ -151,13 +151,15 @@ class HostServices(ctx: DeviceControl) extends Logging:
 
   def getServiceExecutor(): Future[DurableServiceExecutor] = serviceExecutorPromise.future
 
-  /** Passes a service message to the durable service executor or a system task to the system task runner, once
-   *  each exists. */
-  def deliver(m: ServiceMessage | ExecuteSystemTask): Unit =
+  /** Passes a service message to the durable service executor, and a system task or a message for one to the system task
+   *  runner, once each exists. */
+  def deliver(m: ServiceMessage | ExecuteSystemTask | DeliverSystemTaskMessage): Unit =
     m match
       case m: ServiceMessage =>
         serviceExecutorPromise.future.foreach(_.deliverMessage(m))
       case m: ExecuteSystemTask =>
+        systemTaskRunnerPromise.future.foreach(_.receive(m))
+      case m: DeliverSystemTaskMessage =>
         systemTaskRunnerPromise.future.foreach(_.receive(m))
 
   /** The SystemTaskHeartbeatEvent: ticks the system task runner if it exists. */

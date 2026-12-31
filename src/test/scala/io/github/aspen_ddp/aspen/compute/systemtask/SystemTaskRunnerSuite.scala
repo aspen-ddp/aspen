@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Regis
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ExecuteSystemTask}
+import io.github.aspen_ddp.aspen.common.network.{ClientGossip, DeliverSystemTaskMessage, ExecuteSystemTask}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, ServiceEntry, TaskExecutor}
@@ -32,7 +32,8 @@ object WakeupRecordingTask extends DurableTaskFactory:
 
 class SystemTaskRunnerSuite extends IntegrationTestSuite:
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = List(CountingSystemTask, WakeupRecordingTask)
+  override def userTypeFactories: List[RegisteredTypeFactory] = 
+    List(CountingSystemTask, WakeupRecordingTask, MessageRecordingTask, DeafTask)
 
   private def serviceStatePtr(): Future[io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer] =
     given ExecutionContext = executionContext
@@ -94,3 +95,68 @@ class SystemTaskRunnerSuite extends IntegrationTestSuite:
       runner.shutdown()
       net.takeCapturedClientGossip().map(_.messageType).toSet should be(Set(SystemTaskWakeup.MessageType))
       WakeupRecordingTask.woken(client) should be(Set(local, remote))
+
+  /** Enrolls a task and has `runner` run it. Results in the task's id */
+  private def run(runner: SystemTaskRunner, taskType: DurableTaskFactory,
+                  state: Map[Key, Array[Byte]] = Map()): Future[UUID] =
+    given ExecutionContext = executionContext
+    for
+      before <- SystemTaskServiceState.scan(client, runner.serviceStatePtr)
+      _ <- client.createSystemDurableTask(taskType.typeUUID, state)
+      after <- SystemTaskServiceState.scan(client, runner.serviceStatePtr)
+      (taskId, taskStatePtr) = after.filterNot(t => before.exists(_._1 == t._1)).head
+      _ = runner.receive(ExecuteSystemTask(HostId.BootstrapHostId, client.clientId, taskId, taskStatePtr))
+    yield taskId
+
+  private def message(taskId: UUID, content: List[Byte]) =
+    DeliverSystemTaskMessage(HostId.BootstrapHostId, client.clientId, taskId, content.toArray)
+
+  /** Sends until heard: the task starts some time after it is assigned */
+  private def sendUntilHeard(runner: SystemTaskRunner, taskId: UUID, content: List[Byte]): Future[Unit] =
+    pollUntil(() =>
+      runner.receive(message(taskId, content))
+      Future.successful(MessageRecordingTask.received(client).contains(content)),
+      Duration(60000, MILLISECONDS))
+
+  atest("a running task gets its messages, also after it threw on one"):
+    given ExecutionContext = executionContext
+    for
+      statePtr <- serviceStatePtr()
+      runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
+      taskId <- run(runner, MessageRecordingTask)
+      _ <- sendUntilHeard(runner, taskId, List(1, 2, 3))
+      before = MessageRecordingTask.received(client)
+      _ = runner.receive(message(taskId, MessageRecordingTask.Poison))
+      _ = runner.receive(message(taskId, Nil))
+    yield
+      runner.shutdown()
+      MessageRecordingTask.received(client) should be(before ++ List(MessageRecordingTask.Poison, Nil))
+
+  atest("messages to an unknown task and to one that receives none are ignored"):
+    given ExecutionContext = executionContext
+    for
+      statePtr <- serviceStatePtr()
+      runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
+      deafId <- run(runner, DeafTask)
+      taskId <- run(runner, MessageRecordingTask)
+      _ <- sendUntilHeard(runner, taskId, List(1))
+      _ = runner.receive(message(UUID.randomUUID(), List(2)))
+      _ = runner.receive(message(deafId, List(3)))
+      _ = runner.receive(message(taskId, List(4)))
+    yield
+      runner.shutdown()
+      MessageRecordingTask.received(client).filterNot(_ == List(1)) should be(List(List(4)))
+
+  atest("a message to a task that has finished does not start it again"):
+    given ExecutionContext = executionContext
+    for
+      statePtr <- serviceStatePtr()
+      runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
+      taskId <- run(runner, CountingSystemTask, CountingSystemTask.initialState(1))
+      _ <- pollUntil(() => SystemTaskServiceState.scan(client, statePtr).map(_.isEmpty), Duration(60000, MILLISECONDS))
+      _ = runner.receive(message(taskId, List(1)))
+      _ <- waitForTransactionsToComplete()
+      enrolled <- SystemTaskServiceState.scan(client, statePtr)
+    yield
+      runner.shutdown()
+      enrolled shouldBe empty

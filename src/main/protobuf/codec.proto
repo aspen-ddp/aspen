@@ -604,6 +604,13 @@ message ExecuteSystemTask {
   bytes taskStatePointer = 4;
 }
 
+message DeliverSystemTaskMessage {
+  UUID toHost = 1;
+  UUID fromClient = 2;
+  UUID taskId = 3;
+  bytes content = 4;
+}
+
 
 //---------------------------------------------------------------------------
 //- Root Message
@@ -653,6 +660,7 @@ message Message {
     WritesDrained writes_drained = 43;
     ReleaseWriteHold release_write_hold = 44;
     ClientMessage client_message = 45;
+    DeliverSystemTaskMessage deliver_system_task_message = 46;
   }
   UUID to_host = 100; // Intended destination HostId. Absent when the sender did not say
 }
@@ -833,10 +841,16 @@ message SystemTaskComplete {
   UUID taskId = 1;
 }
 
+message MessageForSystemTask {
+  UUID taskId = 1;
+  bytes content = 2;
+}
+
 message SystemTaskMessage {
   oneof msg {
     NewSystemTaskAdded newSystemTaskAdded = 1;
     SystemTaskComplete systemTaskComplete = 2;
+    MessageForSystemTask messageForSystemTask = 3;
   }
 }
 

@@ -30,6 +30,10 @@
 - `ClientMessage` goes directly from one client to another that listens (`AspenClient.sendClientMessage`), never through
   a host. It reaches the client through `MessageHandler.onClientMessageReceived`. It names the intended `ClientId`, so a
   process that took over an address drops its predecessor's messages
+- `DeliverSystemTaskMessage` (host message) carries an `AspenClient.sendSystemTaskMessage` message from the
+  `SystemTaskExecutorService` to the host it assigned the task to, whose `SystemTaskRunner` hands it to the task if that
+  mixes in `compute.DurableTaskMessageReceiver`. The sender reaches the service with a `ServiceMessage`. Best-effort: it
+  is dropped wherever the task is not known
 - Low-level networking dealing with things like network endpoints, transport protocols, and the like are mostly 
   handled by the networking plugin.
 - The Network Layer is pluggable via `common.network.NetworkPlugin`. QUIC is the only plugin

@@ -661,7 +661,7 @@ class Host(val client: AspenClient,
       case HostMsg(msg) => msg match
         case m: StartStoreTransfer => deviceControl.transfersOut.startOut(m)
         case m: CheckStorageDevice => reconciler.handleCheckMessage(m)
-        case m: (ServiceMessage | ExecuteSystemTask) => services.deliver(m)
+        case m: (ServiceMessage | ExecuteSystemTask | DeliverSystemTaskMessage) => services.deliver(m)
       
       case RecoveryEvent() =>
         handleRecoveryEvent()

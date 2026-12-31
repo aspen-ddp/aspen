@@ -1327,6 +1327,19 @@ object Codec extends Logging:
     val taskStatePointer = KeyValueObjectPointer(m.taskStatePointer.toByteArray)
     ExecuteSystemTask(toHost, fromClient, taskId, taskStatePointer)
 
+  def encode(o: DeliverSystemTaskMessage): codec.DeliverSystemTaskMessage =
+    codec.DeliverSystemTaskMessage(
+      toHost = Some(encodeUUID(o.toHost.uuid)),
+      fromClient = Some(encodeUUID(o.fromClient.uuid)),
+      taskId = Some(encodeUUID(o.taskId)),
+      content = ByteString.copyFrom(o.content)
+    )
+
+  def decode(m: codec.DeliverSystemTaskMessage): DeliverSystemTaskMessage =
+    val toHost = HostId(decodeUUID(m.toHost.get))
+    val fromClient = ClientId(decodeUUID(m.fromClient.get))
+    DeliverSystemTaskMessage(toHost, fromClient, decodeUUID(m.taskId.get), m.content.toByteArray)
+
 
   // ----------------------- Non Network Messages -----------------------
 

@@ -99,7 +99,8 @@ class QuicMessageCodecSuite extends AnyFunSuite with Matchers with BeforeAndAfte
     CheckStorageDevice(HostId(uuid(1)), ClientId(uuid(2)), StorageDeviceId(uuid(3))),
     ServiceMessage(HostId(uuid(1)), ClientId(uuid(2)), uuid(3), bytes(5)),
     ExecuteSystemTask(HostId(uuid(1)), ClientId(uuid(2)), uuid(3),
-      KeyValueObjectPointer(ObjectId(uuid(9)), PoolId(uuid(109)), Array[Byte](9)))
+      KeyValueObjectPointer(ObjectId(uuid(9)), PoolId(uuid(109)), Array[Byte](9))),
+    DeliverSystemTaskMessage(HostId(uuid(1)), ClientId(uuid(2)), uuid(3), bytes(5))
   )
 
   /** ServiceMessage holds an Array, so case-class equality does not apply to it */

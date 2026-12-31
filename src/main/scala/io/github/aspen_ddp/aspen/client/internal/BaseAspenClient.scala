@@ -535,7 +535,9 @@ abstract class BaseAspenClient(
                                       metadataGroup: Option[AllocationGroupId],
                                       allocationBitmaps: Option[Int],
                                       allocationGroups: List[AllocationGroupId]): Future[StoragePoolGroupId] =
-    if purpose.isBlank then
+    if name.isBlank then
+      Future.failed(IllegalArgumentException("A pool group's name must not be blank"))
+    else if purpose.isBlank then
       Future.failed(blankPurpose(name))
     else
       checkPoolSettings(ida, maxSliceSize, backendConfig, isMetadataPool, metadataGroup, allocationBitmaps).flatMap:
@@ -828,7 +830,11 @@ abstract class BaseAspenClient(
             // An earlier attempt committed but was reported Unknown (paxos-transactions 10.11). Staging nothing, the
             // empty transaction succeeds
             if group.pools.contains(poolId) then
-              createdPoolNudges(poolId)
+              // The pool exists, so nothing here may fail the call: a caller who tried again would create a second one.
+              // Without the nudges the hosts find its stores at their next check
+              createdPoolNudges(poolId).recover: err =>
+                logger.warn(s"Pool ${poolId.uuid} was created, but its stores' hosts could not be told of it: $err")
+                Nil
             else
               // A group read that is out of date can fail the attempt before its commit would, for one because another
               // creation has taken the name

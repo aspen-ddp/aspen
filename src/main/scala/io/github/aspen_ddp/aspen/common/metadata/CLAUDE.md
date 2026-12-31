@@ -67,7 +67,7 @@ here, not sending messages.
 #### StoragePoolGroupState (DataObject)
 - The settings and assignments shared by a group of pools, entered once by the operator. Registry namespace
   `pool-group`. Every pool belongs to exactly one, and there is no other way to create, assign or migrate a pool
-- Fixed at creation: `name`, `ida`, `maxSliceSize`, `backendConfig`, `maximumStoreSize`, `isMetadataPool`,
+- Fixed at creation: `name` (never blank), `ida`, `maxSliceSize`, `backendConfig`, `maximumStoreSize`, `isMetadataPool`,
   `metadataGroup` (resolved to an id even when defaulted; `None` when the pools' trees live in the bootstrap pool) and
   `allocationBitmaps`. As settings never change, `AllocationGroupState.checkPoolGroup` passing once holds for every
   present and future pool. Other settings need another pool group
@@ -83,7 +83,8 @@ here, not sending messages.
 #### Creating a pool from a pool group
 - `AspenClient.createStoragePool(groupId)` is one transaction: it overwrites the pool group at the revision its settings,
   number and device selection were read from, so a stale attempt starts again. Only the pool id is chosen outside the
-  retry, and a pool group that lists it says that an attempt reported Unknown committed
+  retry, and a pool group that lists it says that an attempt reported Unknown committed. The call then succeeds even if
+  the hosts to nudge can't be looked up
 - An attempt with a stale pool group can also fail before its commit (its name is taken: `KeyAlreadyExists`, permanent
   elsewhere). Such a failure is final only if a settled read finds the pool group unchanged
 - The new pool object is allocated with its allocation groups; `AllocationGroupState.stageNewMember` adds the other side

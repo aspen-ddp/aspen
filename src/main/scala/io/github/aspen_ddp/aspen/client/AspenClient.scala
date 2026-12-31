@@ -325,6 +325,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     * Everything is checked before anything is written. Besides the errors below, it fails with `KeyAlreadyExists` if
     * the name is taken, and with `NoSuchElementException` if the device set or an allocation group doesn't exist.
     *
+    * @param name the pool group's name, which its pools' names start with. Fails with `IllegalArgumentException` if blank
     * @param purpose what the pools are for. Fails with `IllegalArgumentException` if blank. Can be changed later
     *                (`setStoragePoolGroupPurpose`)
     * @param maxSliceSize the largest slice, in bytes, any store of a pool holds for one object, or `None` for no limit.
@@ -627,7 +628,6 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     fStaged.map(_.foreach(sendBestEffortHostMessage))
 
   def transferStore(storeId: StoreId, destinationId: StorageDeviceId): Future[Unit] =
-    given ExecutionContext = this.clientContext
     startTransfer(storeId, destinationId, None)
 
   /** `transferStore` for MigratePoolToSetDurableTask, whose instances can overlap. With `requiredMigration`, the
@@ -638,6 +638,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    */
   private[aspen] def startTransfer(storeId: StoreId, destinationId: StorageDeviceId,
                                    requiredMigration: Option[StoragePoolState.Migration]): Future[Unit] =
+    given ExecutionContext = this.clientContext
 
     // Only a collision is retried. The rebalance and migration tasks await this future inside a
     // pass and treat a failure as "back off and retry on the next poll".
@@ -676,10 +677,10 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
           // Nothing staged: the empty transaction succeeds, and the destination is nudged again
           CheckStorageDevice(dstState.hostId, clientId, destinationId)
         else
-          if sourceId == destinationId then
           if requiredMigration.exists(m => !poolState.migration.contains(m)) then
             throw StoragePoolState.MigrationChanged(storeId.poolId)
 
+          if sourceId == destinationId then
             throw InvalidDestination()
 
           // A store on a tombstoned device is silently lost: nothing reconciles it, because
@@ -724,12 +725,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
 
               tx.update(dstPtr, None, None, dstReqs, dstOps)
 
-              // Built here, sent by the map below once the transaction has committed.
               // Shared, so starts of the pool's other stores don't collide with this one
               if requiredMigration.nonEmpty then
                 tx.guardKeys(poolPtr, None, List(SharedKeyGuard.Item.Present(StoragePoolState.ConfigKey,
                   poolKvos.contents(StoragePoolState.ConfigKey).revision)))
 
+              // Built here, sent by the map below once the transaction has committed.
               // Registering this on tx.result instead would send it from a task the returned
               // future does not wait on: tx.commit() hands back the same promise as tx.result,
               // so a caller that exits the moment this future completes could lose the message.

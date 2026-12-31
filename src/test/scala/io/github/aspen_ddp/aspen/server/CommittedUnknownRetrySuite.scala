@@ -6,8 +6,8 @@ import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
                                                   StoragePoolGroupState}
-import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StoreMoved}
-import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
+import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, Read, ReadResponse, StoreMoved}
+import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
@@ -16,6 +16,8 @@ import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.{RebuildOutcome, Tra
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{ExecutionContext, Future}
 
 /** paxos-transactions 10.11 (retried unknowns): a retried call whose earlier attempt committed but was reported
@@ -93,8 +95,6 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       dst.stores(storeId).transferId should be(src.stores(storeId).transferId)
       nudges.map(_.deviceId) should be(List(net.secondDeviceId))
 
-  atest("abortStoreTransfer reported Unknown reports the rollback and sends its nudges"):
-    given ExecutionContext = executionContext
   // The transfer did start, whatever became of the migration since: reporting it refused would be wrong
   atest("a migration's transfer start reported Unknown succeeds though the pool is retargeted before the retry"):
     given ExecutionContext = executionContext
@@ -124,6 +124,8 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       src.stores(storeId).status should be(StorageDeviceState.StoreStatus.TransferringOut)
       nudges.map(_.deviceId) should be(List(net.secondDeviceId))
 
+  atest("abortStoreTransfer reported Unknown reports the rollback and sends its nudges"):
+    given ExecutionContext = executionContext
     for
       _ <- net.createSecondDevice()
       _ <- waitForTransactionsToComplete()
@@ -219,6 +221,37 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       set.assignedPools.count(_ == poolId) should be(1)
       allocationGroup.members.map(_.uuid) should be(List(poolId.uuid))
       nudges.map(_.deviceId) should be(List(StorageDeviceId.BootstrapStorageDeviceId))
+
+  atest("createStoragePool reported Unknown succeeds though the hosts to nudge can't be looked up"):
+    given ExecutionContext = executionContext
+    val tclient = client.asInstanceOf[TestNetwork.TClient]
+    retryCreates()
+    for
+      _ <- ready()
+      groupId <- client.createStoragePoolGroup("unknown", "testing", Replication(3, 2), None, RocksDBConfig(),
+                   StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      _ <- waitForTransactionsToComplete()
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      devicePtr <- client.getStorageDevicePointer(StorageDeviceId.BootstrapStorageDeviceId)
+      failing = ConcurrentHashMap.newKeySet[UUID]()
+      failures = AtomicInteger(0)
+      // Every store answers the retry's reads of the device with an error
+      _ = tclient.beforeRetry = _ =>
+        net.observeRead = (r: Read) => if r.objectPointer.id == devicePtr.id then failing.add(r.readUUID)
+        net.dropClientResponse =
+          case r: ReadResponse if failing.contains(r.readUUID) && r.result.isRight =>
+            failures.incrementAndGet()
+            client.receiveClientResponse(r.copy(result = Left(ReadError.ObjectNotFound)))
+            true
+          case _ => false
+        Future.unit
+      _ = net.reportCommitAsUnknown(txd => allocates(txd) && touches(groupPtr)(txd))
+      poolId <- client.createStoragePool(groupId)
+      group <- client.getStoragePoolGroupState(groupId)
+    yield
+      net.pendingUnknownCommits should be(0)
+      failures.get should be > 0
+      group.pools should be(List(poolId))
 
   atest("a change of a pool group's assignments reported Unknown is made once and enrolls one task"):
     given ExecutionContext = executionContext

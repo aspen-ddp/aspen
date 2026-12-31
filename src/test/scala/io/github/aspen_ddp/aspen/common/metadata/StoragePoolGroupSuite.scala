@@ -206,6 +206,12 @@ class StoragePoolGroupSuite extends IntegrationTestSuite:
       _ <- refused[KeyAlreadyExists]()(create("taken"))
     yield succeed
 
+  atest("a blank name is refused"):
+    given ExecutionContext = executionContext
+    for
+      err <- refused[IllegalArgumentException]()(create(" \t"))
+    yield err.getMessage should include("name must not be blank")
+
   atest("a blank purpose is refused"):
     given ExecutionContext = executionContext
     for
@@ -564,6 +570,46 @@ class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
       ran should be(2)
       parentSize should be(5000L)
       topSize should be(5000L)
+
+  atest("removing a pool or a child group from an allocation group reaches the group's parents"):
+    given ExecutionContext = executionContext
+    for
+      // Each loses one of its two members, so that its parent's record must halve, not vanish
+      groupId <- createGroup("loose")
+      firstPool <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      secondPool <- client.createStoragePool(groupId)
+      _ <- waitForTransactionsToComplete()
+      losesPool <- createAllocationGroup("loses-pool")
+      parent <- createAllocationGroup("parent", 1)
+      filled <- createAllocationGroup("filled")
+      alsoFilled <- createAllocationGroup("also-filled")
+      losesGroup <- createAllocationGroup("loses-group", 1)
+      top <- createAllocationGroup("top", 2)
+      _ <- AllocationGroupState.addPool(client, firstPool, losesPool)
+      _ <- AllocationGroupState.addPool(client, secondPool, losesPool)
+      _ <- AllocationGroupState.addPool(client, firstPool, filled)
+      _ <- AllocationGroupState.addPool(client, secondPool, alsoFilled)
+      _ <- AllocationGroupState.addGroup(client, filled, losesGroup)
+      _ <- AllocationGroupState.addGroup(client, alsoFilled, losesGroup)
+      // Joined last, so the parents have the sizes from the start and no task is enrolled
+      _ <- AllocationGroupState.addGroup(client, losesPool, parent)
+      _ <- AllocationGroupState.addGroup(client, losesGroup, top)
+      _ <- waitForTransactionsToComplete()
+      before <- Future.sequence(List(memberSize(parent, losesPool), memberSize(top, losesGroup)))
+      none <- enrolledTasks()
+
+      _ <- AllocationGroupState.removePool(client, firstPool, losesPool)
+      _ <- AllocationGroupState.removeGroup(client, filled, losesGroup)
+      _ <- waitForTransactionsToComplete()
+      ran <- runEnrolledUsageTasks()
+      _ <- waitForTransactionsToComplete()
+      after <- Future.sequence(List(memberSize(parent, losesPool), memberSize(top, losesGroup)))
+    yield
+      before should be(List(10000L, 10000L))
+      none shouldBe empty
+      ran should be(2)
+      after should be(List(5000L, 5000L))
 
   /** The size `parent` has on record for its member group `child` */
   private def memberSize(parent: AllocationGroupId, child: AllocationGroupId): Future[Long] =

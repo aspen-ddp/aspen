@@ -316,7 +316,8 @@ pool group is assigned to the allocation group, and a refused assignment changes
   the same IDA arguments and `--cell-size` as `create-pool-group`, or `create-allocation-group <name> <level>
   --allow-any-ida`.
 * **Assigning a pool group**: `assignPoolGroup(poolGroupId, allocationGroupId)`, or `assign-pool-group <pool-group>
-  <allocation-group>`. See [Creating a Pool Group](Operation.md#creating-a-pool-group) in the Operation guide.
+  <allocation-group>`. See [Assigning a Pool Group](Operation.md#assigning-a-pool-group-to-an-allocation-group) in the
+  Operation guide.
 
 A TKVL tier's `maxNodeSize` may never exceed what its allocator can store, and violating this fails loudly
 with `NodeSizeExceedsAllocatorLimit` naming the tier, requested size and limit. For a tier allocating from a

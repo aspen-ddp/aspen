@@ -610,7 +610,15 @@ aspen move-pool-group-to-set file-content hdd-2026
 
 This command also returns once the change is recorded. New pools are placed on the new set at once. The existing pools
 are moved in the background, **one pool at a time**, and stay in use while they move. The work may take up to about two
-minutes to start, and moving a pool takes a while even if it holds little data. `show-pool-group` shows the progress:
+minutes to start.
+
+**Moving is slow, even if the pools hold little data.** A DataStore is offline while it is copied, so Aspen moves only
+a few of a pool's DataStores at once, and it starts new ones only every two minutes. With all DataStores online, the
+number that can move at once is the width minus the write threshold, minus 2, but always at least one. A pool with a
+width of 16 and a write threshold of 12 therefore moves two at a time and takes at least 16 minutes. Twenty such pools
+take more than five hours. Large DataStores take longer still.
+
+`show-pool-group` shows the progress:
 
 ```
 Pool Group: file-content
@@ -627,11 +635,18 @@ Pool Group: file-content
     file-content-3   hdd, moving to hdd-2026
 ```
 
-If a pool can't move, because the new devices are full for example, it keeps trying and the pools after it wait. Make
-room by adding devices to the set, or choose another set by running `move-pool-group-to-set` again. That is allowed at
-any time, and may also name the original set. Pools that have already moved then move again.
+A pool is counted as moved only once all of its DataStores have moved. The pools still waiting for their turn also read
+"moving to", although only one is moving. To see that one advance, run `show-pool <pool>`. It shows
+`Migration: InProgress` for the pool that is moving, and its list of devices changes as the DataStores move. Don't
+choose another set just because the count hasn't changed for a while.
 
-`show-pool` lists the devices that hold each of a single pool's DataStores.
+If a pool can't move, it keeps trying and the pools after it wait. There are two common reasons:
+
+* **The new devices are full.** Make room by adding devices to the set, or choose another set by running
+  `move-pool-group-to-set` again. That is allowed at any time, and may also name the original set. Pools that have
+  already moved then move again.
+* **Some of the pool's DataStores are offline.** The pool may be unable to spare any more until their hosts are back.
+  Adding devices or choosing another set doesn't help. Bring the hosts back, and the move continues on its own.
 
 ### Using Different Settings
 
@@ -646,8 +661,8 @@ aspen create-pool file-content-dense
 ```
 
 The allocation group accepts the second pool group only under its own rules: the IDA must be the same, unless the
-group was created with `--allow-any-ida`, and the size limit must be compatible. To change the IDA of an application's
-data, it therefore has to allocate from another allocation group.
+allocation group was created with `--allow-any-ida`, and the size limit must be compatible. To change the IDA of an
+application's data, it therefore has to allocate from another allocation group.
 
 To stop filling the old pools, unassign the old pool group from the allocation group. Their objects stay where they are.
 

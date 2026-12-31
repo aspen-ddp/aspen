@@ -1,7 +1,7 @@
 ### System metadata objects
-These are the persisted state objects for pools, allocation groups, hosts, storage devices and device sets. Each kind
-has a tree in the Radicle (`StoragePoolsTreeKey`, `AllocationGroupsTreeKey`, `HostsTreeKey`, `StorageDevicesTreeKey`,
-`StorageDeviceSetsTreeKey`), and all of them live in the bootstrap pool. Every one is protobuf-encoded through
+These are the persisted state objects for pools, pool groups, allocation groups, hosts, storage devices and device
+sets. Each kind has a tree in the Radicle (`StoragePoolsTreeKey`, `StoragePoolGroupsTreeKey`,
+`AllocationGroupsTreeKey`, `HostsTreeKey`, `StorageDevicesTreeKey`, `StorageDeviceSetsTreeKey`), and all of them live in the bootstrap pool. Every one is protobuf-encoded through
 `Codec`. Changes are read-modify-write transactions guarded by a `KeyRevision` on the state key (KV objects) or by
 the object revision (DataObjects), so a racing writer aborts rather than overwrites. Hosts poll these objects and act
 on changes: administration means writing desired state here, not sending messages.
@@ -9,7 +9,8 @@ on changes: administration means writing desired state here, not sending message
 #### Fixed ids (`fixed_ids`)
 - Radicle `UUID(0,0)`, bootstrap pool `(0,1)`, bootstrap device `(0,2)`, bootstrap host `(0,3)`, bootstrap device
   set `(0,4)`, initial metadata pool `(0,5)` (fixed because the CLI creates its store directories before
-  `Bootstrap.initialize` runs), default metadata group `(0,6)`
+  `Bootstrap.initialize` runs), default metadata group `(0,6)`, bootstrap pool group `(0,7)`, metadata pool group
+  `(0,8)`
 - `FailedHostId`/`FailedStorageDeviceId` are `UUID(0,0)`: a tombstoned device has both ids zeroed, but
   `DeviceStatus.Failed` is authoritative; a zeroed id on an Operational device does not make it failed
 
@@ -54,7 +55,7 @@ on changes: administration means writing desired state here, not sending message
   transaction) for its parent groups. The task reads the child's current state when it updates each group, so it
   carries no usage; it reads the group before the child so a later change collides instead of being overwritten.
   It cascades to a group's own parents only when usage or maximum size moved by more than 0.5%
-- Bootstrap creates `aspen-initial-storage-pool-metadata` and `aspen-default-storage-pool-metadata`; the group id is
+- Bootstrap creates pool `aspen-metadata-1` and group `aspen-default-storage-pool-metadata`; the group id is
   in the Radicle (`DefaultStoragePoolMetadataAllocator`, `AspenClient.getDefaultMetadataGroupId`).
   `createNewStoragePool(..., metadataGroup)` defaults to it; `createNewMetadataPool` and CLI `create-metadata-pool`,
   `create-pool --metadata-group`, `create-allocation-group --metadata` build on it

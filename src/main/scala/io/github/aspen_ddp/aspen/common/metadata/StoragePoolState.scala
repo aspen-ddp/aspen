@@ -49,6 +49,7 @@ object StoragePoolState:
   *                     created. Stores enforce `effectiveMaxSliceSize`, which also accounts for the backend's own
   *                     limit. Most code should use `maxObjectSize` instead, which converts the effective limit into
   *                     the largest object the pool accepts.
+  * @param poolGroup the pool group the pool belongs to, for life
   */
 final case class StoragePoolState(
                                    poolId: PoolId,
@@ -62,7 +63,8 @@ final case class StoragePoolState(
                                    maximumStoreSize: Long = 0,
                                    allocationGroups: List[UUID] = Nil,
                                    migration: Option[StoragePoolState.Migration] = None,
-                                   isMetadataPool: Boolean = false
+                                   isMetadataPool: Boolean = false,
+                                   poolGroup: Option[StoragePoolGroupId] = None
                                  ):
 
   def encode(): Array[Byte] = Codec.encode(this).toByteArray
@@ -89,7 +91,7 @@ final case class StoragePoolState(
 
   /** Every field, with `stores` as a Seq so it compares by content */
   private def contentFields = (poolId, name, ida, maxSliceSize, stores.toSeq, backendConfig, storageDeviceSet,
-    currentUsage, maximumStoreSize, allocationGroups, migration, isMetadataPool)
+    currentUsage, maximumStoreSize, allocationGroups, migration, isMetadataPool, poolGroup)
 
   override def equals(other: Any): Boolean = other match
     case that: StoragePoolState => contentFields == that.contentFields

@@ -8,12 +8,15 @@ import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
-import io.github.aspen_ddp.aspen.common.metadata.{IDAPolicy, StorageDeviceId, StorageDeviceSetId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{IDAPolicy, StorageDeviceId, StorageDeviceSetId, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+
+import org.scalatest.Assertion
+import org.scalatest.matchers.should.Matchers
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -102,11 +105,85 @@ class BootstrapMetadataSuite extends IntegrationTestSuite:
     yield
       sds.assignedPools should contain theSameElementsAs List(PoolId.BootstrapPoolId, PoolId.InitialMetadataPoolId)
 
+  atest("bootstrap creates a pool group for the bootstrap pool"):
+    given ExecutionContext = executionContext
+    for
+      named <- client.getStoragePoolGroupId("aspen-bootstrap")
+      group <- client.getStoragePoolGroupState(StoragePoolGroupId.BootstrapPoolGroupId)
+      pool <- client.getStoragePoolState(PoolId.BootstrapPoolId)
+    yield
+      named should be(StoragePoolGroupId.BootstrapPoolGroupId)
+      group.name should be("aspen-bootstrap")
+      group.purpose should not be empty
+      group.pools should be(List(PoolId.BootstrapPoolId))
+      group.allocationGroups should be(Nil)
+      group.metadataGroup should be(None)
+      BootstrapMetadataSuite.checkMatches(pool, group)
+
+  atest("bootstrap creates a pool group for metadata pools, assigned to the default metadata group"):
+    given ExecutionContext = executionContext
+    for
+      named <- client.getStoragePoolGroupId("aspen-metadata")
+      group <- client.getStoragePoolGroupState(StoragePoolGroupId.MetadataPoolGroupId)
+      poolId <- client.getStoragePoolId("aspen-metadata-1")
+      pool <- client.getStoragePoolState(PoolId.InitialMetadataPoolId)
+      allocationGroup <- client.getAllocationGroupState(AllocationGroupId.DefaultMetadataGroupId)
+    yield
+      named should be(StoragePoolGroupId.MetadataPoolGroupId)
+      group.name should be("aspen-metadata")
+      group.purpose should not be empty
+      poolId should be(PoolId.InitialMetadataPoolId)
+      pool.name should be("aspen-metadata-1")
+      group.pools should be(List(PoolId.InitialMetadataPoolId))
+      group.nextSequence should be(2)
+      group.allocationGroups should be(List(AllocationGroupId.DefaultMetadataGroupId))
+      allocationGroup.poolGroups should be(List(StoragePoolGroupId.MetadataPoolGroupId))
+      BootstrapMetadataSuite.checkMatches(pool, group)
+
+  atest("the bootstrap device set lists both bootstrap pool groups"):
+    given ExecutionContext = executionContext
+    for
+      sds <- client.getStorageDeviceSetState(StorageDeviceSetId.BootstrapStorageDeviceSetId)
+      listed <- client.listStoragePoolGroups()
+    yield
+      val ids = List(StoragePoolGroupId.BootstrapPoolGroupId, StoragePoolGroupId.MetadataPoolGroupId)
+      sds.poolGroups should contain theSameElementsAs ids
+      listed should contain theSameElementsAs List("aspen-bootstrap", "aspen-metadata").zip(ids)
+
+object BootstrapMetadataSuite extends Matchers:
+
+  /** Checks that `pool` names `group` and has all its settings and assignments */
+  def checkMatches(pool: StoragePoolState, group: StoragePoolGroupState): Assertion =
+    pool.poolGroup should be(Some(group.groupId))
+    pool.ida should be(group.ida)
+    pool.maxSliceSize should be(group.maxSliceSize)
+    pool.backendConfig should be(group.backendConfig)
+    pool.maximumStoreSize should be(group.maximumStoreSize)
+    pool.isMetadataPool should be(group.isMetadataPool)
+    pool.storageDeviceSet should be(group.storageDeviceSet)
+    pool.allocationGroups should be(group.allocationGroups.map(_.uuid))
+    group.updateTaskRunning should be(false)
+
 class LimitedBootstrapMetadataSuite extends IntegrationTestSuite:
 
   // Replication's minSliceSize is 1, well below the 4096 limit
   override def testIda: IDA = Replication(3, 2)
   override def testPoolMaxSliceSize: Option[Int] = Some(4096)
+  override def testBackendMaxSliceSize: Option[Int] = Some(8192)
+
+  atest("the bootstrap pool groups record the limits of their pools"):
+    given ExecutionContext = executionContext
+    for
+      groups <- Future.sequence(List(StoragePoolGroupId.BootstrapPoolGroupId, StoragePoolGroupId.MetadataPoolGroupId)
+        .map(client.getStoragePoolGroupState))
+      pools <- Future.sequence(List(PoolId.BootstrapPoolId, PoolId.InitialMetadataPoolId)
+        .map(client.getStoragePoolState))
+    yield
+      groups.foreach: group =>
+        group.maxSliceSize should be(Some(4096))
+        group.backendConfig should be(RocksDBConfig(Some(8192)))
+      pools.zip(groups).foreach((pool, group) => BootstrapMetadataSuite.checkMatches(pool, group))
+      succeed
 
   atest("a limited bootstrap makes the default group ExactMatch with the same limit"):
     given ExecutionContext = executionContext

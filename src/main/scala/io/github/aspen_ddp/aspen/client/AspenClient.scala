@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.eventlog.EventLogState.ObserverConfig
 import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventFactory, EventLogEntry, EventLogReader, SystemEventLog}
 import io.github.aspen_ddp.aspen.common.ida.IDA
-import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.tls.{CertificateAuthority, Pem}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientMessage, ClientResponse, HostMessage, ServiceMessage}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer}
@@ -53,8 +53,8 @@ object AspenClient:
   class ShutdownWouldBreakPool(val poolId: PoolId)
     extends Exception(s"Shutting down the device would leave pool ${poolId.uuid} with fewer stores " +
                       s"on operational devices than its write threshold")
-  /** createNewStoragePool was named a group that is not a metadata group, so it cannot hold the new pool's metadata
-   *  trees. Thrown before any transaction. */
+  /** A new pool or pool group was given an allocation group that is not a metadata group to hold its pools' metadata
+   *  trees. Raised before any transaction. */
   class NotAMetadataGroup(val groupId: AllocationGroupId)
     extends Exception(s"Allocation group ${groupId.uuid} is not a metadata group")
 
@@ -236,15 +236,23 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
       read(pointer).map: dos =>
         StorageDeviceSetState(dos)
 
+  def getStoragePoolGroupState(groupId: StoragePoolGroupId): Future[StoragePoolGroupState] =
+    given ExecutionContext = this.clientContext
+    getStoragePoolGroupPointer(groupId).flatMap: pointer =>
+      read(pointer).map: dos =>
+        StoragePoolGroupState(dos)
+
   def getStoragePoolId(poolName: String): Future[PoolId]
   def getHostId(hostName: String): Future[HostId]
   def getAllocationGroupId(groupName: String): Future[AllocationGroupId]
   def getStorageDeviceSetId(setName: String): Future[StorageDeviceSetId]
+  def getStoragePoolGroupId(groupName: String): Future[StoragePoolGroupId]
 
   def listStoragePools(): Future[List[(String, PoolId)]]
   def listHosts(): Future[List[(String, HostId)]]
   def listAllocationGroups(): Future[List[(String, AllocationGroupId)]]
   def listStorageDeviceSets(): Future[List[(String, StorageDeviceSetId)]]
+  def listStoragePoolGroups(): Future[List[(String, StoragePoolGroupId)]]
 
   // ---- Generic registries ----
   //
@@ -286,6 +294,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   private[aspen] def getStorageDevicePointer(storageDeviceId: StorageDeviceId): Future[KeyValueObjectPointer]
   private[aspen] def getAllocationGroupPointer(allocationGroupId: AllocationGroupId): Future[DataObjectPointer]
   private[aspen] def getStorageDeviceSetPointer(storageDeviceSetId: StorageDeviceSetId): Future[DataObjectPointer]
+  private[aspen] def getStoragePoolGroupPointer(groupId: StoragePoolGroupId): Future[DataObjectPointer]
 
   /** @param metadataGroup the metadata group whose pools hold the new pool's ErrorTree and AllocationTree, or
     *                      `None` to keep them in the bootstrap pool
@@ -315,6 +324,41 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                             idaPolicy: IDAPolicy = IDAPolicy.ExactMatch,
                             ida: Option[IDA] = None,
                             isMetadataGroup: Boolean = false): Future[AllocationGroupId]
+
+  /** Creates a new pool group: the settings that every pool in it will have, and what those pools are assigned to. It
+    * creates no pools.
+    *
+    * Everything is checked before anything is written. Besides the errors below, it fails with `KeyAlreadyExists` if
+    * the name is taken, and with `NoSuchElementException` if the device set or an allocation group doesn't exist.
+    *
+    * @param purpose what the pools are for. Fails with `IllegalArgumentException` if blank. Can be changed later
+    *                (`setStoragePoolGroupPurpose`)
+    * @param ida,maxSliceSize,backendConfig,maximumStoreSize,allocationBitmaps as for `createNewStoragePool`
+    * @param storageDeviceSet the set the pools' stores are placed in
+    * @param isMetadataPool true if the pools are metadata pools: ones that hold the metadata trees of other pools and
+    *                       may join only metadata groups. They can't use FSIF
+    * @param metadataGroup the metadata group whose pools hold the metadata trees of this group's pools, or `None` for
+    *                      the default one. Fails with `NotAMetadataGroup` if it is not a metadata group, and with
+    *                      `IllegalArgumentException` if given for metadata pools, whose trees live in the bootstrap pool
+    * @param allocationGroups the allocation groups to assign the pool group to. A repeated one counts once. Fails with
+    *                         the errors of `AllocationGroupState.checkPoolGroup` if one would not accept its pools
+    */
+  def createStoragePoolGroup(name: String,
+                             purpose: String,
+                             ida: IDA,
+                             maxSliceSize: Option[Int],
+                             backendConfig: BackendConfig,
+                             storageDeviceSet: StorageDeviceSetId,
+                             maximumStoreSize: Long,
+                             isMetadataPool: Boolean = false,
+                             metadataGroup: Option[AllocationGroupId] = None,
+                             allocationBitmaps: Option[Int] = None,
+                             allocationGroups: List[AllocationGroupId] = Nil): Future[StoragePoolGroupId]
+
+  /** Changes what a pool group says its pools are for. Fails with `IllegalArgumentException` if `purpose` is blank, and
+    * with `NoSuchElementException` if there is no such pool group.
+    */
+  def setStoragePoolGroupPurpose(groupId: StoragePoolGroupId, purpose: String): Future[Unit]
 
   def createStorageDeviceSet(name: String, level: Int, parent: Option[StorageDeviceSetId]): Future[StorageDeviceSetId]
 
@@ -454,9 +498,9 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     *                          that allocate from or delete in different ones do not wait for each other. Fixed for the
     *                          pool's lifetime. Fails with `IllegalArgumentException`, before any transaction, if it is
     *                          out of range or given for another backend.
-    * @throws IllegalArgumentException (immediately, before any state changes) if `maxSliceSize` or the backend's
-    *                                  `maxSliceSize` is smaller than `ida.minSliceSize`, since such a limit admits
-    *                                  no objects at all
+    *
+    * Also fails with `IllegalArgumentException`, before any transaction, if `maxSliceSize` or the backend's
+    * `maxSliceSize` is smaller than `ida.minSliceSize`, since such a limit admits no objects at all.
     */
   def createNewStoragePool(name: String,
                            ida: IDA,
@@ -468,27 +512,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                            allocationBitmaps: Option[Int] = None): Future[PoolId] =
     given ExecutionContext = this.clientContext
 
-    def resolvedGroup: Future[Option[AllocationGroupId]] =
-      for
-        groupId <- metadataGroup.fold(getDefaultMetadataGroupId())(Future.successful)
-        group <- getAllocationGroupState(groupId)
-      yield
-        if !group.isMetadataGroup then
-          throw NotAMetadataGroup(groupId)
-        Some(groupId)
-
-    val refusal = allocationBitmaps.flatMap: count =>
-      backendConfig match
-        case _: FsifConfig if count >= 1 && count <= FsifIndexPartition.MaxBitmaps => None
-        case _: FsifConfig => Some(s"allocationBitmaps must be in [1, ${FsifIndexPartition.MaxBitmaps}]: $count")
-        case _ => Some(s"allocationBitmaps applies only to FSIF pools, not to ${backendConfig.backendName}")
-
-    refusal match
-      case Some(reason) => Future.failed(IllegalArgumentException(reason))
-      case None =>
-        createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
-          isMetadataPool = false, metadataGroup = resolvedGroup,
-          allocationBitmaps = allocationBitmaps.getOrElse(FsifIndexPartition.DefaultBitmaps))
+    for
+      group <- checkPoolSettings(ida, maxSliceSize, backendConfig, isMetadataPool = false, metadataGroup,
+                 allocationBitmaps)
+      poolId <- createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
+                  isMetadataPool = false, group, allocationBitmaps.getOrElse(FsifIndexPartition.DefaultBitmaps))
+    yield poolId
 
   /** Creates a new metadata pool: one that holds the metadata trees of other pools and may join only metadata
     * groups. Its own trees live in the bootstrap pool. Arguments are as for `createNewStoragePool`.
@@ -499,12 +528,57 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                             backendConfig: BackendConfig,
                             storageDeviceSet: StorageDeviceSetId,
                             maximumStoreSize: Long): Future[PoolId] =
-    backendConfig match
-      case _: FsifConfig =>
-        Future.failed(IllegalArgumentException("FSIF is not supported for metadata pools"))
-      case _ =>
-        createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
-          isMetadataPool = true, metadataGroup = Future.successful(None))
+    given ExecutionContext = this.clientContext
+    for
+      group <- checkPoolSettings(ida, maxSliceSize, backendConfig, isMetadataPool = true, metadataGroup = None,
+                 allocationBitmaps = None)
+      poolId <- createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
+                  isMetadataPool = true, group, FsifIndexPartition.DefaultBitmaps)
+    yield poolId
+
+  /** Checks the settings of a new pool, or of a pool group on behalf of all its pools, and gives the metadata group its
+    * metadata trees go in: `metadataGroup` or the default one, or `None` for a metadata pool, whose trees live in the
+    * bootstrap pool. Writes nothing. Fails with `NotAMetadataGroup`, or with `IllegalArgumentException` for any other
+    * setting that is not allowed, before it reads anything.
+    */
+  protected def checkPoolSettings(ida: IDA,
+                                  maxSliceSize: Option[Int],
+                                  backendConfig: BackendConfig,
+                                  isMetadataPool: Boolean,
+                                  metadataGroup: Option[AllocationGroupId],
+                                  allocationBitmaps: Option[Int]): Future[Option[AllocationGroupId]] =
+    given ExecutionContext = this.clientContext
+
+    def tooSmall(what: String, limit: Option[Int]): Option[String] =
+      limit.filter(_ < ida.minSliceSize).map: l =>
+        s"$what ($l) must be at least ${ida.minSliceSize} for $ida"
+
+    val isFsif = backendConfig.isInstanceOf[FsifConfig]
+
+    val refusal =
+      tooSmall("maxSliceSize", maxSliceSize)
+        .orElse(tooSmall("backend maxSliceSize", backendConfig.maxSliceSize))
+        .orElse(Option.when(isMetadataPool && isFsif)("FSIF is not supported for metadata pools"))
+        .orElse(Option.when(isMetadataPool && metadataGroup.nonEmpty)(
+          "metadataGroup does not apply to metadata pools: their metadata trees live in the bootstrap pool"))
+        .orElse(allocationBitmaps.flatMap: count =>
+          if !isFsif then
+            Some(s"allocationBitmaps applies only to FSIF pools, not to ${backendConfig.backendName}")
+          else
+            Option.when(count < 1 || count > FsifIndexPartition.MaxBitmaps)(
+              s"allocationBitmaps must be in [1, ${FsifIndexPartition.MaxBitmaps}]: $count"))
+
+    refusal match
+      case Some(reason) => Future.failed(IllegalArgumentException(reason))
+      case None if isMetadataPool => Future.successful(None)
+      case None =>
+        for
+          groupId <- metadataGroup.fold(getDefaultMetadataGroupId())(Future.successful)
+          group <- getAllocationGroupState(groupId)
+        yield
+          if !group.isMetadataGroup then
+            throw NotAMetadataGroup(groupId)
+          Some(groupId)
 
   private def createNewPool(name: String,
                             ida: IDA,
@@ -513,22 +587,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                             storageDeviceSet: StorageDeviceSetId,
                             maximumStoreSize: Long,
                             isMetadataPool: Boolean,
-                            metadataGroup: => Future[Option[AllocationGroupId]],
-                            allocationBitmaps: Int = FsifIndexPartition.DefaultBitmaps): Future[PoolId] =
-    maxSliceSize.foreach: limit =>
-      if limit < ida.minSliceSize then
-        throw new IllegalArgumentException(
-          s"maxSliceSize ($limit) must be at least ${ida.minSliceSize} for $ida")
-    backendConfig.maxSliceSize.foreach: limit =>
-      if limit < ida.minSliceSize then
-        throw new IllegalArgumentException(
-          s"backend maxSliceSize ($limit) must be at least ${ida.minSliceSize} for $ida")
-
+                            metadataGroup: Option[AllocationGroupId],
+                            allocationBitmaps: Int): Future[PoolId] =
     given ExecutionContext = this.clientContext
     val poolId = PoolId(UUID.randomUUID())
     for
-      // Resolved after the synchronous checks above, so an invalid limit throws before any read
-      group <- metadataGroup
       set <- getStorageDeviceSetState(storageDeviceSet)
       firstIds <- set.selectDevicesForPool(ida.width, this)
       firstDevices <- Future.sequence(firstIds.map(sid => getStorageDeviceState(sid)))
@@ -559,7 +622,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
         maximumStoreSize,
         isMetadataPool = isMetadataPool
       )
-      _ <- createStoragePool(config, group, allocationBitmaps)
+      _ <- createStoragePool(config, metadataGroup, allocationBitmaps)
     yield
       poolId
       

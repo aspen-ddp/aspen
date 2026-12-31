@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.client.internal
 
-import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, PoolObjectAllocator}
-import io.github.aspen_ddp.aspen.server.store.backend.FsifConfig
+import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition, PoolObjectAllocator}
+import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig}
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.client.internal.read.{ReadDriver, ReadManager, SnapshotReader}
 import io.github.aspen_ddp.aspen.client.internal.transaction.{ClientTransactionDriver, DesignatedLeader, TransactionImpl, TransactionManager}
@@ -36,6 +36,7 @@ private object Namespaces:
   val Host = "host"
   val Group = "group"
   val DeviceSet = "device-set"
+  val PoolGroup = "pool-group"
 
 /** Shared implementation for all AspenClient implementations.
   *
@@ -92,6 +93,7 @@ abstract class BaseAspenClient(
   private val hostsTree = new MetadataTree(this, radicle, Radicle.HostsTreeKey)
   private val storageDevicesTree = new MetadataTree(this, radicle, Radicle.StorageDevicesTreeKey)
   private val storageDeviceSetsTree = new MetadataTree(this, radicle, Radicle.StorageDeviceSetsTreeKey)
+  private val storagePoolGroupsTree = new MetadataTree(this, radicle, Radicle.StoragePoolGroupsTreeKey)
 
   // protected so subclass allocator-cache overrides can delegate to it
   protected val allocatorManager = new ObjectAllocatorManager(this)
@@ -332,6 +334,9 @@ abstract class BaseAspenClient(
   override def getStorageDeviceSetId(setName: String): Future[StorageDeviceSetId] =
     namespacedRegistry.getRegisteredObject(Namespaces.DeviceSet, setName).map(StorageDeviceSetId(_))
 
+  override def getStoragePoolGroupId(groupName: String): Future[StoragePoolGroupId] =
+    namespacedRegistry.getRegisteredObject(Namespaces.PoolGroup, groupName).map(StoragePoolGroupId(_))
+
   override def listStoragePools(): Future[List[(String, PoolId)]] =
     namespacedRegistry.getAllEntries(Namespaces.Pool).map(_.map((n, u) => n -> PoolId(u)))
 
@@ -371,6 +376,9 @@ abstract class BaseAspenClient(
 
   override def listStorageDeviceSets(): Future[List[(String, StorageDeviceSetId)]] =
     namespacedRegistry.getAllEntries(Namespaces.DeviceSet).map(_.map((n, u) => n -> StorageDeviceSetId(u)))
+
+  override def listStoragePoolGroups(): Future[List[(String, StoragePoolGroupId)]] =
+    namespacedRegistry.getAllEntries(Namespaces.PoolGroup).map(_.map((n, u) => n -> StoragePoolGroupId(u)))
 
   // ---- Generic registries ----
   //
@@ -426,6 +434,9 @@ abstract class BaseAspenClient(
 
   override def getStorageDeviceSetPointer(storageDeviceSetId: StorageDeviceSetId): Future[DataObjectPointer] =
     storageDeviceSetsTree.get(storageDeviceSetId.uuid).map(_.asInstanceOf[DataObjectPointer])
+
+  override def getStoragePoolGroupPointer(groupId: StoragePoolGroupId): Future[DataObjectPointer] =
+    storagePoolGroupsTree.get(groupId.uuid).map(_.asInstanceOf[DataObjectPointer])
 
   // ---- Creates (all routed through the runCreate seam) ----
 
@@ -511,6 +522,80 @@ abstract class BaseAspenClient(
                case Some(parentId) => addToParent(parentId)
       yield
         sds.setId
+
+  override def createStoragePoolGroup(name: String,
+                                      purpose: String,
+                                      ida: IDA,
+                                      maxSliceSize: Option[Int],
+                                      backendConfig: BackendConfig,
+                                      storageDeviceSet: StorageDeviceSetId,
+                                      maximumStoreSize: Long,
+                                      isMetadataPool: Boolean,
+                                      metadataGroup: Option[AllocationGroupId],
+                                      allocationBitmaps: Option[Int],
+                                      allocationGroups: List[AllocationGroupId]): Future[StoragePoolGroupId] =
+    if purpose.isBlank then
+      Future.failed(blankPurpose(name))
+    else
+      checkPoolSettings(ida, maxSliceSize, backendConfig, isMetadataPool, metadataGroup, allocationBitmaps).flatMap:
+        resolvedMetadataGroup =>
+          createPoolGroupObject(StoragePoolGroupState(
+            StoragePoolGroupId(UUID.randomUUID()),
+            name,
+            purpose,
+            ida,
+            maxSliceSize,
+            backendConfig,
+            maximumStoreSize,
+            isMetadataPool,
+            resolvedMetadataGroup,
+            allocationBitmaps.getOrElse(FsifIndexPartition.DefaultBitmaps),
+            storageDeviceSet,
+            allocationGroups.distinct,
+            pools = Nil,
+            nextSequence = 1,
+            updateTaskRunning = false))
+
+  private def blankPurpose(name: String): IllegalArgumentException =
+    IllegalArgumentException(s"Pool group $name: the purpose must not be blank")
+
+  /** Creates `group` and adds it to its device set and allocation groups, in one transaction */
+  private def createPoolGroupObject(group: StoragePoolGroupState): Future[StoragePoolGroupId] =
+    val groupId = group.groupId
+    runIdempotentCreate(storagePoolGroupsTree, groupId.uuid, Future.successful(groupId)): tx =>
+      given Transaction = tx
+      for
+        // Read and checked first, so an attempt that is refused has staged nothing
+        setPtr <- getStorageDeviceSetPointer(group.storageDeviceSet)
+        setDos <- read(setPtr)
+        allocationGroups <- Future.sequence(group.allocationGroups.map: id =>
+          getAllocationGroupPointer(id).flatMap(ptr => read(ptr).map(dos => (ptr, dos, AllocationGroupState(dos)))))
+        _ = allocationGroups.foreach((_, _, target) => AllocationGroupState.checkPoolGroup(group, target))
+
+        bsPool <- getStoragePool(PoolId.BootstrapPoolId)
+        ptr <- bsPool.allocator.allocateDataObject(DataBuffer(group.toBytes))
+        _ <- storagePoolGroupsTree.preparePut(groupId.uuid, ptr)
+        _ <- namespacedRegistry.prepareRegisterObject(Namespaces.PoolGroup, group.name, groupId.uuid)
+      yield
+        val set = StorageDeviceSetState(setDos)
+        tx.overwrite(setPtr, setDos.revision, DataBuffer(set.copy(poolGroups = groupId :: set.poolGroups).toBytes))
+        allocationGroups.foreach: (ptr, dos, target) =>
+          tx.overwrite(ptr, dos.revision, DataBuffer(target.copy(poolGroups = groupId :: target.poolGroups).toBytes))
+        groupId
+
+  override def setStoragePoolGroupPurpose(groupId: StoragePoolGroupId, purpose: String): Future[Unit] =
+    if purpose.isBlank then
+      Future.failed(blankPurpose(groupId.uuid.toString))
+    else
+      transactUntilSuccessfulWithRecovery(StopRetrying.unlessCollision): tx =>
+        for
+          ptr <- getStoragePoolGroupPointer(groupId)
+          dos <- read(ptr)
+        yield
+          val group = StoragePoolGroupState(dos)
+          // Also how a retry finds that an attempt reported Unknown had committed: the empty transaction succeeds
+          if group.purpose != purpose then
+            tx.overwrite(ptr, dos.revision, DataBuffer(group.copy(purpose = purpose).toBytes))
 
   override def createHost(name: String,
                           address: String,

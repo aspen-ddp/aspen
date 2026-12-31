@@ -37,5 +37,6 @@ object Radicle:
   private[aspen] val CAPrivateKeyKey = Key(Array[Byte](11))
   /** UUID of the allocation group that holds new pools' metadata trees */
   private[aspen] val DefaultStoragePoolMetadataAllocatorKey = Key(Array[Byte](12))
+  private[aspen] val StoragePoolGroupsTreeKey = Key(Array[Byte](13))
 
 

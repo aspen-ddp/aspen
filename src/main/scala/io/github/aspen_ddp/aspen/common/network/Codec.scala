@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.codec
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
-import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, ByteRanges, DataObjectPointer, FullObject, IntegerKeyOrdering, Key, KeyOrdering, KeyRange, KeyValueObjectPointer, LargestKeyLessThan, LargestKeyLessThanOrEqualTo, KeySet, LexicalKeyOrdering, MetadataOnly, ObjectId, ObjectPointer, ObjectRefcount, ObjectRevision, ObjectType, ReadError, SingleKey}
 import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -1389,6 +1389,10 @@ object Codec extends Logging:
     case _: RocksDBConfig => codec.BackendConfig.BACKEND_CONFIG_ROCKS_DB
     case _: FsifConfig => codec.BackendConfig.BACKEND_CONFIG_FSIF
 
+  private def encodeFsifSegmentCount(o: BackendConfig): Int = o match
+    case FsifConfig(_, segmentCount) => segmentCount
+    case _: RocksDBConfig => 0
+
   /** @param maxSliceSize     StoragePoolState.backendMaxSliceSize, None when 0. An FSIF config's segmentPayloadSize.
     * @param fsifSegmentCount StoragePoolState.fsifSegmentCount: an FSIF config's segmentCount, 0 for other backends
     */
@@ -1438,13 +1442,10 @@ object Codec extends Logging:
       allocationGroups = o.allocationGroups.map(encodeUUID),
       storageDeviceSet = Some(encodeUUID(o.storageDeviceSet.uuid)),
       migration = o.migration.map(encode),
-      backendMaxSliceSize = o.backendConfig match
-        case RocksDBConfig(limit) => limit.getOrElse(0)
-        case FsifConfig(segmentPayloadSize, _) => segmentPayloadSize,
-      fsifSegmentCount = o.backendConfig match
-        case FsifConfig(_, segmentCount) => segmentCount
-        case _: RocksDBConfig => 0,
-      isMetadataPool = o.isMetadataPool
+      backendMaxSliceSize = o.backendConfig.maxSliceSize.getOrElse(0),
+      fsifSegmentCount = encodeFsifSegmentCount(o.backendConfig),
+      isMetadataPool = o.isMetadataPool,
+      poolGroup = o.poolGroup.map(g => encodeUUID(g.uuid))
     )
 
   def decode(m: codec.StoragePoolState): StoragePoolState =
@@ -1462,7 +1463,48 @@ object Codec extends Logging:
     val migration = m.migration.map(decode)
 
     StoragePoolState(poolId, name, ida, maxSliceSize, stores, backendConfig,
-      storageDeviceSet, currentUsage, maximumStoreSize, allocationGroups, migration, m.isMetadataPool)
+      storageDeviceSet, currentUsage, maximumStoreSize, allocationGroups, migration, m.isMetadataPool,
+      m.poolGroup.map(u => StoragePoolGroupId(decodeUUID(u))))
+
+  def encode(o: StoragePoolGroupState): codec.StoragePoolGroupState =
+    codec.StoragePoolGroupState(
+      groupId = Some(encodeUUID(o.groupId.uuid)),
+      name = o.name,
+      purpose = o.purpose,
+      ida = Some(encode(o.ida)),
+      maxSliceSize = o.maxSliceSize.getOrElse(0),
+      backendConfig = encodeBackendConfig(o.backendConfig),
+      backendMaxSliceSize = o.backendConfig.maxSliceSize.getOrElse(0),
+      fsifSegmentCount = encodeFsifSegmentCount(o.backendConfig),
+      maximumStoreSize = o.maximumStoreSize,
+      isMetadataPool = o.isMetadataPool,
+      metadataGroup = o.metadataGroup.map(g => encodeUUID(g.uuid)),
+      allocationBitmaps = o.allocationBitmaps,
+      storageDeviceSet = Some(encodeUUID(o.storageDeviceSet.uuid)),
+      allocationGroups = o.allocationGroups.map(g => encodeUUID(g.uuid)),
+      pools = o.pools.map(p => encodeUUID(p.uuid)),
+      nextSequence = o.nextSequence,
+      updateTaskRunning = o.updateTaskRunning
+    )
+
+  def decode(m: codec.StoragePoolGroupState): StoragePoolGroupState =
+    StoragePoolGroupState(
+      groupId = StoragePoolGroupId(decodeUUID(m.groupId.get)),
+      name = m.name,
+      purpose = m.purpose,
+      ida = decode(m.ida.get),
+      maxSliceSize = if m.maxSliceSize == 0 then None else Some(m.maxSliceSize),
+      backendConfig = decodeBackendConfig(m.backendConfig,
+        if m.backendMaxSliceSize == 0 then None else Some(m.backendMaxSliceSize), m.fsifSegmentCount),
+      maximumStoreSize = m.maximumStoreSize,
+      isMetadataPool = m.isMetadataPool,
+      metadataGroup = m.metadataGroup.map(u => AllocationGroupId(decodeUUID(u))),
+      allocationBitmaps = m.allocationBitmaps,
+      storageDeviceSet = StorageDeviceSetId(decodeUUID(m.storageDeviceSet.get)),
+      allocationGroups = m.allocationGroups.map(u => AllocationGroupId(decodeUUID(u))).toList,
+      pools = m.pools.map(u => PoolId(decodeUUID(u))).toList,
+      nextSequence = m.nextSequence,
+      updateTaskRunning = m.updateTaskRunning)
 
 
   def encodeAllocationGroupMemberType(o: AllocationGroupState.MemberType): codec.AllocationGroupMemberType = o match
@@ -1506,7 +1548,8 @@ object Codec extends Logging:
       maxSliceSize = o.maxSliceSize.getOrElse(0),
       idaPolicy = encodeIDAPolicy(o.idaPolicy),
       ida = o.ida.map(encode),
-      isMetadataGroup = o.isMetadataGroup
+      isMetadataGroup = o.isMetadataGroup,
+      poolGroups = o.poolGroups.map(g => encodeUUID(g.uuid))
     )
 
   def decode(m: codec.AllocationGroupState): AllocationGroupState =
@@ -1518,7 +1561,7 @@ object Codec extends Logging:
     val maxSliceSize = if m.maxSliceSize == 0 then None else Some(m.maxSliceSize)
     val idaPolicy = decodeIDAPolicy(m.idaPolicy)
     new AllocationGroupState(groupId, level, name, members, parentGroups, maxSliceSize, idaPolicy, m.ida.map(decode),
-      m.isMetadataGroup)
+      m.isMetadataGroup, m.poolGroups.map(u => StoragePoolGroupId(decodeUUID(u))).toList)
 
   def encode(o: StorageDeviceSetState): codec.StorageDeviceSetState =
     codec.StorageDeviceSetState(
@@ -1534,7 +1577,8 @@ object Codec extends Logging:
           storeId = Some(encode(storeId)),
           fromDevice = Some(encode(from)),
           toDevice = Some(encode(to))
-        )
+        ),
+      poolGroups = o.poolGroups.map(g => encodeUUID(g.uuid))
     )
 
   def decode(m: codec.StorageDeviceSetState): StorageDeviceSetState =
@@ -1547,7 +1591,7 @@ object Codec extends Logging:
       (decode(pt.storeId.get), decode(pt.fromDevice.get), decode(pt.toDevice.get))
     .toList
     new StorageDeviceSetState(setId, m.name, m.level, parent, memberDevices, memberSets,
-      assignedPools, pendingTransfers)
+      assignedPools, pendingTransfers, m.poolGroups.map(u => StoragePoolGroupId(decodeUUID(u))).toList)
 
   def encode(o: (StorageDeviceSetId, KeyValueObjectPointer)): codec.ActiveRebalancingTask =
     codec.ActiveRebalancingTask(

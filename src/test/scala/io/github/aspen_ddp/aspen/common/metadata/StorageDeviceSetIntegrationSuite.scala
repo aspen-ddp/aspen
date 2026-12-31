@@ -137,11 +137,11 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
     val ida = RandomAccessReedSolomon(5, 3, 4, 8)
     for
       before <- client.listStoragePools()
-      _ = an[IllegalArgumentException] should be thrownBy
-        client.createNewStoragePool("tiny-slice-pool", ida, Some(1), RocksDBConfig(), setId, 0L)
+      err <- client.createNewStoragePool("tiny-slice-pool", ida, Some(1), RocksDBConfig(), setId, 0L).failed
       _ <- waitForTransactionsToComplete()
       after <- client.listStoragePools()
     yield
+      err shouldBe an[IllegalArgumentException]
       after should be(before)
 
   atest("createNewStoragePool rejects a backend maxSliceSize below the IDA's minSliceSize"):
@@ -150,11 +150,11 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
     val ida = RandomAccessReedSolomon(5, 3, 4, 8)
     for
       before <- client.listStoragePools()
-      _ = an[IllegalArgumentException] should be thrownBy
-        client.createNewStoragePool("tiny-backend-pool", ida, Some(1000), RocksDBConfig(Some(7)), setId, 0L)
+      err <- client.createNewStoragePool("tiny-backend-pool", ida, Some(1000), RocksDBConfig(Some(7)), setId, 0L).failed
       _ <- waitForTransactionsToComplete()
       after <- client.listStoragePools()
     yield
+      err shouldBe an[IllegalArgumentException]
       after should be(before)
 
   atest("a backend maxSliceSize below the pool's sets the pool's effective limit"):

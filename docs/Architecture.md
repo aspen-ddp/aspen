@@ -454,7 +454,7 @@ One point to note is that the primary identifier for all metadata entries is a U
 also have human readable names for convenience but, internally, everything is implemented in terms of 
 UUIDs.
 
-Bootstrapping also creates a second pool, “aspen-initial-storage-pool-metadata”, and an Allocation Group
+Bootstrapping also creates a second pool, “aspen-metadata-1”, and an Allocation Group
 containing it, “aspen-default-storage-pool-metadata”. They hold the trees that track the content of all the other
 pools. See Metadata Pools below.
 

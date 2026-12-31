@@ -18,6 +18,9 @@ object fixed_ids:
   val InitialMetadataPoolId: PoolId = new PoolId(new UUID(0, 5))
   val DefaultMetadataGroupId: AllocationGroupId = new AllocationGroupId(new UUID(0, 6))
 
+  val BootstrapPoolGroupId: StoragePoolGroupId = new StoragePoolGroupId(new UUID(0, 7))
+  val MetadataPoolGroupId: StoragePoolGroupId = new StoragePoolGroupId(new UUID(0, 8))
+
   /** A tombstoned storage device: an operator has declared it dead. Both ids are zeroed, but the
    *  device status (DeviceStatus.Failed) is authoritative. Slot 0 is free for both types --
    *  BootstrapStorageDeviceId is UUID(0, 2) and BootstrapHostId is UUID(0, 3). */

@@ -10,5 +10,5 @@ object PoolId:
   val BootstrapPoolName = "aspen-bootstrap"
   val BootstrapPoolId: PoolId = fixed_ids.BootstrapPoolId
 
-  val InitialMetadataPoolName = "aspen-initial-storage-pool-metadata"
+  val InitialMetadataPoolName = "aspen-metadata-1"
   val InitialMetadataPoolId: PoolId = fixed_ids.InitialMetadataPoolId

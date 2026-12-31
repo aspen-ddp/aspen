@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.aspen.server.store
 
 import io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId
+import io.github.aspen_ddp.aspen.client.internal.allocation.FsifIndexPartition
 import io.github.aspen_ddp.aspen.client.registries.NamespacedUUIDRegistry
 
 import java.util.UUID
@@ -10,7 +11,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.network.tls.{CertificateAuthority, Pem}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
-import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, HostState, IDAPolicy, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState, fixed_ids}
+import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, HostState, IDAPolicy, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState, fixed_ids}
 import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyOrdering, KeyValueObjectPointer, LexicalKeyOrdering, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -33,7 +34,7 @@ object Bootstrap:
     * which the caller writes, and are not set here; they must match the pool state's `effectiveMaxSliceSize`.
     *
     * Also creates the initial metadata pool, which shares the bootstrap pool's IDA, limits and device, and the
-    * default metadata group containing it. Its stores start empty, so nothing is written to them, but
+    * default metadata group containing it, and the pool group of each of the two pools. Its stores start empty, so nothing is written to them, but
     * `bootstrapStorageDeviceState` must list them.
     */
   def initialize(aspenSystemId: UUID,
@@ -67,7 +68,8 @@ object Bootstrap:
       maxSliceSize,
       storeEntrys,
       RocksDBConfig(backendMaxSliceSize),
-      StorageDeviceSetId.BootstrapStorageDeviceSetId)
+      StorageDeviceSetId.BootstrapStorageDeviceSetId,
+      poolGroup = Some(StoragePoolGroupId.BootstrapPoolGroupId))
 
     val metadataPoolState = StoragePoolState(
       PoolId.InitialMetadataPoolId,
@@ -78,7 +80,38 @@ object Bootstrap:
       RocksDBConfig(backendMaxSliceSize),
       StorageDeviceSetId.BootstrapStorageDeviceSetId,
       allocationGroups = List(AllocationGroupId.DefaultMetadataGroupId.uuid),
-      isMetadataPool = true)
+      isMetadataPool = true,
+      poolGroup = Some(StoragePoolGroupId.MetadataPoolGroupId))
+
+    /** The pool group of `pool`, whose settings and assignments it takes. Neither pool's group names a metadata group,
+      * since both pools' trees live in the bootstrap pool */
+    def poolGroupOf(pool: StoragePoolState, groupId: StoragePoolGroupId, name: String, purpose: String,
+                    nextSequence: Int): StoragePoolGroupState =
+      StoragePoolGroupState(
+        groupId,
+        name,
+        purpose,
+        pool.ida,
+        pool.maxSliceSize,
+        pool.backendConfig,
+        pool.maximumStoreSize,
+        pool.isMetadataPool,
+        metadataGroup = None,
+        FsifIndexPartition.DefaultBitmaps,
+        pool.storageDeviceSet,
+        pool.allocationGroups.map(AllocationGroupId(_)),
+        List(pool.poolId),
+        nextSequence,
+        updateTaskRunning = false)
+
+    // The bootstrap pool's name has no sequence number, and its group never gets another pool
+    val bootstrapPoolGroupState = poolGroupOf(bootstrapPoolState, StoragePoolGroupId.BootstrapPoolGroupId,
+      StoragePoolGroupId.BootstrapPoolGroupName,
+      "The system's own metadata. Holds only the bootstrap pool", nextSequence = 1)
+
+    val metadataPoolGroupState = poolGroupOf(metadataPoolState, StoragePoolGroupId.MetadataPoolGroupId,
+      StoragePoolGroupId.MetadataPoolGroupName,
+      "Metadata pools, which keep track of the content of all other pools", nextSequence = 2)
 
     // Group membership compares declared limits (AllocationGroupState.addPool), so the group takes the pool's
     // declared limit; both are held to the global object cap all the same
@@ -91,7 +124,8 @@ object Bootstrap:
       metadataPoolState.declaredMaxSliceSize,
       if metadataPoolState.declaredMaxSliceSize.isDefined then IDAPolicy.ExactMatch else IDAPolicy.AllowAll,
       metadataPoolState.declaredMaxSliceSize.map(_ => ida),
-      isMetadataGroup = true)
+      isMetadataGroup = true,
+      poolGroups = List(StoragePoolGroupId.MetadataPoolGroupId))
 
     val bootstrapConfig = BootstrapConfig.generateBootstrapConfig(
       aspenSystemId = aspenSystemId,
@@ -201,6 +235,9 @@ object Bootstrap:
     ))
 
     val metadataGroupPtr = allocateData(metadataGroupState.toBytes)
+
+    val bootstrapPoolGroupPtr = allocateData(bootstrapPoolGroupState.toBytes)
+    val metadataPoolGroupPtr = allocateData(metadataPoolGroupState.toBytes)
     
     val storageDevicePtr = allocate(List(
       StorageDeviceState.StateKey ->  bootstrapStorageDeviceState.encode()
@@ -217,7 +254,8 @@ object Bootstrap:
       parent = None,
       memberDevices = List(bootstrapStorageDeviceState.storageDeviceId),
       memberSets = Nil,
-      assignedPools = List(PoolId.BootstrapPoolId, PoolId.InitialMetadataPoolId)
+      assignedPools = List(PoolId.BootstrapPoolId, PoolId.InitialMetadataPoolId),
+      poolGroups = List(StoragePoolGroupId.BootstrapPoolGroupId, StoragePoolGroupId.MetadataPoolGroupId)
     )
     
     // Create registry trees 
@@ -233,6 +271,10 @@ object Bootstrap:
         uuid2byte(AllocationGroupId.DefaultMetadataGroupId.uuid),
       NamespacedUUIDRegistry.makeKey("host", bootstrapHostState.name) -> uuid2byte(bootstrapHostState.hostId.uuid),
       NamespacedUUIDRegistry.makeKey("device-set", bootstrapDeviceSet.name) -> uuid2byte(fixed_ids.BootstrapStorageDeviceSetId.uuid),
+      NamespacedUUIDRegistry.makeKey("pool-group", bootstrapPoolGroupState.name) ->
+        uuid2byte(bootstrapPoolGroupState.groupId.uuid),
+      NamespacedUUIDRegistry.makeKey("pool-group", metadataPoolGroupState.name) ->
+        uuid2byte(metadataPoolGroupState.groupId.uuid),
     )
     
     // Create Metadata Trees
@@ -245,6 +287,12 @@ object Bootstrap:
     val allocationGroupsTree = allocateTree(
       ByteArrayKeyOrdering,
       Key(AllocationGroupId.DefaultMetadataGroupId.uuid) -> metadataGroupPtr.toArray
+    )
+
+    val storagePoolGroupsTree = allocateTree(
+      ByteArrayKeyOrdering,
+      Key(bootstrapPoolGroupState.groupId.uuid) -> bootstrapPoolGroupPtr.toArray,
+      Key(metadataPoolGroupState.groupId.uuid) -> metadataPoolGroupPtr.toArray
     )
 
     val hostsTree = allocateTree(
@@ -340,6 +388,7 @@ object Bootstrap:
       Radicle.ServicesTreeKey -> servicesTree.encode(),
       Radicle.CACertificateKey -> caCertificatePtr.toArray,
       Radicle.CAPrivateKeyKey -> caPrivateKeyPtr.toArray,
+      Radicle.StoragePoolGroupsTreeKey -> storagePoolGroupsTree.encode(),
       Radicle.DefaultStoragePoolMetadataAllocatorKey -> uuid2byte(AllocationGroupId.DefaultMetadataGroupId.uuid),
     )
  

@@ -90,6 +90,15 @@ object AllocationGroupState:
     if memberIsMetadata != group.isMetadataGroup then
       throw MetadataMembershipMismatch(memberId, memberIsMetadata, group.isMetadataGroup)
 
+  /** Throws unless every pool of `group`, present and future, may join `target`: the checks `addPool` makes, with the
+    * same errors, which name the pool group as the member. A pool group's settings never change, so passing once is
+    * enough.
+    */
+  def checkPoolGroup(group: StoragePoolGroupState, target: AllocationGroupState): Unit =
+    checkMemberMetadata(group.groupId.uuid, group.isMetadataPool, target)
+    checkMemberLimit(group.groupId.uuid, group.declaredMaxSliceSize, target)
+    checkMemberIda(group.groupId.uuid, Some(group.ida), target)
+
   def apply(cfg: Array[Byte]): AllocationGroupState = Codec.decode(codec.AllocationGroupState.parseFrom(cfg))
   def apply(dos: DataObjectState): AllocationGroupState = apply(dos.data.getByteArray)
 
@@ -289,6 +298,7 @@ object AllocationGroupState:
   *                     at least this large, so only pools and groups with no limit or one at least as large may
   *                     join, and an unlimited group accepts only unlimited members. Most code should use the derived
   *                     `maxObjectSize` instead.
+  * @param poolGroups the pool groups assigned to this group. Their pools are the members that result from it
   */
 final case class AllocationGroupState(
                                      groupId: AllocationGroupId,
@@ -299,7 +309,8 @@ final case class AllocationGroupState(
                                      maxSliceSize: Option[Int] = None,
                                      idaPolicy: IDAPolicy = IDAPolicy.AllowAll,
                                      ida: Option[IDA] = None,
-                                     isMetadataGroup: Boolean = false
+                                     isMetadataGroup: Boolean = false,
+                                     poolGroups: List[StoragePoolGroupId] = Nil
                                      ):
 
   private var wselector: Option[WeightedSelector[AllocationGroupState.Member]] = None

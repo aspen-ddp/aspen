@@ -729,6 +729,30 @@ message StoragePoolState {
   uint32 fsifSegmentCount = 13;
   // fixed when the pool is created
   bool isMetadataPool = 14;
+  UUID poolGroup = 15;
+}
+
+message StoragePoolGroupState {
+  UUID groupId = 1;
+  string name = 2;
+  string purpose = 3;
+  IDA ida = 4;
+  // 0 means none
+  uint32 maxSliceSize = 5;
+  // these three as in StoragePoolState
+  BackendConfig backendConfig = 6;
+  uint32 backendMaxSliceSize = 7;
+  uint32 fsifSegmentCount = 8;
+  int64 maximumStoreSize = 9;
+  bool isMetadataPool = 10;
+  // absent when the pools' metadata trees live in the bootstrap pool
+  UUID metadataGroup = 11;
+  uint32 allocationBitmaps = 12;
+  UUID storageDeviceSet = 13;
+  repeated UUID allocationGroups = 14;
+  repeated UUID pools = 15;
+  uint32 nextSequence = 16;
+  bool updateTaskRunning = 17;
 }
 
 enum AllocationGroupMemberType {
@@ -761,6 +785,7 @@ message AllocationGroupState {
   optional IDA ida = 8;
   // fixed when the group is created
   bool isMetadataGroup = 9;
+  repeated UUID poolGroups = 10;
 }
 
 message PendingTransfer {
@@ -824,6 +849,7 @@ message StorageDeviceSetState {
   repeated UUID memberSets = 6;
   repeated UUID assignedPools = 7;
   repeated PendingTransfer pendingTransfers = 8;
+  repeated UUID poolGroups = 9;
 }
 
 message HostState {

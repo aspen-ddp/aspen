@@ -147,6 +147,28 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       net.pendingUnknownCommits should be(0)
       state.name should be("unknown-group")
 
+  atest("createStoragePoolGroup reported Unknown returns the pool group and assigns it once"):
+    given ExecutionContext = executionContext
+    retryCreates()
+    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
+    for
+      _ <- ready()
+      allocationGroupId <- client.createAllocationGroup("assigned", 0, ida = Some(Replication(3, 2)))
+      _ <- waitForTransactionsToComplete()
+      _ = net.reportCommitAsUnknown(allocates)
+      groupId <- client.createStoragePoolGroup("unknown-pool-group", "testing", Replication(3, 2), None,
+                   RocksDBConfig(), setId, 0L, allocationGroups = List(allocationGroupId))
+      state <- client.getStoragePoolGroupState(groupId)
+      listed <- client.listStoragePoolGroups()
+      set <- client.getStorageDeviceSetState(setId)
+      allocationGroup <- client.getAllocationGroupState(allocationGroupId)
+    yield
+      net.pendingUnknownCommits should be(0)
+      state.name should be("unknown-pool-group")
+      listed.count(_._1 == "unknown-pool-group") should be(1)
+      set.poolGroups.count(_ == groupId) should be(1)
+      allocationGroup.poolGroups should be(List(groupId))
+
   atest("createNewStoragePool reported Unknown returns the pool and nudges its stores' hosts"):
     given ExecutionContext = executionContext
     retryCreates()

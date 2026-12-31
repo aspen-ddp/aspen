@@ -131,6 +131,8 @@ object StorageDeviceSetState:
  *
  *  `parent`, if present, must reference a set of a higher level. These invariants are
  *  documented here but enforcement (the mutation/management API) is out of scope for this pass.
+ *
+ *  `poolGroups` lists the pool groups assigned to the set, `assignedPools` the pools that have been placed in it.
  */
 final case class StorageDeviceSetState(
     setId: StorageDeviceSetId,
@@ -140,7 +142,8 @@ final case class StorageDeviceSetState(
     memberDevices: List[StorageDeviceId],
     memberSets: List[StorageDeviceSetId],
     assignedPools: List[PoolId],
-    pendingTransfers: List[(StoreId, StorageDeviceId, StorageDeviceId)] = Nil
+    pendingTransfers: List[(StoreId, StorageDeviceId, StorageDeviceId)] = Nil,
+    poolGroups: List[StoragePoolGroupId] = Nil
 ):
   def toBytes: Array[Byte] = Codec.encode(this).toByteArray
 

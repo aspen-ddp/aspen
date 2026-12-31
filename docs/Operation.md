@@ -37,7 +37,7 @@ long-term, choose the name you would give it with `add-host`.
 
 The storage device is created inside the host directory. All the DataStore instances backing the
 `aspen-bootstrap` pool are initially stored on the single storage device. So are those of a second
-pool with the same IDA, `aspen-initial-storage-pool-metadata`, which keeps track of the content of the
+pool with the same IDA, `aspen-metadata-1`, which keeps track of the content of the
 pools you create later (see [Metadata Pools](#metadata-pools)). This is the basis from
 which the deployment will grow. To expand the system, add new hosts and new storage devices.
 

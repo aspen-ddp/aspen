@@ -559,7 +559,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
           true
         case _ => false
       task <- taskForEnrolled(poolId)
-      _ <- awaitUntil("the pass to read the target set", limit)(Future.successful(held.get.size == 3))
+      _ <- awaitUntil("the pass to read the target set", limit)(Future.successful(held.get.size >= 3))
       _ <- net.simulateTransferComplete(s0, net.storageDeviceId, net.secondDeviceId)
       _ = net.dropClientResponse = _ => false
       _ = held.get.foreach(client.receiveClientResponse)

@@ -673,7 +673,8 @@ If a pool can't move, it keeps trying and the pools after it wait. There are two
     failed, and Aspen rebuilds its DataStores on other devices. See
     [Failed and Hung Devices](#failed-and-hung-devices).
   * **DataStores are being rebuilt.** `show-device` shows them as Rebuilding, on their new device. Wait until they are
-    Active. They are rebuilt in the set the pool is moving to, which needs enough free space for them.
+    Active. A rebuild that starts during the move goes to the new set, which needs enough free space for it. One that
+    was already running stays in the old set, and that DataStore moves afterwards.
 
 ### Using Different Settings
 

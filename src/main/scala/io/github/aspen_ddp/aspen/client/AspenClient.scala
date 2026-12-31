@@ -15,7 +15,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key,
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
+import io.github.aspen_ddp.aspen.common.transaction.{SharedKeyGuard, TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.server.store.backend.BackendConfig
 import scribe.Logging
@@ -628,6 +628,16 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
 
   def transferStore(storeId: StoreId, destinationId: StorageDeviceId): Future[Unit] =
     given ExecutionContext = this.clientContext
+    startTransfer(storeId, destinationId, None)
+
+  /** `transferStore` for MigratePoolToSetDurableTask, whose instances can overlap. With `requiredMigration`, the
+   *  migration in progress that this transfer is part of, the transfer starts only if that is still the migration the
+   *  pool records, and fails with `StoragePoolState.MigrationChanged` once it is not. Every attempt checks this, and
+   *  the transaction guards the pool's `ConfigKey` at the revision checked, so no retarget or completion of the
+   *  migration can come between the check and the start.
+   */
+  private[aspen] def startTransfer(storeId: StoreId, destinationId: StorageDeviceId,
+                                   requiredMigration: Option[StoragePoolState.Migration]): Future[Unit] =
 
     // Only a collision is retried. The rebalance and migration tasks await this future inside a
     // pass and treat a failure as "back off and retry on the next poll".
@@ -648,7 +658,9 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
         // transferred out of the device it used to live on. When the stale source happens to
         // equal the true destination this surfaces as a StopRetrying InvalidDestination and
         // wedges the caller; when it does not, it marks the wrong device TransferringOut.
-        poolState <- getStoragePoolState(storeId.poolId)
+        poolPtr <- getStoragePoolPointer(storeId.poolId)
+        poolKvos <- read(poolPtr)
+        poolState = StoragePoolState(poolKvos)
         sourceId = poolState.stores(storeId.poolIndex).storageDeviceId
         srcPtr <- getStorageDevicePointer(sourceId)
         srcKvos <- read(srcPtr)
@@ -665,6 +677,9 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
           CheckStorageDevice(dstState.hostId, clientId, destinationId)
         else
           if sourceId == destinationId then
+          if requiredMigration.exists(m => !poolState.migration.contains(m)) then
+            throw StoragePoolState.MigrationChanged(storeId.poolId)
+
             throw InvalidDestination()
 
           // A store on a tombstoned device is silently lost: nothing reconciles it, because
@@ -710,6 +725,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
               tx.update(dstPtr, None, None, dstReqs, dstOps)
 
               // Built here, sent by the map below once the transaction has committed.
+              // Shared, so starts of the pool's other stores don't collide with this one
+              if requiredMigration.nonEmpty then
+                tx.guardKeys(poolPtr, None, List(SharedKeyGuard.Item.Present(StoragePoolState.ConfigKey,
+                  poolKvos.contents(StoragePoolState.ConfigKey).revision)))
+
               // Registering this on tx.result instead would send it from a task the returned
               // future does not wait on: tx.commit() hands back the same promise as tx.result,
               // so a caller that exits the moment this future completes could lose the message.

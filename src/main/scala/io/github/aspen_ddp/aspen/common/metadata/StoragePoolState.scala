@@ -31,6 +31,12 @@ object StoragePoolState:
 
   case class Migration(targetSet: StorageDeviceSetId, status: MigrationStatus)
 
+  /** The pool no longer records the migration that a store transfer was to be part of: it was retargeted or completed.
+    * Permanent for that transfer
+    */
+  private[aspen] final class MigrationChanged(poolId: PoolId)
+    extends Exception(s"The migration of pool ${poolId.uuid} was retargeted or completed")
+
   def getStoreUsageKey(poolIndex: Byte): Key = Key(s"sz${poolIndex}")
 
   /** Written (empty) by the transaction that repoints the pool at a store's new device at the end of a transfer, so

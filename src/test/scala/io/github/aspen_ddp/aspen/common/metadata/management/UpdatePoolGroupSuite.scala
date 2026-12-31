@@ -172,10 +172,6 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       unassigned.foreach(_.members should be(Nil))
       succeed
 
-  /** Whether a client's transaction changes the object, rather than only locking it */
-  private def updates(p: TxPrepare, ptr: ObjectPointer): Boolean =
-    p.fromClient && p.txd.allReferencedObjectsSet.exists(_.id == ptr.id) && !p.txd.lockOnlyObjects.contains(ptr.id)
-
   test("UpdatePoolGroupDurableTask is registered in the client type registry"):
     client.typeRegistry.getType[DurableTaskFactory](UpdatePoolGroupDurableTask.typeUUID) should be(
       Some(UpdatePoolGroupDurableTask))

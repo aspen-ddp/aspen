@@ -2,6 +2,8 @@ package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId}
+import io.github.aspen_ddp.aspen.common.network.TxPrepare
+import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
 import io.github.aspen_ddp.aspen.compute.DurableTask
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -22,6 +24,10 @@ trait MigrationTestHarness extends IntegrationTestSuite with FailedStorageDevice
   protected def stopAtEnd[T <: DurableTask](task: T): T = synchronized:
     tasks ::= task
     task
+
+  /** Whether a client's transaction changes the object, rather than only locking it */
+  protected def updates(p: TxPrepare, ptr: ObjectPointer): Boolean =
+    p.fromClient && p.txd.allReferencedObjectsSet.exists(_.id == ptr.id) && !p.txd.lockOnlyObjects.contains(ptr.id)
 
   /** A new level-0 set holding only the new device `deviceId`, ready to be a migration target. */
   protected def targetWithDevice(deviceId: StorageDeviceId, name: String): Future[StorageDeviceSetId] =

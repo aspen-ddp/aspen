@@ -68,13 +68,29 @@ object TransferStarter:
   def start(client: AspenClient,
             storeId: StoreId,
             destination: StorageDeviceId): Future[StartResult] =
-    start(client, storeId, destination, () => Future.unit)
+    start(client, storeId, destination, None, () => Future.unit)
+
+  /** `start` for MigratePoolToSetDurableTask: the transfer starts only if `migration` is still the one the pool records
+   *  (`AspenClient.startTransfer`). Otherwise it fails with `StoragePoolState.MigrationChanged`, having started
+   *  nothing. */
+  private[aspen] def startForMigration(client: AspenClient,
+                                       storeId: StoreId,
+                                       destination: StorageDeviceId,
+                                       migration: StoragePoolState.Migration): Future[StartResult] =
+    start(client, storeId, destination, Some(migration), () => Future.unit)
 
   /** `start` with a hook run between the admission check and `transferStore`, so tests can
    *  reproduce the race deterministically. */
   private[rebalancing] def start(client: AspenClient,
                                  storeId: StoreId,
                                  destination: StorageDeviceId,
+                                 beforeTransfer: () => Future[Unit]): Future[StartResult] =
+    start(client, storeId, destination, None, beforeTransfer)
+
+  private[rebalancing] def start(client: AspenClient,
+                                 storeId: StoreId,
+                                 destination: StorageDeviceId,
+                                 requiredMigration: Option[StoragePoolState.Migration],
                                  beforeTransfer: () => Future[Unit]): Future[StartResult] =
     given ExecutionContext = client.clientContext
 
@@ -121,7 +137,7 @@ object TransferStarter:
             else
               for
                 _ <- beforeTransfer()
-                _ <- client.transferStore(storeId, destination)
+                _ <- client.startTransfer(storeId, destination, requiredMigration)
                 result <- verify()
               yield result
         yield result

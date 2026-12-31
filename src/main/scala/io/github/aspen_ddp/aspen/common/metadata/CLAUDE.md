@@ -154,7 +154,12 @@ restarted instance picks up where a crashed one stopped.
 - `MigratePoolToSetDurableTask`: moves a pool's stores onto its target set, as many transfers at once as
   `common.rebalancing.TransferSafety` admits. A store is migrated iff its device is in the target set; the target
   is re-read every pass, so a retarget needs no task change. `Complete` also requires that no store of the pool is in
-  transfer: one in flight is recorded on its source, and may land outside a set the pool was sent back to
+  transfer: one in flight is recorded on its source, and may land outside a set the pool was sent back to. Instances can
+  overlap, and a paused one can resume with outdated reads, so starts and completions exclude each other. A start
+  (`TransferStarter.startForMigration`, `AspenClient.startTransfer`) guards the pool's `ConfigKey` where it records the
+  migration the pass read, checked in every attempt (`StoragePoolState.MigrationChanged`, not retried, no backoff). The
+  completion writes that key and guards the state of every device the pool names, which a start changes. Rebalancing
+  and `transfer-store` start transfers without that requirement
 - `UpdatePoolGroupDurableTask`: brings a pool group's existing pools into line with it. Each pass compares every pool with
   the group: allocation groups first (`addPool`/`removePool`), then the device set, by `migratePoolToSet`, one pool at a
   time. It finishes by clearing `updateTaskRunning` at the group revision its last pass read, so a later change either

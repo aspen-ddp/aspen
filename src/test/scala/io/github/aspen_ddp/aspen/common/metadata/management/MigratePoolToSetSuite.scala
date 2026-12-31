@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
+import io.github.aspen_ddp.aspen.HeldPrepares
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
@@ -9,7 +10,9 @@ import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState,
                                             StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
+import io.github.aspen_ddp.aspen.common.rebalancing.{StartResult, TransferStarter}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.compute.DurableTaskFactory
@@ -17,6 +20,8 @@ import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
 import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
 
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.util.Random
@@ -452,6 +457,123 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
         entry.storageDeviceId should be(net.storageDeviceId)
       poolState.migration should be(Some(StoragePoolState.Migration(
         bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
+
+  // ---- Two instances, and reads outdated by the time they are used ----------------------
+
+  private val bootSetId = StorageDeviceSetId.BootstrapStorageDeviceSetId
+
+  /** Bounds a hang only: every wait is on an event */
+  private val limit = Duration(60000, MILLISECONDS)
+
+  atest("a start held up past a retarget that another instance then completed starts nothing"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    for
+      setA <- targetWithSecondDevice("abandoned")
+      secondPtr <- client.getStorageDevicePointer(net.secondDeviceId)
+      _ <- client.migratePoolToSet(poolId, setA)
+      _ <- waitForTransactionsToComplete()
+
+      start = HeldPrepares(net)(updates(_, secondPtr))
+      paused <- taskForEnrolled(poolId)
+      _ <- withTimeout(start.held, limit, "The first start")
+
+      // Every store is still on the bootstrap device, so the other instance has nothing to move
+      _ <- client.migratePoolToSet(poolId, bootSetId)
+      other <- taskForEnrolled(poolId)
+      _ <- awaitCompletion(other, limit)
+      completed <- client.getStoragePoolState(poolId)
+
+      // The paused instance completes on a later pass, so its start has been decided by then
+      _ = start.release()
+      _ <- awaitCompletion(paused, limit)
+      _ <- waitForTransactionsToComplete()
+      poolState <- client.getStoragePoolState(poolId)
+      boot <- client.getStorageDeviceState(net.storageDeviceId)
+      second <- client.getStorageDeviceState(net.secondDeviceId)
+    yield
+      completed.migration should be(Some(StoragePoolState.Migration(
+        bootSetId, StoragePoolState.MigrationStatus.Complete)))
+      poolState should be(completed)
+      boot.stores.filter(_._1.poolId == poolId).values.map(_.status).toList should be(
+        List.fill(3)(StorageDeviceState.StoreStatus.Active))
+      second.stores shouldBe empty
+      // A refused start is no failure of the store's
+      (0 until 3).map(i => paused.testingOnlyBackoffReady(StoreId(poolId, i.toByte))) should be(List.fill(3)(true))
+
+  atest("a transfer started between the completion's reads and its commit is waited for"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    val s0 = StoreId(poolId, 0)
+    for
+      setA <- targetWithSecondDevice("passed-through")
+      _ <- net.createThirdDevice()
+      _ <- waitForTransactionsToComplete()
+      poolPtr <- client.getStoragePoolPointer(poolId)
+      // Back on the bootstrap set before anything moved: there is nothing to do but complete
+      _ <- client.migratePoolToSet(poolId, setA)
+      _ <- client.migratePoolToSet(poolId, bootSetId)
+      _ <- waitForTransactionsToComplete()
+      migration = StoragePoolState.Migration(bootSetId, StoragePoolState.MigrationStatus.InProgress)
+
+      completion = HeldPrepares(net)(updates(_, poolPtr))
+      task <- taskForEnrolled(poolId)
+      _ <- withTimeout(completion.held, limit, "The completion")
+      started <- TransferStarter.startForMigration(client, s0, net.thirdDeviceId, migration)
+      _ = completion.release()
+      _ <- awaitPasses(task.testingOnlyCompletedPasses, 1)
+      during <- client.getStoragePoolState(poolId)
+      completedEarly = task.completed.isCompleted
+
+      _ <- driveUntilComplete(task, bootSetId, limit)
+      poolState <- client.getStoragePoolState(poolId)
+    yield
+      started should be(StartResult.Started)
+      during.migration should be(Some(migration))
+      completedEarly should be(false)
+      poolState.stores.map(_.storageDeviceId).toList should be(
+        List(net.thirdDeviceId, net.storageDeviceId, net.storageDeviceId))
+      poolState.migration should be(Some(migration.copy(status = StoragePoolState.MigrationStatus.Complete)))
+
+  atest("a transfer that lands outside the target set between a pass's reads is moved back"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    val s0 = StoreId(poolId, 0)
+    // The answers to the pass's first read of the target set, which comes after it read the pool and before it reads
+    // the devices
+    val held = new AtomicReference[List[ReadResponse]](Nil)
+    @volatile var setRead: Option[UUID] = None
+    for
+      setA <- targetWithSecondDevice("landed-outside")
+      setPtr <- client.getStorageDeviceSetPointer(bootSetId)
+      _ <- client.migratePoolToSet(poolId, setA)
+      _ <- client.transferStore(s0, net.secondDeviceId)
+      _ <- client.migratePoolToSet(poolId, bootSetId)
+      _ <- waitForTransactionsToComplete()
+
+      _ = net.observeRead = (r: Read) =>
+        if setRead.isEmpty && r.objectPointer.id == setPtr.id then setRead = Some(r.readUUID)
+      _ = net.dropClientResponse =
+        case r: ReadResponse if setRead.contains(r.readUUID) =>
+          held.updateAndGet(r :: _)
+          true
+        case _ => false
+      task <- taskForEnrolled(poolId)
+      _ <- awaitUntil("the pass to read the target set", limit)(Future.successful(held.get.size == 3))
+      _ <- net.simulateTransferComplete(s0, net.storageDeviceId, net.secondDeviceId)
+      _ = net.dropClientResponse = _ => false
+      _ = held.get.foreach(client.receiveClientResponse)
+      _ <- awaitPasses(task.testingOnlyCompletedPasses, 1)
+      during <- client.getStoragePoolState(poolId)
+
+      _ <- driveUntilComplete(task, bootSetId, limit)
+      poolState <- client.getStoragePoolState(poolId)
+    yield
+      during.stores(0).storageDeviceId should be(net.secondDeviceId)
+      during.migration should be(Some(StoragePoolState.Migration(
+        bootSetId, StoragePoolState.MigrationStatus.InProgress)))
+      poolState.stores.map(_.storageDeviceId).toList should be(List.fill(3)(net.storageDeviceId))
+      poolState.migration.get.status should be(StoragePoolState.MigrationStatus.Complete)
 
   atest("a destination selection failure backs the store off"):
     given ExecutionContext = executionContext

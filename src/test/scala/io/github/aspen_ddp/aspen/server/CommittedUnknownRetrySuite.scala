@@ -95,6 +95,35 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
 
   atest("abortStoreTransfer reported Unknown reports the rollback and sends its nudges"):
     given ExecutionContext = executionContext
+  // The transfer did start, whatever became of the migration since: reporting it refused would be wrong
+  atest("a migration's transfer start reported Unknown succeeds though the pool is retargeted before the retry"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    val tclient = client.asInstanceOf[TestNetwork.TClient]
+    for
+      _ <- ready()
+      _ <- net.createSecondDevice()
+      _ <- waitForTransactionsToComplete()
+      targetId <- client.createStorageDeviceSet("target", level = 0, parent = None)
+      _ <- client.migratePoolToSet(poolId, targetId)
+      _ <- waitForTransactionsToComplete()
+      migration <- client.getStoragePoolState(poolId).map(_.migration)
+      dstPtr <- client.getStorageDevicePointer(net.secondDeviceId)
+      _ = takeNudges()
+      _ = net.reportCommitAsUnknown(touches(dstPtr))
+      _ = tclient.beforeRetry = _ =>
+        tclient.beforeRetry = _ => Future.unit
+        client.migratePoolToSet(poolId, StorageDeviceSetId.BootstrapStorageDeviceSetId)
+      _ <- client.startTransfer(storeId, net.secondDeviceId, migration)
+      nudges = takeNudges()
+      pool <- client.getStoragePoolState(poolId)
+      src <- client.getStorageDeviceState(StorageDeviceId.BootstrapStorageDeviceId)
+    yield
+      net.pendingUnknownCommits should be(0)
+      pool.migration should not be migration
+      src.stores(storeId).status should be(StorageDeviceState.StoreStatus.TransferringOut)
+      nudges.map(_.deviceId) should be(List(net.secondDeviceId))
+
     for
       _ <- net.createSecondDevice()
       _ <- waitForTransactionsToComplete()

@@ -141,6 +141,65 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
     yield
       result.isLeft should be(true)
 
+  /** Starts a transfer that is part of a migration to a new set, running `change` (given that set) between its
+   *  admission and the start. */
+  private def startAsMigrationChanges(change: StorageDeviceSetId => Future[Unit]): Future[Either[Throwable, StartResult]] =
+    given ExecutionContext = executionContext
+    for
+      _ <- setup()
+      targetId <- client.createStorageDeviceSet("target", level = 0, parent = None)
+      _ <- waitForTransactionsToComplete()
+      _ <- client.migratePoolToSet(poolId, targetId)
+      migration = StoragePoolState.Migration(targetId, StoragePoolState.MigrationStatus.InProgress)
+      result <- TransferStarter.start(client, store0, net.secondDeviceId, Some(migration), () => change(targetId))
+                  .map(Right(_)).recover { case e => Left(e) }
+      _ <- waitForTransactionsToComplete()
+    yield result
+
+  atest("a migration's start succeeds while the migration is the pool's"):
+    given ExecutionContext = executionContext
+    for
+      result <- startAsMigrationChanges(_ => Future.unit)
+      src <- statusOf(sourceId, store0)
+    yield
+      result should be(Right(StartResult.Started))
+      src should be(Some(StorageDeviceState.StoreStatus.TransferringOut))
+
+  atest("a migration's start is refused, and starts nothing, once the pool was retargeted"):
+    given ExecutionContext = executionContext
+    for
+      result <- startAsMigrationChanges(_ =>
+                  client.migratePoolToSet(poolId, StorageDeviceSetId.BootstrapStorageDeviceSetId))
+      src <- statusOf(sourceId, store0)
+      dst <- statusOf(net.secondDeviceId, store0)
+    yield
+      result.left.toOption.get shouldBe a[StoragePoolState.MigrationChanged]
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+      dst should be(None)
+
+  atest("a migration's start is refused, and starts nothing, once the migration is complete"):
+    given ExecutionContext = executionContext
+    def complete(targetId: StorageDeviceSetId): Future[Unit] =
+      client.transactUntilSuccessful: tx =>
+        for
+          ptr <- client.getStoragePoolPointer(poolId)
+          kvos <- client.read(ptr)
+        yield
+          val updated = StoragePoolState(kvos).copy(migration = Some(
+            StoragePoolState.Migration(targetId, StoragePoolState.MigrationStatus.Complete)))
+          tx.update(ptr, None, None,
+            List(KeyValueUpdate.KeyRevision(StoragePoolState.ConfigKey,
+              kvos.contents(StoragePoolState.ConfigKey).revision)),
+            List(Insert(StoragePoolState.ConfigKey, updated.encode())))
+    for
+      result <- startAsMigrationChanges(complete)
+      src <- statusOf(sourceId, store0)
+      dst <- statusOf(net.secondDeviceId, store0)
+    yield
+      result.left.toOption.get shouldBe a[StoragePoolState.MigrationChanged]
+      src should be(Some(StorageDeviceState.StoreStatus.Active))
+      dst should be(None)
+
   /** A store of the bootstrap pool at an index no host serves, so neither a host's reconcile nor
    *  its usage tracker acts on the metadata written for it. */
   private val phantom = StoreId(poolId, 9.toByte)

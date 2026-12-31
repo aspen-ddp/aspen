@@ -7,6 +7,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.rebalancing.{StartResult, State, TransferBackoff, TransferStarter}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, byte2long, byte2uuid, runBoundedParallel, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor, TaskStopped}
@@ -39,9 +40,17 @@ object MigratePoolToSetDurableTask extends DurableTaskFactory:
   val StartBackoffJitter: Double = 0.25
 
   /** The recorded migration changed under us (retargeted, or already completed by another
-   *  instance), or a store of the pool moved. Not an error: the completion write is simply skipped. */
+   *  instance), or a store of the pool moved or is moving. Not an error: the completion write is simply skipped. */
   class MigrationSuperseded(poolId: PoolId)
       extends Throwable(s"migration of pool ${poolId.uuid} was retargeted or already completed, or its stores moved")
+
+  /** The pool's stores that `device` lists as in transfer, in or out */
+  private def inTransfer(device: StorageDeviceState, poolId: PoolId): Set[StoreId] =
+    device.stores.collect:
+      case (sid, entry) if sid.poolId == poolId &&
+          (entry.status == StorageDeviceState.StoreStatus.TransferringIn ||
+           entry.status == StorageDeviceState.StoreStatus.TransferringOut) => sid
+    .toSet
 
   def createTask(client: AspenClient,
                  pointer: DurableTaskPointer,
@@ -69,6 +78,17 @@ object MigratePoolToSetDurableTask extends DurableTaskFactory:
  *
  *  The task holds only the pool id; the target set is re-read every pass, so a retarget is
  *  picked up on the next tick with no task-side change at all.
+ *
+ *  Instances can overlap, and a paused one can resume with outdated reads, but none leaves a store off the final set
+ *  with the migration Complete. Each start of a transfer and each completion checks what it relies on in its own
+ *  transaction, so they behave as if they ran one after the other:
+ *   - A start guards the pool's `ConfigKey` at a revision that records the migration its pass read, in progress
+ *     (`AspenClient.startTransfer`). A retarget and a completion both write that key. So a start that comes after
+ *     either is refused, and starts nothing.
+ *   - A completion guards the state of every device the pool names, at revisions that show none of the pool's stores
+ *     in transfer (`markComplete`). A start writes the state of the store's source, which is such a device. So a
+ *     completion that comes after a start is refused, until the transfer has landed or was aborted. One that landed
+ *     has changed the pool's `stores`, and the store is moved again if it is outside the target set.
  */
 class MigratePoolToSetDurableTask(
     val taskPointer: DurableTaskPointer,
@@ -78,7 +98,7 @@ class MigratePoolToSetDurableTask(
     rng: Random = new Random()  // Destination-selection randomness; a test seam.
 ) extends DurableTask with Logging:
 
-  import MigratePoolToSetDurableTask.MigrationSuperseded
+  import MigratePoolToSetDurableTask.{MigrationSuperseded, inTransfer}
 
   private given ExecutionContext = client.clientContext
 
@@ -209,12 +229,7 @@ class MigratePoolToSetDurableTask(
         // Stores whose transfer is already in flight are waited for, not restarted. The pool's
         // device of record stays the source until the transfer completes, so TransferringOut
         // there is the signal; TransferringIn is checked too in case a device serves as both.
-        val inFlight: Set[StoreId] = deviceStates.iterator.flatMap: ds =>
-          ds.stores.collect:
-            case (sid, entry) if sid.poolId == poolId &&
-                (entry.status == StorageDeviceState.StoreStatus.TransferringIn ||
-                 entry.status == StorageDeviceState.StoreStatus.TransferringOut) => sid
-        .toSet
+        val inFlight: Set[StoreId] = deviceStates.iterator.flatMap(inTransfer(_, poolId)).toSet
 
         // Destinations of this pool's in-flight transfers: the TransferringOut entry on the
         // device of record names it. They are soft-excluded from selection along with the
@@ -237,13 +252,14 @@ class MigratePoolToSetDurableTask(
             val sid = StoreId(poolId, i)
             !inFlight.contains(sid) && backoff.ready(sid)
 
-          tryStores(poolKvos, poolState, targetSet, inFlightDestinations, candidates)
+          tryStores(poolKvos, poolState, migration, targetSet, inFlightDestinations, candidates)
 
   /** Try to start a transfer for every candidate store, in poolIndex order. Sequential, not
    *  parallel: each start re-reads the pool's state, so it sees the transfers this pass has
-   *  already started. Never fails. */
+   *  already started. Starts no more of them once `migration` is no longer the pool's. Never fails. */
   private def tryStores(poolKvos: KeyValueObjectState,
                         poolState: StoragePoolState,
+                        migration: StoragePoolState.Migration,
                         targetSet: StorageDeviceSetState,
                         inFlightDestinations: Set[StorageDeviceId],
                         candidates: List[Byte]): Future[Unit] =
@@ -292,7 +308,7 @@ class MigratePoolToSetDurableTask(
             // detects that after the start commits and rolls this transfer back (RolledBack),
             // which is why RolledBack backs off here. See the TransferStarter and TransferSafety
             // scaladoc.
-            TransferStarter.start(client, storeId, destination).transformWith:
+            TransferStarter.startForMigration(client, storeId, destination, migration).transformWith:
               case Success(StartResult.Started) =>
                 backoff.succeeded(storeId)
                 attempt(tail, exclude + destination)
@@ -314,6 +330,11 @@ class MigratePoolToSetDurableTask(
                 backoff.failed(storeId)
                 attempt(tail, exclude + destination)
 
+              case Failure(_: StoragePoolState.MigrationChanged) =>
+                // Retargeted, or completed by another instance, so this pass's other candidates are outdated too. The
+                // next pass reads the new state.
+                Future.unit
+
               case Failure(err) =>
                 // Ambiguous: transferStore failed (a lost race, a read failure), or the
                 // rollback's abort failed and left the transfer started. Either way the next
@@ -333,16 +354,35 @@ class MigratePoolToSetDurableTask(
    *  transfer that landed between that read and the device reads shows up in neither, and may
    *  have landed outside the target set. Throwing rather than staging nothing also avoids
    *  committing an empty transaction.
+   *
+   *  A transfer that starts changes only the two devices, not the pool, so the pool's revision says nothing of one
+   *  that started after the pass read the devices, or that those reads missed. The devices the pool names are
+   *  therefore read again here and guarded at the revisions read: the source of any transfer of the pool is one of
+   *  them. The start side guards the pool's `ConfigKey`, which this writes, so a later start of this migration is
+   *  refused. Devices report their usage in the same key, which can make an attempt collide; it is then retried from
+   *  fresh reads.
    */
   private def markComplete(poolPtr: KeyValueObjectPointer,
                            poolState: StoragePoolState,
                            migration: StoragePoolState.Migration): Future[Unit] =
 
     val done = client.transactUntilSuccessfulWithRecovery(StopRetrying.unlessCollision): tx =>
-      client.read(poolPtr, "pool migration completion").map: kvos =>
-        val current = StoragePoolState(kvos)
-        if !current.migration.contains(migration) || !current.stores.sameElements(poolState.stores) then
+      for
+        kvos <- client.read(poolPtr, "pool migration completion")
+        current = StoragePoolState(kvos)
+        _ = if !current.migration.contains(migration) || !current.stores.sameElements(poolState.stores) then
+              throw new MigrationSuperseded(poolId)
+        devices <- runBoundedParallel(current.stores.map(_.storageDeviceId).distinct.toSeq,
+                                      State.DefaultMaxConcurrentReads): deviceId =>
+                     client.getStorageDevicePointer(deviceId).flatMap: ptr =>
+                       client.read(ptr, "pool migration completion").map(ptr -> _)
+      yield
+        if devices.exists((_, dkvos) => inTransfer(StorageDeviceState(dkvos), poolId).nonEmpty) then
           throw new MigrationSuperseded(poolId)
+
+        devices.foreach: (ptr, dkvos) =>
+          tx.guardKeys(ptr, None, List(SharedKeyGuard.Item.Present(StorageDeviceState.StateKey,
+            dkvos.contents(StorageDeviceState.StateKey).revision)))
 
         val updated = current.copy(migration =
           Some(migration.copy(status = StoragePoolState.MigrationStatus.Complete)))
@@ -357,7 +397,7 @@ class MigratePoolToSetDurableTask(
         Future.unit
 
       case Failure(_: MigrationSuperseded) =>
-        // Retargeted, already complete, or a store moved. Re-drive rather than finish -- there may
+        // Retargeted, already complete, or a store moved or is moving. Re-drive rather than finish -- there may
         // be more work; the poll armed by run() picks it up.
         Future.unit
 

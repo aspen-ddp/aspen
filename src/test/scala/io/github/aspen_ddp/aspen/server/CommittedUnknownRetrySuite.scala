@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
-import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
+import io.github.aspen_ddp.aspen.client.{GossipListener, RegisteredTypeFactory}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
@@ -11,14 +11,16 @@ import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
-import io.github.aspen_ddp.aspen.compute.systemtask.CountingSystemTask
+import io.github.aspen_ddp.aspen.common.util.byte2uuid
+import io.github.aspen_ddp.aspen.compute.systemtask.{CountingSystemTask, SystemTaskWakeup}
 import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.{RebuildOutcome, TransferOutcome}
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ExecutionContext, Future, Promise}
 
 /** paxos-transactions 10.11 (retried unknowns): a retried call whose earlier attempt committed but was reported
   * TransactionOutcomeUnknown recognizes its own commit. Each test has the stores commit the call's transaction while
@@ -345,6 +347,45 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       outcome should be(TransferOutcome.PoolRepointed)
       moves.map(_.storeId) should be(List(storeId))
       nudges.map(_.deviceId) should be(List(StorageDeviceId.BootstrapStorageDeviceId))
+
+  atest("a transfer completion wakes the migration task only if the pool is migrating"):
+    given ExecutionContext = executionContext
+    val second = StoreId(storeId.poolId, (storeId.poolIndex + 1).toByte)
+    @volatile var woken: List[UUID] = Nil
+    val wokenOnce = Promise[Unit]()
+    client.registerGossipListener(new GossipListener:
+      val messageTypes: Set[UUID] = Set(SystemTaskWakeup.MessageType)
+      def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit =
+        woken ::= byte2uuid(data)
+        wokenOnce.trySuccess(()))
+    def move(sid: StoreId): Future[Unit] =
+      for
+        _ <- client.transferStore(sid, net.secondDeviceId)
+        _ <- waitForTransactionsToComplete()
+        outcome <- net.smgr.control.metadata.updateStateForTransferredStore(sid,
+                     StorageDeviceId.BootstrapStorageDeviceId, net.secondDeviceId, net.smgr.gossipRetransmitter)
+        _ <- waitForTransactionsToComplete()
+      yield outcome should be(TransferOutcome.PoolRepointed)
+    def sentWakeups() = net.takeCapturedClientGossip().filter(_.messageType == SystemTaskWakeup.MessageType)
+    for
+      _ <- ready()
+      _ <- net.createSecondDevice()
+      _ <- waitForTransactionsToComplete()
+      _ <- move(storeId)
+      sentBefore = sentWakeups()
+      wokenBefore = woken
+      target <- client.createStorageDeviceSet("target", level = 0, parent = None)
+      _ <- waitForTransactionsToComplete()
+      _ <- client.migratePoolToSet(storeId.poolId, target)
+      _ <- waitForTransactionsToComplete()
+      _ <- move(second)
+      _ <- within(60.seconds, "The wake-up")(wokenOnce.future)
+    yield
+      sentBefore should be(Nil)
+      wokenBefore should be(Nil)
+      // To the other hosts, and to this one
+      sentWakeups().map(g => byte2uuid(g.data)) should be(List(storeId.poolId.uuid))
+      woken should be(List(storeId.poolId.uuid))
 
   atest("a rebuild completion reported Unknown still gossips the store online"):
     given ExecutionContext = executionContext

@@ -229,7 +229,7 @@ class SetRebalanceDurableTask(
             logger.info(s"Rebalance set $setId: start of $storeId was rolled back; backing off")
             backoff.failed(storeId)
             Future.unit
-          case Success(StartResult.Rejected) =>
+          case Success(StartResult.Rejected | StartResult.CatchingUp(_)) =>
             // Not admissible right now; the poll re-evaluates.
             Future.unit
           case Success(StartResult.NoRoom) =>

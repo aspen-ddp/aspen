@@ -14,9 +14,14 @@ import scala.util.Random
 
 /** Outcome of `TransferStarter.start`. */
 enum StartResult:
-  /** The admission rule failed on fresh state, or a store of the pool is still catching up on the
-   *  updates it missed (TransferSafety, CATCHING UP); nothing was started. */
+  /** The admission rule failed on fresh state, or it could not be read which stores of the pool are
+   *  catching up; nothing was started. */
   case Rejected
+  /** Only the stores in `behind`, which are still catching up on the updates they missed
+   *  (TransferSafety, CATCHING UP), stand in the way; nothing was started. This often clears within
+   *  a minute. Until it does, only the stores in `behind` can be admitted: every other store of the
+   *  pool would get this same answer. */
+  case CatchingUp(behind: Set[StoreId])
   /** The destination lacks room for the store beside what it is already receiving; nothing was
    *  started. Unlike `Rejected` this will not clear on its own soon, so the caller should pick
    *  another destination. */
@@ -43,8 +48,8 @@ object TransferStarter:
    *
    *    1. Re-read the pool's state immediately before the start and check `isSafe` against it and
    *       the current `offlineHosts()`, counting the pool's stores that are catching up as offline
-   *       (`catchingUp`), or failing to read whether they are. Fails -> `Rejected`, nothing
-   *       started. Then check that the
+   *       (`catchingUp`). Fails -> `CatchingUp` if only those stand in the way, else `Rejected`,
+   *       also when it cannot be read whether they are; nothing started. Then check that the
    *       store fits on the destination beside the stores it is already committed to receive
    *       (`StorageDeviceSetState.availableSpace`). Fails -> `NoRoom`, nothing started. The fit
    *       check races competing starts the same way admission does, but it is not verified
@@ -117,14 +122,17 @@ object TransferStarter:
     val admission =
       readState().flatMap: before =>
         if !safeWith(before, Set()) then
-          Future.successful((before, false))
+          Future.successful((before, Some(StartResult.Rejected)))
         else
-          catchingUp(client, storeId.poolId).map(behind => (before, behind.exists(safeWith(before, _))))
+          catchingUp(client, storeId.poolId).map:
+            case None => (before, Some(StartResult.Rejected))
+            case Some(behind) if safeWith(before, behind) => (before, None)
+            case Some(behind) => (before, Some(StartResult.CatchingUp(behind)))
 
-    admission.flatMap: (before, admitted) =>
-      if !admitted then
-        Future.successful(StartResult.Rejected)
-      else
+    admission.flatMap:
+      case (_, Some(refusal)) =>
+        Future.successful(refusal)
+      case (before, None) =>
         // The store's own size is unknown only if its pool records none, in which case nothing
         // can be checked. Planning makes the same 0-byte assumption.
         val size = before.pools.get(storeId.poolId).flatMap(_.stores.get(storeId)).fold(0L)(_.currentSize)

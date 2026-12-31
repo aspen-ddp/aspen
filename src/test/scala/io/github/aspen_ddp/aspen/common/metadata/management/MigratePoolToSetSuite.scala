@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.HeldPrepares
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{GossipListener, TestTransactions, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.Radicle
@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.TypeFactories
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState,
                                             StorageDeviceState, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.rebalancing.{StartResult, TransferStarter}
@@ -18,12 +18,13 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.compute.DurableTaskFactory
 import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.common.util.byte2uuid
+import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState, SystemTaskWakeup}
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.concurrent.duration.{Duration, MILLISECONDS}
+import scala.concurrent.duration.{Duration, HOURS, MILLISECONDS}
 import scala.util.Random
 
 /** Shared harness for the migration suites; subclasses pick the bootstrap pool's IDA. */
@@ -31,12 +32,14 @@ abstract class MigratePoolToSetSuiteBase extends MigrationTestHarness:
 
   /** Build a task instance over the state object migratePoolToSet enrolled. */
   protected def taskForEnrolled(poolId: PoolId,
-                                rng: Random = new Random()): Future[MigratePoolToSetDurableTask] =
+                                rng: Random = new Random(),
+                                pollPeriod: Duration = fastPoll,
+                                recheckPeriod: Duration = fastPoll): Future[MigratePoolToSetDurableTask] =
     given ExecutionContext = executionContext
     enrolledTasks().map: enrolled =>
       enrolled.size should be(1)
       val task = new MigratePoolToSetDurableTask(
-        DurableTaskPointer(enrolled.head._2), client, poolId, fastPoll, rng)
+        DurableTaskPointer(enrolled.head._2), client, poolId, pollPeriod, rng, recheckPeriod)
       stopAtEnd(task)
 
   /** Await the task's completion under a deadline. A bare `task.completed` would hang the whole
@@ -133,6 +136,19 @@ abstract class MigratePoolToSetSuiteBase extends MigrationTestHarness:
               p.future.flatMap(_ => loop())
       yield result
     loop()
+
+  /** Adds (or removes) an entry of `storeId` in its pool's ErrorTree, as a missed update (or its repair) would */
+  protected def setBehind(storeId: StoreId, behind: Boolean): Future[Unit] =
+    given ExecutionContext = executionContext
+    val key = Key(Array[Byte](storeId.poolIndex, 7))
+    for
+      pool <- client.getStoragePool(storeId.poolId)
+      tx = TestTransactions.withoutMissedUpdateTracking(TestTransactions.replaySafe(client.newTransaction()))
+      _ <- if behind then pool.errorTree.set(key, Value(Array[Byte](1)))(using tx)
+           else pool.errorTree.delete(key)(using tx)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+    yield ()
 
 /** Default Replication(3, 2): floor min(2 + 2, 3 - 1) = 2, so one store of the pool may be in
  *  flight at a time. */
@@ -247,6 +263,67 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
         entry.storageDeviceId should be(net.secondDeviceId)
       poolState.migration should be(Some(StoragePoolState.Migration(
         targetSetId, StoragePoolState.MigrationStatus.Complete)))
+
+  atest("wake-ups alone drive a migration to its end, and its end wakes the pool group's task"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    @volatile var woken: Set[UUID] = Set()
+    client.registerGossipListener(new GossipListener:
+      val messageTypes: Set[UUID] = Set(SystemTaskWakeup.MessageType)
+      def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit = woken += byte2uuid(data))
+    for
+      targetSetId <- targetWithSecondDevice("wake-target")
+      _ <- client.migratePoolToSet(poolId, targetSetId)
+      _ <- waitForTransactionsToComplete()
+      groupId <- client.getStoragePoolState(poolId).map(_.poolGroup)
+      task <- taskForEnrolled(poolId, pollPeriod = Duration(1, HOURS))
+      _ <- awaitUntil("the migration to complete"):
+             net.completeInFlightTransfers(targetSetId).map: landed =>
+               // As the receiving host does
+               if landed > 0 then task.onWakeup(poolId.uuid)
+               task.completed.isCompleted
+      poolState <- client.getStoragePoolState(poolId)
+      _ <- awaitUntil("the pool group's wake-up")(Future.successful(woken.contains(groupId.uuid)))
+    yield
+      poolState.stores.map(_.storageDeviceId).toSet should be(Set(net.secondDeviceId))
+      poolState.migration.get.status should be(StoragePoolState.MigrationStatus.Complete)
+
+  atest("a start held back only by a store catching up is tried again soon, without a wake-up or the poll"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    val arrived = StoreId(poolId, 1)
+    for
+      targetSetId <- targetWithSecondDevice("behind-target")
+      _ <- client.transferStore(arrived, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ <- net.completeInFlightTransfers(targetSetId)
+      _ <- waitForTransactionsToComplete()
+      _ <- setBehind(arrived, true)
+      _ <- client.migratePoolToSet(poolId, targetSetId)
+      _ <- waitForTransactionsToComplete()
+      task <- taskForEnrolled(poolId, pollPeriod = Duration(1, HOURS))
+      _ <- awaitPasses(task.testingOnlyCompletedPasses, 3)
+      heldBack <- countTransferringOut(net.storageDeviceId)
+      _ <- setBehind(arrived, false)
+      _ <- awaitUntil("a transfer to start")(countTransferringOut(net.storageDeviceId).map(_ == 1))
+    yield heldBack should be(0)
+
+  atest("while other stores are held back by one that is catching up, that one is moved"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    val behind = StoreId(poolId, 1)
+    for
+      targetSetId <- targetWithSecondDevice("behind-moves-target")
+      _ <- setBehind(behind, true)
+      _ <- client.migratePoolToSet(poolId, targetSetId)
+      _ <- waitForTransactionsToComplete()
+      task <- taskForEnrolled(poolId, pollPeriod = Duration(1, HOURS), recheckPeriod = Duration(1, HOURS))
+      _ <- awaitUntil("the first pass")(Future.successful(task.testingOnlyCompletedPasses == 1))
+      _ <- waitForTransactionsToComplete()
+      source <- client.getStorageDeviceState(net.storageDeviceId)
+    yield
+      source.stores.collect { case (sid, e) if e.status == StorageDeviceState.StoreStatus.TransferringOut => sid }
+        .toList should be(List(behind))
 
   atest("a level-1 target set works by the same path"):
     given ExecutionContext = executionContext

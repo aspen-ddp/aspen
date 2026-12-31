@@ -1908,7 +1908,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         case true =>
           TransferStarter.start(client, storeId, targetDeviceId).map:
             case StartResult.Started => Right(())
-            case StartResult.Rejected => Left(
+            case StartResult.Rejected | StartResult.CatchingUp(_) => Left(
               "The transfer is not safe right now: the store is not Active, the destination host is " +
               "offline, moving it would take the pool below its redundancy floor, or another store of the pool " +
               "is still catching up on updates it missed (it moved less than " +

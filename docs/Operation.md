@@ -600,7 +600,8 @@ Assigning fails with a clear error, and changes nothing, if the pool group's IDA
 or its size limit is not compatible with the allocation group's.
 
 Both commands return once the change is recorded. Pools created from then on follow it at once. Existing pools are
-updated in the background, even if hosts restart in the meantime. That work may take up to about two minutes to start.
+updated in the background, even if hosts restart in the meantime. That work normally starts at once. If the message that
+announces it is lost, it starts within about two minutes.
 `show-pool-group` shows how far it is.
 
 **Unassigning only stops new allocations.** The objects already in the pools stay where they are and remain in use.
@@ -623,14 +624,14 @@ aspen move-pool-group-to-set file-content hdd-2026
 ```
 
 This command also returns once the change is recorded. New pools are placed on the new set at once. The existing pools
-are moved in the background, **one pool at a time**, and stay in use while they move. The work may take up to about two
-minutes to start.
+are moved in the background, **one pool at a time**, and stay in use while they move.
 
 **Moving is slow, even if the pools hold little data.** A DataStore is offline while it is copied, so Aspen moves only
-a few of a pool's DataStores at once, and it starts new ones only every two minutes. With all DataStores online, the
-number that can move at once is the width minus the write threshold, minus 2, but always at least one. A pool with a
-width of 16 and a write threshold of 12 therefore moves two at a time and takes at least 16 minutes. Twenty such pools
-take more than five hours. Large DataStores take longer still.
+a few of a pool's DataStores at once. The next ones start once those have arrived and caught up on the updates they
+missed, which takes at least 30 seconds. With all DataStores online, the number that can move at once is the width minus
+the write threshold, minus 2, but always at least one. A pool with a width of 16 and a write threshold of 12 therefore
+moves two at a time and takes at least 4 minutes. Twenty such pools take well over an hour. Large DataStores, and busy
+ones that have more to catch up on, take longer still.
 
 `show-pool-group` shows the progress:
 

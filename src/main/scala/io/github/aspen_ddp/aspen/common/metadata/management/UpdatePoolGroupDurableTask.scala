@@ -9,6 +9,7 @@ import io.github.aspen_ddp.aspen.common.rebalancing.State
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, byte2uuid, runBoundedParallel, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor, TaskStopped}
+import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
 import scribe.Logging
 
 import java.util.UUID
@@ -90,7 +91,8 @@ final class UpdatePoolGroupDurableTask(
     val taskPointer: DurableTaskPointer,
     client: AspenClient,
     groupId: StoragePoolGroupId,
-    pollPeriod: Duration
+    pollPeriod: Duration,
+    recheckPeriod: Duration = SystemTaskWakeup.DefaultRecheckPeriod
 ) extends DurableTask with Logging:
 
   import UpdatePoolGroupDurableTask.{Change, ConfirmReadLimit, MaxChangesInARow, Next}
@@ -124,10 +126,17 @@ final class UpdatePoolGroupDurableTask(
     pollTask.cancel()
     if !promise.isCompleted then promise.failure(new TaskStopped)
 
-  private def scheduleRecheck(): Unit = synchronized:
+  /** A migration of one of the pools has completed (MigratePoolToSetDurableTask). Whether or not these passes are
+    * dropped, others follow soon */
+  override def onWakeup(subject: UUID): Unit =
+    if subject == groupId.uuid then
+      scheduleRecheck(SystemTaskWakeup.soon(recheckPeriod, pollPeriod))
+      guardedRun()
+
+  private def scheduleRecheck(period: Duration = pollPeriod): Unit = synchronized:
     if !isStopped && !promise.isCompleted then
       pollTask.cancel()
-      pollTask = client.backgroundTaskManager.schedule(pollPeriod):
+      pollTask = client.backgroundTaskManager.schedule(period):
         run()
 
   private def finishOk(): Unit = synchronized:

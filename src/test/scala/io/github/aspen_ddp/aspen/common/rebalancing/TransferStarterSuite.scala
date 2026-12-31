@@ -264,7 +264,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ <- tx.commit()
     yield ()
 
-  atest("start is Rejected while another store of the pool came online on a new device within the settle period"):
+  atest("start is refused as CatchingUp while another store of the pool came online on a new device within the settle period"):
     given ExecutionContext = executionContext
     for
       _ <- setup()
@@ -274,10 +274,10 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ <- waitForTransactionsToComplete()
       src <- statusOf(sourceId, store0)
     yield
-      result should be(StartResult.Rejected)
+      result should be(StartResult.CatchingUp(Set(store1)))
       src should be(Some(StorageDeviceState.StoreStatus.Active))
 
-  atest("start is Rejected while another store of the pool has a repair entry"):
+  atest("start is refused as CatchingUp while another store of the pool has a repair entry"):
     given ExecutionContext = executionContext
     for
       _ <- setup()
@@ -287,7 +287,7 @@ abstract class TransferStarterSuiteBase extends IntegrationTestSuite:
       _ <- waitForTransactionsToComplete()
       src <- statusOf(sourceId, store0)
     yield
-      result should be(StartResult.Rejected)
+      result should be(StartResult.CatchingUp(Set(store1)))
       src should be(Some(StorageDeviceState.StoreStatus.Active))
 
   atest("a store catching up may itself be moved: the others hold everything it missed"):

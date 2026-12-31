@@ -86,3 +86,10 @@ class ClientSessionSuite extends AnyFunSuite with Matchers:
         e.getMessage should include("Cannot read client config")
       finally
         os.perms.set(cfgFile, "rw-------")
+
+  test("the wait for system task announcements is bounded and never throws"):
+    import scala.concurrent.{Future, Promise}
+    import scala.concurrent.duration.DurationInt
+    ClientSession.awaitAnnounced(Future.unit, 1.second) should be(true)
+    ClientSession.awaitAnnounced(Future.failed(new Exception("test")), 1.second) should be(true)
+    ClientSession.awaitAnnounced(Promise[Unit]().future, 10.millis) should be(false)

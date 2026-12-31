@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StoreMoved, StoreOffline}
 import io.github.aspen_ddp.aspen.common.rebalancing.{RebalancingDurableService, RebalancingMessage, TransferComplete}
+import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
 import io.github.aspen_ddp.aspen.server.GossipRetransmitter
 import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -220,8 +221,8 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
 
     /** Once the pool names the destination: the source host deletes its copy, the rebalancer learns the transfer is
       * done, and every host learns where the store lives. `configTimestamp` is the pool config value's */
-    def announceRepointed(fromDev: StorageDeviceState, toDev: StorageDeviceState, configTimestamp: HLCTimestamp,
-                          offline: Boolean): Unit =
+    def announceRepointed(fromDev: StorageDeviceState, toDev: StorageDeviceState, pool: StoragePoolState,
+                          configTimestamp: HLCTimestamp, offline: Boolean): Unit =
       client.sendHostMessage(CheckStorageDevice(fromDev.hostId, client.clientId, fromDev.storageDeviceId))
 
       // Best-effort wake-up for the rebalancing service (harmless for non-rebalance
@@ -230,6 +231,10 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
         RebalancingDurableService.ServiceUUID,
         RebalancingMessage.encode(
           TransferComplete(toDev.storageDeviceSet, storeId, fromDeviceId, toDeviceid)))
+
+      // The pool's migration task can go on to its next stores
+      if pool.migration.exists(_.status == StoragePoolState.MigrationStatus.InProgress) then
+        SystemTaskWakeup.send(client, storeId.poolId.uuid)
 
       // Tell every other host (and client) where the store now lives. An Offline entry is announced too, followed
       // by its StoreOffline: the store does live here now, it just does not answer until its device is back in
@@ -345,7 +350,7 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
           // Announced only once committed, and only on the branches that find the pool repointed by this
           // call. This transaction wrote the pool config, so its timestamp is the config value's
           tx.result.foreach: timestamp =>
-            announceRepointed(fromDev, toDev, timestamp, newEntry.status == StorageDeviceState.StoreStatus.Offline)
+            announceRepointed(fromDev, toDev, poolCfg, timestamp, newEntry.status == StorageDeviceState.StoreStatus.Offline)
 
           if newEntry.status == StorageDeviceState.StoreStatus.Offline then TransferOutcome.PoolRepointedOffline
           else TransferOutcome.PoolRepointed
@@ -363,7 +368,7 @@ class ClientDeviceMetadata(control: => DeviceControl) extends DeviceMetadata wit
           // announcements are idempotent, so they are made again whoever repointed it
           if retry.mayHaveCommitted then
             val configTimestamp = poolKvos.contents(StoragePoolState.ConfigKey).timestamp
-            tx.result.foreach(_ => announceRepointed(fromDev, toDev, configTimestamp, offline))
+            tx.result.foreach(_ => announceRepointed(fromDev, toDev, poolCfg, configTimestamp, offline))
           if offline then
             TransferOutcome.PoolRepointedOffline
           else

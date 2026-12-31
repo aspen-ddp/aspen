@@ -29,6 +29,8 @@ import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import io.github.aspen_ddp.aspen.compute.systemtask.{NewSystemTaskAdded, SystemTaskExecutorService, SystemTaskMessage, SystemTaskServiceState}
 
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.{Deadline, Duration, FiniteDuration, MILLISECONDS, NANOSECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
@@ -1351,8 +1353,21 @@ abstract class BaseAspenClient(
 
   /** Wakes the system task service for `taskId` once the transaction commits */
   private def announceSystemTask(taskId: UUID)(using tx: Transaction): Unit =
-    tx.result.foreach: _ =>
-      sendServiceMessage(SystemTaskExecutorService.ServiceUUID, SystemTaskMessage.encode(NewSystemTaskAdded(taskId)))
+    given ExecutionContext = clientContext
+    // Tracked from now on, not from the commit: whoever awaits the commit may ask for systemTasksAnnounced at once
+    val announced = tx.result
+      .flatMap: _ =>
+        sendServiceMessage(SystemTaskExecutorService.ServiceUUID, SystemTaskMessage.encode(NewSystemTaskAdded(taskId)))
+      .recover(_ => ()) // Best effort. An aborted transaction has nothing to announce
+    announcements.add(announced)
+    announced.onComplete(_ => announcements.remove(announced))
+
+  /** The system task wake-ups whose transaction or sending is still under way */
+  private val announcements = ConcurrentHashMap.newKeySet[Future[Unit]]()
+
+  override def systemTasksAnnounced: Future[Unit] =
+    given ExecutionContext = clientContext
+    Future.sequence(announcements.asScala.toList).map(_ => ())
 
   def getSystemAttribute(key: String): Option[String] = attributes.get(key)
   def setSystemAttribute(key: String, value: String): Unit = attributes += key -> value

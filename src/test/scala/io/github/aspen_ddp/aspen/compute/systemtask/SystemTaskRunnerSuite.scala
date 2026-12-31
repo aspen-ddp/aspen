@@ -1,20 +1,38 @@
 package io.github.aspen_ddp.aspen.compute.systemtask
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
+import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, RegisteredTypeFactory}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
-import io.github.aspen_ddp.aspen.common.objects.Key
-import io.github.aspen_ddp.aspen.compute.ServiceEntry
+import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ExecuteSystemTask}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
+import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, ServiceEntry, TaskExecutor}
 
+import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 
+/** Never completes. Records the wake-ups its instances get, by client: suites run in parallel */
+object WakeupRecordingTask extends DurableTaskFactory:
+  val typeUUID: UUID = UUID.fromString("0b9e5f0d-6c0f-4a43-9f3a-2d1d53a3c5b7")
+
+  private val subjects = new java.util.concurrent.ConcurrentHashMap[AspenClient, Set[UUID]]()
+
+  def woken(client: AspenClient): Set[UUID] = subjects.getOrDefault(client, Set())
+
+  def createTask(client: AspenClient, pointer: DurableTaskPointer, revision: ObjectRevision,
+                 state: Map[Key, KeyValueObjectState.ValueState], taskExecutor: TaskExecutor): DurableTask =
+    new DurableTask:
+      val taskPointer: DurableTaskPointer = pointer
+      def completed: Future[Option[AnyRef]] = Future.never
+      override def onWakeup(subject: UUID): Unit = subjects.merge(client, Set(subject), _ ++ _)
+
+
 class SystemTaskRunnerSuite extends IntegrationTestSuite:
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = List(CountingSystemTask)
+  override def userTypeFactories: List[RegisteredTypeFactory] = List(CountingSystemTask, WakeupRecordingTask)
 
   private def serviceStatePtr(): Future[io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer] =
     given ExecutionContext = executionContext
@@ -52,3 +70,27 @@ class SystemTaskRunnerSuite extends IntegrationTestSuite:
     yield
       runner.shutdown()
       finalScan shouldBe empty
+
+  atest("a running task hears wake-ups, both those of this host and those of others"):
+    given ExecutionContext = executionContext
+    val local = UUID.randomUUID()
+    val remote = UUID.randomUUID()
+    for
+      statePtr <- serviceStatePtr()
+      _ <- client.createSystemDurableTask(WakeupRecordingTask.typeUUID, Map())
+      (taskId, taskStatePtr) <- SystemTaskServiceState.scan(client, statePtr).map(_.head)
+      runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
+      _ = runner.receive(ExecuteSystemTask(HostId.BootstrapHostId, client.clientId, taskId, taskStatePtr))
+      // Sent until heard: the task starts some time after the message
+      _ <- pollUntil(() =>
+             SystemTaskWakeup.send(client, local)
+             Future.successful(WakeupRecordingTask.woken(client).contains(local)),
+             Duration(60000, MILLISECONDS))
+      _ = client.receiveClientGossip(ClientGossip(UUID.randomUUID(), SystemTaskWakeup.MessageType, Array[Byte](1)))
+      _ = client.receiveClientGossip(ClientGossip(UUID.randomUUID(), SystemTaskWakeup.MessageType, uuid2byte(remote)))
+      _ <- pollUntil(() => Future.successful(WakeupRecordingTask.woken(client).contains(remote)),
+             Duration(60000, MILLISECONDS))
+    yield
+      runner.shutdown()
+      net.takeCapturedClientGossip().map(_.messageType).toSet should be(Set(SystemTaskWakeup.MessageType))
+      WakeupRecordingTask.woken(client) should be(Set(local, remote))

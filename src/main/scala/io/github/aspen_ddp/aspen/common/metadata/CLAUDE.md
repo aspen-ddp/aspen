@@ -161,6 +161,12 @@ restarted instance picks up where a crashed one stopped.
   migration the pass read, checked in every attempt (`StoragePoolState.MigrationChanged`, not retried, no backoff). The
   completion writes that key and guards the state of every device the pool names, which a start changes. Rebalancing
   and `transfer-store` start transfers without that requirement
+- Wake-ups (`compute.systemtask.SystemTaskWakeup`, client gossip that every host's `SystemTaskRunner` passes to its tasks'
+  `onWakeup`): the host that receives a store of a migrating pool wakes the pool's migration task, and a completed
+  migration wakes the pool group's update task. Best-effort, so both tasks still poll. A woken task makes a pass at once
+  and another 5 s later, because the first may be dropped or read old state. The migration task also looks again every
+  5 s while a start is refused with `StartResult.CatchingUp` (see the gate below): without that a wake-up would gain
+  little, since a store that has just landed counts as catching up for 30 s
 - `UpdatePoolGroupDurableTask`: brings a pool group's existing pools into line with it. Each pass compares every pool with
   the group: allocation groups first (`addPool`/`removePool`), then the device set, by `migratePoolToSet`, one pool at a
   time. It finishes by clearing `updateTaskRunning` at the group revision its last pass read, so a later change either
@@ -176,7 +182,8 @@ restarted instance picks up where a crashed one stopped.
   `TransferSafety.SettleAfterPoolChange` (30 s), or that has ErrorTree or UnackedCommits entries. A transferred store
   always misses at least its own repoint write, so moving a second store before the first caught up can leave a
   pool's objects decidable only through a store in transit (seen with the bootstrap pool on a 3-host cluster: every
-  Radicle read hung). Unknown (the check timed out, `CatchingUpReadTimeout`, 30 s) is `Rejected`; callers poll again.
+  Radicle read hung). Refused only for that reason is `CatchingUp`; unknown
+  (the check timed out, `CatchingUpReadTimeout`, 30 s) is `Rejected`. Callers poll again.
   The floor is checked first without them, so a transfer it rules out (most passes of a polling task) reads no trees
 - `FailedStorageDeviceDurableTask`: step 1 tombstones the device (leaves its set and host, status Failed, ids
   zeroed); step 2 moves one store per pass to a device from its pool's set, marked Rebuilding. The tombstone's store

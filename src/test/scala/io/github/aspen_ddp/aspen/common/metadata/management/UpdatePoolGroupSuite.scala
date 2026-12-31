@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.HeldPrepares
-import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator, SnapshotRead, Transaction}
+import io.github.aspen_ddp.aspen.client.{GossipListener, GroupObjectAllocatorId, ObjectAllocator, SnapshotRead, Transaction}
 import io.github.aspen_ddp.aspen.client.internal.ObjectAllocatorManager
 import io.github.aspen_ddp.aspen.client.internal.allocation.GroupObjectAllocator
 import io.github.aspen_ddp.aspen.common.DataBuffer
@@ -14,7 +14,9 @@ import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse, TxFinalized
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, DurableTaskPointer, TaskStopped}
+import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
 import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
 import org.scalatest.{Assertion, ParallelTestExecution}
 
@@ -89,7 +91,8 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     given ExecutionContext = executionContext
     enrolledPoolGroupUpdates().map: enrolled =>
       enrolled.map(_._3) should be(List(groupId))
-      stopAtEnd(new UpdatePoolGroupDurableTask(DurableTaskPointer(enrolled.head._2), client, groupId, pollPeriod))
+      stopAtEnd(new UpdatePoolGroupDurableTask(DurableTaskPointer(enrolled.head._2), client, groupId, pollPeriod,
+        recheckPeriod = fastPoll))
 
   private def finished(task: UpdatePoolGroupDurableTask): Future[Unit] =
     given ExecutionContext = executionContext
@@ -231,6 +234,21 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     yield
       counts.max should be(1)
       result
+
+  atest("the end of each pool's migration wakes the task for the next, without the poll"):
+    given ExecutionContext = executionContext
+    for
+      target <- targetWithSecondDevice("target")
+      (groupId, _) <- groupWithPools(3)
+      _ <- change(groupId)(_.copy(storageDeviceSet = target))
+      task <- startTask(groupId, pollPeriod = 1.hour)
+      // As the SystemTaskRunner of the host that runs the task does
+      _ = client.registerGossipListener(new GossipListener:
+            val messageTypes: Set[UUID] = Set(SystemTaskWakeup.MessageType)
+            def onGossipReceived(messageType: UUID, data: Array[Byte]): Unit = task.onWakeup(byte2uuid(data)))
+      _ <- driveToFinish(task, List(target))
+      result <- checkInLine(groupId, net.secondDeviceId)
+    yield result
 
   atest("changing the set back with a transfer in flight ends with every store on the original set"):
     given ExecutionContext = executionContext

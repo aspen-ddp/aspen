@@ -11,6 +11,7 @@ import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, byte2long, byte2uuid, runBoundedParallel, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor, TaskStopped}
+import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskWakeup
 import scribe.Logging
 
 import java.util.UUID
@@ -68,7 +69,9 @@ object MigratePoolToSetDurableTask extends DurableTaskFactory:
 /** Drives one pool's migration onto its target StorageDeviceSet. Several of the pool's store
  *  transfers may be in flight at once, as many as `TransferSafety` admits; each pass tries every
  *  store that is neither migrated nor already transferring, and anything not admitted now is
- *  revisited on the next poll.
+ *  revisited on the next poll. It does not wait for the poll in two cases: the host that receives a
+ *  store wakes it once the store has landed (`onWakeup`), and while only stores that are catching up
+ *  hold back the next start, it looks again every `recheckPeriod`.
  *
  *  Progress needs no record of its own. Host rewrites `poolState.stores(poolIndex)` to
  *  the new (host, device) in the same transaction that completes a transfer, so a store is
@@ -95,7 +98,8 @@ class MigratePoolToSetDurableTask(
     client: AspenClient,
     poolId: PoolId,
     pollPeriod: Duration,
-    rng: Random = new Random()  // Destination-selection randomness; a test seam.
+    rng: Random = new Random(),  // Destination-selection randomness; a test seam.
+    recheckPeriod: Duration = SystemTaskWakeup.DefaultRecheckPeriod
 ) extends DurableTask with Logging:
 
   import MigratePoolToSetDurableTask.{MigrationSuperseded, inTransfer}
@@ -147,15 +151,24 @@ class MigratePoolToSetDurableTask(
   // Begin driving immediately.
   run()
 
+  /** A store of the pool has landed on its new device. Whether or not this pass is dropped, another follows soon */
+  override def onWakeup(subject: UUID): Unit =
+    if subject == poolId.uuid then
+      recheckSoon()
+      guardedRun()
+
   override protected def onStop(): Unit = synchronized:
     pollTask.cancel()
     if !promise.isCompleted then promise.failure(new TaskStopped)
 
-  private def scheduleRecheck(): Unit = synchronized:
+  private def scheduleRecheck(period: Duration = pollPeriod): Unit = synchronized:
     if !isStopped && !promise.isCompleted then
       pollTask.cancel()
-      pollTask = client.backgroundTaskManager.schedule(pollPeriod):
+      pollTask = client.backgroundTaskManager.schedule(period):
         run()
+
+  /** Brings the next tick forward */
+  private def recheckSoon(): Unit = scheduleRecheck(SystemTaskWakeup.soon(recheckPeriod, pollPeriod))
 
   private def finishOk(): Unit = synchronized:
     if !promise.isCompleted then
@@ -323,6 +336,10 @@ class MigratePoolToSetDurableTask(
                 // Not admissible right now; the next poll re-evaluates.
                 attempt(tail, exclude)
 
+              case Success(StartResult.CatchingUp(behind)) =>
+                recheckSoon()
+                attempt(tail.filter(i => behind.contains(StoreId(poolId, i))), exclude)
+
               case Success(StartResult.NoRoom) =>
                 // Filled by another initiator since selection. The next attempt selects afresh,
                 // and selection already counts what the device is receiving.
@@ -393,6 +410,8 @@ class MigratePoolToSetDurableTask(
 
     done.transformWith:
       case Success(_) =>
+        // The pool group's update task can go on to its next pool
+        SystemTaskWakeup.send(client, poolState.poolGroup.uuid)
         finishOk()
         Future.unit
 

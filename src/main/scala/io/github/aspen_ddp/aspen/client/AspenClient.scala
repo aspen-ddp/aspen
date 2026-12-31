@@ -1111,6 +1111,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
                                taskId: Option[UUID] = None)
                               (using tx: Transaction): Future[Unit]
 
+  /** Completes, never with a failure, once the wake-up messages for all system tasks enrolled so far have been handed to
+   *  the network or given up. A process about to exit awaits it, with a limit, before
+   *  `NetworkPlugin.awaitPendingMessagesSent`: a message lost with the process leaves its task to wait for the
+   *  SystemTaskExecutorService's next poll */
+  def systemTasksAnnounced: Future[Unit]
+
   /** `prepareSystemDurableTask` for several tasks of one type, each with a fresh id and no pin. A transaction can enroll
    *  system tasks only once, so one that needs several enrolls them together. An empty list stages nothing */
   private[aspen] def prepareSystemDurableTasks(taskTypeUUID: UUID, initialStates: List[Map[Key, Array[Byte]]])

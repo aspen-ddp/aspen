@@ -14,8 +14,9 @@ import scribe.Logging
 
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
+import scala.util.Try
 
 /** Hands received client responses and gossip to the client. Messages for a server are dropped: see aspen's HostNetworkBridge. */
 class NetworkBridge extends MessageHandler with Logging {
@@ -65,6 +66,9 @@ object ClientSession:
   // call on the main thread, and main reads it back on that same thread. A command that built
   // one from a callback would need this made volatile, or the drain would see None and skip.
   private var onetwork: Option[NetworkPlugin] = None
+
+  // The client on that network, likewise
+  private var oclient: Option[AspenClient] = None
 
   /** Loads the client config, fetches the bootstrap config, and refreshes the cached bootstrap
    *  hosts from it. A cache that cannot be written is a warning, not a failure: the fetched
@@ -139,7 +143,9 @@ object ClientSession:
                                      session.clientConfig.credentials.privateKey)
 
     val (bridge, network) = createClientNetwork(session.bootstrapConfig, onRefresh, tls, onetworkCacheDir, clientListen)
-    buildClient(session.bootstrapConfig, bridge, network, userTypeFactories, startStallDetectors = true)
+    val built = buildClient(session.bootstrapConfig, bridge, network, userTypeFactories, startStallDetectors = true)
+    oclient = Some(built._1)
+    built
 
   /** Builds a client on an existing network and connects `bridge` to it. Hosts use this with their own network. */
   def createAspenClient(bootstrapConfig: BootstrapConfig.Config,
@@ -207,6 +213,8 @@ object ClientSession:
    *
    *  aspen's CheckStorageDevice nudges are why this exists: a command that sends one and then
    *  exits would otherwise abandon it, costing the receiving host up to its periodic check.
+   *  The same goes for the message that announces a new system task, which the client sends only
+   *  after it has looked up the service's host, possibly after the command got its result.
    *  Commands that sent nothing pass through without waiting, and one that builds no client
    *  network at all (bootstrap) skips it entirely.
    *
@@ -224,8 +232,14 @@ object ClientSession:
       // its own IO threads' use of the connections it closes, so swallow whatever comes back:
       // the command's result is already decided and the process is on its way out.
       try
-        if !net.awaitPendingMessagesSent(NotificationDrainTimeout) then
+        val announced = oclient.forall(c => awaitAnnounced(c.systemTasksAnnounced, NotificationDrainTimeout))
+        val sent = net.awaitPendingMessagesSent(NotificationDrainTimeout)
+        if !announced || !sent then
           println(unconfirmedMessage)
         net.shutdown(NotificationSendLinger)
       catch
         case _: Throwable => ()
+
+  /** Whether `announced` completed within `limit`. Never throws */
+  private[cmdline] def awaitAnnounced(announced: Future[Unit], limit: Duration): Boolean =
+    Try(Await.ready(announced, limit)).isSuccess

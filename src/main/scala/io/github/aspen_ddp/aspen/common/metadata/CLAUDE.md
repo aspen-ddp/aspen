@@ -191,6 +191,7 @@ restarted instance picks up where a crashed one stopped.
   (the pool cannot be read, or not within `CatchingUpReadTimeout`, 30 s) is `Rejected`. The tasks poll again;
   `transfer-store` waits up to 2 minutes (`TransferStarter.startWhenSwept`). The floor is checked first without them, so
   a transfer it rules out (most passes of a polling task) asks nobody, and again on fresh state after the answers.
+  A store whose placement (pool entry, repoint key revision) changed since it was asked about counts as catching up.
   A TestNetwork's client answers from `TestNetwork.sweptStores` (default: all swept), not its hosts
 - `FailedStorageDeviceDurableTask`: step 1 tombstones the device (leaves its set and host, status Failed, ids
   zeroed); step 2 moves one store per pass to a device from its pool's set, marked Rebuilding. The tombstone's store

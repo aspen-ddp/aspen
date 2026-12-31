@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Stora
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetState, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 
@@ -20,8 +20,10 @@ enum StartResult:
   case Rejected
   /** Only the stores in `behind`, which may still be catching up on the updates they missed
    *  (TransferSafety, CATCHING UP), stand in the way; nothing was started. The check has asked for
-   *  their repair, so this often clears within a minute if it is repeated every few seconds. Until it does, only the stores in `behind` can be admitted: every other store of the
-   *  pool would get this same answer. */
+   *  their repair, so this often clears within a minute if it is repeated every few seconds. Until
+   *  it does, only the stores in `behind` can be admitted. Every other store of the pool would be
+   *  refused too: its own check also counts `behind` as offline, and perhaps the store refused here
+   *  as well, which `behind` leaves out. */
   case CatchingUp(behind: Set[StoreId])
   /** The destination lacks room for the store beside what it is already receiving; nothing was
    *  started. Unlike `Rejected` this will not clear on its own soon, so the caller should pick
@@ -50,7 +52,7 @@ object TransferStarter:
    *    1. Read the pool's state and check `isSafe` against it and the current `offlineHosts()`. If
    *       that holds, ask the hosts of the pool's other stores which are catching up
    *       (`catchingUp`), re-read the pool's state immediately before the start, and check `isSafe`
-   *       with those counted as offline. Fails -> `CatchingUp` if only those stand in the way, else
+   *       with those counted as offline, and those that moved since they were asked about. Fails -> `CatchingUp` if only those stand in the way, else
    *       `Rejected`, also when the pool cannot be read; nothing started. Then check that the
    *       store fits on the destination beside the stores it is already committed to receive
    *       (`StorageDeviceSetState.availableSpace`). Fails -> `NoRoom`, nothing started. The fit
@@ -126,11 +128,18 @@ object TransferStarter:
         if !safeWith(before, Set()) then
           Future.successful((before, Some(StartResult.Rejected)))
         else
-          catchingUp(client, storeId).flatMap:
+          askOthers(client, storeId).flatMap:
             case None => Future.successful((before, Some(StartResult.Rejected)))
-            case Some(behind) =>
-              // A silent host takes seconds to count as one, in which another transfer may have started
-              readState().map: current =>
+            case Some(answers) =>
+              // The answers can take seconds, in which another transfer may have started, or even landed: then its
+              // store misses what committed meanwhile, whatever its old host said of it. The placements are read after
+              // the state, so none that landed by the time of that state is overlooked
+              for
+                current <- readState()
+                poolPtr <- client.getStoragePoolPointer(storeId.poolId)
+                kvos <- client.read(poolPtr, "transfer admission")
+              yield
+                val behind = answers.behind ++ answers.movedSince(placements(storeId.poolId, kvos))
                 if safeWith(current, behind) then
                   (current, None)
                 else if safeWith(current, Set()) then
@@ -184,6 +193,25 @@ object TransferStarter:
   /** How long `catchingUp` waits before it gives up reading the pool's state (and the bootstrap pool's trees) */
   val CatchingUpReadTimeout: FiniteDuration = 30.seconds
 
+  /** Where a pool's state places a store. The repoint key's revision tells apart two stays on one device: every landing
+   *  of a transfer writes that key. A store that was away without a transfer (its host restarted or cut off) after its
+   *  host answered is not noticed. That is left: a yes counts for a while anyway, and such an absence can as well begin
+   *  right after the start. */
+  private case class Placement(entry: Option[StoragePoolState.StoreEntry], repoint: Option[ObjectRevision])
+
+  private def placements(poolId: PoolId, kvos: KeyValueObjectState): Map[StoreId, Placement] =
+    val pool = StoragePoolState(kvos)
+    (0 until pool.ida.width).map: i =>
+      StoreId(poolId, i.toByte) -> Placement(pool.stores.lift(i),
+        kvos.contents.get(StoragePoolState.getStoreRepointKey(i.toByte)).map(_.revision))
+    .toMap
+
+  /** @param behind the stores that `catchingUp` describes
+   *  @param asked every store asked about, and where it was then */
+  private case class Answers(behind: Set[StoreId], asked: Map[StoreId, Placement]):
+    def movedSince(current: Map[StoreId, Placement]): Set[StoreId] =
+      asked.collect { case (sid, placement) if !current.get(sid).contains(placement) => sid }.toSet
+
   /** The other stores of `storeId`'s pool that may still be missing updates (TransferSafety, CATCHING UP): those whose
    *  host does not say that they are swept. All hosts are asked at once, so a silent one costs one timeout. In the
    *  bootstrap pool also those that came online on a new device within `TransferSafety.SettleAfterPoolChange` (the
@@ -191,12 +219,16 @@ object TransferStarter:
    *  cannot be read, or not within `CatchingUpReadTimeout`: a read that cannot finish is itself a sign that the pool
    *  is degraded. */
   private[rebalancing] def catchingUp(client: AspenClient, storeId: StoreId): Future[Option[Set[StoreId]]] =
+    askOthers(client, storeId).map(_.map(_.behind))(using client.clientContext)
+
+  /** `catchingUp`, with the placements its answers are about */
+  private def askOthers(client: AspenClient, storeId: StoreId): Future[Option[Answers]] =
     given ExecutionContext = client.clientContext
     val poolId = storeId.poolId
 
     // A pool state that names no host for the store leaves nobody to ask
-    def isSwept(pool: StoragePoolState, other: StoreId): Future[Boolean] =
-      pool.stores.lift(other.poolIndex) match
+    def isSwept(other: StoreId, placement: Placement): Future[Boolean] =
+      placement.entry match
         case Some(entry) => client.isStoreSwept(entry.hostId, other)
         case None => Future.successful(false)
 
@@ -225,14 +257,13 @@ object TransferStarter:
       for
         poolPtr <- client.getStoragePoolPointer(poolId)
         kvos <- client.read(poolPtr, "transfer admission")
-        pool = StoragePoolState(kvos)
+        asked = placements(poolId, kvos) - storeId
         bootstrapPool <- if poolId == PoolId.BootstrapPoolId then client.getStoragePool(poolId).map(Some(_))
                          else Future.successful(None)
-        others = (0 until pool.ida.width).map(i => StoreId(poolId, i.toByte)).filter(_ != storeId)
-        behind <- Future.sequence(others.map: other =>
+        behind <- Future.sequence(asked.toList.map: (other, placement) =>
                     val settled = bootstrapPool.fold(Future.successful(true))(isSettled(kvos, _, other))
-                    isSwept(pool, other).zip(settled).map((a, b) => Option.unless(a && b)(other)))
-      yield Some(behind.flatten.toSet)
+                    isSwept(other, placement).zip(settled).map((a, b) => Option.unless(a && b)(other)))
+      yield Some(Answers(behind.flatten.toSet, asked))
 
     val readable = check.recover:
       case NonFatal(err) =>

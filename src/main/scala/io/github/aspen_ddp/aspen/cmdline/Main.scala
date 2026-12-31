@@ -33,7 +33,7 @@ import scopt.OptionDef
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
 import java.util.UUID
-import java.util.concurrent.Executors
+import java.util.concurrent.{Executors, TimeoutException}
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.{DAYS, Duration, FiniteDuration, HOURS, MILLISECONDS, MINUTES, SECONDS}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
@@ -1864,6 +1864,16 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         case Failure(err) => reportError(err)
   }
 
+  /** What became of `transfer`, or why that is not known within `limit` */
+  private[cmdline] def awaitTransfer(transfer: Future[Either[String, Unit]], limit: Duration): Either[String, Unit] =
+    try
+      Await.ready(transfer, limit).value.get match
+        case Success(result) => result
+        case Failure(err) => Left(err.getMessage)
+    catch
+      case _: TimeoutException => Left(
+        s"Not finished within $limit. The transfer may still have been started: check the target device with show-device")
+
   /** Why transfer-store did not start the transfer, or None if it did */
   private[cmdline] def transferRefusal(result: StartResult): Option[String] = result match
     case StartResult.Started => None
@@ -1977,17 +1987,16 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                                   safeStart
     yield result
 
-    val limit = if force then Duration(30, SECONDS) else Duration(60, SECONDS) + RepairWait
+    // Beside RepairWait: LivenessTimeout, one more recheck, and the first and last attempts, which may each wait
+    // TransferStarter.CatchingUpReadTimeout
+    val limit = if force then Duration(30, SECONDS) else Duration(2, MINUTES) + RepairWait
 
-    Await.ready(f, limit).value.get match
-      case Success(Right(_)) =>
+    awaitTransfer(f, limit) match
+      case Right(_) =>
         println(f"Store Transfer Initiated: Store: ${storeName} -> Device: ${targetDeviceIdStr}")
         0
-      case Success(Left(msg)) =>
+      case Left(msg) =>
         println(f"Store Transfer Failed: $msg")
-        1
-      case Failure(err) =>
-        println(f"Store Transfer Failed: ${err.getMessage}")
         1
   }
 

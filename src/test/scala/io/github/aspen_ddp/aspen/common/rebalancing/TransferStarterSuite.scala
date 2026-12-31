@@ -395,24 +395,52 @@ class TransferStarterSuite extends TransferStarterSuiteBase:
   atest("which stores are catching up is unknown when the pool cannot be read"):
     TransferStarter.catchingUp(client, StoreId(PoolId(UUID.randomUUID()), 0)).map(_ should be(None))
 
-  atest("all stores are asked at once, and a transfer started before they answer is seen"):
+  /** Starts moving store 0 of `pool`, whose stores 1 and 2 are both swept, and runs `change` between the asks and the
+   *  answers */
+  private def startAsStoresChange(pool: PoolId)(change: => Future[Unit]): Future[StartResult] =
     given ExecutionContext = executionContext
     val answers = Promise[Unit]()
     var asks = Set[(HostId, StoreId)]()
     for
       _ <- setup()
       _ = net.sweptAnswersAfter = answers.future
-      starting = TransferStarter.start(client, ordinary(0), net.secondDeviceId)
+      starting = TransferStarter.start(client, StoreId(pool, 0), net.secondDeviceId)
       _ <- awaitUntil("both other stores to be asked about"):
              asks ++= net.takeSweptAsks()
-             Future.successful(asks == asked(ordinary(1), ordinary(2)))
-      _ <- client.transferStore(ordinary(1), net.thirdDeviceId)
+             Future.successful(asks == asked(StoreId(pool, 1), StoreId(pool, 2)))
+      _ <- change
       _ <- waitForTransactionsToComplete()
       _ = answers.success(())
       result <- starting
-    yield
+    yield result
+
+  atest("all stores are asked at once, and a transfer started before they answer is seen"):
+    startAsStoresChange(ordinary(0).poolId)(client.transferStore(ordinary(1), net.thirdDeviceId))
       // Not RolledBack: it was never started
-      result should be(StartResult.Rejected)
+      .map(_ should be(StartResult.Rejected))
+
+  for (name, pool) <- List("an ordinary" -> PoolId.InitialMetadataPoolId, "the bootstrap" -> PoolId.BootstrapPoolId) do
+    val moved = StoreId(pool, 1)
+
+    atest(s"$name pool: a store that moved after it was asked about counts as catching up, whatever its old host answers"):
+      given ExecutionContext = executionContext
+      for
+        result <- startAsStoresChange(pool):
+                    for
+                      _ <- client.transferStore(moved, net.thirdDeviceId)
+                      _ <- waitForTransactionsToComplete()
+                      landed <- net.completeInFlightTransfers(StorageDeviceSetId.BootstrapStorageDeviceSetId)
+                    yield landed should be(1)
+        landedStatus <- statusOf(net.thirdDeviceId, moved)
+        src <- statusOf(sourceId, StoreId(pool, 0))
+      yield
+        landedStatus should be(Some(StorageDeviceState.StoreStatus.Active))
+        result should be(StartResult.CatchingUp(Set(moved)))
+        src should be(Some(StorageDeviceState.StoreStatus.Active))
+
+    atest(s"$name pool: so does one that left and came back to its device after it was asked about"):
+      given ExecutionContext = executionContext
+      startAsStoresChange(pool)(markRepointed(moved)).map(_ should be(StartResult.CatchingUp(Set(moved))))
 
   atest("startWhenSwept starts once the other stores are swept, and says once that it waits"):
     given ExecutionContext = executionContext

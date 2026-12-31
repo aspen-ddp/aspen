@@ -53,6 +53,12 @@ class MainSuite extends CommandLineProgramTests:
     message should include ("--force")
     Main.transferRefusal(StartResult.Started) shouldBe None
 
+  test("transfer-store says so when it does not finish in time"):
+    val Left(message) = Main.awaitTransfer(Future.never, Duration(1, MILLISECONDS)): @unchecked
+    message should include ("may still have been started")
+    Main.awaitTransfer(Future.successful(Right(())), Duration(1, SECONDS)) shouldBe Right(())
+    Main.awaitTransfer(Future.failed(new Exception("broken")), Duration(1, SECONDS)) shouldBe Left("broken")
+
   test("formatHostState renders identity, ports, and device list"):
     val hostId = HostId(UUID.fromString("11111111-1111-1111-1111-111111111111"))
     val devId  = StorageDeviceId(UUID.fromString("22222222-2222-2222-2222-222222222222"))

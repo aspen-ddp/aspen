@@ -140,7 +140,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         action((x, c) => c.copy(storeTransferPort = x)),
     )
 
-  /** Shared by the <ida-type> arguments of bootstrap and create-pool. */
+  /** Shared by the <ida-type> arguments of bootstrap, create-pool-group and create-allocation-group. */
   private val validateIdaType: String => Either[String, Unit] = x =>
     val xl = x.toLowerCase
     if xl == "replication" || xl == "reed-solomon" || xl == "random-access-reed-solomon" then
@@ -158,7 +158,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         else failure(s"--cell-size must be between ${RandomAccessReedSolomon.TrailerSize} and ${RandomAccessReedSolomon.MaxCellSize} bytes, got $x")).
       action((x, c) => c.copy(cellSize = x))
 
-  /** Slice size limit for a new pool or allocation group. Omitted means no limit. */
+  /** Slice size limit for a new pool group or allocation group. Omitted means no limit. */
   private def maxSliceSizeOption(p: ArgParser): OptionDef[?, Args] =
     import p.*
     opt[Int]("max-slice-size").valueName("<bytes>").
@@ -290,22 +290,11 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         validate(x => if x >= 1 then success else failure("--device-hang-threshold must be at least 1"))
     )
 
-  private def createPoolArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    import p.*
-    poolArgs(p) :+
-      opt[String]("metadata-group").valueName("<group-name>").
-        text("Metadata allocation group that supplies the pool's metadata trees (default: the system default group)").
-        action((x, c) => c.copy(metadataGroup = Some(x)))
-
-  /** create-metadata-pool takes everything create-pool does except --metadata-group */
-  private def createMetadataPoolArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    poolArgs(p)
-
-  private def poolArgs(p: ArgParser): List[OptionDef[?, Args]] =
+  private def createPoolGroupArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
     clientArgs(p) ::: List(
-      arg[String]("<pool-name>").text("Name of the new Pool").
-        action((x, c) => c.copy(newPoolName = x)),
+      arg[String]("<name>").text("Name of the new pool group. Its pools are named <name>-<number>").
+        action((x, c) => c.copy(newPoolGroupName = x)),
 
       arg[String]("<ida-type>").text("IDA type. Must be Replication, Reed-Solomon, or Random-Access-Reed-Solomon").
         action((x, c) => c.copy(idaType = x.toLowerCase())).
@@ -320,8 +309,25 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       arg[Int]("<write-threshold>").text("Minimum number of slices/replicas that must be written to successfully write an object").
         action((x, c) => c.copy(writeThreshold = x)),
 
-      arg[String]("<device-set-name>").text("Name of the storage device set that will host the pool's stores").
+      arg[String]("<device-set>").text("Name or UUID of the storage device set that will host the pools' stores").
         action((x, c) => c.copy(deviceSetName = x)),
+
+      opt[String]("purpose").valueName("<text>").required().
+        text("What the pools of this group are for (required)").
+        validate(x => if x.isBlank then failure("--purpose must not be blank") else success).
+        action((x, c) => c.copy(purpose = x)),
+
+      opt[String]("allocation-group").valueName("<name>").unbounded().
+        text("Allocation group that every pool of this group joins. May be repeated").
+        action((x, c) => c.copy(allocationGroupRefs = c.allocationGroupRefs :+ x)),
+
+      opt[Unit]("metadata").
+        text("The pools are metadata pools: they hold other pools' metadata and join only metadata allocation groups").
+        action((_, c) => c.copy(metadataPools = true)),
+
+      opt[String]("metadata-group").valueName("<group-name>").
+        text("Metadata allocation group that supplies the pools' metadata trees (default: the system default group)").
+        action((x, c) => c.copy(metadataGroup = Some(x))),
 
       cellSizeOption(p),
 
@@ -358,6 +364,43 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
       arg[Long]("<maximum-store-size>").optional().text("Maximum per-store size in bytes (0 = default/unbounded)").
         action((x, c) => c.copy(maximumStoreSize = x)),
+    )
+
+  private def poolGroupArg(p: ArgParser): OptionDef[String, Args] =
+    p.arg[String]("<pool-group>").text("Name or UUID of the pool group").
+      action((x, c) => c.copy(poolGroupRef = x))
+
+  /** create-pool */
+  private def createPoolArgs(p: ArgParser): List[OptionDef[?, Args]] =
+    clientArgs(p) :+ poolGroupArg(p)
+
+  /** assign-pool-group and unassign-pool-group */
+  private def poolGroupAssignmentArgs(p: ArgParser): List[OptionDef[?, Args]] =
+    import p.*
+    clientArgs(p) ::: List(
+      poolGroupArg(p),
+
+      arg[String]("<allocation-group>").text("Name or UUID of the allocation group").
+        action((x, c) => c.copy(allocationGroupRef = x)),
+    )
+
+  private def movePoolGroupToSetArgs(p: ArgParser): List[OptionDef[?, Args]] =
+    import p.*
+    clientArgs(p) ::: List(
+      poolGroupArg(p),
+
+      arg[String]("<device-set>").text("Name or UUID of the target storage device set").
+        action((x, c) => c.copy(deviceSetName = x)),
+    )
+
+  private def setPoolGroupPurposeArgs(p: ArgParser): List[OptionDef[?, Args]] =
+    import p.*
+    clientArgs(p) ::: List(
+      poolGroupArg(p),
+
+      arg[String]("<text>").text("What the pools of this group are for").
+        validate(x => if x.isBlank then failure("The purpose must not be blank") else success).
+        action((x, c) => c.copy(purpose = x)),
     )
 
   private def createDeviceSetArgs(p: ArgParser): List[OptionDef[?, Args]] =
@@ -407,16 +450,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
 
       opt[Unit]("metadata").text("Make this a metadata group: only metadata pools and metadata groups may join it").
         action((_, c) => c.copy(newGroupMetadata = true)),
-    )
-
-  private def addPoolToGroupArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    import p.*
-    clientArgs(p) ::: List(
-      arg[String]("<pool-name>").text("Name of the pool to add").
-        action((x, c) => c.copy(poolName = x)),
-
-      arg[String]("<group-name>").text("Name of the allocation group").
-        action((x, c) => c.copy(newGroupName = x)),
     )
 
   private def addGroupToGroupArgs(p: ArgParser): List[OptionDef[?, Args]] =
@@ -589,16 +622,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         action((x, c) => c.copy(observerConfigFile = Some(x))),
     )
 
-  private def migratePoolArgs(p: ArgParser): List[OptionDef[?, Args]] =
-    import p.*
-    clientArgs(p) ::: List(
-      arg[String]("<pool-name-or-uuid>").text("Name or UUID of the pool to migrate").
-        action((x, c) => c.copy(poolName = x)),
-
-      arg[String]("<set-name-or-uuid>").text("Name or UUID of the target device set").
-        action((x, c) => c.copy(deviceSetName = x)),
-    )
-
   /** The list-* commands, which take nothing beyond the config file. */
   private def listDevicesArgs(p: ArgParser): List[OptionDef[?, Args]] =
     import p.*
@@ -636,16 +659,27 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                      bootstrapClientConfigFile(c))),
     Command("host", "Starts an Aspen Storage Host, logging to the terminal and <host-directory>/logs/host.log", hostArgs,
       c => run_host(c.hostDirectory, c.loadJars, c.storeThreads, deviceIoConfig(c))),
-    Command("create-pool", "Creates a new storage pool", createPoolArgs,
+    Command("create-pool-group", "Creates a pool group: the settings shared by every pool created in it",
+      createPoolGroupArgs,
       c =>
         val ida = createIDA(c)
-        create_pool(c.session, c.newPoolName, ida, c.deviceSetName, c.maximumStoreSize, c.maxSliceSize,
-          poolBackendConfig(c, ida), c.metadataGroup, allocationBitmaps = c.allocationBitmaps)),
-    Command("create-metadata-pool", "Creates a new storage pool that holds other pools' metadata", createMetadataPoolArgs,
-      c =>
-        val ida = createIDA(c)
-        create_pool(c.session, c.newPoolName, ida, c.deviceSetName, c.maximumStoreSize, c.maxSliceSize,
-          poolBackendConfig(c, ida), metadataPool = true)),
+        create_pool_group(c.session, c.newPoolGroupName, c.purpose, ida, c.deviceSetName, c.maximumStoreSize,
+          c.maxSliceSize, poolBackendConfig(c, ida), c.metadataGroup, c.allocationGroupRefs, c.metadataPools,
+          c.allocationBitmaps)),
+    Command("create-pool", "Creates the next pool of a pool group, with the group's settings and assignments",
+      createPoolArgs,
+      c => create_pool(c.session, c.poolGroupRef)),
+    Command("assign-pool-group", "Assigns a pool group to an allocation group: all its pools join it",
+      poolGroupAssignmentArgs,
+      c => assign_pool_group(c.session, c.poolGroupRef, c.allocationGroupRef, assign = true)),
+    Command("unassign-pool-group", "Removes a pool group, and so its pools, from an allocation group",
+      poolGroupAssignmentArgs,
+      c => assign_pool_group(c.session, c.poolGroupRef, c.allocationGroupRef, assign = false)),
+    Command("move-pool-group-to-set", "Moves a pool group and its pools to another storage device set",
+      movePoolGroupToSetArgs,
+      c => move_pool_group_to_set(c.session, c.poolGroupRef, c.deviceSetName)),
+    Command("set-pool-group-purpose", "Changes what a pool group says its pools are for", setPoolGroupPurposeArgs,
+      c => set_pool_group_purpose(c.session, c.poolGroupRef, c.purpose)),
     Command("create-device-set", "Creates a new storage device set", createDeviceSetArgs,
       c => create_device_set(c.session, c.newSetName, c.newSetLevel, c.parentSetName)),
     Command("create-allocation-group", "Creates a new allocation group", createAllocationGroupArgs,
@@ -655,8 +689,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
           else (IDAPolicy.ExactMatch, Some(createIDA(c)))
         create_allocation_group(c.session, c.newGroupName, c.newGroupLevel, c.maxSliceSize, policy, ida,
                                 c.newGroupMetadata)),
-    Command("add-pool-to-group", "Adds a storage pool to an allocation group", addPoolToGroupArgs,
-      c => add_pool_to_group(c.session, c.poolName, c.newGroupName)),
     Command("add-group-to-group", "Nests one allocation group inside another", addGroupToGroupArgs,
       c => add_group_to_group(c.session, c.srcGroupName, c.newGroupName)),
     Command("move-device-to-set", "Moves a storage device into a different level-0 device set", moveDeviceToSetArgs,
@@ -687,8 +719,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c => event_log_observer_change(c.session, c.observerFactory, c.observerConfigFile, add = true)),
     Command("event-log-remove-observer", "Removes an observer from the system event log", eventLogObserverArgs,
       c => event_log_observer_change(c.session, c.observerFactory, c.observerConfigFile, add = false)),
-    Command("migrate-pool", "Migrates a storage pool to a different storage device set", migratePoolArgs,
-      c => migrate_pool(c.session, c.poolName, c.deviceSetName)),
+    Command("list-pool-groups", "Lists all pool groups with their purposes", clientArgs,
+      c => list_pool_groups(c.session)),
     Command("list-pools", "Lists all storage pools", clientArgs,
       c => list_entries(c.session, "Storage Pools", _.listStoragePools(), _.uuid)),
     Command("list-hosts", "Lists all hosts", clientArgs,
@@ -705,6 +737,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       c => show_device(c.session, c.entityRef)),
     Command("show-pool", "Displays the full state of a storage pool", showArgs("Pool name or UUID"),
       c => show_pool(c.session, c.entityRef)),
+    Command("show-pool-group", "Displays a pool group and how far its pools have caught up with it",
+      showArgs("Pool group name or UUID"),
+      c => show_pool_group(c.session, c.entityRef)),
     Command("show-device-set", "Displays the full state of a storage device set", showArgs("Device set name or UUID"),
       c => show_device_set(c.session, c.entityRef)),
     Command("show-allocation-group", "Displays the full state of an allocation group", showArgs("Allocation group name or UUID"),
@@ -731,8 +766,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       Left("--output-client-config and --system both say where to write the client config; pass only one")
     else if c.mode == "create-allocation-group" then
       validateGroupIda(c)
-    else if c.mode == "create-pool" || c.mode == "create-metadata-pool" then
-      validatePoolBackend(c)
+    else if c.mode == "create-pool-group" then
+      validatePoolGroup(c)
     else if c.mode == "system-rebalance-period" then
       // Validated here rather than in the handler so a malformed period is a usage error,
       // reported before any client or network is built.
@@ -757,7 +792,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     if c.backend == "fsif" then
       if c.maxObjectSize.isEmpty || c.segmentCount.isEmpty then
         Left("--backend fsif requires --max-object-size and --segment-count")
-      else if c.mode == "create-metadata-pool" then
+      else if c.metadataPools then
         Left("--backend fsif is not supported for metadata pools")
       else
         Right(())
@@ -766,7 +801,13 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     else
       Right(())
 
-  /** The create-pool backend: FSIF segments are sized from the pool's IDA (FsifConfig.forObjectSize) */
+  private def validatePoolGroup(c: Args): Either[String, Unit] =
+    if c.metadataPools && c.metadataGroup.nonEmpty then
+      Left("--metadata-group does not apply with --metadata: metadata pools keep their trees in the bootstrap pool")
+    else
+      validatePoolBackend(c)
+
+  /** The create-pool-group backend: FSIF segments are sized from the pool's IDA (FsifConfig.forObjectSize) */
   private[cmdline] def poolBackendConfig(c: Args, ida: IDA): BackendConfig =
     if c.backend == "fsif" then
       FsifConfig.forObjectSize(ida, c.maxObjectSize.get, c.segmentCount.get)
@@ -1187,64 +1228,201 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     0
   }
 
-  def create_pool(session: ClientSession,
-                  poolName: String,
-                  ida: IDA,
-                  deviceSetName: String,
-                  maximumStoreSize: Long,
-                  maxSliceSize: Option[Int] = None,
-                  backendConfig: BackendConfig = RocksDBConfig(),
-                  metadataGroupName: Option[String] = None,
-                  metadataPool: Boolean = false,
-                  allocationBitmaps: Option[Int] = None): Int = {
+  /** Fails with `EntityNotFound` in place of the `NoSuchElementException` of a lookup that finds nothing */
+  private def found[A](kind: String, ref: String)(f: Future[A])(using ExecutionContext): Future[A] =
+    f.recoverWith:
+      case _: NoSuchElementException => Future.failed(EntityNotFound(kind, ref))
+
+  private def findPoolGroup(client: AspenClient, ref: String)(using ExecutionContext): Future[StoragePoolGroupState] =
+    found("pool group", ref):
+      resolveRef(ref, StoragePoolGroupId(_), client.getStoragePoolGroupId).flatMap(client.getStoragePoolGroupState)
+
+  private def findAllocationGroup(client: AspenClient, ref: String)
+                                 (using ExecutionContext): Future[AllocationGroupState] =
+    found("allocation group", ref):
+      resolveRef(ref, AllocationGroupId(_), client.getAllocationGroupId).flatMap(client.getAllocationGroupState)
+
+  private def findDeviceSet(client: AspenClient, ref: String)(using ExecutionContext): Future[StorageDeviceSetState] =
+    found("device set", ref):
+      resolveRef(ref, StorageDeviceSetId(_), client.getStorageDeviceSetId).flatMap(client.getStorageDeviceSetState)
+
+  /** The message for an allocation group that would not accept the pools of a pool group, if `cause` says so.
+    * `allocationGroups` are those asked for: the error doesn't say which of them refused.
+    */
+  private def membershipError(cause: Throwable, poolGroup: String, allocationGroups: List[String]): Option[String] =
+    val reason = cause match
+      case e: AllocationGroupState.MemberIDAMismatch =>
+        def shown(ida: Option[IDA]) = ida.fold("none")(formatIda)
+        Some(s"its IDA ${shown(e.memberIda)} is not the required ${shown(e.groupIda)}")
+      case e: AllocationGroupState.MemberLimitIncompatible =>
+        Some(s"its pools' maxSliceSize is ${e.memberLimit.getOrElse("unlimited")}, the allocation group's is " +
+          s"${e.groupLimit.getOrElse("unlimited")}")
+      case e: AllocationGroupState.MetadataMembershipMismatch =>
+        Some(
+          if e.memberIsMetadata then "a metadata pool group can only be assigned to metadata allocation groups"
+          else "only a metadata pool group can be assigned to a metadata allocation group")
+      case _ => None
+    reason.map: why =>
+      val refusing = allocationGroups match
+        case List(one) => s"allocation group '$one' does not accept"
+        case several => s"one of the allocation groups ${several.mkString("'", "', '", "'")} does not accept"
+      s"Error: $refusing pool group '$poolGroup': $why"
+
+  def create_pool_group(session: ClientSession,
+                        name: String,
+                        purpose: String,
+                        ida: IDA,
+                        deviceSetRef: String,
+                        maximumStoreSize: Long,
+                        maxSliceSize: Option[Int] = None,
+                        backendConfig: BackendConfig = RocksDBConfig(),
+                        metadataGroupRef: Option[String] = None,
+                        allocationGroupRefs: List[String] = Nil,
+                        metadataPools: Boolean = false,
+                        allocationBitmaps: Option[Int] = None): Int =
 
     configureLogging()
 
-    val (client, network, radicle) = createAspenClient(session)
+    val (client, network, _) = createAspenClient(session)
 
     network.startIoThread(client)
 
     given ExecutionContext = client.clientContext
 
     val f = for
-      setId <- client.getStorageDeviceSetId(deviceSetName)
-      // A missing group name must not be mistaken for a missing device set below
-      groupId <- metadataGroupName match
+      set <- findDeviceSet(client, deviceSetRef)
+      metadataGroup <- metadataGroupRef match
         case None => Future.successful(None)
-        case Some(g) => client.getAllocationGroupId(g).map(Some(_)).recoverWith:
-          case _: NoSuchElementException => Future.failed(GroupNotFound(g))
-      poolId <-
-        if metadataPool then
-          client.createNewMetadataPool(poolName, ida, maxSliceSize, backendConfig, setId, maximumStoreSize)
-        else
-          client.createNewStoragePool(poolName, ida, maxSliceSize, backendConfig, setId, maximumStoreSize, groupId,
-            allocationBitmaps)
-    yield poolId
+        case Some(ref) => findAllocationGroup(client, ref).map(g => Some(g.groupId))
+      allocationGroups <- Future.sequence(allocationGroupRefs.map(findAllocationGroup(client, _)))
+      groupId <- client.createStoragePoolGroup(name, purpose, ida, maxSliceSize, backendConfig, set.setId,
+        maximumStoreSize, metadataPools, metadataGroup, allocationBitmaps, allocationGroups.map(_.groupId))
+    yield groupId
 
-    // Translate the known failure modes into human-readable messages. The client's retry
-    // strategy unwraps StopRetrying, so the future fails with the underlying cause.
-    def reportError(cause: Throwable): Unit = cause match
-      // KeyAlreadyExists is how a taken name arrives from the registry's transactional
-      // registration path; DuplicateRegistration comes only from Registry.register.
-      case _: KeyAlreadyExists =>
-        println(s"Error: a storage pool named '$poolName' already exists")
-      // getStorageDeviceSetId throws this when the name is not registered.
-      case e: GroupNotFound =>
-        println(s"Error: allocation group '${e.name}' not found")
-      case _: AspenClient.NotAMetadataGroup =>
-        println(s"Error: allocation group '${metadataGroupName.getOrElse("")}' is not a metadata group")
-      case _: NoSuchElementException =>
-        println(s"Error: device set '$deviceSetName' not found")
-      case e =>
-        println(s"Error creating storage pool: ${e.getMessage}")
+    def reportError(cause: Throwable): Unit = membershipError(cause, name, allocationGroupRefs) match
+      case Some(message) => println(message)
+      case None => cause match
+        case _: KeyAlreadyExists => println(s"Error: a pool group named '$name' already exists")
+        case e: EntityNotFound => println(s"Error: ${e.getMessage}")
+        case _: AspenClient.NotAMetadataGroup =>
+          println(s"Error: allocation group '${metadataGroupRef.getOrElse("(default)")}' is not a metadata group")
+        case e => println(s"Error creating pool group: ${e.getMessage}")
 
     awaitAndReport(f):
-      case Success(poolId) =>
+      case Success(groupId) =>
         println("******************************************")
-        println(s"* New Pool Created: ${poolId.uuid}")
+        println(s"* New Pool Group Created: ${groupId.uuid}")
         println("******************************************")
+        println(s"Create its pools with: create-pool $name")
       case Failure(err) => reportError(err)
-  }
+
+  def create_pool(session: ClientSession, poolGroupRef: String): Int =
+
+    configureLogging()
+
+    val (client, network, _) = createAspenClient(session)
+
+    network.startIoThread(client)
+
+    given ExecutionContext = client.clientContext
+
+    val f = for
+      group <- findPoolGroup(client, poolGroupRef)
+      poolId <- client.createStoragePool(group.groupId)
+      // Best effort: the pool exists now, whether or not its name can be read back
+      name <- optName(client.getStoragePoolState(poolId))(_.name)
+    yield (poolId, name)
+
+    awaitAndReport(f):
+      case Success((poolId, name)) =>
+        println("******************************************")
+        println(s"* New Pool Created: ${name.getOrElse("(name unavailable)")} ${poolId.uuid}")
+        println("******************************************")
+      case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
+      case Failure(e: AspenClient.BootstrapPoolGroupIsFull) => println(s"Error: ${e.getMessage}")
+      case Failure(e) => println(s"Error creating storage pool: ${e.getMessage}")
+
+  def assign_pool_group(session: ClientSession,
+                        poolGroupRef: String,
+                        allocationGroupRef: String,
+                        assign: Boolean): Int =
+
+    configureLogging()
+
+    val (client, network, _) = createAspenClient(session)
+
+    network.startIoThread(client)
+
+    given ExecutionContext = client.clientContext
+
+    val f = for
+      group <- findPoolGroup(client, poolGroupRef)
+      target <- findAllocationGroup(client, allocationGroupRef)
+      _ <-
+        if assign then client.assignPoolGroup(group.groupId, target.groupId)
+        else client.unassignPoolGroup(group.groupId, target.groupId)
+    yield (group.name, target.name)
+
+    awaitAndReport(f):
+      case Success((groupName, targetName)) =>
+        if assign then
+          println(s"Pool group '$groupName' is assigned to allocation group '$targetName'. New pools join it at " +
+            "once; existing pools are added in the background.")
+        else
+          println(s"Pool group '$groupName' is no longer assigned to allocation group '$targetName'. Existing pools " +
+            "are removed from it in the background.")
+        println(s"Track progress with: show-pool-group $groupName")
+      case Failure(err) =>
+        membershipError(err, poolGroupRef, List(allocationGroupRef)) match
+          case Some(message) => println(message)
+          case None => err match
+            case e: EntityNotFound => println(s"Error: ${e.getMessage}")
+            case e =>
+              println(s"Error ${if assign then "assigning" else "unassigning"} pool group: ${e.getMessage}")
+
+  def move_pool_group_to_set(session: ClientSession, poolGroupRef: String, setRef: String): Int =
+
+    configureLogging()
+
+    val (client, network, _) = createAspenClient(session)
+
+    network.startIoThread(client)
+
+    given ExecutionContext = client.clientContext
+
+    val f = for
+      group <- findPoolGroup(client, poolGroupRef)
+      set <- findDeviceSet(client, setRef)
+      _ <- client.movePoolGroupToSet(group.groupId, set.setId)
+    yield (group.name, set.name)
+
+    awaitAndReport(f):
+      case Success((groupName, setName)) =>
+        println(s"Pool group '$groupName' is assigned to device set '$setName'. New pools are placed there at once; " +
+          "existing pools are moved in the background, one at a time.")
+        println(s"Track progress with: show-pool-group $groupName")
+      case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
+      case Failure(e) => println(s"Error moving pool group: ${e.getMessage}")
+
+  def set_pool_group_purpose(session: ClientSession, poolGroupRef: String, purpose: String): Int =
+
+    configureLogging()
+
+    val (client, network, _) = createAspenClient(session)
+
+    network.startIoThread(client)
+
+    given ExecutionContext = client.clientContext
+
+    val f = for
+      group <- findPoolGroup(client, poolGroupRef)
+      _ <- client.setStoragePoolGroupPurpose(group.groupId, purpose)
+    yield group.name
+
+    awaitAndReport(f):
+      case Success(groupName) => println(s"Purpose of pool group '$groupName' changed")
+      case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
+      case Failure(e) => println(s"Error changing the purpose of pool group '$poolGroupRef': ${e.getMessage}")
 
   def create_device_set(session: ClientSession,
                         name: String,
@@ -1327,34 +1505,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         println("******************************************")
         println(s"* New Allocation Group Created: ${groupId.uuid}")
         println("******************************************")
-      case Failure(err) => reportError(err)
-  }
-
-  def add_pool_to_group(session: ClientSession,
-                        poolName: String,
-                        groupName: String): Int = {
-
-    configureLogging()
-
-    val (client, network, radicle) = createAspenClient(session)
-
-    network.startIoThread(client)
-
-    given ExecutionContext = client.clientContext
-
-    val f = client.addPoolToGroup(poolName, groupName)
-
-    // getStoragePoolId / getAllocationGroupId throw NoSuchElementException when a
-    // name is not registered; translate that into a precise message.
-    def reportError(cause: Throwable): Unit = cause match
-      case _: NoSuchElementException =>
-        println(s"Error: pool '$poolName' or allocation group '$groupName' not found")
-      case e =>
-        println(s"Error adding pool to group: ${e.getMessage}")
-
-    awaitAndReport(f):
-      case Success(_) =>
-        println(s"Pool '$poolName' added to allocation group '$groupName'")
       case Failure(err) => reportError(err)
   }
 
@@ -1535,38 +1685,6 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
                      deviceIdStr: String): Int =
     changeDeviceStatus(session, deviceIdStr, "restart", _.restartStorageDevice(_)): _ =>
       println("The host reopens the device's stores and the status becomes Operational.")
-
-  def migrate_pool(session: ClientSession,
-                   poolRef: String,
-                   setRef: String): Int =
-
-    configureLogging()
-
-    val (client, network, _) = createAspenClient(session)
-
-    network.startIoThread(client)
-
-    given ExecutionContext = client.clientContext
-
-    val f = for
-      poolId      <- resolveRef(poolRef, PoolId(_), client.getStoragePoolId)
-      targetSetId <- resolveRef(setRef, StorageDeviceSetId(_), client.getStorageDeviceSetId)
-      _           <- client.migratePoolToSet(poolId, targetSetId)
-    yield ()
-
-    // getStoragePoolId / getStorageDeviceSetId / getStoragePoolPointer /
-    // getStorageDeviceSetPointer all throw NoSuchElementException for unknown names and ids.
-    def reportError(cause: Throwable): Unit = cause match
-      case _: NoSuchElementException =>
-        println(s"Error: pool '$poolRef' or set '$setRef' not found")
-      case e =>
-        println(s"Error starting pool migration: ${e.getMessage}")
-
-    awaitAndReport(f):
-      case Success(_) =>
-        println(s"Migration of pool '$poolRef' to set '$setRef' started. " +
-          s"Track progress with: show-pool $poolRef")
-      case Failure(err) => reportError(err)
 
   def add_host(session: ClientSession,
                hostDirectory: os.Path,
@@ -2160,11 +2278,108 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         lines += s"    $storeId  ${entry.status}$xfer"
     lines.mkString("\n")
 
-  private[cmdline] def formatPoolState(s: StoragePoolState, setName: Option[String]): String =
+  /** A pool group and how far its pools have caught up with it. Pure: everything shown comes from the arguments.
+    *
+    * @param pools the states of the group's pools, in the group's order
+    * @param allocationGroupNames names of the allocation groups; one that is missing is shown by its UUID
+    * @param setNames names of the device sets; likewise
+    * @param stillIn for a migrating pool, the sets outside its target that its stores are still in. A migrating pool's
+    *                state names only its target
+    */
+  private[cmdline] def formatPoolGroupState(group: StoragePoolGroupState,
+                                            pools: List[StoragePoolState],
+                                            allocationGroupNames: Map[AllocationGroupId, String],
+                                            setNames: Map[StorageDeviceSetId, String],
+                                            stillIn: Map[PoolId, List[StorageDeviceSetId]] = Map.empty): String =
+    def setName(id: StorageDeviceSetId): String = setNames.getOrElse(id, id.uuid.toString)
+    def field(label: String, value: String): String = s"  ${s"$label:".padTo(19, ' ')}$value"
+
+    val target = setName(group.storageDeviceSet)
+
+    def migrating(pool: StoragePoolState): Boolean =
+      pool.migration.exists(_.status == StoragePoolState.MigrationStatus.InProgress)
+
+    def moved(pool: StoragePoolState): Boolean =
+      !migrating(pool) && pool.storageDeviceSet == group.storageDeviceSet
+
+    def location(pool: StoragePoolState): String =
+      if moved(pool) then
+        target
+      else
+        val from =
+          if migrating(pool) then stillIn.getOrElse(pool.poolId, Nil)
+          else List(pool.storageDeviceSet)
+        (from.filter(_ != group.storageDeviceSet).map(setName) :+ s"moving to $target").mkString(", ")
+
+    // The allocation groups assigned, then those some pool is still in although they no longer are
+    val removing = pools.flatMap(_.allocationGroups).distinct.map(AllocationGroupId(_)).
+      filterNot(group.allocationGroups.contains)
+    val allocationGroups = (group.allocationGroups ::: removing).map: id =>
+      val members = pools.count(_.allocationGroups.contains(id.uuid))
+      val progress =
+        if pools.isEmpty then ""
+        else if removing.contains(id) then s"being removed, $members of ${pools.size} pools still in it"
+        else s"$members of ${pools.size} pools added"
+      (allocationGroupNames.getOrElse(id, id.uuid.toString), progress)
+
+    val movedProgress = if pools.isEmpty then "" else s"${pools.count(moved)} of ${pools.size} pools moved"
+    val width = (17 :: target.length :: allocationGroups.map(_._1.length)).max + 1
+    def row(name: String, progress: String): String =
+      if progress.isEmpty then name else name.padTo(width, ' ') + progress
+
+    val lines = scala.collection.mutable.ListBuffer[String]()
+    lines += s"Pool Group: ${group.name}"
+    lines += field("Purpose", group.purpose)
+    lines += field("IDA", formatIda(group.ida))
+    lines += field("Backend", group.backendConfig match
+      case c: FsifConfig => s"${c.backendName}, ${c.segmentCount} segments"
+      case c => c.backendName)
+    group.maxSliceSize.foreach(n => lines += field("Max Slice Size", n.toString))
+    lines += field("Max Store Size",
+      if group.maximumStoreSize == 0 then "unbounded" else formatBytes(group.maximumStoreSize))
+    lines += field("Metadata Group", group.metadataGroup match
+      case Some(id) => allocationGroupNames.getOrElse(id, id.uuid.toString)
+      case None if group.isMetadataPool => "none (holds metadata pools)"
+      case None => "none")
+    lines += field("Device Set", row(target, movedProgress))
+    if allocationGroups.isEmpty then
+      lines += field("Allocation Groups", "none")
+    else
+      allocationGroups.zipWithIndex.foreach:
+        case ((name, progress), 0) => lines += field("Allocation Groups", row(name, progress))
+        case ((name, progress), _) => lines += " " * 21 + row(name, progress)
+    if pools.isEmpty then
+      lines += field("Pools", "none")
+    else
+      lines += "  Pools:"
+      val nameWidth = (16 :: pools.map(_.name.length)).max + 1
+      pools.foreach(p => lines += s"    ${p.name.padTo(nameWidth, ' ')}${location(p)}")
+    lines.mkString("\n")
+
+  /** As the arguments of create-pool-group give it: width, read threshold, write threshold. A cell size is shown only
+    * if it isn't the default
+    */
+  private def formatIda(ida: IDA): String =
+    val (name, cellSize) = ida match
+      case _: Replication => ("Replication", None)
+      case _: ReedSolomon => ("ReedSolomon", None)
+      case r: RandomAccessReedSolomon =>
+        ("RandomAccessReedSolomon", Some(r.cellSize).filter(_ != RandomAccessReedSolomon.DefaultCellSize))
+    s"$name ${ida.width}/${ida.consistentRestoreThreshold}/${ida.writeThreshold}" +
+      cellSize.fold("")(n => s", cell size $n")
+
+  /** "name (uuid)", or the UUID alone if the name is not known */
+  private def formatPoolGroupRef(id: StoragePoolGroupId, names: Map[StoragePoolGroupId, String]): String =
+    names.get(id).fold(id.uuid.toString)(name => s"$name (${id.uuid})")
+
+  private[cmdline] def formatPoolState(s: StoragePoolState,
+                                       setName: Option[String],
+                                       poolGroupNames: Map[StoragePoolGroupId, String] = Map.empty): String =
     val set = setName.getOrElse(s.storageDeviceSet.uuid.toString)
     val lines = scala.collection.mutable.ListBuffer[String]()
     lines += s"Pool: ${s.name}"
     lines += s"  UUID:         ${s.poolId.uuid}"
+    lines += s"  Pool Group:   ${s.poolGroup.fold("none")(formatPoolGroupRef(_, poolGroupNames))}"
     lines += s"  IDA:          ${s.ida}"
     lines += s"  Max Slice Sz: ${s.maxSliceSize.map(_.toString).getOrElse("none declared")}"
     lines += s"  Max Obj Size: ${s.maxObjectSize.getOrElse(SizeLimits.MaxObjectBytes)}"
@@ -2189,7 +2404,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     lines.mkString("\n")
 
   private[cmdline] def formatDeviceSetState(s: StorageDeviceSetState,
-                                            parentName: Option[String]): String =
+                                            parentName: Option[String],
+                                            poolGroupNames: Map[StoragePoolGroupId, String] = Map.empty): String =
     val lines = scala.collection.mutable.ListBuffer[String]()
     lines += s"Device Set: ${s.name}"
     lines += s"  UUID:     ${s.setId.uuid}"
@@ -2208,6 +2424,11 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     else
       lines += "  Member Sets:"
       s.memberSets.foreach(m => lines += s"    ${m.uuid}")
+    if s.poolGroups.isEmpty then
+      lines += "  Pool Groups:    none"
+    else
+      lines += "  Pool Groups:"
+      s.poolGroups.foreach(g => lines += s"    ${formatPoolGroupRef(g, poolGroupNames)}")
     if s.assignedPools.isEmpty then
       lines += "  Assigned Pools: none"
     else
@@ -2216,7 +2437,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     lines += s"  Pending Transfers: ${s.pendingTransfers.length}"
     lines.mkString("\n")
 
-  private[cmdline] def formatAllocationGroupState(s: AllocationGroupState): String =
+  private[cmdline] def formatAllocationGroupState(s: AllocationGroupState,
+      poolGroupNames: Map[StoragePoolGroupId, String] = Map.empty): String =
     val lines = scala.collection.mutable.ListBuffer[String]()
     lines += s"Allocation Group: ${s.name}"
     lines += s"  UUID:  ${s.groupId.uuid}"
@@ -2227,6 +2449,11 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     lines += s"  Usage: ${formatBytes(s.currentUsage)} / ${formatBytes(s.maximumSize)}"
     lines += s"  Max Slice Size:  ${s.maxSliceSize.map(_.toString).getOrElse("none declared")}"
     lines += s"  Max Object Size: ${s.maxObjectSize.getOrElse(SizeLimits.MaxObjectBytes)}"
+    if s.poolGroups.isEmpty then
+      lines += "  Pool Groups: none"
+    else
+      lines += "  Pool Groups:"
+      s.poolGroups.foreach(g => lines += s"    ${formatPoolGroupRef(g, poolGroupNames)}")
     if s.members.isEmpty then
       lines += "  Members: none"
     else
@@ -2292,6 +2519,71 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       case Failure(err) =>
         println(s"Error listing devices: ${err.getMessage}")
 
+  /** The names of pool groups, leaving out any that can't be read */
+  private def poolGroupNames(client: AspenClient, ids: List[StoragePoolGroupId])
+                            (using ExecutionContext): Future[Map[StoragePoolGroupId, String]] =
+    Future.sequence(ids.map(id => optName(client.getStoragePoolGroupState(id))(_.name).map(_.map(id -> _)))).
+      map(_.flatten.toMap)
+
+  /** The device sets outside `pool`'s own that hold some of its stores, as a migrating pool's do. Best effort: empty
+    * if they can't be read
+    */
+  private def setsStillHolding(client: AspenClient, pool: StoragePoolState)
+                              (using ExecutionContext): Future[List[StorageDeviceSetId]] =
+    def within(setId: StorageDeviceSetId): Future[Boolean] =
+      if setId == pool.storageDeviceSet then
+        Future.successful(true)
+      else
+        client.getStorageDeviceSetState(setId).flatMap(_.parent.fold(Future.successful(false))(within))
+
+    (for
+      devices <- Future.sequence(pool.stores.toList.map(e => client.getStorageDeviceState(e.storageDeviceId)))
+      sets = devices.map(_.storageDeviceSet).distinct
+      inside <- Future.sequence(sets.map(within))
+    yield sets.zip(inside).collect { case (set, false) => set }).recover { case _ => Nil }
+
+  def list_pool_groups(session: ClientSession): Int =
+    configureLogging()
+    val (client, network, _) = createAspenClient(session)
+    network.startIoThread(client)
+    given ExecutionContext = client.clientContext
+
+    val f = client.listStoragePoolGroups().flatMap: entries =>
+      Future.sequence(entries.sortBy(_._1).map((_, id) => client.getStoragePoolGroupState(id)))
+
+    awaitAndReport(f):
+      case Success(Nil) => println("No Pool Groups found")
+      case Success(groups) =>
+        val width = groups.map(_.name.length).max
+        println("Pool Groups")
+        groups.foreach(g => println(s"  ${g.name.padTo(width, ' ')}  ${g.groupId.uuid}  ${g.purpose}"))
+      case Failure(err) => println(s"Error listing pool groups: ${err.getMessage}")
+
+  def show_pool_group(session: ClientSession, ref: String): Int =
+    configureLogging()
+    val (client, network, _) = createAspenClient(session)
+    network.startIoThread(client)
+    given ExecutionContext = client.clientContext
+
+    val f = for
+      group <- findPoolGroup(client, ref)
+      pools <- Future.sequence(group.pools.map(client.getStoragePoolState))
+      migrating = pools.filter(_.migration.exists(_.status == StoragePoolState.MigrationStatus.InProgress))
+      stillIn <- Future.sequence(migrating.map(p => setsStillHolding(client, p).map(p.poolId -> _)))
+      allocationGroupIds = (group.allocationGroups ++ group.metadataGroup ++
+        pools.flatMap(_.allocationGroups).map(AllocationGroupId(_))).distinct
+      allocationGroupNames <- Future.sequence(allocationGroupIds.map: id =>
+        optName(client.getAllocationGroupState(id))(_.name).map(_.map(id -> _)))
+      setIds = (group.storageDeviceSet :: pools.map(_.storageDeviceSet) ::: stillIn.flatMap(_._2)).distinct
+      setNames <- Future.sequence(setIds.map: id =>
+        optName(client.getStorageDeviceSetState(id))(_.name).map(_.map(id -> _)))
+    yield formatPoolGroupState(group, pools, allocationGroupNames.flatten.toMap, setNames.flatten.toMap, stillIn.toMap)
+
+    awaitAndReport(f):
+      case Success(text)              => println(text)
+      case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
+      case Failure(err)               => println(s"Error showing pool group: ${err.getMessage}")
+
   def show_host(session: ClientSession, ref: String): Int =
     configureLogging()
     val (client, network, _) = createAspenClient(session)
@@ -2342,7 +2634,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         poolId  <- resolveRef(ref, PoolId(_), client.getStoragePoolId)
         pool    <- client.getStoragePoolState(poolId)
         setName <- optName(client.getStorageDeviceSetState(pool.storageDeviceSet))(_.name)
-      yield formatPoolState(pool, setName)).recoverWith:
+        groupNames <- poolGroupNames(client, pool.poolGroup.toList)
+      yield formatPoolState(pool, setName, groupNames)).recoverWith:
         case _: NoSuchElementException => Future.failed(EntityNotFound("pool", ref))
 
     awaitAndReport(f):
@@ -2363,7 +2656,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         parentName <- set.parent match
           case None    => Future.successful(None)
           case Some(p) => optName(client.getStorageDeviceSetState(p))(_.name)
-      yield formatDeviceSetState(set, parentName)).recoverWith:
+        groupNames <- poolGroupNames(client, set.poolGroups)
+      yield formatDeviceSetState(set, parentName, groupNames)).recoverWith:
         case _: NoSuchElementException => Future.failed(EntityNotFound("device set", ref))
 
     awaitAndReport(f):
@@ -2381,7 +2675,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       (for
         groupId <- resolveRef(ref, AllocationGroupId(_), client.getAllocationGroupId)
         group   <- client.getAllocationGroupState(groupId)
-      yield formatAllocationGroupState(group)).recoverWith:
+        groupNames <- poolGroupNames(client, group.poolGroups)
+      yield formatAllocationGroupState(group, groupNames)).recoverWith:
         case _: NoSuchElementException => Future.failed(EntityNotFound("allocation group", ref))
 
     awaitAndReport(f):

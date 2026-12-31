@@ -20,7 +20,7 @@ import scala.util.{Failure, Success, Try}
 
 case class LoadArgs(mode: String = "",
                     client: ClientArgs = ClientArgs(),
-                    pool: String = "load-pool",
+                    pool: String = "load-pool-1",
                     durationSeconds: Int = 60,
                     concurrency: Int = 16,
                     hotObjects: Int = 4,
@@ -60,7 +60,7 @@ object LoadTest extends CommandLineProgram[LoadArgs]("aspen-load-test") with Log
   private def runArgs(p: ArgParser): List[OptionDef[?, LoadArgs]] =
     import p.*
     clientArgs(p) ::: List(
-      opt[String]("pool").text("Pool to allocate the test objects in (default load-pool)").
+      opt[String]("pool").text("Pool to allocate the test objects in (default load-pool-1)").
         action((x, c) => c.copy(pool = x)),
       opt[Int]("duration").text("Seconds to run (default 60)").action((x, c) => c.copy(durationSeconds = x)),
       opt[Int]("concurrency").text("Concurrent workers (default 16)").action((x, c) => c.copy(concurrency = x)),

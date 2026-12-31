@@ -209,9 +209,111 @@ class MainSuite extends CommandLineProgramTests:
       RocksDBConfig(), setId)
     Main.formatPoolState(plain, None) should include ("Meta Pool:    no")
 
-  private val poolArgs = Seq("mypool", "Replication", "3", "2", "2", "myset")
+  private val settingArgs = Seq("mygroup", "Replication", "3", "2", "2", "myset")
+  private val groupArgs = settingArgs ++ Seq("--purpose", "Test objects")
+
 
   private def parseCmd(cmd: String, args: String*): Option[Main.Args] = parseClientCommand(Main, cmd, args*)
+
+  //--- Pool groups -----------------------------------------------------------------------
+
+  private def uuid(n: Int): UUID = UUID.fromString(f"00000000-0000-0000-0000-$n%012d")
+
+  private val oldSet = StorageDeviceSetId(uuid(2024))
+  private val newSet = StorageDeviceSetId(uuid(2026))
+  private val appFiles = AllocationGroupId(uuid(1))
+  private val metadataTrees = AllocationGroupId(uuid(2))
+  private val fileContentId = StoragePoolGroupId(uuid(3))
+
+  private val setNames = Map(oldSet -> "hdd-2024", newSet -> "hdd-2026")
+  private val allocationGroupNames = Map(
+    appFiles -> "app-files", metadataTrees -> "aspen-default-storage-pool-metadata")
+
+  private val fileContent = StoragePoolGroupState(fileContentId, "file-content",
+    "Contents of user files. Large objects, appended to", RandomAccessReedSolomon(16, 10, 12), None,
+    FsifConfig(4096, 200000), maximumStoreSize = 0L, isMetadataPool = false, Some(metadataTrees),
+    allocationBitmaps = 25, newSet, List(appFiles), List(1, 2, 3).map(n => PoolId(uuid(100 + n))),
+    nextSequence = 4, updateTaskRunning = true)
+
+  private def fileContentPool(n: Int, set: StorageDeviceSetId = newSet,
+                              allocationGroups: List[AllocationGroupId] = List(appFiles),
+                              migration: Option[StoragePoolState.Migration] = None): StoragePoolState =
+    StoragePoolState(PoolId(uuid(100 + n)), s"file-content-$n", fileContent.ida, None, Array.empty,
+      fileContent.backendConfig, set, allocationGroups = allocationGroups.map(_.uuid), migration = migration,
+      poolGroup = Some(fileContentId))
+
+  private def showFileContent(pools: List[StoragePoolState], group: StoragePoolGroupState = fileContent,
+                              stillIn: Map[PoolId, List[StorageDeviceSetId]] = Map.empty): String =
+    Main.formatPoolGroupState(group, pools, allocationGroupNames, setNames, stillIn)
+
+  private def moving(status: StoragePoolState.MigrationStatus) = Some(StoragePoolState.Migration(newSet, status))
+
+  test("formatPoolGroupState matches the documented sample format"):
+    showFileContent(List(fileContentPool(1), fileContentPool(2), fileContentPool(3, set = oldSet))) shouldBe
+      """Pool Group: file-content
+        |  Purpose:           Contents of user files. Large objects, appended to
+        |  IDA:               RandomAccessReedSolomon 16/10/12
+        |  Backend:           fsif, 200000 segments
+        |  Max Store Size:    unbounded
+        |  Metadata Group:    aspen-default-storage-pool-metadata
+        |  Device Set:        hdd-2026          2 of 3 pools moved
+        |  Allocation Groups: app-files         3 of 3 pools added
+        |  Pools:
+        |    file-content-1   hdd-2026
+        |    file-content-2   hdd-2026
+        |    file-content-3   hdd-2024, moving to hdd-2026""".stripMargin
+
+  test("formatPoolGroupState does not count a migrating pool as moved, and names the sets its stores are still in"):
+    val pools = List(
+      fileContentPool(1, migration = moving(StoragePoolState.MigrationStatus.Complete)),
+      fileContentPool(2, migration = moving(StoragePoolState.MigrationStatus.InProgress)),
+      fileContentPool(3, migration = moving(StoragePoolState.MigrationStatus.InProgress)))
+    val out = showFileContent(pools, stillIn = Map(pools(1).poolId -> List(oldSet)))
+    out should include ("1 of 3 pools moved")
+    out should include ("file-content-1   hdd-2026\n")
+    out should include ("file-content-2   hdd-2024, moving to hdd-2026\n")
+    out should endWith ("file-content-3   moving to hdd-2026")
+
+  test("formatPoolGroupState counts the pools in each allocation group and shows removals still to be made"):
+    val group = fileContent.copy(allocationGroups = List(appFiles, metadataTrees))
+    val pools = List(fileContentPool(1), fileContentPool(2, allocationGroups = Nil), fileContentPool(3))
+    val out = showFileContent(pools, group)
+    // A long name widens the column for every row
+    out should include (s"  Allocation Groups: ${"app-files".padTo(36, ' ')}2 of 3 pools added\n")
+    out should include (s"\n${" " * 21}aspen-default-storage-pool-metadata 0 of 3 pools added\n")
+
+    val unassigned = showFileContent(pools, fileContent.copy(allocationGroups = Nil))
+    unassigned should include ("  Allocation Groups: app-files         being removed, 2 of 3 pools still in it\n")
+
+  test("formatPoolGroupState says a group with no pools has none"):
+    val out = showFileContent(Nil, fileContent.copy(pools = Nil))
+    out should include ("  Device Set:        hdd-2026\n")
+    out should include ("  Allocation Groups: app-files\n")
+    out should endWith ("  Pools:             none")
+    out should not include "0 of 0"
+    showFileContent(Nil, fileContent.copy(pools = Nil, allocationGroups = Nil)) should
+      include ("  Allocation Groups: none\n")
+
+  test("formatPoolGroupState renders the settings the sample does not have"):
+    val out = showFileContent(Nil, fileContent.copy(pools = Nil, ida = Replication(3, 2),
+      backendConfig = RocksDBConfig(), maxSliceSize = Some(8192), maximumStoreSize = 2048L,
+      isMetadataPool = true, metadataGroup = None))
+    out should include ("  IDA:               Replication 3/2/2\n")
+    out should include ("  Backend:           rocksdb\n")
+    out should include ("  Max Slice Size:    8192\n")
+    out should include ("  Max Store Size:    2.0 KiB\n")
+    out should include ("  Metadata Group:    none (holds metadata pools)\n")
+
+  test("the pool, allocation group and device set displays name their pool groups"):
+    val names = Map(fileContentId -> "file-content")
+    Main.formatPoolState(fileContentPool(1), None, names) should include (s"Pool Group:   file-content (${uuid(3)})")
+    Main.formatPoolState(fileContentPool(1).copy(poolGroup = None), None, names) should include ("Pool Group:   none")
+    val allocationGroup = AllocationGroupState(appFiles, 0, "app-files", Nil, Nil, poolGroups = List(fileContentId))
+    Main.formatAllocationGroupState(allocationGroup, names) should include (s"Pool Groups:\n    file-content (${uuid(3)})")
+    Main.formatAllocationGroupState(allocationGroup.copy(poolGroups = Nil), names) should include ("Pool Groups: none")
+    val set = StorageDeviceSetState(newSet, "hdd-2026", 0, None, Nil, Nil, Nil, poolGroups = List(fileContentId))
+    Main.formatDeviceSetState(set, None, names) should include (s"Pool Groups:\n    file-content (${uuid(3)})")
+    Main.formatDeviceSetState(set.copy(poolGroups = Nil), None, names) should include ("Pool Groups:    none")
 
   test("event-log parses its options as HLC bounds, a type and a limit"):
     val bare = parseCmd("event-log").getOrElse(fail("event-log did not parse"))
@@ -308,26 +410,61 @@ class MainSuite extends CommandLineProgramTests:
       lines(1) should include ("second run")
       os.read(file) should not include ("\u001b[")
 
-  test("create-metadata-pool takes create-pool's positional arguments but not --metadata-group"):
-    val parsed = parseCmd("create-metadata-pool", (poolArgs :+ "4096")*)
-      .getOrElse(fail("create-metadata-pool did not parse"))
-    parsed.mode shouldBe "create-metadata-pool"
-    parsed.newPoolName shouldBe "mypool"
+  test("create-pool-group takes the pool settings, a purpose, allocation groups and --metadata"):
+    val parsed = parseCmd("create-pool-group", (groupArgs ++ Seq("4096", "--max-slice-size", "8192",
+      "--allocation-group", "gold", "--allocation-group", "silver", "--metadata"))*)
+      .getOrElse(fail("create-pool-group did not parse"))
+    parsed.mode shouldBe "create-pool-group"
+    parsed.newPoolGroupName shouldBe "mygroup"
     parsed.deviceSetName shouldBe "myset"
     parsed.maximumStoreSize shouldBe 4096L
-    parseCmd("create-metadata-pool", (poolArgs ++ Seq("--metadata-group", "gold"))*) shouldBe None
+    parsed.maxSliceSize shouldBe Some(8192)
+    parsed.purpose shouldBe "Test objects"
+    parsed.allocationGroupRefs shouldBe List("gold", "silver")
+    parsed.metadataPools shouldBe true
 
-  test("create-metadata-pool applies the create-pool backend validation"):
-    parseCmd("create-metadata-pool", (poolArgs ++ Seq("--backend", "fsif", "--max-object-size", "4096",
-      "--segment-count", "100"))*) shouldBe None
-    parseCmd("create-metadata-pool", (poolArgs ++ Seq("--max-object-size", "4096"))*) shouldBe None
+    val plain = parseCmd("create-pool-group", groupArgs*).getOrElse(fail("create-pool-group did not parse"))
+    plain.allocationGroupRefs shouldBe Nil
+    plain.metadataPools shouldBe false
+    plain.metadataGroup shouldBe None
 
-  test("create-pool --metadata-group stores the group name"):
-    val named = parseCmd("create-pool", (poolArgs ++ Seq("--metadata-group", "gold"))*)
-      .getOrElse(fail("create-pool did not parse"))
+  test("create-pool-group requires a purpose that is not blank"):
+    parseCmd("create-pool-group", settingArgs*) shouldBe None
+    parseCmd("create-pool-group", (settingArgs ++ Seq("--purpose", ""))*) shouldBe None
+    parseCmd("create-pool-group", (settingArgs ++ Seq("--purpose", "  "))*) shouldBe None
+
+  test("create-pool-group --metadata-group stores the group name, and not with --metadata"):
+    val named = parseCmd("create-pool-group", (groupArgs ++ Seq("--metadata-group", "gold"))*)
+      .getOrElse(fail("create-pool-group did not parse"))
     named.metadataGroup shouldBe Some("gold")
-    val default = parseCmd("create-pool", poolArgs*).getOrElse(fail("create-pool did not parse"))
-    default.metadataGroup shouldBe None
+    parseCmd("create-pool-group", (groupArgs ++ Seq("--metadata-group", "gold", "--metadata"))*) shouldBe None
+
+  test("create-pool takes a pool group and nothing else"):
+    val parsed = parseCmd("create-pool", "mygroup").getOrElse(fail("create-pool did not parse"))
+    parsed.mode shouldBe "create-pool"
+    parsed.poolGroupRef shouldBe "mygroup"
+    parseCmd("create-pool", settingArgs*) shouldBe None
+
+  test("the single-pool commands are gone"):
+    val names = Main.Commands.map(_.name)
+    for cmd <- List("create-metadata-pool", "add-pool-to-group", "migrate-pool") do
+      names should not contain cmd
+
+  test("the pool group commands parse their arguments"):
+    def parsed(cmd: String, args: String*) = parseCmd(cmd, args*).getOrElse(fail(s"$cmd did not parse"))
+    for cmd <- List("assign-pool-group", "unassign-pool-group") do
+      val c = parsed(cmd, "mygroup", "gold")
+      c.poolGroupRef shouldBe "mygroup"
+      c.allocationGroupRef shouldBe "gold"
+    val moved = parsed("move-pool-group-to-set", "mygroup", "myset")
+    moved.poolGroupRef shouldBe "mygroup"
+    moved.deviceSetName shouldBe "myset"
+    val purposed = parsed("set-pool-group-purpose", "mygroup", "New purpose")
+    purposed.poolGroupRef shouldBe "mygroup"
+    purposed.purpose shouldBe "New purpose"
+    parseCmd("set-pool-group-purpose", "mygroup", " ") shouldBe None
+    parsed("list-pool-groups").mode shouldBe "list-pool-groups"
+    parsed("show-pool-group", "mygroup").entityRef shouldBe "mygroup"
 
   test("create-allocation-group --metadata sets the flag"):
     val flagged = parseGroup("g", "0", "replication", "3", "2", "2", "--metadata").getOrElse(fail("did not parse"))
@@ -341,7 +478,7 @@ class MainSuite extends CommandLineProgramTests:
       Console.withErr(OutputStream.nullOutputStream()):
         Main.buildParser.parse(Seq("create-allocation-group", "--config", cfgs) ++ args, Main.Args())
 
-  test("create-allocation-group takes the create-pool IDA arguments"):
+  test("create-allocation-group takes the create-pool-group IDA arguments"):
     val parsed = parseGroup("g", "0", "Random-Access-Reed-Solomon", "5", "3", "4", "--cell-size", "128")
       .getOrElse(fail("create-allocation-group did not parse"))
     parsed.newGroupName shouldBe "g"
@@ -720,7 +857,7 @@ class MainSuite extends CommandLineProgramTests:
     help should include("Port for client/store data traffic (default: 4750)")
 
   test("command help is offered for an optional trailing argument"):
-    Main.helpRequest(Seq("create-pool", "--help")).get should include("<maximum-store-size>")
+    Main.helpRequest(Seq("create-pool-group", "--help")).get should include("<maximum-store-size>")
 
   test("top-level help omits the individual commands' arguments"):
     // The reason the top level was compacted: it used to render every argument of every
@@ -761,10 +898,11 @@ class MainSuite extends CommandLineProgramTests:
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       val cfg = os.Path(cfgs)
       val parsed = Main.buildParser.parse(
-        Seq("create-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset", "4096"),
-        Main.Args()).getOrElse(fail("create-pool did not parse"))
+        Seq("create-pool-group", "--config", cfgs, "mygroup", "Replication", "3", "2", "2", "myset", "4096",
+          "--purpose", "p"),
+        Main.Args()).getOrElse(fail("create-pool-group did not parse"))
 
-      parsed.newPoolName shouldBe "mypool"
+      parsed.newPoolGroupName shouldBe "mygroup"
       parsed.idaType shouldBe "replication"
       parsed.width shouldBe 3
       parsed.readThreshold shouldBe 2
@@ -772,14 +910,14 @@ class MainSuite extends CommandLineProgramTests:
       parsed.deviceSetName shouldBe "myset"
       parsed.maximumStoreSize shouldBe 4096L
 
-  test("create-pool --backend fsif sizes its segments from the IDA and requires both sizing options"):
+  test("create-pool-group --backend fsif sizes its segments from the IDA and requires both sizing options"):
     withTempDir("parse-fsif"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       def parse(extra: String*) = Console.withErr(OutputStream.nullOutputStream()):
         Main.buildParser.parse(
-          Seq("create-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset") ++ extra, Main.Args())
+          Seq("create-pool-group", "--config", cfgs) ++ groupArgs ++ extra, Main.Args())
 
-      val rocks = parse().getOrElse(fail("create-pool did not parse"))
+      val rocks = parse().getOrElse(fail("create-pool-group did not parse"))
       Main.poolBackendConfig(rocks, Main.createIDA(rocks)) shouldBe RocksDBConfig()
 
       val fsif = rocks.copy(backend = "fsif", maxObjectSize = Some(4096), segmentCount = Some(100))
@@ -795,30 +933,29 @@ class MainSuite extends CommandLineProgramTests:
       parse("--backend", "lmdb") shouldBe None
       parse("--backend", "fsif", "--max-object-size", "0", "--segment-count", "100") shouldBe None
 
-  test("create-pool --allocation-bitmaps takes 1 to 256, with --backend fsif only"):
-    val fsif = poolArgs ++ Seq("--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100")
-    def bitmaps(args: Seq[String]) = parseCmd("create-pool", args*).map(_.allocationBitmaps)
+  test("create-pool-group --allocation-bitmaps takes 1 to 256, with --backend fsif only"):
+    val fsif = groupArgs ++ Seq("--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100")
+    def bitmaps(args: Seq[String]) = parseCmd("create-pool-group", args*).map(_.allocationBitmaps)
     bitmaps(fsif) shouldBe Some(None)
     bitmaps(fsif ++ Seq("--allocation-bitmaps", "10")) shouldBe Some(Some(10))
     bitmaps(fsif ++ Seq("--allocation-bitmaps", "256")) shouldBe Some(Some(256))
     bitmaps(fsif ++ Seq("--allocation-bitmaps", "0")) shouldBe None
     bitmaps(fsif ++ Seq("--allocation-bitmaps", "257")) shouldBe None
-    bitmaps(poolArgs ++ Seq("--allocation-bitmaps", "10")) shouldBe None
-    parseCmd("create-metadata-pool", (poolArgs ++ Seq("--allocation-bitmaps", "10"))*) shouldBe None
+    bitmaps(groupArgs ++ Seq("--allocation-bitmaps", "10")) shouldBe None
 
-  test("create-pool accepts --backend fsif"):
+  test("create-pool-group accepts --backend fsif"):
     withTempDir("parse-fsif-accepted"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
-      val parsed = Main.buildParser.parse(Seq("create-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset",
+      val parsed = Main.buildParser.parse(Seq("create-pool-group", "--config", cfgs) ++ groupArgs ++ Seq(
         "--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100"), Main.Args())
       parsed.map(_.backend) shouldBe Some("fsif")
 
-  test("create-metadata-pool refuses --backend fsif"):
+  test("create-pool-group --metadata refuses --backend fsif"):
     withTempDir("parse-fsif-metadata-refused"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       val err = new java.io.ByteArrayOutputStream()
       val parsed = Console.withErr(err):
-        Main.buildParser.parse(Seq("create-metadata-pool", "--config", cfgs, "mypool", "Replication", "3", "2", "2", "myset",
+        Main.buildParser.parse(Seq("create-pool-group", "--config", cfgs) ++ groupArgs ++ Seq("--metadata",
           "--backend", "fsif", "--max-object-size", "4096", "--segment-count", "100"), Main.Args())
       parsed shouldBe None
       err.toString should include("--backend fsif is not supported for metadata pools")
@@ -883,13 +1020,15 @@ class MainSuite extends CommandLineProgramTests:
     withTempDir("parse-ida"): dir =>
       val cfgs = emptyFile(dir / "bootstrap.yaml")
       val parsed = Main.buildParser.parse(
-        Seq("create-pool", "--config", cfgs, "mypool", "Random-Access-Reed-Solomon", "5", "3", "4", "myset", "--cell-size", "128"),
+        Seq("create-pool-group", "--config", cfgs, "mygroup", "Random-Access-Reed-Solomon", "5", "3", "4", "myset", "--cell-size", "128",
+          "--purpose", "p"),
         Main.Args()).getOrElse(fail("create-pool did not parse"))
       parsed.idaType shouldBe "random-access-reed-solomon"
       parsed.cellSize shouldBe 128
       Console.withErr(OutputStream.nullOutputStream()):
         Main.buildParser.parse(
-          Seq("create-pool", "--config", cfgs, "mypool", "bogus", "5", "3", "4", "myset"), Main.Args()) shouldBe None
+          Seq("create-pool-group", "--config", cfgs, "mygroup", "bogus", "5", "3", "4", "myset", "--purpose", "p"),
+          Main.Args()) shouldBe None
 
   test("--cell-size below 8 is rejected"):
     def parse(size: String) = Console.withErr(OutputStream.nullOutputStream()):

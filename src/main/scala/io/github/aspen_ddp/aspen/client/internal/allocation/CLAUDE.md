@@ -1,7 +1,7 @@
 ### Allocation
 - Pool/group rules and the metadata layout: `common/metadata/CLAUDE.md`
 - FSIF pools use `FsifIndexAllocationStrategy`: the allocated indices are tracked in several bitmap KeyValue objects in
-  the metadata group (25 by default, `create-pool --allocation-bitmaps`, fixed at creation), each covering a contiguous
+  the metadata group (25 by default, `create-pool-group --allocation-bitmaps`, fixed at creation), each covering a contiguous
   range of the indices (`FsifIndexPartition`). Several, because stores persist the commits to one object one at a time
   whatever keys they touch. A transaction allocates from one bitmap, chosen at random, until it is full, and reads only
   those it allocates from or frees in. Bits are set/cleared in the transaction, so a deletion updates every bitmap its

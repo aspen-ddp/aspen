@@ -4,7 +4,8 @@
 # the load-test program (io.github.aspen_ddp.aspen.loadtest.LoadTest) to look for slow and hung operations.
 #
 #   scripts/stability/cluster.sh up        bootstrap host-a, add host-b and host-c with one device each, spread the
-#                                          bootstrap pool over the three devices, create load-pool
+#                                          bootstrap pool over the three devices, create pool group load-pool
+#                                          and its pool load-pool-1
 #   scripts/stability/cluster.sh load ...  run the load test; extra arguments go to "LoadTest run"
 #                                          (e.g. --duration 120 --concurrency 32)
 #   scripts/stability/cluster.sh report    summarize slow/stuck/warn/error lines from every log
@@ -116,9 +117,11 @@ cmd_up() {
   [[ $hosts_used -ge 3 ]] || die "the bootstrap pool did not spread over three hosts within 10 minutes"
   log "bootstrap pool spread over $hosts_used hosts"
 
-  log "creating load-pool (replication, width 3, read 2, write 2)"
-  run_aspen create-pool --config "$client" load-pool replication 3 2 2 bootstrap || die "create-pool failed"
-  run_aspen show-pool --config "$client" load-pool
+  log "creating pool group load-pool (replication, width 3, read 2, write 2) and its pool load-pool-1"
+  run_aspen create-pool-group --config "$client" load-pool replication 3 2 2 bootstrap \
+    --purpose "Objects of the load test" || die "create-pool-group failed"
+  run_aspen create-pool --config "$client" load-pool || die "create-pool failed"
+  run_aspen show-pool --config "$client" load-pool-1
   log "system is up"
 }
 

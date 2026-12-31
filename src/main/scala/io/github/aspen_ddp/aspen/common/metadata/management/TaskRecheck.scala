@@ -9,7 +9,7 @@ private[common] object TaskRecheck:
     * was told of, or be dropped because a pass was already running.
     *
     * Also how often a task repeats a start refused with `StartResult.CatchingUp`, which asks again whether the pool's
-    * other stores are swept. So it must stay well below the 60 s for which a completed sweep counts
+    * other stores are swept. So it must stay well below the 2 minutes for which a completed sweep counts
     * (`RepairService.SweptFor`), and the 5 minutes after which a request that nobody repeats is dropped
     * (`RequestedSweeps.AbandonedAfter`)
     */

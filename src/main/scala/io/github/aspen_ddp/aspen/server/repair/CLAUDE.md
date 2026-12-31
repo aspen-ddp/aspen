@@ -52,7 +52,7 @@
   - `SweepProgress` remembers 1024 unrepaired entries. With more, the sweep starts over after both walks
 - Requested sweeps (`RequestedSweeps`, repair-process 4.6): a host asked by `StoreSweptQuery` answers with
   `RepairService.isSwept`, on its control thread: yes if a requested sweep of the store completed within `SweptFor`
-  (60 s), itself within `RequestedSweeps.MaxSweepAge` of its first part. Otherwise it records a request (later asks join
+  (2 min), itself within `RequestedSweeps.MaxSweepAge` of its first part. Otherwise it records a request (later asks join
   it), scans the store now, and sweeps it from 30 s after the request on (`TransferSafety.SettleAfterPoolChange`,
   checked on the service's clock: the timer alone proves nothing). A false yes can cost data, a false no only time, so:
   - a request and a completed sweep belong to one `RepairTarget.loadedInstance` (the `Store` object), compared by

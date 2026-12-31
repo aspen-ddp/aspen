@@ -130,7 +130,7 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
   // ---- The request and its answer --------------------------------------------------------------------------------
 
   test("the wait before a sweep is the one a pool change needs to settle"):
-    RepairService.SweptFor shouldBe 60.seconds
+    RepairService.SweptFor shouldBe 2.minutes
     TransferSafety.SettleAfterPoolChange shouldBe 30.seconds
 
   test("the first ask scans at once and sweeps 30 s later. Then the store is swept"):
@@ -153,10 +153,10 @@ class RequestedSweepSuite extends AnyFunSuite with Matchers:
     f.tasks.advance(100.millis)
     f.parts.size shouldBe 1
 
-  test("a completed sweep counts for 60 s. Then a new request begins, with a sweep of its own"):
+  test("a completed sweep counts for 2 minutes. Then a new request begins, with a sweep of its own"):
     val f = Fixture()
     f.sweep()
-    f.tasks.advance(60.seconds)
+    f.tasks.advance(2.minutes)
     f.ask() shouldBe true
     f.parts.size shouldBe 1
     f.tasks.advance(1.milli)

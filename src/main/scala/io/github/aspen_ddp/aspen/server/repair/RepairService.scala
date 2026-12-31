@@ -12,7 +12,7 @@ import scribe.Logging
 
 import java.util.concurrent.ConcurrentHashMap
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.duration.{Duration, FiniteDuration, HOURS, SECONDS}
+import scala.concurrent.duration.{Duration, FiniteDuration, HOURS, MINUTES, SECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.Random
 import scala.util.control.NonFatal
@@ -409,8 +409,11 @@ class RepairService(client: AspenClient,
 
 object RepairService:
 
-  /** How long a completed requested sweep counts. A transfer's check asks every few seconds, so it need not be long */
-  val SweptFor: FiniteDuration = FiniteDuration(60, SECONDS)
+  /** How long a completed requested sweep counts. Under steady writes a store that has just moved can take over a
+    * minute to be swept. The pool's other stores must still count then, or each is swept again first. No longer than
+    * that needs: a network cut meanwhile goes unnoticed
+    */
+  val SweptFor: FiniteDuration = FiniteDuration(2, MINUTES)
 
   /** A store with an entry scan, a bootstrap tree sweep, or both due on this tick */
   private case class Due(storeId: StoreId, scan: Boolean, sweep: Boolean)

@@ -89,7 +89,7 @@ warn what it is waiting for, once a minute.
 
 `RepairService` keeps, per store and in memory only, the request being served and the last completed sweep. Asked "is this
 store swept?", it answers at once:
-- yes, if a requested sweep of the store completed no longer than 60 s ago, and the store has not been loaded since;
+- yes, if a requested sweep of the store completed no longer than 2 minutes ago, and the store has not been loaded since;
 - otherwise no. If no request is being served, this one is recorded: an ordinary scan runs now to work off the
   backlog, and 30 s later the sweep starts by itself, outside the 30 s tick. Later requests join it;
 - no, and nothing is started, if the store is not repairable or not owned here.
@@ -152,7 +152,7 @@ waiting for repair and asks every 5 s for up to 2 minutes, then gives up with th
   it is repaired; entries added behind the walk do not; a still-joinable entry that was reconciled does not; more
   than 1024 unrepaired entries; a load during a sweep abandons it; a young UnackedCommits entry does not hold it up.
 - Requests: a sweep never begins within 30 s of its request; loading the store voids an earlier request and sweep; a
-  completed sweep counts for 60 s; concurrent requests share one sweep.
+  completed sweep counts for 2 minutes; concurrent requests share one sweep.
 - Check: the pool moves while other stores have fresh entries; a lost request or silent host refuses; a wide pool
   proceeds without a silent store; the bootstrap pool still refuses on any entry, and on a stale tree node.
 - Callers: rebalancing and `transfer-store` go on once the sweeps are done.

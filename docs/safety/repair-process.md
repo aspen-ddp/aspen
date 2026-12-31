@@ -310,7 +310,7 @@ host answers at once, from memory:
 isSwept(S):                                       -- on the control thread: no blocking, no I/O
   S not repairable here: drop its request and completed sweep; no
   instance = the Store object loaded now          -- a new one with every load, compared by reference
-  a sweep of this instance completed <= 60 s ago, and was not too old then: yes
+  a sweep of this instance completed <= 2 min ago, and was not too old then: yes
   a request for this instance: note that it was asked about now
   none: record one at R = now (monotonic clock); scan S now, unless a scan is under way;
                                 run the sweep from R + 30 s (TransferSafety.SettleAfterPoolChange)
@@ -365,7 +365,8 @@ Two kinds of entry are too young to be repaired, and are passed over:
 - A mark that could not be written by R + 30 s is not covered. Marks are retried until they succeed, so this takes
   metadata trees that cannot be written, which the sweep can normally not read then either.
 - An ordinary miss after R may be left. The next transfer can leave its object with one copy too few.
-- So may the misses of a network cut that falls within the sweep's own 2 minutes, or within the 60 s for which it counts.
+- So may the misses of a network cut that falls within the sweep's own 2 minutes, or within the 2 minutes for which it
+  counts.
 - A store whose every full sweep takes longer than 2 minutes is never swept, and holds up its pool's transfers.
 - An unlisted object's ErrorTree entry aged between 30 s and 60 s (or whatever `minErrorEntryAgeForDeletion` is set to) is
   passed over although it may be from before R. It matters only if the object is live, so only if the finalization of its

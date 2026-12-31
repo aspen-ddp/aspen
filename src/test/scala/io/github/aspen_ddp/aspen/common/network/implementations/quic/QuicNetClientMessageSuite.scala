@@ -149,6 +149,14 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
     ch.closeFuture().await(AwaitMillis) shouldBe true
     to.handler.total shouldBe 0
 
+  test("a datagram other than a keepalive closes the connection"):
+    val to = listener(cfg = patient)
+    val ch = dial(rawClient(), endpointOf(to).port)
+    // A datagram can be lost, so more are sent until one has closed the connection
+    eventually("the connection is closed"):
+      ch.writeAndFlush(ch.alloc().buffer(3).writeBytes(Array[Byte](1, 2, 3)))
+      ch.closeFuture().await(50)
+
   test("a host drops client messages"):
     val stream = QuicTestPeer.openStream(dial(rawClient(), fx.portA))
     val request = CheckStorageDevice(fx.hostIdA, ClientId(UUID.randomUUID()),
@@ -210,6 +218,19 @@ class QuicNetClientMessageSuite extends AnyFunSuite with Matchers with BeforeAnd
     next(to) shouldBe m
     noException should be thrownBy send(from, endpointOf(to))
     from.net.peerConnectionsForTests shouldBe 0
+
+  test("a flush waits for a message on a connection another thread is still installing"):
+    val resolving = new CountDownLatch(1)
+    val from = fx.client(cfg = patient, resolve = _ =>
+      resolving.await()
+      InetAddress.getLoopbackAddress)
+    send(from, ClientEndpoint(ClientId(UUID.randomUUID()), UUID.randomUUID(), "peer.invalid", freeUdpPort()))
+    try
+      // As between a connection entering peerConnections, where other threads find it, and entering liveConnections
+      from.net.liveConnections.clear()
+      from.net.awaitPendingMessagesSent(200.millis) shouldBe false
+    finally
+      resolving.countDown()
 
   test("listening on a port in use fails clearly and leaves nothing behind"):
     // As in QuicNetFlushSuite: every thread the failed net starts inherits this ThreadGroup

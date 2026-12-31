@@ -262,7 +262,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     loops.toSeq.zipWithIndex.map((loop, i) => (s"quic event loop $i", loop))
 
   /** Outbound connections, and inbound ones until they close. Membership is how `closeForTests` finds them. */
-  private val liveConnections = ConcurrentHashMap.newKeySet[QuicConnection]()
+  private[quic] val liveConnections = ConcurrentHashMap.newKeySet[QuicConnection]()
   private val inboundConnections = ConcurrentHashMap.newKeySet[QuicConnection]()
 
   /** The outbound connection to each client we send `ClientMessage`s to. An entry goes when its connection closes */
@@ -412,7 +412,10 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
           val size = buf.readableBytes()
           buf.release()
           unexpectedDatagramCount.incrementAndGet()
-          logger.warn(s"Discarding an unexpected QUIC datagram of $size bytes from ${remoteOf(ctx.channel())}")
+          if conn.peerClient then
+            rejectPeer(conn, s"unexpected datagram of $size bytes")
+          else
+            logger.warn(s"Discarding an unexpected QUIC datagram of $size bytes from ${remoteOf(ctx.channel())}")
         case other => ctx.fireChannelRead(other)
 
     override def exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable): Unit =
@@ -700,8 +703,8 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     * covered only if the connection it went to already exists at the snapshot. If the send that the lookup
     * completion triggered has not yet created its connection by then (the resolution and the dial race the
     * snapshot), that message is not waited for. Similarly a message whose sender is between installing a new
-    * connection on its host entry and registering it may be missed, though connections on resolved host entries are
-    * included directly to narrow that window.
+    * connection on its host entry and registering it may be missed, though connections on resolved host entries
+    * and those to peer clients are included directly to narrow that window.
     *
     * Must not be called on one of this plugin's event loops: that would block the loop the barriers need.
     *
@@ -727,6 +730,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
         if c != null then
           conns.put(c, ())
       clientRouteMap.values().forEach(c => conns.put(c, ()))
+      peerConnections.values().forEach(c => conns.put(c, ()))
 
       val barriers = conns.keySet().asScala.toList.map(_.postBarrier())
       barriers.forall: b =>

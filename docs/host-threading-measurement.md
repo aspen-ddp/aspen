@@ -123,6 +123,9 @@ this section, the follow-up supersedes them.
 
 ### What was run
 
+Note: this run predates pool groups. `add-pool-to-group` no longer exists, and `create-pool` now takes only the name of
+a pool group. To repeat the run, see "Storage Pools and Pool Groups" in `Operation.md`.
+
 Same hardware as the runs above (24 CPUs, NVMe, every store directory on one filesystem) and the same jobs
 (`scripts/amoebadisk-e2e/smoke.fio`: the `randrw-verify` and `seqwrite` jobs, 60 s each, time based), through the real
 path: `aspen vdisk-server` (always the `device-threads` build) -> TCMU -> iSCSI loopback -> ext4 -> fio. Not run: the

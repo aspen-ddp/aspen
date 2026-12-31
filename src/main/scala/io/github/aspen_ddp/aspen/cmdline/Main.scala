@@ -2366,6 +2366,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       allocationGroups.zipWithIndex.foreach:
         case ((name, progress), 0) => lines += field("Allocation Groups", row(name, progress))
         case ((name, progress), _) => lines += " " * 21 + row(name, progress)
+    lines += field("Pool Updates", if group.updateTaskRunning then "running" else "not running")
     if pools.isEmpty then
       lines += field("Pools", "none")
     else

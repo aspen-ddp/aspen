@@ -258,6 +258,7 @@ class MainSuite extends CommandLineProgramTests:
         |  Metadata Group:    aspen-default-storage-pool-metadata
         |  Device Set:        hdd-2026          2 of 3 pools moved
         |  Allocation Groups: app-files         3 of 3 pools added
+        |  Pool Updates:      running
         |  Pools:
         |    file-content-1   hdd-2026
         |    file-content-2   hdd-2026
@@ -284,6 +285,10 @@ class MainSuite extends CommandLineProgramTests:
 
     val unassigned = showFileContent(pools, fileContent.copy(allocationGroups = Nil))
     unassigned should include ("  Allocation Groups: app-files         being removed, 2 of 3 pools still in it\n")
+
+  test("formatPoolGroupState shows that nothing is updating pools that still differ"):
+    val pools = List(fileContentPool(1), fileContentPool(2, set = oldSet))
+    showFileContent(pools, fileContent.copy(updateTaskRunning = false)) should include ("\n  Pool Updates:      not running\n")
 
   test("formatPoolGroupState says a group with no pools has none"):
     val out = showFileContent(Nil, fileContent.copy(pools = Nil))

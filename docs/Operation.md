@@ -538,6 +538,15 @@ The command prints the new pool's name and UUID. Pools are named after their poo
 `index-content-1`, `index-content-2` and so on. A new pool has the pool group's settings, is placed on its device set,
 and belongs to all of its allocation groups from the start.
 
+The pool's DataStores are created by the hosts shortly after the command returns, but allocations may already choose
+the pool. One that does waits: a missing DataStore doesn't answer, and the client repeats its request for about 20
+seconds. It succeeds if enough DataStores to meet the write threshold are created in that time. Otherwise it fails
+with an unknown outcome, and applications that retry such transactions try again. Therefore check a new pool after
+creating it: `show-pool <pool>` lists the devices of its DataStores, and `show-device <device-uuid>` shows the state of
+each DataStore on a device. The state is `Initializing` until the DataStore has been created, and then becomes `Active`.
+If it stays at `Initializing`, check that the device's host is running. A running host that missed the request creates
+the DataStore at its hourly check.
+
 When the pools start filling up, run the same command again. New allocations start using the new pool within about 20
 seconds, and favor it while it is emptier than the others.
 
@@ -597,6 +606,11 @@ updated in the background, even if hosts restart in the meantime. That work may 
 **Unassigning only stops new allocations.** The objects already in the pools stay where they are and remain in use.
 Clients cache the allocation group, so they may keep allocating from a pool for about 20 seconds after it was removed.
 
+**Don't unassign the last pool group of an allocation group that is still in use.** Once its pools are removed there is
+nothing left to allocate from, and every allocation from it fails until another pool group with at least one pool is
+assigned. Assign the replacement first. This matters most for `aspen-default-storage-pool-metadata`: see
+[Metadata Pools](#metadata-pools).
+
 ### Moving a Pool Group to Other Devices
 
 To move all pools of a pool group to another device set, from old hardware to new for example, create the set, add
@@ -629,6 +643,7 @@ Pool Group: file-content
   Metadata Group:    aspen-default-storage-pool-metadata
   Device Set:        hdd-2026          1 of 3 pools moved
   Allocation Groups: app-files         3 of 3 pools added
+  Pool Updates:      running
   Pools:
     file-content-1   hdd-2026
     file-content-2   hdd, moving to hdd-2026
@@ -640,13 +655,25 @@ A pool is counted as moved only once all of its DataStores have moved. The pools
 `Migration: InProgress` for the pool that is moving, and its list of devices changes as the DataStores move. Don't
 choose another set just because the count hasn't changed for a while.
 
+`Pool Updates` tells whether Aspen is still working on bringing the pools into line with the pool group, for
+allocation groups as well as for devices. It reads `running` from the moment a change is recorded until every pool has
+followed, also while the work waits to start or can't make progress. `not running` is normal when all pools are up to
+date. If it reads `not running` although some are not, nothing is working on them. The next change to the pool group's
+allocation groups or device set starts the work again, for all of its pools.
+
 If a pool can't move, it keeps trying and the pools after it wait. There are two common reasons:
 
 * **The new devices are full.** Make room by adding devices to the set, or choose another set by running
   `move-pool-group-to-set` again. That is allowed at any time, and may also name the original set. Pools that have
   already moved then move again.
-* **Some of the pool's DataStores are offline.** The pool may be unable to spare any more until their hosts are back.
-  Adding devices or choosing another set doesn't help. Bring the hosts back, and the move continues on its own.
+* **Some of the pool's DataStores are offline.** The pool may be unable to spare any more until they are back. Choosing
+  another set doesn't help. The move continues on its own once the cause is dealt with:
+  * **A host is down.** Bring it back.
+  * **A device has failed or is hung.** Bringing hosts back doesn't help. If its data can't be recovered, declare it
+    failed, and Aspen rebuilds its DataStores on other devices. See
+    [Failed and Hung Devices](#failed-and-hung-devices).
+  * **DataStores are being rebuilt.** `show-device` shows them as Rebuilding, on their new device. Wait until they are
+    Active. They are rebuilt in the set the pool is moving to, which needs enough free space for them.
 
 ### Using Different Settings
 
@@ -695,6 +722,12 @@ aspen create-pool fast-metadata
 `aspen-default-storage-pool-metadata` has no size limit and accepts only pools without one. Separate metadata groups
 may be created with `create-allocation-group --metadata`, for example to keep the metadata of a site's pools at that
 site. Metadata pools can only join metadata groups and ordinary pools can only join ordinary groups.
+
+**Never leave `aspen-default-storage-pool-metadata` without pools.** Unassigning `aspen-metadata` from it, when no other
+pool group with pools is assigned, makes `create-pool` fail for every pool group that uses it, and the trees of existing
+pools can't grow either. This lasts until another metadata pool group that has a pool is assigned. To replace
+`aspen-metadata`, first assign the new pool group, create a pool in it, and wait until `show-pool-group` shows the pool
+as added. The same applies to any other metadata group.
 
 Protect metadata pools at least as well as the pools that depend on them. Without its metadata, a pool can't
 record new allocations or rebuild a lost DataStore.

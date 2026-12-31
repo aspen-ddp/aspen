@@ -61,6 +61,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
   // drift.
   val CheckStorageDevicesPeriod: Duration = Duration(1, HOURS)
 
+  /** How long create-pool waits to read the new pool's name */
+  private val PoolNameTimeout: Duration = Duration(5, SECONDS)
+
   /** How long transfer-store waits for the hosts' online state before giving up on the safety check. */
   val LivenessTimeout: Duration = Duration(10, SECONDS)
 
@@ -313,12 +316,12 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         action((x, c) => c.copy(deviceSetName = x)),
 
       opt[String]("purpose").valueName("<text>").required().
-        text("What the pools of this group are for (required)").
+        text("What the pools of this pool group are for (required)").
         validate(x => if x.isBlank then failure("--purpose must not be blank") else success).
         action((x, c) => c.copy(purpose = x)),
 
       opt[String]("allocation-group").valueName("<name>").unbounded().
-        text("Allocation group that every pool of this group joins. May be repeated").
+        text("Name or UUID of an allocation group that every pool of this pool group joins. May be repeated").
         action((x, c) => c.copy(allocationGroupRefs = c.allocationGroupRefs :+ x)),
 
       opt[Unit]("metadata").
@@ -326,7 +329,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         action((_, c) => c.copy(metadataPools = true)),
 
       opt[String]("metadata-group").valueName("<group-name>").
-        text("Metadata allocation group that supplies the pools' metadata trees (default: the system default group)").
+        text("Name or UUID of the metadata allocation group that supplies the pools' metadata trees " +
+          "(default: the system's default one)").
         action((x, c) => c.copy(metadataGroup = Some(x))),
 
       cellSizeOption(p),
@@ -398,7 +402,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     clientArgs(p) ::: List(
       poolGroupArg(p),
 
-      arg[String]("<text>").text("What the pools of this group are for").
+      arg[String]("<text>").text("What the pools of this pool group are for").
         validate(x => if x.isBlank then failure("The purpose must not be blank") else success).
         action((x, c) => c.copy(purpose = x)),
     )
@@ -666,7 +670,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         create_pool_group(c.session, c.newPoolGroupName, c.purpose, ida, c.deviceSetName, c.maximumStoreSize,
           c.maxSliceSize, poolBackendConfig(c, ida), c.metadataGroup, c.allocationGroupRefs, c.metadataPools,
           c.allocationBitmaps)),
-    Command("create-pool", "Creates the next pool of a pool group, with the group's settings and assignments",
+    Command("create-pool", "Creates the next pool of a pool group, with the pool group's settings and assignments",
       createPoolArgs,
       c => create_pool(c.session, c.poolGroupRef)),
     Command("assign-pool-group", "Assigns a pool group to an allocation group: all its pools join it",
@@ -1249,7 +1253,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
   /** The message for an allocation group that would not accept the pools of a pool group, if `cause` says so.
     * `allocationGroups` are those asked for: the error doesn't say which of them refused.
     */
-  private def membershipError(cause: Throwable, poolGroup: String, allocationGroups: List[String]): Option[String] =
+  private[cmdline] def membershipError(cause: Throwable, poolGroup: String, allocationGroups: List[String]): Option[String] =
     val reason = cause match
       case e: AllocationGroupState.MemberIDAMismatch =>
         def shown(ida: Option[IDA]) = ida.fold("none")(formatIda)
@@ -1306,7 +1310,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         case e: EntityNotFound => println(s"Error: ${e.getMessage}")
         case _: AspenClient.NotAMetadataGroup =>
           println(s"Error: allocation group '${metadataGroupRef.getOrElse("(default)")}' is not a metadata group")
-        case e => println(s"Error creating pool group: ${e.getMessage}")
+        case e => println(s"Error creating pool group: ${failureReason(e)}")
 
     awaitAndReport(f):
       case Success(groupId) =>
@@ -1315,6 +1319,21 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         println("******************************************")
         println(s"Create its pools with: create-pool $name")
       case Failure(err) => reportError(err)
+
+  private[cmdline] def createPoolErrorMessage(cause: Throwable, poolGroup: String): String = cause match
+    case e: EntityNotFound => s"Error: ${e.getMessage}"
+    case e: AspenClient.BootstrapPoolGroupIsFull => s"Error: ${e.getMessage}"
+    case _: KeyAlreadyExists =>
+      s"Error: pool group '$poolGroup' can't create a pool: the name of its next pool is already taken"
+    case e => s"Error creating storage pool: ${failureReason(e)}"
+
+  /** What an error says, or its kind if it has no message, as many of the client's don't */
+  private[cmdline] def failureReason(cause: Throwable): String =
+    Option(cause.getMessage).getOrElse(cause.getClass.getSimpleName)
+
+  /** A new pool's name, or None if it can't be read within `limit` */
+  private[cmdline] def nameWithin(read: Future[String], limit: Duration): Option[String] =
+    Try(Await.result(read, limit)).toOption
 
   def create_pool(session: ClientSession, poolGroupRef: String): Int =
 
@@ -1329,18 +1348,17 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     val f = for
       group <- findPoolGroup(client, poolGroupRef)
       poolId <- client.createStoragePool(group.groupId)
-      // Best effort: the pool exists now, whether or not its name can be read back
-      name <- optName(client.getStoragePoolState(poolId))(_.name)
-    yield (poolId, name)
+    yield poolId
 
     awaitAndReport(f):
-      case Success((poolId, name)) =>
+      case Success(poolId) =>
+        // Best effort: the pool exists now, so its id is printed and the command succeeds whether or not its name
+        // can be read back
+        val name = nameWithin(client.getStoragePoolState(poolId).map(_.name), PoolNameTimeout)
         println("******************************************")
         println(s"* New Pool Created: ${name.getOrElse("(name unavailable)")} ${poolId.uuid}")
         println("******************************************")
-      case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
-      case Failure(e: AspenClient.BootstrapPoolGroupIsFull) => println(s"Error: ${e.getMessage}")
-      case Failure(e) => println(s"Error creating storage pool: ${e.getMessage}")
+      case Failure(e) => println(createPoolErrorMessage(e, poolGroupRef))
 
   def assign_pool_group(session: ClientSession,
                         poolGroupRef: String,
@@ -1378,7 +1396,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
           case None => err match
             case e: EntityNotFound => println(s"Error: ${e.getMessage}")
             case e =>
-              println(s"Error ${if assign then "assigning" else "unassigning"} pool group: ${e.getMessage}")
+              println(s"Error ${if assign then "assigning" else "unassigning"} pool group: ${failureReason(e)}")
 
   def move_pool_group_to_set(session: ClientSession, poolGroupRef: String, setRef: String): Int =
 
@@ -1402,7 +1420,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
           "existing pools are moved in the background, one at a time.")
         println(s"Track progress with: show-pool-group $groupName")
       case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
-      case Failure(e) => println(s"Error moving pool group: ${e.getMessage}")
+      case Failure(e) => println(s"Error moving pool group: ${failureReason(e)}")
 
   def set_pool_group_purpose(session: ClientSession, poolGroupRef: String, purpose: String): Int =
 
@@ -1422,7 +1440,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     awaitAndReport(f):
       case Success(groupName) => println(s"Purpose of pool group '$groupName' changed")
       case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
-      case Failure(e) => println(s"Error changing the purpose of pool group '$poolGroupRef': ${e.getMessage}")
+      case Failure(e) => println(s"Error changing the purpose of pool group '$poolGroupRef': ${failureReason(e)}")
 
   def create_device_set(session: ClientSession,
                         name: String,
@@ -2283,8 +2301,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     * @param pools the states of the group's pools, in the group's order
     * @param allocationGroupNames names of the allocation groups; one that is missing is shown by its UUID
     * @param setNames names of the device sets; likewise
-    * @param stillIn for a migrating pool, the sets outside its target that its stores are still in. A migrating pool's
-    *                state names only its target
+    * @param stillIn for a migrating pool, the sets outside the pool group's that its stores are in. A migrating pool's
+    *                state names only the set it is moving to
     */
   private[cmdline] def formatPoolGroupState(group: StoragePoolGroupState,
                                             pools: List[StoragePoolState],
@@ -2525,22 +2543,31 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     Future.sequence(ids.map(id => optName(client.getStoragePoolGroupState(id))(_.name).map(_.map(id -> _)))).
       map(_.flatten.toMap)
 
-  /** The device sets outside `pool`'s own that hold some of its stores, as a migrating pool's do. Best effort: empty
-    * if they can't be read
+  /** The device sets outside `target`, its pool group's set, that hold some of `pool`'s stores, as a migrating pool's
+    * do. `target` need not be the pool's own set: the group may have moved again since the pool's migration started.
+    * Best effort: a device or set that can't be read is left out
+    *
+    * @param device,set read a device and a device set
     */
-  private def setsStillHolding(client: AspenClient, pool: StoragePoolState)
-                              (using ExecutionContext): Future[List[StorageDeviceSetId]] =
+  private[cmdline] def setsStillHolding(pool: StoragePoolState,
+                                        target: StorageDeviceSetId,
+                                        device: StorageDeviceId => Future[StorageDeviceState],
+                                        set: StorageDeviceSetId => Future[StorageDeviceSetState])
+                                       (using ExecutionContext): Future[List[StorageDeviceSetId]] =
     def within(setId: StorageDeviceSetId): Future[Boolean] =
-      if setId == pool.storageDeviceSet then
+      if setId == target then
         Future.successful(true)
       else
-        client.getStorageDeviceSetState(setId).flatMap(_.parent.fold(Future.successful(false))(within))
+        set(setId).flatMap(_.parent.fold(Future.successful(false))(within))
 
-    (for
-      devices <- Future.sequence(pool.stores.toList.map(e => client.getStorageDeviceState(e.storageDeviceId)))
-      sets = devices.map(_.storageDeviceSet).distinct
-      inside <- Future.sequence(sets.map(within))
-    yield sets.zip(inside).collect { case (set, false) => set }).recover { case _ => Nil }
+    // The set of one store's device, if it is outside the target
+    def outside(entry: StoragePoolState.StoreEntry): Future[Option[StorageDeviceSetId]] =
+      (for
+        state <- device(entry.storageDeviceId)
+        inside <- within(state.storageDeviceSet)
+      yield Option.unless(inside)(state.storageDeviceSet)).recover { case _ => None }
+
+    Future.sequence(pool.stores.toList.map(outside)).map(_.flatten.distinct)
 
   def list_pool_groups(session: ClientSession): Int =
     configureLogging()
@@ -2557,7 +2584,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         val width = groups.map(_.name.length).max
         println("Pool Groups")
         groups.foreach(g => println(s"  ${g.name.padTo(width, ' ')}  ${g.groupId.uuid}  ${g.purpose}"))
-      case Failure(err) => println(s"Error listing pool groups: ${err.getMessage}")
+      case Failure(err) => println(s"Error listing pool groups: ${failureReason(err)}")
 
   def show_pool_group(session: ClientSession, ref: String): Int =
     configureLogging()
@@ -2569,7 +2596,9 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       group <- findPoolGroup(client, ref)
       pools <- Future.sequence(group.pools.map(client.getStoragePoolState))
       migrating = pools.filter(_.migration.exists(_.status == StoragePoolState.MigrationStatus.InProgress))
-      stillIn <- Future.sequence(migrating.map(p => setsStillHolding(client, p).map(p.poolId -> _)))
+      stillIn <- Future.sequence(migrating.map: p =>
+        setsStillHolding(p, group.storageDeviceSet, client.getStorageDeviceState, client.getStorageDeviceSetState).
+          map(p.poolId -> _))
       allocationGroupIds = (group.allocationGroups ++ group.metadataGroup ++
         pools.flatMap(_.allocationGroups).map(AllocationGroupId(_))).distinct
       allocationGroupNames <- Future.sequence(allocationGroupIds.map: id =>
@@ -2582,7 +2611,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     awaitAndReport(f):
       case Success(text)              => println(text)
       case Failure(e: EntityNotFound) => println(s"Error: ${e.getMessage}")
-      case Failure(err)               => println(s"Error showing pool group: ${err.getMessage}")
+      case Failure(err)               => println(s"Error showing pool group: ${failureReason(err)}")
 
   def show_host(session: ClientSession, ref: String): Int =
     configureLogging()

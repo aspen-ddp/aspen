@@ -11,6 +11,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.util.YamlFormat
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists}
 import io.github.aspen_ddp.aspen.common.network.tls.{CertificateVerifier, Pem}
 import io.github.aspen_ddp.aspen.server.crl.AdmissionTier
 import io.github.aspen_ddp.aspen.server.{HostConfig, StorageDeviceManager, StoreConfig, UserJarLoader}
@@ -20,8 +21,8 @@ import org.yaml.snakeyaml.parser.ParserException
 
 import java.util.UUID
 import java.util.concurrent.TimeoutException
-import scala.concurrent.{Await, Future}
-import scala.concurrent.duration.{DAYS, Duration, DurationInt, HOURS, MINUTES, SECONDS}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.{DAYS, Duration, DurationInt, HOURS, MILLISECONDS, MINUTES, SECONDS}
 
 class MainSuite extends CommandLineProgramTests:
 
@@ -212,7 +213,6 @@ class MainSuite extends CommandLineProgramTests:
   private val settingArgs = Seq("mygroup", "Replication", "3", "2", "2", "myset")
   private val groupArgs = settingArgs ++ Seq("--purpose", "Test objects")
 
-
   private def parseCmd(cmd: String, args: String*): Option[Main.Args] = parseClientCommand(Main, cmd, args*)
 
   //--- Pool groups -----------------------------------------------------------------------
@@ -314,6 +314,87 @@ class MainSuite extends CommandLineProgramTests:
     val set = StorageDeviceSetState(newSet, "hdd-2026", 0, None, Nil, Nil, Nil, poolGroups = List(fileContentId))
     Main.formatDeviceSetState(set, None, names) should include (s"Pool Groups:\n    file-content (${uuid(3)})")
     Main.formatDeviceSetState(set.copy(poolGroups = Nil), None, names) should include ("Pool Groups:    none")
+
+  //--- Where a migrating pool's stores are ------------------------------------------------
+
+  private val setA = StorageDeviceSetId(uuid(10))
+  private val setB = StorageDeviceSetId(uuid(11))
+  private val setC = StorageDeviceSetId(uuid(12))
+  private val levelOne = StorageDeviceSetId(uuid(13))
+  private val childOfLevelOne = StorageDeviceSetId(uuid(14))
+
+  private val deviceSets = List(
+    StorageDeviceSetState(setA, "a", 0, None, Nil, Nil, Nil),
+    StorageDeviceSetState(setB, "b", 0, None, Nil, Nil, Nil),
+    StorageDeviceSetState(setC, "c", 0, None, Nil, Nil, Nil),
+    StorageDeviceSetState(levelOne, "level-one", 1, None, Nil, List(childOfLevelOne), Nil),
+    StorageDeviceSetState(childOfLevelOne, "child", 0, Some(levelOne), Nil, Nil, Nil)
+  ).map(s => s.setId -> s).toMap
+
+  /** The sets reported for a migrating pool on `poolSet` whose stores are on devices of `storeSets`, when its pool
+    * group is on `target`. A store on `None` has a device that can't be read
+    */
+  private def stillHolding(poolSet: StorageDeviceSetId, target: StorageDeviceSetId,
+                           storeSets: Option[StorageDeviceSetId]*): List[StorageDeviceSetId] =
+    val hostId = HostId(uuid(20))
+    val devices = storeSets.zipWithIndex.map((set, i) => StorageDeviceId(uuid(30 + i)) -> set).toList
+    val pool = fileContentPool(1, set = poolSet, migration = moving(StoragePoolState.MigrationStatus.InProgress)).
+      copy(stores = devices.map((id, _) => StoragePoolState.StoreEntry(hostId, id)).toArray)
+    val byId = devices.toMap
+    def device(id: StorageDeviceId) = byId(id) match
+      case Some(set) => Future.successful(StorageDeviceState(id, hostId, 0L, 0L, Map.empty, set))
+      case None => Future.failed(java.util.NoSuchElementException(s"no device $id"))
+    Await.result(
+      Main.setsStillHolding(pool, target, device, id => Future.successful(deviceSets(id)))(using ExecutionContext.parasitic),
+      Duration(1, SECONDS))
+
+  test("setsStillHolding names the level 0 sets outside the pool group's"):
+    stillHolding(setB, setB, Some(setA), Some(setB), Some(setA)) shouldBe List(setA)
+    stillHolding(setB, setB, Some(setB), Some(setB)) shouldBe Nil
+
+  test("setsStillHolding counts the devices of a level 1 set's child sets as inside it"):
+    stillHolding(levelOne, levelOne, Some(childOfLevelOne), Some(setA), Some(childOfLevelOne)) shouldBe List(setA)
+
+  test("setsStillHolding leaves out only the device it can't read"):
+    stillHolding(setB, setB, Some(setA), None, Some(setB)) shouldBe List(setA)
+
+  test("setsStillHolding compares with the pool group's set when the group has moved again"):
+    // Moving from a to b when the group was sent on to c, and when it was sent back to a
+    stillHolding(setB, setC, Some(setA), Some(setB), Some(setB)) shouldBe List(setA, setB)
+    stillHolding(setB, setA, Some(setA), Some(setB), Some(setB)) shouldBe List(setB)
+
+  //--- Failure messages -------------------------------------------------------------------
+
+  test("create-pool says when the name of the next pool is taken"):
+    Main.createPoolErrorMessage(new KeyAlreadyExists(Key("x")), "file-content") shouldBe
+      "Error: pool group 'file-content' can't create a pool: the name of its next pool is already taken"
+
+  test("a failure without a message is described by its kind, never as null"):
+    Main.failureReason(new KeyAlreadyExists(Key("x"))) shouldBe "KeyAlreadyExists"
+    Main.failureReason(RuntimeException("disk on fire")) shouldBe "disk on fire"
+    Main.createPoolErrorMessage(RuntimeException(), "file-content") shouldBe
+      "Error creating storage pool: RuntimeException"
+
+  test("reading a new pool's name gives up after its limit, so the pool's id can still be printed"):
+    Main.nameWithin(Promise[String]().future, Duration(10, MILLISECONDS)) shouldBe None
+    Main.nameWithin(Future.failed(RuntimeException("unreadable")), Duration(1, SECONDS)) shouldBe None
+    Main.nameWithin(Future.successful("file-content-1"), Duration(1, SECONDS)) shouldBe Some("file-content-1")
+
+  test("membershipError explains each way an allocation group refuses a pool group"):
+    def explain(cause: Throwable, groups: String*) = Main.membershipError(cause, "file-content", groups.toList)
+    val id = uuid(3)
+    explain(AllocationGroupState.MemberIDAMismatch(id, Some(Replication(5, 4)), Some(Replication(3, 2))), "gold") shouldBe
+      Some("Error: allocation group 'gold' does not accept pool group 'file-content': " +
+        "its IDA Replication 5/3/4 is not the required Replication 3/2/2")
+    explain(AllocationGroupState.MemberLimitIncompatible(id, None, Some(4096)), "gold") shouldBe
+      Some("Error: allocation group 'gold' does not accept pool group 'file-content': " +
+        "its pools' maxSliceSize is unlimited, the allocation group's is 4096")
+    explain(AllocationGroupState.MetadataMembershipMismatch(id, true, false), "gold", "silver") shouldBe
+      Some("Error: one of the allocation groups 'gold', 'silver' does not accept pool group 'file-content': " +
+        "a metadata pool group can only be assigned to metadata allocation groups")
+    explain(AllocationGroupState.MetadataMembershipMismatch(id, false, true), "trees").get should include(
+      "only a metadata pool group can be assigned to a metadata allocation group")
+    explain(RuntimeException("other"), "gold") shouldBe None
 
   test("event-log parses its options as HLC bounds, a type and a limit"):
     val bare = parseCmd("event-log").getOrElse(fail("event-log did not parse"))
@@ -1022,7 +1103,7 @@ class MainSuite extends CommandLineProgramTests:
       val parsed = Main.buildParser.parse(
         Seq("create-pool-group", "--config", cfgs, "mygroup", "Random-Access-Reed-Solomon", "5", "3", "4", "myset", "--cell-size", "128",
           "--purpose", "p"),
-        Main.Args()).getOrElse(fail("create-pool did not parse"))
+        Main.Args()).getOrElse(fail("create-pool-group did not parse"))
       parsed.idaType shouldBe "random-access-reed-solomon"
       parsed.cellSize shouldBe 128
       Console.withErr(OutputStream.nullOutputStream()):

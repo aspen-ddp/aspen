@@ -64,6 +64,9 @@
 - A registered id fails registration with `KeyAlreadyExists`. An unknown id is no failure of an unregistration, which
   then stages nothing and pins nothing. That, and a None from `getDurableServiceState`, is confirmed with a settled read,
   as in the name registries. The owning host stops a removed service at its next scan
+- `sendServiceMessage` is best-effort and caches the host of a claimed service for 5 s per client (`serviceHosts` in
+  `BaseAspenClient`), so frequent messages do not load the services tree. For up to 5 s after a service moves, messages
+  may go to its old host and be lost, so services also poll. `getServiceHost` is not cached
 
 ### Gossip
 - `sendGossip(messageType, data)` and `registerGossipListener(GossipListener)`: small (8 KiB) best-effort messages to

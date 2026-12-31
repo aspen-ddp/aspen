@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventFactory, EventLogE
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.tls.{CertificateAuthority, Pem}
-import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientMessage, ClientResponse, HostMessage, HostResponse, ServiceMessage}
+import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientMessage, ClientResponse, HostMessage, HostResponse}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -1081,12 +1081,16 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     catch
       case t: Throwable => logger.debug(s"Failed to send best-effort host message $msg: $t")
 
-  def sendServiceMessage(serviceUUID: UUID, encodedContent: Array[Byte]): Future[Unit] =
-    given ExecutionContext = clientContext
-    getServiceHost(serviceUUID).map:
-      case Some(hostId) =>
-        sendHostMessage(ServiceMessage(hostId, clientId, serviceUUID, encodedContent))
-      case None => ()
+  /** Sends a message to a DurableService, on the host that claimed it. Best-effort: the message can be lost, and the
+   *  sender is not told, so the service must also poll for what its messages announce. A message to a service that is not
+   *  registered, or that no host has claimed yet, is dropped.
+   *
+   *  The client remembers a service's host for 5 s, so that frequent messages do not each read the services tree. After
+   *  a service moves, messages may therefore go to its old host for up to 5 s and be lost.
+   *
+   *  The Future completes once the message is handed to the network. It fails if the service's host cannot be looked up
+   */
+  def sendServiceMessage(serviceUUID: UUID, encodedContent: Array[Byte]): Future[Unit]
 
   /** Stages the registration of a DurableService into the caller's transaction, and yields the pointer to its state
    *  object: a KeyValueObject allocated in the bootstrap pool, holding `initialState`. Once the transaction commits, a
@@ -1252,6 +1256,7 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     typeRegistry.getType[RegisteredTypeFactory](e.typeUUID).collect:
       case f: EventFactory => f.createEvent(e)
 
+  /** The host that claimed the service, always read from the services tree. None if it is unknown or unclaimed */
   private[aspen] def getServiceHost(serviceUUID: UUID): Future[Option[HostId]]
 
   private[aspen] def setSystemAttribute(key: String, value: String): Unit

@@ -1,5 +1,7 @@
 package io.github.aspen_ddp.aspen.client.internal
 
+import com.github.benmanes.caffeine.cache.Ticker
+import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition, PoolObjectAllocator}
 import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig}
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
@@ -46,6 +48,9 @@ object BaseAspenClient:
   /** How long `isStoreSwept` waits for the host's answer before it gives false */
   val StoreSweptTimeout: FiniteDuration = 5.seconds
 
+  /** How long `sendServiceMessage` uses the host it found for a service */
+  private val ServiceHostCacheDuration: FiniteDuration = 5.seconds
+
 /** Shared implementation for all AspenClient implementations.
   *
   * Everything that SimpleAspenClient and TestNetwork.TClient have in common lives here.
@@ -53,6 +58,8 @@ object BaseAspenClient:
   * to a small set of "dials":
   *   - constructor parameters that can be built without `this` (driver factories)
   *   - the abstract members below (`resolveIda`, `runCreate`)
+  *
+  * @param ticker the clock by which the cached hosts of services expire
   */
 abstract class BaseAspenClient(
     val executionContext: ExecutionContext,
@@ -63,7 +70,8 @@ abstract class BaseAspenClient(
     readDriverFactory: ReadDriver.Factory,
     txDriverFactory: ClientTransactionDriver.Factory,
     userTypeFactories: List[RegisteredTypeFactory],
-    override val slowOps: SlowOpPolicy = SlowOpPolicy.Default) extends AspenClient:
+    override val slowOps: SlowOpPolicy = SlowOpPolicy.Default,
+    ticker: Ticker = Ticker.systemTicker()) extends AspenClient:
 
   given ec: ExecutionContext = executionContext
 
@@ -1190,6 +1198,25 @@ abstract class BaseAspenClient(
       case Some(vs) =>
         val entry = ServiceEntry.decode(vs.value.bytes)
         if entry.isClaimed then Some(HostId(entry.hostId)) else None
+
+  /** The lookups of services' hosts, for sendServiceMessage. Messages sent during a lookup share it. One that fails or
+    * finds no host is removed as it completes. Not an AsyncCache: that removes them later, on another thread */
+  private val serviceHosts: Cache[UUID, Future[Option[HostId]]] =
+    Scaffeine().expireAfterWrite(BaseAspenClient.ServiceHostCacheDuration).ticker(ticker)
+      .build[UUID, Future[Option[HostId]]]()
+
+  override def sendServiceMessage(serviceUUID: UUID, encodedContent: Array[Byte]): Future[Unit] =
+    given ExecutionContext = clientContext
+    // The lookup starts in a task of its own, as the cache holds a lock while it runs this function
+    val lookup = serviceHosts.get(serviceUUID, id => Future.unit.flatMap(_ => getServiceHost(id)))
+    lookup.transform: result =>
+      if result.toOption.flatten.isEmpty then
+        serviceHosts.asMap().remove(serviceUUID, lookup)
+      result
+    .map:
+      case Some(hostId) =>
+        sendHostMessage(ServiceMessage(hostId, clientId, serviceUUID, encodedContent))
+      case None => ()
 
   /** The services tree read with settled reads, to confirm that a service is not registered (as Registry.get does) */
   private lazy val settledServicesTkvl =

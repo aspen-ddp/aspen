@@ -1,26 +1,35 @@
 package io.github.aspen_ddp.aspen.client
 
+import com.github.benmanes.caffeine.cache.Ticker
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, LaggingStores, PinAudit, TestNetwork}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, SinglePoolNodeAllocator, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
-import io.github.aspen_ddp.aspen.common.network.Read
+import io.github.aspen_ddp.aspen.common.metadata.HostId
+import io.github.aspen_ddp.aspen.common.network.{Read, ServiceMessage}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Insert, Key, KeyAlreadyExists, KeyValueObjectPointer,
   ObjectId, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
 
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
-/** AspenClient's registration of DurableServices in the caller's transaction. No host here runs an executor, so nothing
-  * claims the services
+/** AspenClient's registration of DurableServices in the caller's transaction, and its messages to them. No host here runs
+  * an executor, so nothing claims the services but the tests
   */
 class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
 
   private given ExecutionContext = executionContext
 
-  // For LaggingStores
-  override def testHostOptions: TestNetwork.HostOptions = TestNetwork.HostOptions(clientStatusCache = true)
+  // The client's clock for cached hosts of services. Only the tests move it
+  private val clientNanos = new AtomicLong(0)
+  private val clientTicker: Ticker = () => clientNanos.get
+
+  // The status cache is for LaggingStores
+  override def testHostOptions: TestNetwork.HostOptions =
+    TestNetwork.HostOptions(clientStatusCache = true, clientTicker = clientTicker)
 
   private val typeUUID = UUID.fromString("5e0c1f0a-52b4-4c55-9d2c-3d5f0a1b7c11")
   private val stateKey = Key("state")
@@ -253,3 +262,100 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
       found <- finding
     yield
       found shouldBe defined
+
+  private val message = Array[Byte](4, 5, 6)
+
+  private def setEntry(serviceUUID: UUID, encoded: Array[Byte]): Future[Unit] =
+    for
+      _ <- client.transact(tx => servicesTkvl.set(Key(serviceUUID), Value(encoded))(using tx))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  /** Rewrites the service's entry as a claim by `host` does */
+  private def claim(serviceUUID: UUID, host: HostId, statePointer: KeyValueObjectPointer): Future[Unit] =
+    setEntry(serviceUUID, ServiceEntry(typeUUID, host.uuid, HLCTimestamp.now, statePointer).encode())
+
+  /** The hosts that messages to the service were sent to, in order */
+  private def messagedHosts(serviceUUID: UUID): List[HostId] =
+    net.capturedHostMessages.collect:
+      case m: ServiceMessage if m.serviceUUID == serviceUUID => m.toHost
+
+  /** Runs `body` and counts its reads of the services tree node that holds the service's entry */
+  private def countEntryReads(serviceUUID: UUID)(body: => Future[Unit]): Future[Int] =
+    var reads = Set[UUID]()
+    for
+      node <- servicesTkvl.getContainingNode(Key(serviceUUID)).map(_.get)
+      _ = net.observeRead = r => if r.objectPointer.id.uuid == node.nodeUUID then reads += r.readUUID
+      _ <- body
+      _ = net.observeRead = _ => ()
+    yield reads.size
+
+  atest("100 messages read the services tree once"):
+    val id = UUID.randomUUID()
+    val host = HostId(UUID.randomUUID())
+    for
+      ptr <- register(id)
+      _ <- claim(id, host, ptr)
+      reads <- countEntryReads(id):
+        (1 to 100).foldLeft(Future.unit)((previous, _) => previous.flatMap(_ => client.sendServiceMessage(id, message)))
+    yield
+      reads shouldBe 1
+      messagedHosts(id) shouldBe List.fill(100)(host)
+
+  atest("messages sent at once to one service share a lookup"):
+    val id = UUID.randomUUID()
+    val host = HostId(UUID.randomUUID())
+    for
+      ptr <- register(id)
+      _ <- claim(id, host, ptr)
+      reads <- countEntryReads(id):
+        Future.sequence(List.fill(100)(client.sendServiceMessage(id, message))).map(_ => ())
+    yield
+      reads shouldBe 1
+      messagedHosts(id) shouldBe List.fill(100)(host)
+
+  atest("an unclaimed service is not cached"):
+    val id = UUID.randomUUID()
+    val host = HostId(UUID.randomUUID())
+    for
+      _ <- client.sendServiceMessage(id, message) // Not registered yet
+      ptr <- register(id)
+      _ <- client.sendServiceMessage(id, message)
+      sentUnclaimed = messagedHosts(id)
+      _ <- claim(id, host, ptr)
+      _ <- client.sendServiceMessage(id, message)
+    yield
+      sentUnclaimed shouldBe Nil
+      messagedHosts(id) shouldBe List(host)
+
+  atest("a failed lookup is not cached"):
+    val id = UUID.randomUUID()
+    val host = HostId(UUID.randomUUID())
+    for
+      ptr <- register(id)
+      _ <- setEntry(id, Array[Byte](1)) // Cannot be decoded
+      err <- client.sendServiceMessage(id, message).failed
+      _ <- claim(id, host, ptr)
+      _ <- client.sendServiceMessage(id, message)
+    yield
+      err shouldBe a[java.nio.BufferUnderflowException]
+      messagedHosts(id) shouldBe List(host)
+
+  atest("after expiry a moved service is found"):
+    val id = UUID.randomUUID()
+    val oldHost = HostId(UUID.randomUUID())
+    val newHost = HostId(UUID.randomUUID())
+    for
+      ptr <- register(id)
+      _ <- claim(id, oldHost, ptr)
+      _ <- client.sendServiceMessage(id, message)
+      _ <- claim(id, newHost, ptr)
+      _ = clientNanos.addAndGet(5.seconds.toNanos - 1)
+      _ <- client.sendServiceMessage(id, message)
+      current <- client.getServiceHost(id)
+      _ = clientNanos.addAndGet(1)
+      _ <- client.sendServiceMessage(id, message)
+    yield
+      messagedHosts(id) shouldBe List(oldHost, oldHost, newHost)
+      // Its other callers see the move at once
+      current shouldBe Some(newHost)

@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen
 
+import com.github.benmanes.caffeine.cache.Ticker
 import java.util.UUID
 import io.github.aspen_ddp.aspen
 import io.github.aspen_ddp.aspen.client.internal.BaseAspenClient
@@ -223,7 +224,9 @@ object TestNetwork {
                                recordMissedUpdates: Boolean = true,
                                /** The hosts' wall clock (Host.Seams.wallClockMillis). The client's transactions start by
                                  * the real one all the same (HLCTimestamp.now) */
-                               wallClockMillis: () => Long = () => System.currentTimeMillis())
+                               wallClockMillis: () => Long = () => System.currentTimeMillis(),
+                               /** The clock by which the client's cached hosts of services expire */
+                               clientTicker: Ticker = Ticker.systemTicker())
 
   /** Opens a fresh no-op CRL for each device, creating the crl directory a real one would, so discovery does not
     * take the device's stores to have lost theirs */
@@ -242,7 +245,8 @@ object TestNetwork {
                 userTypeFactories: List[RegisteredTypeFactory] = Nil,
                 txDriverFactory: ClientTransactionDriver.Factory = ClientTransactionDriver.noErrorRecoveryFactory,
                 statusCache: TransactionStatusCache = TransactionStatusCache.NoCache,
-                slowOps: SlowOpPolicy = SlowOpPolicy.Disabled)
+                slowOps: SlowOpPolicy = SlowOpPolicy.Disabled,
+                ticker: Ticker = Ticker.systemTicker())
     extends BaseAspenClient(
       executionContext,
       radicle,
@@ -252,7 +256,8 @@ object TestNetwork {
       BaseReadDriver.noErrorRecoveryReadDriver,
       txDriverFactory,
       userTypeFactories,
-      slowOps):
+      slowOps,
+      ticker):
 
     // Fixed IDA for the bootstrap pool: resolving it per-read would recurse, since the pool states live in it.
     // Other pools are resolved from their state (read through the bootstrap pool), so objects in pools of another
@@ -737,7 +742,8 @@ class TestNetwork(executionContext: ExecutionContext,
   val client: TClient = new TClient(executionContext, cliMessenger, radicle, ida, userTypeFactories,
     clientDriverFactory,
     if hostOptions.clientStatusCache then new TransactionStatusCache() else TransactionStatusCache.NoCache,
-    hostOptions.clientSlowOps):
+    hostOptions.clientSlowOps,
+    hostOptions.clientTicker):
     override private[aspen] def isStoreSwept(hostId: HostId, storeId: StoreId): Future[Boolean] =
       TestNetwork.this.synchronized:
         sweptAsks = (hostId, storeId) :: sweptAsks

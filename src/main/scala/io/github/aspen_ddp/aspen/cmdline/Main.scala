@@ -1814,7 +1814,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         // Both ConfigWriteFailed arms leave a committed registration with no directory behind
         // it. There is no device-removal command or client API, so the only executable remedy
         // is to move the orphan out of the set: while it remains in the set's memberDevices,
-        // StorageDeviceSetState.selectFromDevices may hand it to createNewStoragePool, placing
+        // StorageDeviceSetState.selectFromDevices may hand it to createStoragePool, placing
         // a store on a device no host will load (Host.tryLoadDevice needs the config
         // file). move-device-to-set removes it from the source set, so a level-0 quarantine set
         // that is assigned no pools takes it out of circulation.
@@ -2397,7 +2397,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     val lines = scala.collection.mutable.ListBuffer[String]()
     lines += s"Pool: ${s.name}"
     lines += s"  UUID:         ${s.poolId.uuid}"
-    lines += s"  Pool Group:   ${s.poolGroup.fold("none")(formatPoolGroupRef(_, poolGroupNames))}"
+    lines += s"  Pool Group:   ${formatPoolGroupRef(s.poolGroup, poolGroupNames)}"
     lines += s"  IDA:          ${s.ida}"
     lines += s"  Max Slice Sz: ${s.maxSliceSize.map(_.toString).getOrElse("none declared")}"
     lines += s"  Max Obj Size: ${s.maxObjectSize.getOrElse(SizeLimits.MaxObjectBytes)}"
@@ -2663,7 +2663,7 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
         poolId  <- resolveRef(ref, PoolId(_), client.getStoragePoolId)
         pool    <- client.getStoragePoolState(poolId)
         setName <- optName(client.getStorageDeviceSetState(pool.storageDeviceSet))(_.name)
-        groupNames <- poolGroupNames(client, pool.poolGroup.toList)
+        groupNames <- poolGroupNames(client, List(pool.poolGroup))
       yield formatPoolState(pool, setName, groupNames)).recoverWith:
         case _: NoSuchElementException => Future.failed(EntityNotFound("pool", ref))
 

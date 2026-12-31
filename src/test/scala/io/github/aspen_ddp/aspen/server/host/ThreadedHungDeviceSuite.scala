@@ -195,13 +195,11 @@ class ThreadedHungDeviceSuite extends IntegrationTestSuite with ControlFixture:
 
   private def storesOf(pool: PoolId): List[StoreId] = (0 until net.ida.width).toList.map(i => StoreId(pool, i.toByte))
 
-  /** A new pool on `set`. Its creation is one transaction that a concurrent metadata update (the host's own device
-   *  and usage updates) can collide with; an aborted one changes nothing, so it is made again */
-  private def createPool(name: String, set: StorageDeviceSetId, fsif: Boolean, attempts: Int = 0): Future[PoolId] =
-    client.createNewStoragePool(name, net.ida, None, if fsif then fsifConfig else RocksDBConfig(), set, 0L)
-      .recoverWith:
-        case _: io.github.aspen_ddp.aspen.client.TransactionAborted if attempts < 10 =>
-          delay(20).flatMap(_ => createPool(name, set, fsif, attempts + 1))
+  /** A new pool on `set`. A concurrent metadata update (the host's own device and usage updates) can collide with its
+   *  creation, which is then made again, as in production */
+  private def createPool(name: String, set: StorageDeviceSetId, fsif: Boolean): Future[PoolId] =
+    client.asInstanceOf[TestNetwork.TClient].retryCreates = true
+    newPool(name, net.ida, backendConfig = if fsif then fsifConfig else RocksDBConfig(), storageDeviceSet = set)
 
   /** A pool on `set`, its messages routed to the host, once every store is served */
   private def pool(name: String, set: StorageDeviceSetId, fsif: Boolean): Future[PoolId] =

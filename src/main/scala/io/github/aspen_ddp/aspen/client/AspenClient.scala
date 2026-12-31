@@ -1,6 +1,5 @@
 package io.github.aspen_ddp.aspen.client
 
-import io.github.aspen_ddp.aspen.client.internal.allocation.FsifIndexPartition
 import io.github.aspen_ddp.aspen.client.internal.pool.SimpleStoragePool
 import io.github.aspen_ddp.aspen.client.internal.transaction.{MissedUpdateMarker, TransactionBuilder}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
@@ -18,7 +17,7 @@ import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
-import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.BackendConfig
 import scribe.Logging
 
 import java.nio.charset.StandardCharsets
@@ -53,8 +52,8 @@ object AspenClient:
   class ShutdownWouldBreakPool(val poolId: PoolId)
     extends Exception(s"Shutting down the device would leave pool ${poolId.uuid} with fewer stores " +
                       s"on operational devices than its write threshold")
-  /** A new pool or pool group was given an allocation group that is not a metadata group to hold its pools' metadata
-   *  trees. Raised before any transaction. */
+  /** A new pool group was given an allocation group that is not a metadata group to hold its pools' metadata trees.
+   *  Raised before any transaction. */
   class NotAMetadataGroup(val groupId: AllocationGroupId)
     extends Exception(s"Allocation group ${groupId.uuid} is not a metadata group")
   /** A pool was to be created in the pool group of the bootstrap pool, of which there is only ever one. Terminal */
@@ -299,14 +298,6 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   private[aspen] def getStorageDeviceSetPointer(storageDeviceSetId: StorageDeviceSetId): Future[DataObjectPointer]
   private[aspen] def getStoragePoolGroupPointer(groupId: StoragePoolGroupId): Future[DataObjectPointer]
 
-  /** @param metadataGroup the metadata group whose pools hold the new pool's ErrorTree and AllocationTree, or
-    *                      `None` to keep them in the bootstrap pool
-    * @param allocationBitmaps see `createNewStoragePool`. Used for FSIF pools only
-    */
-  protected def createStoragePool(config: StoragePoolState,
-                                  metadataGroup: Option[AllocationGroupId],
-                                  allocationBitmaps: Int): Future[PoolId]
-
   /** Creates a new allocation group.
     *
     * @param maxSliceSize the group's slice limit, fixed for the group's lifetime, or `None` for no limit. Allowed
@@ -336,13 +327,23 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     *
     * @param purpose what the pools are for. Fails with `IllegalArgumentException` if blank. Can be changed later
     *                (`setStoragePoolGroupPurpose`)
-    * @param ida,maxSliceSize,backendConfig,maximumStoreSize,allocationBitmaps as for `createNewStoragePool`
+    * @param maxSliceSize the largest slice, in bytes, any store of a pool holds for one object, or `None` for no limit.
+    *                     A pool's `maxObjectSize` is derived from it
+    * @param backendConfig the stores' backend. Its own optional `maxSliceSize` combines with the pool group's as
+    *                      `min(pool group, backend)`; that effective limit is what stores enforce and what a pool's
+    *                      `maxObjectSize` is derived from. Fails with `IllegalArgumentException` if either limit is
+    *                      smaller than `ida.minSliceSize`, since such a limit admits no objects at all
+    * @param maximumStoreSize the most bytes a store may hold, or 0 for no limit
     * @param storageDeviceSet the set the pools' stores are placed in
     * @param isMetadataPool true if the pools are metadata pools: ones that hold the metadata trees of other pools and
     *                       may join only metadata groups. They can't use FSIF
     * @param metadataGroup the metadata group whose pools hold the metadata trees of this group's pools, or `None` for
     *                      the default one. Fails with `NotAMetadataGroup` if it is not a metadata group, and with
     *                      `IllegalArgumentException` if given for metadata pools, whose trees live in the bootstrap pool
+    * @param allocationBitmaps the number of objects the allocation bitmap of an FSIF pool is split over, 1 to 256, or
+    *                          `None` for the default of 25. A pool gets no more than its segmentCount. Transactions
+    *                          that allocate from or delete in different ones do not wait for each other. Fails with
+    *                          `IllegalArgumentException` if it is out of range or given for another backend
     * @param allocationGroups the allocation groups to assign the pool group to. A repeated one counts once. Fails with
     *                         the errors of `AllocationGroupState.checkPoolGroup` if one would not accept its pools
     */
@@ -435,17 +436,6 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    *  No store is created. Stores appear on the device when a pool is assigned to it. */
   def createStorageDevice(hostId: HostId, deviceSetId: StorageDeviceSetId): Future[StorageDeviceId]
 
-  /** Add a storage pool to an allocation group, both identified by name. Fails with
-   *  NoSuchElementException if either name is not registered. Uses the system durable
-   *  task path for any usage cascade (no local TaskExecutor). */
-  def addPoolToGroup(poolName: String, groupName: String): Future[Unit] =
-    given ExecutionContext = this.clientContext
-    for
-      poolId  <- getStoragePoolId(poolName)
-      groupId <- getAllocationGroupId(groupName)
-      _       <- AllocationGroupState.addPool(this, poolId, groupId, None)
-    yield ()
-
   /** Nest a source allocation group inside a destination allocation group, both
    *  identified by name. The destination group's level must be strictly greater than
    *  the source group's level (enforced by AllocationGroupState.addGroup, which throws
@@ -467,7 +457,8 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   def moveDeviceToSet(deviceId: StorageDeviceId, targetSetId: StorageDeviceSetId): Future[Unit] =
     StorageDeviceSetState.moveDevice(this, deviceId, targetSetId)
 
-  /** Begin migrating every store of `poolId` onto devices of `targetSetId`.
+  /** Begin migrating every store of `poolId` onto devices of `targetSetId`. For UpdatePoolGroupDurableTask, which moves
+   *  the pools of a pool group one at a time: use `movePoolGroupToSet`.
    *
    *  One transaction flips the pool's `storageDeviceSet`, records
    *  `Migration(targetSetId, InProgress)`, swaps the pool between the two sets'
@@ -479,16 +470,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    *  `migration` field. A call naming the pool's current set is a silent no-op. A call against
    *  a pool that is already migrating retargets it, reusing the running task.
    *
-   *  Fails with NoSuchElementException if the pool or the target set does not exist.
+   *  Fails with NoSuchElementException if the pool or the target set does not exist. With `requiredGroup`, the state
+   *  of the pool's pool group this migration was worked out from, it fails with
+   *  `StoragePoolGroupState.RevisionChanged` once that has changed.
    */
-  def migratePoolToSet(poolId: PoolId, targetSetId: StorageDeviceSetId): Future[Unit] =
-    migratePoolToSet(poolId, targetSetId, None)
-
-  /** The public `migratePoolToSet`. With `requiredGroup`, the state of the pool's pool group this migration was worked
-    * out from, it fails with `StoragePoolGroupState.RevisionChanged` once that has changed
-    */
   private[aspen] def migratePoolToSet(poolId: PoolId, targetSetId: StorageDeviceSetId,
-                                      requiredGroup: Option[StoragePoolGroupState.Required]): Future[Unit]
+                                      requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit]
 
   /** Declare `deviceId` dead and begin reconstructing every store that lived on it.
    *
@@ -532,159 +519,6 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   def transactUntilSuccessfulWithRecovery[T](onCommitFailure: Throwable => Future[Unit])(prepare: Transaction => Future[T])(using ec: ExecutionContext): Future[T] =
     retryStrategy.retryUntilSuccessful(onCommitFailure):
       transact(prepare)
-      
-  /** Creates a new storage pool.
-    *
-    * @param maxSliceSize the largest slice, in bytes, any store of the pool holds for one object, or `None` for no
-    *                     limit. Fixed for the pool's lifetime. The pool's `maxObjectSize` is derived from it.
-    * @param backendConfig the stores' backend. Its own optional `maxSliceSize` combines with the pool's as
-    *                      `min(pool, backend)`; that effective limit is what stores enforce and what the pool's
-    *                      `maxObjectSize` is derived from.
-    * @param metadataGroup the metadata group whose pools hold the new pool's ErrorTree and AllocationTree, or
-    *                      `None` for the default one (`getDefaultMetadataGroupId`). Fails with `NotAMetadataGroup`,
-    *                      before any transaction, if the group is not a metadata group.
-    * @param allocationBitmaps the number of objects the allocation bitmap of an FSIF pool is split over, 1 to 256,
-    *                          or `None` for the default of 25. A pool gets no more than its segmentCount. Transactions
-    *                          that allocate from or delete in different ones do not wait for each other. Fixed for the
-    *                          pool's lifetime. Fails with `IllegalArgumentException`, before any transaction, if it is
-    *                          out of range or given for another backend.
-    *
-    * Also fails with `IllegalArgumentException`, before any transaction, if `maxSliceSize` or the backend's
-    * `maxSliceSize` is smaller than `ida.minSliceSize`, since such a limit admits no objects at all.
-    */
-  def createNewStoragePool(name: String,
-                           ida: IDA,
-                           maxSliceSize: Option[Int],
-                           backendConfig: BackendConfig,
-                           storageDeviceSet: StorageDeviceSetId,
-                           maximumStoreSize: Long,
-                           metadataGroup: Option[AllocationGroupId] = None,
-                           allocationBitmaps: Option[Int] = None): Future[PoolId] =
-    given ExecutionContext = this.clientContext
-
-    for
-      group <- checkPoolSettings(ida, maxSliceSize, backendConfig, isMetadataPool = false, metadataGroup,
-                 allocationBitmaps)
-      poolId <- createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
-                  isMetadataPool = false, group, allocationBitmaps.getOrElse(FsifIndexPartition.DefaultBitmaps))
-    yield poolId
-
-  /** Creates a new metadata pool: one that holds the metadata trees of other pools and may join only metadata
-    * groups. Its own trees live in the bootstrap pool. Arguments are as for `createNewStoragePool`.
-    */
-  def createNewMetadataPool(name: String,
-                            ida: IDA,
-                            maxSliceSize: Option[Int],
-                            backendConfig: BackendConfig,
-                            storageDeviceSet: StorageDeviceSetId,
-                            maximumStoreSize: Long): Future[PoolId] =
-    given ExecutionContext = this.clientContext
-    for
-      group <- checkPoolSettings(ida, maxSliceSize, backendConfig, isMetadataPool = true, metadataGroup = None,
-                 allocationBitmaps = None)
-      poolId <- createNewPool(name, ida, maxSliceSize, backendConfig, storageDeviceSet, maximumStoreSize,
-                  isMetadataPool = true, group, FsifIndexPartition.DefaultBitmaps)
-    yield poolId
-
-  /** Checks the settings of a new pool, or of a pool group on behalf of all its pools, and gives the metadata group its
-    * metadata trees go in: `metadataGroup` or the default one, or `None` for a metadata pool, whose trees live in the
-    * bootstrap pool. Writes nothing. Fails with `NotAMetadataGroup`, or with `IllegalArgumentException` for any other
-    * setting that is not allowed, before it reads anything.
-    */
-  protected def checkPoolSettings(ida: IDA,
-                                  maxSliceSize: Option[Int],
-                                  backendConfig: BackendConfig,
-                                  isMetadataPool: Boolean,
-                                  metadataGroup: Option[AllocationGroupId],
-                                  allocationBitmaps: Option[Int]): Future[Option[AllocationGroupId]] =
-    given ExecutionContext = this.clientContext
-
-    def tooSmall(what: String, limit: Option[Int]): Option[String] =
-      limit.filter(_ < ida.minSliceSize).map: l =>
-        s"$what ($l) must be at least ${ida.minSliceSize} for $ida"
-
-    val isFsif = backendConfig.isInstanceOf[FsifConfig]
-
-    val refusal =
-      tooSmall("maxSliceSize", maxSliceSize)
-        .orElse(tooSmall("backend maxSliceSize", backendConfig.maxSliceSize))
-        .orElse(Option.when(isMetadataPool && isFsif)("FSIF is not supported for metadata pools"))
-        .orElse(Option.when(isMetadataPool && metadataGroup.nonEmpty)(
-          "metadataGroup does not apply to metadata pools: their metadata trees live in the bootstrap pool"))
-        .orElse(allocationBitmaps.flatMap: count =>
-          if !isFsif then
-            Some(s"allocationBitmaps applies only to FSIF pools, not to ${backendConfig.backendName}")
-          else
-            Option.when(count < 1 || count > FsifIndexPartition.MaxBitmaps)(
-              s"allocationBitmaps must be in [1, ${FsifIndexPartition.MaxBitmaps}]: $count"))
-
-    refusal match
-      case Some(reason) => Future.failed(IllegalArgumentException(reason))
-      case None if isMetadataPool => Future.successful(None)
-      case None =>
-        for
-          groupId <- metadataGroup.fold(getDefaultMetadataGroupId())(Future.successful)
-          group <- getAllocationGroupState(groupId)
-        yield
-          if !group.isMetadataGroup then
-            throw NotAMetadataGroup(groupId)
-          Some(groupId)
-
-  private def createNewPool(name: String,
-                            ida: IDA,
-                            maxSliceSize: Option[Int],
-                            backendConfig: BackendConfig,
-                            storageDeviceSet: StorageDeviceSetId,
-                            maximumStoreSize: Long,
-                            isMetadataPool: Boolean,
-                            metadataGroup: Option[AllocationGroupId],
-                            allocationBitmaps: Int): Future[PoolId] =
-    given ExecutionContext = this.clientContext
-    val poolId = PoolId(UUID.randomUUID())
-    for
-      stores <- selectPoolStores(storageDeviceSet, ida.width)
-      config = StoragePoolState(
-        poolId,
-        name,
-        ida,
-        maxSliceSize,
-        stores,
-        backendConfig,
-        storageDeviceSet,
-        0L,
-        maximumStoreSize,
-        isMetadataPool = isMetadataPool
-      )
-      _ <- createStoragePool(config, metadataGroup, allocationBitmaps)
-    yield
-      poolId
-
-  /** Selects the devices of a new pool's `width` stores from the set. Fails with `AllocationError` if it has none, and
-    * with `DeviceFailed` or `DeviceNotOperational` if there is no choice but such a device
-    */
-  protected def selectPoolStores(storageDeviceSet: StorageDeviceSetId,
-                                 width: Int): Future[Array[StoragePoolState.StoreEntry]] =
-    given ExecutionContext = this.clientContext
-    for
-      set <- getStorageDeviceSetState(storageDeviceSet)
-      firstIds <- set.selectDevicesForPool(width, this)
-      firstDevices <- Future.sequence(firstIds.map(sid => getStorageDeviceState(sid)))
-      // A device that is shutting down or shut down is never a legal member. Re-select once with
-      // those devices soft-excluded; if selection still has to name one, there is no alternative.
-      skipped = firstIds.zip(firstDevices).collect { case (sid, dev) if !dev.isOperational => sid }.toSet
-      deviceIds <-
-        if skipped.isEmpty then Future.successful(firstIds)
-        else set.selectDevicesForPool(width, this, exclude = skipped)
-      devices <-
-        if skipped.isEmpty then Future.successful(firstDevices)
-        else Future.sequence(deviceIds.map(sid => getStorageDeviceState(sid)))
-      // A tombstoned device's zeroed storageDeviceId would otherwise flow into
-      // StoragePoolState.StoreEntry on the next line and blow up collectDevices' tree lookup
-      // before any downstream guard can run. Report the real id, not the zeroed one.
-      _ = deviceIds.zip(devices).find((_, dev) => dev.isFailed).foreach((sid, _) => throw DeviceFailed(sid))
-      _ = deviceIds.zip(devices).find((_, dev) => !dev.isOperational).foreach((sid, _) => throw DeviceNotOperational(sid))
-    yield
-      devices.map(dev => StoragePoolState.StoreEntry(dev.hostId, dev.storageDeviceId)).toArray
       
   /** Lets the rebuild of `storeId` finish past objects no peer can supply (rebuild-process 5.5). Sets
    *  `acceptLoss` on the store's Rebuilding entry on the device its pool names, and nudges that device's

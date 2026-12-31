@@ -2,10 +2,9 @@ package io.github.aspen_ddp.aspen.client.internal.allocation
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.server.store.backend.{FsifConfig, MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.{FsifConfig, MapBackend}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -46,10 +45,8 @@ class AllocationTreeCoverageSuite extends IntegrationTestSuite:
           pool.allocator.allocateDataObject(Array[Byte](i.toByte)).map(_ => ())
     for
       // Tree roots and the pool object; the FSIF pool adds its index bitmap in the metadata group
-      _ <- client.createNewStoragePool("coverage-rocks", testIda, None, RocksDBConfig(),
-                                       StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
-      _ <- client.createNewStoragePool("coverage-fsif", testIda, None, FsifConfig.forObjectSize(testIda, 4096, 3000),
-                                       StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      _ <- newPool("coverage-rocks", testIda)
+      _ <- newPool("coverage-fsif", testIda, backendConfig = FsifConfig.forObjectSize(testIda, 4096, 3000))
       // Enough allocations to split the bootstrap pool's AllocationTree, whose new nodes are allocations too
       _ <- Future.sequence((0 until 200).map(allocate))
       _ <- waitForTransactionsToComplete()

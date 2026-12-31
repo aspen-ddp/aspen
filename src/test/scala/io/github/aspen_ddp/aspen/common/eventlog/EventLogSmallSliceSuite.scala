@@ -3,10 +3,9 @@ package io.github.aspen_ddp.aspen.common.eventlog
 import io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -34,8 +33,7 @@ class EventLogSmallSliceSuite extends EventLogSuiteBase:
   private def createLogPool(): Future[PoolId] =
     given ExecutionContext = executionContext
     for
-      poolId <- client.createNewStoragePool(s"event-log-small-${UUID.randomUUID()}", logIda, Some(logSliceSize),
-                  RocksDBConfig(), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(s"event-log-small-${UUID.randomUUID()}", logIda, Some(logSliceSize))
       loads = (0 until logIda.width).toList.map: i =>
         net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), None)
       _ = handleEvents()

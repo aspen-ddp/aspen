@@ -344,7 +344,7 @@ class FailedStorageDeviceDurableTask(
         // time the transaction runs, moveStore's own check -- the authoritative one -- catches
         // it. The converse, a store becoming owned by a tombstoned device between the two reads,
         // cannot happen -- but only because every path that could place one refuses:
-        // StorageDeviceSetState.moveDevice, AspenClient.createNewStoragePool,
+        // StorageDeviceSetState.moveDevice, AspenClient.createStoragePool,
         // AspenClient.transferStore and BaseAspenClient.stagePool's stageDeviceUpdate all
         // throw DeviceFailed, and Host.updateStateForTransferredStore -- a transfer whose
         // destination was tombstoned mid-flight, the one path that reaches this state without any

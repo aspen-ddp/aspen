@@ -8,8 +8,8 @@ import io.github.aspen_ddp.aspen.server.store.backend.{DefaultBackendOpener, Sto
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
-  StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceState,
+                                                  StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StartStoreTransfer, TxPrepare}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Metadata, ObjectId, ObjectRefcount,
   ObjectRevision, ObjectType}
@@ -29,7 +29,7 @@ import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.{AdoptOutcome, Rebui
   TransferOutcome}
 import io.github.aspen_ddp.aspen.server.rebuild.{RebuildingStore, StoreRebuildFactory}
 import io.github.aspen_ddp.aspen.server.store.{Frontend, StoreIncarnationFile}
-import io.github.aspen_ddp.aspen.server.store.backend.{Backend, DefaultBackendOpener, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.{Backend, DefaultBackendOpener}
 import io.github.aspen_ddp.aspen.server.RecordingRebuildFactory
 import io.github.aspen_ddp.aspen.server.store.backend.rocksdb.RocksDBBackend
 import io.github.aspen_ddp.aspen.server.transaction.TransactionDriver
@@ -317,8 +317,7 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     for
       _ <- client.createHost("old-host", "10.0.0.9", 5750, 5751, 5752, oldHostId)
       _ <- net.createDevice(deviceA)
-      pool <- client.createNewStoragePool("crl-adopt-pool", Replication(1, 1), None, RocksDBConfig(),
-                StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      pool <- newPool("crl-adopt-pool", Replication(1, 1))
       sid = StoreId(pool, 0.toByte)
       _ <- client.transactUntilSuccessful: tx =>
              for
@@ -374,8 +373,7 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     for
       _ <- client.createHost("old-host", "10.0.0.9", 5750, 5751, 5752, oldHostId)
       _ <- net.createDevice(deviceA)
-      pool <- client.createNewStoragePool("crl-pull-pool", Replication(1, 1), None, RocksDBConfig(),
-                StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      pool <- newPool("crl-pull-pool", Replication(1, 1))
       sid = StoreId(pool, 0.toByte)
       _ <- client.transactUntilSuccessful: tx =>
              for
@@ -449,8 +447,7 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     for
       _ <- client.createHost("old-host", "10.0.0.9", 5750, 5751, 5752, oldHostId)
       _ <- net.createDevice(deviceA)
-      pool <- client.createNewStoragePool("crl-missing-pool", Replication(1, 1), None, RocksDBConfig(),
-                StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      pool <- newPool("crl-missing-pool", Replication(1, 1))
       sid = StoreId(pool, 0.toByte)
       _ <- setDeviceState(deviceA)(_.copy(hostId = oldHostId,
              stores = Map(sid -> StorageDeviceState.StoreEntry(StorageDeviceState.StoreStatus.Active, None))))
@@ -1374,8 +1371,7 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     for
       _ <- net.createDevice(deviceA)
       _ <- net.createDevice(deviceB)
-      pool <- client.createNewStoragePool("pending-delete-pool", Replication(1, 1), None, RocksDBConfig(),
-                StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      pool <- newPool("pending-delete-pool", Replication(1, 1))
       elsewhere = StoreId(pool, 0.toByte)
       copy = deviceDir / RebuildingStore.PendingDeleteDirectory / CopyLayout.copyName(elsewhere, UUID.randomUUID())
       _ <- setPoolEntry(elsewhere, deviceB)
@@ -1847,8 +1843,7 @@ class DeviceCrlSuite extends IntegrationTestSuite with ControlFixture:
     for
       _ <- net.createDevice(deviceA)
       _ <- net.createDevice(deviceB)
-      pool <- client.createNewStoragePool("transfer-out-pool", Replication(1, 1), None, RocksDBConfig(),
-                StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      pool <- newPool("transfer-out-pool", Replication(1, 1))
       sid = StoreId(pool, 0.toByte)
       _ <- setPoolEntry(sid, deviceA)
       _ <- setDeviceState(deviceA)(_.copy(stores = Map(sid -> StoreEntry(StoreStatus.Active, None))))

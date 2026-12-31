@@ -2,18 +2,16 @@ package io.github.aspen_ddp.aspen.server
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
+import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
                                                   StoragePoolGroupState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StoreMoved}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
-import io.github.aspen_ddp.aspen.compute.ServiceEntry
-import io.github.aspen_ddp.aspen.compute.systemtask.{CountingSystemTask, SystemTaskExecutorService, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.compute.systemtask.CountingSystemTask
 import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.{RebuildOutcome, TransferOutcome}
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 
@@ -40,14 +38,6 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
   private def takeNudges(): List[CheckStorageDevice] =
     net.takeCapturedHostMessages().collect:
       case m: CheckStorageDevice => m
-
-  private def enrolledTasks(): Future[List[(UUID, KeyValueObjectPointer)]] =
-    given ExecutionContext = executionContext
-    val tkvl = TieredKeyValueList(client, KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
-    for
-      vs <- tkvl.get(Key(SystemTaskExecutorService.ServiceUUID))
-      enrolled <- SystemTaskServiceState.scan(client, ServiceEntry.decode(vs.get.value.bytes).statePointer)
-    yield enrolled
 
   /** The bootstrap host's executor root is in place: its creation is the only background transaction that
     * allocates, so after this `allocates` matches only the call under test */
@@ -169,24 +159,6 @@ class CommittedUnknownRetrySuite extends IntegrationTestSuite:
       listed.count(_._1 == "unknown-pool-group") should be(1)
       set.poolGroups.count(_ == groupId) should be(1)
       allocationGroup.poolGroups should be(List(groupId))
-
-  atest("createNewStoragePool reported Unknown returns the pool and nudges its stores' hosts"):
-    given ExecutionContext = executionContext
-    retryCreates()
-    for
-      _ <- ready()
-      _ = takeNudges()
-      // The pool's own transaction: it allocates the pool object, and writes the bootstrap device's store entries
-      devPtr <- client.getStorageDevicePointer(StorageDeviceId.BootstrapStorageDeviceId)
-      _ = net.reportCommitAsUnknown(txd => allocates(txd) && touches(devPtr)(txd))
-      poolId <- client.createNewStoragePool("unknown-pool", Replication(1, 1), None, RocksDBConfig(),
-                                            StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
-      nudges = takeNudges()
-      pool <- client.getStoragePoolState(poolId)
-    yield
-      net.pendingUnknownCommits should be(0)
-      pool.name should be("unknown-pool")
-      nudges.map(_.deviceId) should be(List(StorageDeviceId.BootstrapStorageDeviceId))
 
   atest("createStoragePool reported Unknown creates one pool, uses one number and nudges its stores' hosts"):
     given ExecutionContext = executionContext

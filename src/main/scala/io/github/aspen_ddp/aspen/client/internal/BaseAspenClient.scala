@@ -557,6 +557,48 @@ abstract class BaseAspenClient(
             nextSequence = 1,
             updateTaskRunning = false))
 
+  /** Checks the settings of a new pool group on behalf of all its pools, and gives the metadata group their metadata
+    * trees go in: `metadataGroup` or the default one, or `None` for metadata pools, whose trees live in the
+    * bootstrap pool. Writes nothing. Fails with `NotAMetadataGroup`, or with `IllegalArgumentException` for any other
+    * setting that is not allowed, before it reads anything.
+    */
+  private def checkPoolSettings(ida: IDA,
+                                maxSliceSize: Option[Int],
+                                backendConfig: BackendConfig,
+                                isMetadataPool: Boolean,
+                                metadataGroup: Option[AllocationGroupId],
+                                allocationBitmaps: Option[Int]): Future[Option[AllocationGroupId]] =
+    def tooSmall(what: String, limit: Option[Int]): Option[String] =
+      limit.filter(_ < ida.minSliceSize).map: l =>
+        s"$what ($l) must be at least ${ida.minSliceSize} for $ida"
+
+    val isFsif = backendConfig.isInstanceOf[FsifConfig]
+
+    val refusal =
+      tooSmall("maxSliceSize", maxSliceSize)
+        .orElse(tooSmall("backend maxSliceSize", backendConfig.maxSliceSize))
+        .orElse(Option.when(isMetadataPool && isFsif)("FSIF is not supported for metadata pools"))
+        .orElse(Option.when(isMetadataPool && metadataGroup.nonEmpty)(
+          "metadataGroup does not apply to metadata pools: their metadata trees live in the bootstrap pool"))
+        .orElse(allocationBitmaps.flatMap: count =>
+          if !isFsif then
+            Some(s"allocationBitmaps applies only to FSIF pools, not to ${backendConfig.backendName}")
+          else
+            Option.when(count < 1 || count > FsifIndexPartition.MaxBitmaps)(
+              s"allocationBitmaps must be in [1, ${FsifIndexPartition.MaxBitmaps}]: $count"))
+
+    refusal match
+      case Some(reason) => Future.failed(IllegalArgumentException(reason))
+      case None if isMetadataPool => Future.successful(None)
+      case None =>
+        for
+          groupId <- metadataGroup.fold(getDefaultMetadataGroupId())(Future.successful)
+          group <- getAllocationGroupState(groupId)
+        yield
+          if !group.isMetadataGroup then
+            throw AspenClient.NotAMetadataGroup(groupId)
+          Some(groupId)
+
   private def blankPurpose(name: String): IllegalArgumentException =
     IllegalArgumentException(s"Pool group $name: the purpose must not be blank")
 
@@ -801,6 +843,33 @@ abstract class BaseAspenClient(
   /** An attempt to create a pool failed, with `cause`, after reading a state of its pool group that has since changed */
   private final class PoolGroupChanged(cause: Throwable) extends Exception("The pool group changed", cause)
 
+  /** Selects the devices of a new pool's `width` stores from the set. Fails with `AllocationError` if it has none, and
+    * with `DeviceFailed` or `DeviceNotOperational` if there is no choice but such a device
+    */
+  private def selectPoolStores(storageDeviceSet: StorageDeviceSetId,
+                               width: Int): Future[Array[StoragePoolState.StoreEntry]] =
+    for
+      set <- getStorageDeviceSetState(storageDeviceSet)
+      firstIds <- set.selectDevicesForPool(width, this)
+      firstDevices <- Future.sequence(firstIds.map(sid => getStorageDeviceState(sid)))
+      // A device that is shutting down or shut down is never a legal member. Re-select once with
+      // those devices soft-excluded; if selection still has to name one, there is no alternative.
+      skipped = firstIds.zip(firstDevices).collect { case (sid, dev) if !dev.isOperational => sid }.toSet
+      deviceIds <-
+        if skipped.isEmpty then Future.successful(firstIds)
+        else set.selectDevicesForPool(width, this, exclude = skipped)
+      devices <-
+        if skipped.isEmpty then Future.successful(firstDevices)
+        else Future.sequence(deviceIds.map(sid => getStorageDeviceState(sid)))
+      // A tombstoned device's zeroed storageDeviceId would otherwise flow into
+      // StoragePoolState.StoreEntry on the next line and blow up collectDevices' tree lookup
+      // before any downstream guard can run. Report the real id, not the zeroed one.
+      _ = deviceIds.zip(devices).find((_, dev) => dev.isFailed).foreach((sid, _) => throw AspenClient.DeviceFailed(sid))
+      _ = deviceIds.zip(devices).find((_, dev) => !dev.isOperational)
+        .foreach((sid, _) => throw AspenClient.DeviceNotOperational(sid))
+    yield
+      devices.map(dev => StoragePoolState.StoreEntry(dev.hostId, dev.storageDeviceId)).toArray
+
   /** Stages the creation of the next pool of `group`, whose state was read at `revision`: the transaction commits only
     * if the pool group is unchanged. The result is as for `stagePool`
     */
@@ -819,7 +888,7 @@ abstract class BaseAspenClient(
         maximumStoreSize = group.maximumStoreSize,
         allocationGroups = group.allocationGroups.map(_.uuid),
         isMetadataPool = group.isMetadataPool,
-        poolGroup = Some(group.groupId))
+        poolGroup = group.groupId)
       nudges <- stagePool(pool, group.metadataGroup, group.allocationBitmaps)
       _ <- AllocationGroupState.stageNewMember(this, pool)
     yield
@@ -827,13 +896,9 @@ abstract class BaseAspenClient(
       tx.overwrite(groupPtr, revision, DataBuffer(updated.toBytes))
       nudges
 
-  /** The nudges of a pool that already exists: each device holding one of its stores */
-  private def poolNudges(stores: Array[StoragePoolState.StoreEntry]): Future[List[CheckStorageDevice]] =
-    Future.sequence(stores.map(_.storageDeviceId).distinct.toList.map: deviceId =>
-      getStorageDeviceState(deviceId).map(st => CheckStorageDevice(st.hostId, clientId, deviceId)))
-
-  /** `poolNudges` for a pool its pool group lists. The settled reads find the pool even where no store has applied its
-    * creation yet, though one has applied the pool group's part of it
+  /** The nudges of a pool its pool group already lists: one for each device holding one of its stores. The settled
+    * reads find the pool even where no store has applied its creation yet, though one has applied the pool group's part
+    * of it
     */
   private def createdPoolNudges(poolId: PoolId): Future[List[CheckStorageDevice]] =
     val pools = TieredKeyValueList(this,
@@ -841,25 +906,16 @@ abstract class BaseAspenClient(
     for
       vs <- pools.get(Key(poolId.uuid))
       kvos <- settledReader.read(KeyValueObjectPointer(vs.get.value.bytes))
-      nudges <- poolNudges(StoragePoolState(kvos).stores)
+      nudges <- Future.sequence(StoragePoolState(kvos).stores.map(_.storageDeviceId).distinct.toList.map: deviceId =>
+        getStorageDeviceState(deviceId).map(st => CheckStorageDevice(st.hostId, clientId, deviceId)))
     yield nudges
-
-  // Only a collision is retried: a taken pool name (KeyAlreadyExists), a failed device and an
-  // allocation failure are all permanent. The test client's runCreate performs a single
-  // attempt regardless.
-  override protected def createStoragePool(config: StoragePoolState,
-                                           metadataGroup: Option[AllocationGroupId],
-                                           allocationBitmaps: Int): Future[PoolId] =
-    runIdempotentCreate(storagePoolsTree, config.poolId.uuid, poolNudges(config.stores)): tx =>
-      stagePool(config, metadataGroup, allocationBitmaps)(using tx)
-    .map: nudges =>
-      nudges.foreach(sendBestEffortHostMessage)
-      config.poolId
 
   /** Stages the creation of the pool `config` describes: its object and metadata trees, its registration, its stores'
     * device entries and its device set's `assignedPools`. The result is the nudges to send once the transaction commits.
     *
-    * @param metadataGroup,allocationBitmaps as for `createStoragePool`
+    * @param metadataGroup the metadata group whose pools hold the new pool's metadata trees, or `None` to keep them in
+    *                      the bootstrap pool
+    * @param allocationBitmaps see `createStoragePoolGroup`. Used for FSIF pools only
     */
   private def stagePool(config: StoragePoolState,
                         metadataGroup: Option[AllocationGroupId],
@@ -933,7 +989,7 @@ abstract class BaseAspenClient(
 
     def stageDeviceUpdate(du: DeviceUpdate): CheckStorageDevice =
       // collectDevices re-reads device state on every retry attempt, so this catches a device
-      // tombstoned after createNewStoragePool's pre-flight check. The partially staged
+      // tombstoned after selectPoolStores' pre-flight check. The partially staged
       // transaction (allocated objects, staged puts) is discarded by transact's abort on
       // failure, as at createStorageDevice (lines 298-302). No test covers this guard because
       // deterministically staging the tombstone-during-retry race is not worth contorting the

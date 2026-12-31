@@ -5,7 +5,7 @@ import java.util.UUID
 
 import io.github.aspen_ddp.aspen.codec
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{ClientId, ReadResponse, ServiceMessage}
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.QuicMessageCodec.Prefix
 import io.github.aspen_ddp.aspen.common.objects.{ObjectRefcount, ObjectRevision, Value, ValueObject}
@@ -48,7 +48,7 @@ class ContentEqualitySuite extends AnyFunSuite with Matchers {
   test("StoragePoolState") {
     checkContentEquality(i => StoragePoolState(PoolId(uuid(1)), "pool", Replication(3, 2), None,
       Array(StoragePoolState.StoreEntry(HostId(uuid(i)), StorageDeviceId(uuid(3)))),
-      RocksDBConfig(), StorageDeviceSetId(uuid(4))))
+      RocksDBConfig(), StorageDeviceSetId(uuid(4)), StoragePoolGroupId(uuid(5))))
   }
 
   test("ServiceMessage") {

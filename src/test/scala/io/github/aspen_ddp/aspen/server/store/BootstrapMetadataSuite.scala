@@ -81,8 +81,7 @@ class BootstrapMetadataSuite extends IntegrationTestSuite:
   atest("a new storage pool has a UnackedCommits tree"):
     given ExecutionContext = executionContext
     for
-      poolId <- client.createNewStoragePool("ordinary-tc", Replication(1, 1), None, RocksDBConfig(),
-                  StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("ordinary-tc", Replication(1, 1))
       _ <- waitForTransactionsToComplete()
       pool <- client.getStoragePool(poolId)
       _ <- insertAndGet(pool.unackedCommitsTree, Key(Array[Byte](1, 2)), Value(Array[Byte](3)))
@@ -91,8 +90,7 @@ class BootstrapMetadataSuite extends IntegrationTestSuite:
   atest("a new metadata pool has a UnackedCommits tree"):
     given ExecutionContext = executionContext
     for
-      poolId <- client.createNewMetadataPool("metadata-tc", Replication(1, 1), None, RocksDBConfig(),
-                  StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("metadata-tc", Replication(1, 1), isMetadataPool = true)
       _ <- waitForTransactionsToComplete()
       pool <- client.getStoragePool(poolId)
       _ <- insertAndGet(pool.unackedCommitsTree, Key(Array[Byte](1, 2)), Value(Array[Byte](3)))
@@ -154,7 +152,7 @@ object BootstrapMetadataSuite extends Matchers:
 
   /** Checks that `pool` names `group` and has all its settings and assignments */
   def checkMatches(pool: StoragePoolState, group: StoragePoolGroupState): Assertion =
-    pool.poolGroup should be(Some(group.groupId))
+    pool.poolGroup should be(group.groupId)
     pool.ida should be(group.ida)
     pool.maxSliceSize should be(group.maxSliceSize)
     pool.backendConfig should be(group.backendConfig)
@@ -197,8 +195,7 @@ class LimitedBootstrapMetadataSuite extends IntegrationTestSuite:
   atest("an ordinary pool's tree node size fits the group limit"):
     given ExecutionContext = executionContext
     for
-      poolId <- client.createNewStoragePool("ordinary", Replication(1, 1), None, RocksDBConfig(),
-                  StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("ordinary", Replication(1, 1))
       _ <- waitForTransactionsToComplete()
       ptr <- client.getStoragePoolPointer(poolId)
       kvos <- client.read(ptr)

@@ -356,25 +356,6 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
       enrolled.size should be >= 1
       byte2uuid(taskKvos.contents(SimpleTaskExecutor.TaskTypeKey).value.bytes) should be(UpdateAllocationGroupUsageTask.typeUUID)
 
-  atest("addPoolToGroup resolves names and adds the pool"):
-    given ExecutionContext = executionContext
-    for
-      groupId <- client.createAllocationGroup("named-group", level = 0, idaPolicy = IDAPolicy.AllowAll)
-      _ <- waitForTransactionsToComplete()
-
-      // Radicle bootstrap pool is registered under a known name; resolve it dynamically.
-      pools <- client.listStoragePools()
-      poolName = pools.find(_._2 == Radicle.poolId).get._1
-
-      _ <- client.addPoolToGroup(poolName, "named-group")
-      _ <- waitForTransactionsToComplete()
-
-      ps <- readPoolState()
-      ags <- readGroupState(groupId)
-    yield
-      ps.allocationGroups should contain(groupId.uuid)
-      ags.members.exists(_.uuid == Radicle.poolId.uuid) should be(true)
-
   atest("addGroupToGroup resolves names and nests the source group"):
     given ExecutionContext = executionContext
     for
@@ -431,8 +412,7 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
   private val limitIda: IDA = Replication(1, 1)
 
   private def createPool(name: String, maxSliceSize: Option[Int]): Future[PoolId] =
-    client.createNewStoragePool(name, limitIda, maxSliceSize, RocksDBConfig(),
-      StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+    newPool(name, limitIda, maxSliceSize)
 
   private def createGroup(name: String, level: Int, maxSliceSize: Option[Int]): Future[AllocationGroupId] =
     client.createAllocationGroup(name, level, maxSliceSize, IDAPolicy.ExactMatch, Some(limitIda))
@@ -608,7 +588,8 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
   test("StoragePoolState.effectiveMaxSliceSize is the smaller of the pool and backend limits"):
     def ps(pool: Option[Int], backend: Option[Int]) =
       StoragePoolState(PoolId(java.util.UUID.randomUUID()), "p", ReedSolomon(5, 3, 4), pool, Array.empty,
-        RocksDBConfig(backend), StorageDeviceSetId.BootstrapStorageDeviceSetId)
+        RocksDBConfig(backend), StorageDeviceSetId.BootstrapStorageDeviceSetId,
+        StoragePoolGroupId(java.util.UUID.randomUUID()))
     ps(Some(2000), Some(1000)).effectiveMaxSliceSize should be(Some(1000))
     ps(Some(1000), Some(2000)).effectiveMaxSliceSize should be(Some(1000))
     ps(None, Some(1000)).effectiveMaxSliceSize should be(Some(1000))
@@ -623,8 +604,7 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
     for
       executor <- setup()
       // The pool's own limit meets the group's but its backend's does not
-      poolId <- client.createNewStoragePool("backend-limited-member", limitIda, Some(2000),
-        RocksDBConfig(Some(1000)), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("backend-limited-member", limitIda, Some(2000), RocksDBConfig(Some(1000)))
       _ <- waitForTransactionsToComplete()
       groupId <- createGroup("declared-limit-group", level = 0, Some(1500))
       _ <- waitForTransactionsToComplete()
@@ -806,8 +786,7 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
     client.createAllocationGroup(name, level, idaPolicy = IDAPolicy.AllowAll, isMetadataGroup = true)
 
   private def createMetadataPool(name: String): Future[PoolId] =
-    client.createNewMetadataPool(name, limitIda, None, RocksDBConfig(),
-      StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+    newPool(name, limitIda, isMetadataPool = true)
 
   private def expectMetadataMismatch(f: Future[Unit], memberIsMetadata: Boolean): Future[org.scalatest.Assertion] =
     given ExecutionContext = executionContext
@@ -914,7 +893,7 @@ class AllocationGroupStateSuite extends IntegrationTestSuite:
       childAfter should be(childBefore)
       parentAfter should be(parentBefore)
 
-  atest("createNewMetadataPool records isMetadataPool and keeps its trees in the bootstrap pool"):
+  atest("a metadata pool records isMetadataPool and keeps its trees in the bootstrap pool"):
     given ExecutionContext = executionContext
     for
       poolId <- createMetadataPool("meta-pool")

@@ -119,7 +119,7 @@ class MainSuite extends CommandLineProgramTests:
     val setId  = StorageDeviceSetId(UUID.fromString("33333333-3333-3333-3333-333333333333"))
     val stores = Array(StoragePoolState.StoreEntry(hostId, devId))
     val s = StoragePoolState(poolId, "mypool", Replication(3, 2), None, stores,
-      RocksDBConfig(), setId, currentUsage = 1024L, maximumStoreSize = 0L, allocationGroups = Nil)
+      RocksDBConfig(), setId, fileContentId, currentUsage = 1024L, maximumStoreSize = 0L, allocationGroups = Nil)
     val out = Main.formatPoolState(s, Some("fast-nvme"))
     out should include ("Pool: mypool")
     out should include ("44444444-4444-4444-4444-444444444444")
@@ -132,7 +132,7 @@ class MainSuite extends CommandLineProgramTests:
     val poolId = PoolId(UUID.fromString("44444444-4444-4444-4444-444444444444"))
     val setId  = StorageDeviceSetId(UUID.fromString("33333333-3333-3333-3333-333333333333"))
     val s = StoragePoolState(poolId, "mypool", Replication(3, 2), None, Array.empty,
-      RocksDBConfig(), setId)
+      RocksDBConfig(), setId, fileContentId)
     val out = Main.formatPoolState(s, None)
     out should include ("33333333-3333-3333-3333-333333333333")
     out should include ("Alloc Groups: none")
@@ -204,10 +204,10 @@ class MainSuite extends CommandLineProgramTests:
     val poolId = PoolId(UUID.fromString("44444444-4444-4444-4444-444444444444"))
     val setId  = StorageDeviceSetId(UUID.fromString("33333333-3333-3333-3333-333333333333"))
     val meta = StoragePoolState(poolId, "mypool", Replication(3, 2), None, Array.empty,
-      RocksDBConfig(), setId, isMetadataPool = true)
+      RocksDBConfig(), setId, fileContentId, isMetadataPool = true)
     Main.formatPoolState(meta, None) should include ("Meta Pool:    yes")
     val plain = StoragePoolState(poolId, "mypool", Replication(3, 2), None, Array.empty,
-      RocksDBConfig(), setId)
+      RocksDBConfig(), setId, fileContentId)
     Main.formatPoolState(plain, None) should include ("Meta Pool:    no")
 
   private val settingArgs = Seq("mygroup", "Replication", "3", "2", "2", "myset")
@@ -239,8 +239,8 @@ class MainSuite extends CommandLineProgramTests:
                               allocationGroups: List[AllocationGroupId] = List(appFiles),
                               migration: Option[StoragePoolState.Migration] = None): StoragePoolState =
     StoragePoolState(PoolId(uuid(100 + n)), s"file-content-$n", fileContent.ida, None, Array.empty,
-      fileContent.backendConfig, set, allocationGroups = allocationGroups.map(_.uuid), migration = migration,
-      poolGroup = Some(fileContentId))
+      fileContent.backendConfig, set, fileContentId, allocationGroups = allocationGroups.map(_.uuid),
+      migration = migration)
 
   private def showFileContent(pools: List[StoragePoolState], group: StoragePoolGroupState = fileContent,
                               stillIn: Map[PoolId, List[StorageDeviceSetId]] = Map.empty): String =
@@ -307,7 +307,7 @@ class MainSuite extends CommandLineProgramTests:
   test("the pool, allocation group and device set displays name their pool groups"):
     val names = Map(fileContentId -> "file-content")
     Main.formatPoolState(fileContentPool(1), None, names) should include (s"Pool Group:   file-content (${uuid(3)})")
-    Main.formatPoolState(fileContentPool(1).copy(poolGroup = None), None, names) should include ("Pool Group:   none")
+    Main.formatPoolState(fileContentPool(1), None) should include (s"Pool Group:   ${uuid(3)}")
     val allocationGroup = AllocationGroupState(appFiles, 0, "app-files", Nil, Nil, poolGroups = List(fileContentId))
     Main.formatAllocationGroupState(allocationGroup, names) should include (s"Pool Groups:\n    file-content (${uuid(3)})")
     Main.formatAllocationGroupState(allocationGroup.copy(poolGroups = Nil), names) should include ("Pool Groups: none")
@@ -834,7 +834,7 @@ class MainSuite extends CommandLineProgramTests:
     val setId  = StorageDeviceSetId(UUID.fromString("33333333-3333-3333-3333-333333333333"))
     val target = StorageDeviceSetId(UUID.fromString("66666666-6666-6666-6666-666666666666"))
     val s = StoragePoolState(poolId, "mypool", Replication(3, 2), None, Array.empty,
-      RocksDBConfig(), setId,
+      RocksDBConfig(), setId, fileContentId,
       migration = Some(StoragePoolState.Migration(
         target, StoragePoolState.MigrationStatus.InProgress)))
     val out = Main.formatPoolState(s, Some("fast-nvme"))
@@ -846,7 +846,7 @@ class MainSuite extends CommandLineProgramTests:
     val poolId = PoolId(UUID.fromString("44444444-4444-4444-4444-444444444444"))
     val setId  = StorageDeviceSetId(UUID.fromString("33333333-3333-3333-3333-333333333333"))
     val s = StoragePoolState(poolId, "mypool", Replication(3, 2), None, Array.empty,
-      RocksDBConfig(), setId)
+      RocksDBConfig(), setId, fileContentId)
     Main.formatPoolState(s, None) should not include "Migration:"
 
   test("parseRebalancePeriod returns the display form when no period is given"):

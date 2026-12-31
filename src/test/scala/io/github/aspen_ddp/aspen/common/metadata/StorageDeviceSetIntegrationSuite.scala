@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectId, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, ReedSolomon, Replication}
+import io.github.aspen_ddp.aspen.common.ida.{ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceState.DeviceStatus
@@ -87,17 +87,11 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
       parent.memberSets should contain(childId)
       parent.memberSets.count(_ == childId) should be(1)
 
-  atest("createNewStoragePool selects devices from the set and records the pool in assignedPools"):
+  atest("createStoragePool selects devices from the set and records the pool in assignedPools"):
     given ExecutionContext = executionContext
     val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
     for
-      poolId <- client.createNewStoragePool(
-                  "rework-pool",
-                  Replication(1, 1),
-                  None,
-                  RocksDBConfig(),
-                  setId,
-                  0L)
+      poolId <- newPool("rework-pool", Replication(1, 1))
       _ <- waitForTransactionsToComplete()
       poolState <- client.getStoragePoolState(poolId)
       setState <- client.getStorageDeviceSetState(setId)
@@ -108,61 +102,11 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
       setState.assignedPools should contain(poolId)
       setState.assignedPools should contain(PoolId.BootstrapPoolId)
 
-  atest("createNewStoragePool fails with KeyAlreadyExists when the name is taken"):
-    given ExecutionContext = executionContext
-    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
-
-    def create(): Future[PoolId] =
-      client.createNewStoragePool("dup-pool", Replication(1, 1), None, RocksDBConfig(), setId, 0L)
-
-    for
-      _      <- create()
-      _      <- waitForTransactionsToComplete()
-
-      before <- client.listStoragePools()
-      err    <- create().failed
-      _      <- waitForTransactionsToComplete()
-      after  <- client.listStoragePools()
-    yield
-      // The type matters beyond the message: createStoragePool's onFail matches on it to stop
-      // the retry loop, and new-pool's reportError matches on it to print "already exists". It
-      // is KeyAlreadyExists because the registration goes through Registry.prepareRegister --
-      // Registry.DuplicateRegistration belongs to the non-transactional register() path.
-      err shouldBe a[KeyAlreadyExists]
-      after should be(before)
-
-  atest("createNewStoragePool rejects a maxSliceSize below the IDA's minSliceSize"):
-    given ExecutionContext = executionContext
-    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
-    val ida = RandomAccessReedSolomon(5, 3, 4, 8)
-    for
-      before <- client.listStoragePools()
-      err <- client.createNewStoragePool("tiny-slice-pool", ida, Some(1), RocksDBConfig(), setId, 0L).failed
-      _ <- waitForTransactionsToComplete()
-      after <- client.listStoragePools()
-    yield
-      err shouldBe an[IllegalArgumentException]
-      after should be(before)
-
-  atest("createNewStoragePool rejects a backend maxSliceSize below the IDA's minSliceSize"):
-    given ExecutionContext = executionContext
-    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
-    val ida = RandomAccessReedSolomon(5, 3, 4, 8)
-    for
-      before <- client.listStoragePools()
-      err <- client.createNewStoragePool("tiny-backend-pool", ida, Some(1000), RocksDBConfig(Some(7)), setId, 0L).failed
-      _ <- waitForTransactionsToComplete()
-      after <- client.listStoragePools()
-    yield
-      err shouldBe an[IllegalArgumentException]
-      after should be(before)
-
   atest("a backend maxSliceSize below the pool's sets the pool's effective limit"):
     given ExecutionContext = executionContext
-    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
     val ida = ReedSolomon(5, 3, 4)
     for
-      poolId <- client.createNewStoragePool("backend-limited", ida, Some(2000), RocksDBConfig(Some(1000)), setId, 0L)
+      poolId <- newPool("backend-limited", ida, Some(2000), RocksDBConfig(Some(1000)))
       _ <- waitForTransactionsToComplete()
       poolState <- client.getStoragePoolState(poolId)
       pool <- client.getStoragePool(poolId)
@@ -174,11 +118,10 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
       pool.maxObjectSize should be(Some(ida.maxObjectSize(1000)))
       pool.allocator.maxObjectSize should be(Some(ida.maxObjectSize(1000)))
 
-  atest("createNewStoragePool records maxSliceSize and derives maxObjectSize"):
+  atest("createStoragePool records maxSliceSize and derives maxObjectSize"):
     given ExecutionContext = executionContext
-    val setId = StorageDeviceSetId.BootstrapStorageDeviceSetId
     for
-      poolId <- client.createNewStoragePool("sliced-pool", Replication(1, 1), Some(1000), RocksDBConfig(), setId, 0L)
+      poolId <- newPool("sliced-pool", Replication(1, 1), Some(1000))
       _ <- waitForTransactionsToComplete()
       poolState <- client.getStoragePoolState(poolId)
       pool <- client.getStoragePool(poolId)
@@ -188,10 +131,8 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
       pool.maxObjectSize should be(Some(1000))
       pool.allocator.maxObjectSize should be(Some(1000))
 
-  private val bootSet = StorageDeviceSetId.BootstrapStorageDeviceSetId
-
   private def createOrdinaryPool(name: String, metadataGroup: Option[AllocationGroupId] = None): Future[PoolId] =
-    client.createNewStoragePool(name, Replication(1, 1), None, RocksDBConfig(), bootSet, 0L, metadataGroup)
+    newPool(name, Replication(1, 1), metadataGroup = metadataGroup)
 
   /** The pool's ErrorTree and AllocationTree roots, freshly read */
   private def treeRoots(poolId: PoolId): Future[List[Root]] =
@@ -234,7 +175,7 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
             visit(right ++ down ++ rest, seen + ptr.id, ptr :: found)
     visit(List((root.tier, root.rootKeyValuePointer.get)), Set.empty, Nil)
 
-  atest("createNewStoragePool puts the trees in the default metadata group"):
+  atest("createStoragePool puts the trees in the default metadata group"):
     given ExecutionContext = executionContext
     for
       poolId <- createOrdinaryPool("ordinary")
@@ -247,14 +188,13 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
         root.nodeAllocator.tiers.head._1 should be(GroupObjectAllocatorId(AllocationGroupId.DefaultMetadataGroupId))
       poolPtr.poolId should be(Radicle.poolId)
 
-  atest("createNewStoragePool uses an explicit metadata group"):
+  atest("createStoragePool uses an explicit metadata group"):
     given ExecutionContext = executionContext
     for
-      metaPoolId <- client.createNewMetadataPool("meta-pool", Replication(1, 1), None, RocksDBConfig(), bootSet, 0L)
-      _ <- serveStores(metaPoolId, 1)
       groupId <- client.createAllocationGroup("meta-group", 0, idaPolicy = IDAPolicy.AllowAll, isMetadataGroup = true)
       _ <- waitForTransactionsToComplete()
-      _ <- AllocationGroupState.addPool(client, metaPoolId, groupId)
+      metaPoolId <- newPool("meta-pool", Replication(1, 1), allocationGroups = List(groupId), isMetadataPool = true)
+      _ <- serveStores(metaPoolId, 1)
       _ <- waitForTransactionsToComplete()
       poolId <- createOrdinaryPool("ordinary", Some(groupId))
       _ <- waitForTransactionsToComplete()
@@ -264,20 +204,6 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
         root.rootKeyValuePointer.get.poolId should be(metaPoolId)
         root.nodeAllocator.tiers.head._1 should be(GroupObjectAllocatorId(groupId))
       succeed
-
-  atest("createNewStoragePool refuses a non-metadata group"):
-    given ExecutionContext = executionContext
-    for
-      groupId <- client.createAllocationGroup("ordinary-group", 0, idaPolicy = IDAPolicy.AllowAll)
-      _ <- waitForTransactionsToComplete()
-      before <- client.listStoragePools()
-      err <- createOrdinaryPool("ordinary", Some(groupId)).failed
-      _ <- waitForTransactionsToComplete()
-      after <- client.listStoragePools()
-    yield
-      err shouldBe a[AspenClient.NotAMetadataGroup]
-      err.asInstanceOf[AspenClient.NotAMetadataGroup].groupId should be(groupId)
-      after should be(before)
 
   atest("an ordinary pool's ErrorTree splits within the metadata group"):
     given ExecutionContext = executionContext
@@ -304,7 +230,7 @@ class StorageDeviceSetIntegrationSuite extends IntegrationTestSuite:
       nodes.foreach(_.poolId should be(PoolId.InitialMetadataPoolId))
       succeed
 
-  atest("createNewStoragePool fails clearly when the metadata group is empty"):
+  atest("createStoragePool fails clearly when the metadata group is empty"):
     given ExecutionContext = executionContext
     for
       _ <- AllocationGroupState.removePool(client, PoolId.InitialMetadataPoolId, AllocationGroupId.DefaultMetadataGroupId)

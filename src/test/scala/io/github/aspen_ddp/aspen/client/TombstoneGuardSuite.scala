@@ -8,7 +8,6 @@ import io.github.aspen_ddp.aspen.common.objects.Insert
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -77,7 +76,7 @@ class TombstoneGuardSuite extends IntegrationTestSuite:
                   client.moveDeviceToSet(net.secondDeviceId, setId))
     yield result
 
-  atest("createNewStoragePool refuses to place a store on a tombstoned device"):
+  atest("createStoragePool refuses to place a store on a tombstoned device"):
     given ExecutionContext = executionContext
     // A dedicated level-0 set holding exactly one device, which is then tombstoned, so
     // selection has nowhere else to put the pool's stores.
@@ -91,13 +90,7 @@ class TombstoneGuardSuite extends IntegrationTestSuite:
       _ <- tombstone(net.secondDeviceId)
       _ <- waitForTransactionsToComplete()
       result <- recoverToSucceededIf[AspenClient.DeviceFailed](
-                  client.createNewStoragePool(
-                    "doomed-pool",
-                    Replication(1, 1),
-                    None,
-                    RocksDBConfig(),
-                    setId,
-                    1_000_000L))
+                  newPool("doomed-pool", Replication(1, 1), storageDeviceSet = setId))
     yield result
 
   atest("transferStore onto a ShuttingDown or Shutdown device fails with DeviceNotOperational"):
@@ -120,7 +113,7 @@ class TombstoneGuardSuite extends IntegrationTestSuite:
       src.stores(storeId).status should be(StorageDeviceState.StoreStatus.Active)
       dst.stores.contains(storeId) should be(false)
 
-  atest("createNewStoragePool avoids a Shutdown member device"):
+  atest("createStoragePool avoids a Shutdown member device"):
     given ExecutionContext = executionContext
     for
       setId <- client.createStorageDeviceSet("spare-set", level = 0, parent = None)
@@ -133,14 +126,14 @@ class TombstoneGuardSuite extends IntegrationTestSuite:
       _ <- client.moveDeviceToSet(fourth, setId)
       _ <- waitForTransactionsToComplete()
       _ <- setDeviceState(net.thirdDeviceId)(_.copy(status = DeviceStatus.Shutdown))
-      poolId <- client.createNewStoragePool("avoid-pool", Replication(2, 2), None, RocksDBConfig(), setId, 1_000_000L)
+      poolId <- newPool("avoid-pool", Replication(2, 2), storageDeviceSet = setId)
       pool <- client.getStoragePoolState(poolId)
     yield
       pool.stores.map(_.storageDeviceId).toSet should be(Set(net.secondDeviceId, fourth))
 
   // A set narrower than the IDA already places several of a pool's stores on one device. With one
   // member shut down, the operational member takes the repeats rather than the shut-down one.
-  atest("createNewStoragePool repeats an operational device rather than use a Shutdown one"):
+  atest("createStoragePool repeats an operational device rather than use a Shutdown one"):
     given ExecutionContext = executionContext
     for
       setId <- client.createStorageDeviceSet("tight-set", level = 0, parent = None)
@@ -151,13 +144,12 @@ class TombstoneGuardSuite extends IntegrationTestSuite:
       _ <- client.moveDeviceToSet(net.thirdDeviceId, setId)
       _ <- waitForTransactionsToComplete()
       _ <- setDeviceState(net.thirdDeviceId)(_.copy(status = DeviceStatus.Shutdown))
-      poolId <- client.createNewStoragePool("tight-pool", Replication(2, 2), None, RocksDBConfig(),
-                  setId, 1_000_000L)
+      poolId <- newPool("tight-pool", Replication(2, 2), storageDeviceSet = setId)
       pool <- client.getStoragePoolState(poolId)
     yield
       pool.stores.map(_.storageDeviceId).toList should be(List(net.secondDeviceId, net.secondDeviceId))
 
-  atest("createNewStoragePool fails with DeviceNotOperational when no member device is operational"):
+  atest("createStoragePool fails with DeviceNotOperational when no member device is operational"):
     given ExecutionContext = executionContext
     for
       setId <- client.createStorageDeviceSet("dark-set", level = 0, parent = None)
@@ -170,8 +162,7 @@ class TombstoneGuardSuite extends IntegrationTestSuite:
       _ <- setDeviceState(net.secondDeviceId)(_.copy(status = DeviceStatus.ShuttingDown))
       _ <- setDeviceState(net.thirdDeviceId)(_.copy(status = DeviceStatus.Shutdown))
       result <- recoverToSucceededIf[AspenClient.DeviceNotOperational](
-                  client.createNewStoragePool("dark-pool", Replication(2, 2), None, RocksDBConfig(),
-                    setId, 1_000_000L))
+                  newPool("dark-pool", Replication(2, 2), storageDeviceSet = setId))
     yield result
 
   private val fourth = StorageDeviceId(new java.util.UUID(0, 102))

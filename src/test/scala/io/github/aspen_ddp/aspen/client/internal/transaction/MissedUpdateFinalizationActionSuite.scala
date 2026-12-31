@@ -10,9 +10,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RefcountUpd
 
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.network.ClientId
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
@@ -196,8 +194,7 @@ class MissedUpdateFinalizationActionSuite extends IntegrationTestSuite:
 
   atest("an ErrorTree write for an ordinary pool keeps tracking"):
     for
-      poolId <- client.createNewStoragePool("tracking-pool", Replication(1, 1), None, RocksDBConfig(),
-                                            StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("tracking-pool", Replication(1, 1))
       enabled <- trackingAfterErrorWrite(poolId)
     yield enabled shouldBe true
 
@@ -248,8 +245,7 @@ class MissedUpdateFinalizationActionSuite extends IntegrationTestSuite:
 
   atest("a mark keeps tracking for an ordinary pool entry"):
     for
-      poolId <- client.createNewStoragePool("mark-pool", Replication(1, 1), None, RocksDBConfig(),
-                                            StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("mark-pool", Replication(1, 1))
       enabled <- trackingAfterMark(poolId)
     yield enabled shouldBe true
 
@@ -629,8 +625,7 @@ class MissedUpdateFinalizationActionSuite extends IntegrationTestSuite:
 
   atest("a transaction spanning two pools writes each store's entry to its own pool's tree, naming only its objects"):
     for
-      poolB <- client.createNewStoragePool("unacked-pool-b", Replication(1, 1), None, RocksDBConfig(),
-                                           StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolB <- newPool("unacked-pool-b", Replication(1, 1))
       ptrA = pointerWith(Array[Byte](1))
       ptrB = DataObjectPointer(ObjectId(UUID.randomUUID()), poolB, Array[Byte](2))
       txd = txdFor(ptrA).copy(

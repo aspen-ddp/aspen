@@ -139,11 +139,12 @@ ida:
       "admission-tier: metadata")
 
   test("forPool copies the pool's settings and derives its admission tier"):
-    import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolState, fixed_ids}
+    import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolGroupId, StoragePoolState, fixed_ids}
     import io.github.aspen_ddp.aspen.server.crl.AdmissionTier
     import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
     def pool(id: PoolId, meta: Boolean) = StoragePoolState(id, "p", ida, Some(4096), Array.empty,
-      RocksDBConfig(Some(2048)), StorageDeviceSetId(UUID.randomUUID()), isMetadataPool = meta)
+      RocksDBConfig(Some(2048)), StorageDeviceSetId(UUID.randomUUID()), StoragePoolGroupId(UUID.randomUUID()),
+      isMetadataPool = meta)
     val data = PoolId(UUID.randomUUID())
     StoreConfig.forPool(StoreId(data, 0), pool(data, meta = false)) shouldBe
       StoreConfig(StoreId(data, 0), StoreConfig.RocksDB(Some(2048)), Some(4096), ida, AdmissionTier.Data)
@@ -152,7 +153,7 @@ ida:
     StoreConfig.forPool(StoreId(boot, 0), pool(boot, meta = true)).admissionTier shouldBe AdmissionTier.Bootstrap
 
   test("effectiveMaxSliceSize matches StoragePoolState's for every combination of limits"):
-    import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolState}
+    import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceSetId, StoragePoolGroupId, StoragePoolState}
     import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
     for
       i <- List(ida, ReedSolomon(5, 3, 4), RandomAccessReedSolomon(5, 3, 4, 8))
@@ -160,7 +161,7 @@ ida:
       backend <- List(None, Some(2048), Some(1 << 30))
     do
       val pool = StoragePoolState(PoolId(UUID.randomUUID()), "p", i, declared, Array.empty, RocksDBConfig(backend),
-        StorageDeviceSetId(UUID.randomUUID()))
+        StorageDeviceSetId(UUID.randomUUID()), StoragePoolGroupId(UUID.randomUUID()))
       val cfg = StoreConfig.forPool(StoreId(pool.poolId, 0), pool)
       cfg.effectiveMaxSliceSize should be (pool.effectiveMaxSliceSize)
       cfg.effectiveMaxSliceSize should not be None

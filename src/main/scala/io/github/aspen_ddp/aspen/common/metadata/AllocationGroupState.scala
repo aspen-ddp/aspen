@@ -124,14 +124,16 @@ object AllocationGroupState:
       _ <- prepareSystemUsageTasks(client, groups.map(_._3))
     yield ()
 
-  /** @param requiredGroup the state of the pool's pool group this change was worked out from, if it must not be made
+  /** Adds a pool to an allocation group. For UpdatePoolGroupDurableTask: use `AspenClient.assignPoolGroup`.
+    *
+    * @param requiredGroup the state of the pool's pool group this change was worked out from, if it must not be made
     *                      once that has changed. It then fails with `StoragePoolGroupState.RevisionChanged`
     */
-  def addPool(client: AspenClient,
-              poolId: PoolId,
-              parentId: AllocationGroupId,
-              taskExecutor: Option[TaskExecutor] = None,
-              requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit] =
+  private[aspen] def addPool(client: AspenClient,
+                             poolId: PoolId,
+                             parentId: AllocationGroupId,
+                             taskExecutor: Option[TaskExecutor] = None,
+                             requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit] =
 
     def mod(psPtr: KeyValueObjectPointer, psKvos: KeyValueObjectState,
             agsPtr: DataObjectPointer, agsDos: DataObjectState,
@@ -155,11 +157,11 @@ object AllocationGroupState:
     modifyPool(client, poolId, parentId, taskExecutor, requiredGroup, mod)
 
   /** @param requiredGroup as for `addPool` */
-  def removePool(client: AspenClient,
-                 poolId: PoolId,
-                 parentId: AllocationGroupId,
-                 taskExecutor: Option[TaskExecutor] = None,
-                 requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit] =
+  private[aspen] def removePool(client: AspenClient,
+                                poolId: PoolId,
+                                parentId: AllocationGroupId,
+                                taskExecutor: Option[TaskExecutor] = None,
+                                requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit] =
 
     def mod(psPtr: KeyValueObjectPointer, psKvos: KeyValueObjectState,
             agsPtr: DataObjectPointer, agsDos: DataObjectState,

@@ -5,11 +5,10 @@ import io.github.aspen_ddp.aspen.client.TestTransactions
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction, TransactionAborted, UnpinnedTransaction}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyOrdering, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 import org.scalatest.Assertion
 
 import scala.collection.immutable.TreeMap
@@ -890,8 +889,7 @@ class TKVLBatchRequirementSuite extends TKVLBatchSuiteSupport:
   private def createSecondPool(): Future[PoolId] =
     for
       bootstrap <- client.getStoragePool(Radicle.poolId)
-      poolId <- client.createNewStoragePool(s"tkvl-${java.util.UUID.randomUUID()}", bootstrap.ida,
-                  bootstrap.maxSliceSize, RocksDBConfig(), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(s"tkvl-${java.util.UUID.randomUUID()}", bootstrap.ida, bootstrap.maxSliceSize)
       loads = (0 until bootstrap.ida.width).toList.map: i =>
         net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), None)
       _ = handleEvents()

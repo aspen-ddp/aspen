@@ -1,11 +1,11 @@
 package io.github.aspen_ddp.aspen
 
+import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.IDA
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.network.{TxAcceptResponse, TxFinalized, TxMessage, TxResolved}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 
 import scala.concurrent.Future
 
@@ -15,13 +15,13 @@ import scala.concurrent.Future
 trait LaggingStores:
   this: IntegrationTestSuite =>
 
-  /** A new pool on the bootstrap device set, with its stores served. The host of a TestNetwork does not load a new
-    * pool's stores by itself, so they are loaded into it here, as in-memory ones
+  /** A new pool on the bootstrap device set, as `newPool` makes it, with its stores served. The host of a TestNetwork
+    * does not load a new pool's stores by itself, so they are loaded into it here, as in-memory ones
     */
-  def servedPool(name: String, ida: IDA = net.ida, maxSliceSize: Option[Int] = None): Future[PoolId] =
+  def servedPool(name: String, ida: IDA = net.ida, maxSliceSize: Option[Int] = None,
+                 allocationGroups: List[AllocationGroupId] = Nil): Future[PoolId] =
     for
-      poolId <- client.createNewStoragePool(name, ida, maxSliceSize, RocksDBConfig(),
-        StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(name, ida, maxSliceSize, allocationGroups = allocationGroups)
       loads = (0 until ida.width).toList.map: i =>
         net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), maxSliceSize.map(_.toLong),
           Some(ida))

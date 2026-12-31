@@ -39,8 +39,7 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
     */
   private def createServedPool(): Future[PoolId] =
     for
-      poolId <- client.createNewStoragePool(s"fsif-strategy-${java.util.UUID.randomUUID()}", ida, None, RocksDBConfig(),
-                  StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(s"fsif-strategy-${java.util.UUID.randomUUID()}", ida)
       loads = (0 until ida.width).toList.map: i =>
         net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), None)
       _ = handleEvents()
@@ -666,8 +665,8 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
 
   atest("a new FSIF pool records the strategy and its zeroed bitmaps in its metadata group"):
     for
-      poolId <- client.createNewStoragePool(s"fsif-new-${java.util.UUID.randomUUID()}", ida, None,
-                  FsifConfig.forObjectSize(ida, 4096, 3000), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(s"fsif-new-${java.util.UUID.randomUUID()}", ida,
+                  backendConfig = FsifConfig.forObjectSize(ida, 4096, 3000))
       _ <- waitForTransactionsToComplete()
       kvos <- readPoolState(poolId)
       (indexCount, pointers) = FsifIndexAllocationStrategy.decodeConfig(
@@ -690,8 +689,12 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
       pool.allocationStrategy shouldBe a[FsifIndexAllocationStrategy.Strategy]
 
   private def createPool(name: String, backend: BackendConfig, allocationBitmaps: Option[Int]): Future[PoolId] =
-    client.createNewStoragePool(name, ida, None, backend, StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L,
-      allocationBitmaps = allocationBitmaps)
+    for
+      groupId <- client.createStoragePoolGroup(name, "testing", ida, None, backend,
+                   StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L, allocationBitmaps = allocationBitmaps)
+      _ <- waitForTransactionsToComplete()
+      poolId <- client.createStoragePool(groupId)
+    yield poolId
 
   private def bitmapCount(poolId: PoolId): Future[Int] =
     readPoolState(poolId).map: kvos =>
@@ -722,16 +725,10 @@ class FsifIndexAllocationStrategySuite extends IntegrationTestSuite:
 
   atest("a new RocksDB pool has no allocation strategy"):
     for
-      poolId <- client.createNewStoragePool(s"rocks-new-${java.util.UUID.randomUUID()}", ida, None, RocksDBConfig(),
-                  StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(s"rocks-new-${java.util.UUID.randomUUID()}", ida)
       kvos <- readPoolState(poolId)
     yield
       kvos.contents.contains(StoragePoolState.AllocationStrategyKey) should be(false)
-
-  atest("createNewMetadataPool refuses FSIF"):
-    client.createNewMetadataPool(s"fsif-meta-${java.util.UUID.randomUUID()}", ida, None,
-      FsifConfig.forObjectSize(ida, 4096, 3000), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L).failed.map: e =>
-      e shouldBe an[IllegalArgumentException]
 
 class FsifBitmapSizeLimitSuite extends IntegrationTestSuite:
 

@@ -118,7 +118,7 @@ object State:
         // failed. StorageDeviceSetState.moveDevice is the only writer that could re-seat an
         // existing device, and it throws DeviceFailed on one.
         //
-        // The store-placement guards -- createNewStoragePool, transferStore, stageDeviceUpdate,
+        // The store-placement guards -- createStoragePool, transferStore, stageDeviceUpdate,
         // updateStateForTransferredStore -- are why a tombstone cannot be handed a store. They
         // are not why it cannot appear here; none of them touches memberDevices.
         //

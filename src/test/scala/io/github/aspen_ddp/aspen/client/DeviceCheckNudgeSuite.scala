@@ -6,7 +6,6 @@ import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, Stora
 import io.github.aspen_ddp.aspen.common.network.CheckStorageDevice
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
 import io.github.aspen_ddp.aspen.server.{HostConfig, StorageDeviceManager}
 
 import java.util.UUID
@@ -69,18 +68,12 @@ class DeviceCheckNudgeSuite extends IntegrationTestSuite:
     net.takeCapturedHostMessages().collect:
       case m: CheckStorageDevice => m
 
-  atest("createNewStoragePool sends one device-check nudge per device"):
+  atest("createStoragePool sends one device-check nudge per device"):
     given ExecutionContext = executionContext
     // Discard anything bootstrap left behind so the assertions see only this pool's nudges.
     takeNudges()
     for
-      _ <- client.createNewStoragePool(
-                  "nudge-pool",
-                  Replication(1, 1),
-                  None,
-                  RocksDBConfig(),
-                  bootstrapSet,
-                  0L)
+      _ <- newPool("nudge-pool", Replication(1, 1))
       // Bound with no intervening await, so the capture reflects what has been sent at the
       // moment the future completes.
       nudges =  takeNudges()

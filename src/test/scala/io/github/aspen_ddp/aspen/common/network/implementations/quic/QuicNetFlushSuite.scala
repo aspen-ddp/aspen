@@ -2,7 +2,7 @@ package io.github.aspen_ddp.aspen.common.network.implementations.quic
 
 import io.netty.util.ResourceLeakDetector
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.*
 import io.github.aspen_ddp.aspen.common.network.implementations.quic.gossip.GossipConfig
 import io.github.aspen_ddp.aspen.common.objects.*
@@ -120,7 +120,7 @@ class QuicNetFlushSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     lookups.poolLookupPromise(poolId).success(StoragePoolState(
       poolId, "flush_pool", Replication(1, 1), None,
       Array(StoragePoolState.StoreEntry(hostId, StorageDeviceId(UUID.randomUUID()))),
-      RocksDBConfig(), StorageDeviceSetId(UUID.randomUUID())))
+      RocksDBConfig(), StorageDeviceSetId(UUID.randomUUID()), StoragePoolGroupId(UUID.randomUUID())))
     lookups.lookupPromise(hostId).success(HostState(hostId, "flush_host", "127.0.0.1", port, 0, 0, Set()))
 
     flushed.get(LoadProbe.scaleMillis(5000), TimeUnit.MILLISECONDS) shouldBe true

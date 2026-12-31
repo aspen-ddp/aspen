@@ -4,11 +4,10 @@ import io.github.aspen_ddp.aspen.client.{InvalidObject, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, Root}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.network.{TxFinalized, TxMessage, TxResolved}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -23,8 +22,7 @@ class EventLogAllocatorSuite extends EventLogSuiteBase:
   private def createPool(): Future[PoolId] =
     given ExecutionContext = executionContext
     for
-      poolId <- client.createNewStoragePool(s"event-log-${UUID.randomUUID()}", poolIda, None,
-                  RocksDBConfig(), StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool(s"event-log-${UUID.randomUUID()}", poolIda)
       loads = (0 until poolIda.width).toList.map: i =>
         net.smgr.loadStore(net.storageDeviceId, new MapBackend(StoreId(poolId, i.toByte)), None)
       _ = handleEvents()

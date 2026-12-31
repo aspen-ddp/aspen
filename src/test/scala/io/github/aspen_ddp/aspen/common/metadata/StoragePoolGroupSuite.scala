@@ -3,16 +3,14 @@ package io.github.aspen_ddp.aspen.common.metadata
 import io.github.aspen_ddp.aspen.{HeldPrepares, IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{AllocationError, AspenClient}
 import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
+import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.management.UpdateAllocationGroupUsageTask
-import io.github.aspen_ddp.aspen.common.network.Read
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.network.{Codec, Read}
+import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry}
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, FsifConfig, RocksDBConfig}
 import org.scalatest.Assertion
 import org.scalatest.funsuite.AnyFunSuite
@@ -67,9 +65,10 @@ class StoragePoolGroupCodecSuite extends AnyFunSuite with Matchers:
   test("pools, allocation groups and device sets round-trip their pool groups"):
     val ids = List.fill(2)(StoragePoolGroupId(UUID.randomUUID()))
     val pool = StoragePoolState(PoolId(UUID.randomUUID()), "p", Replication(3, 2), None, Array.empty, RocksDBConfig(),
-      StorageDeviceSetId(UUID.randomUUID()), poolGroup = Some(ids.head))
+      StorageDeviceSetId(UUID.randomUUID()), ids.head)
     StoragePoolState(pool.encode()) should be(pool)
-    pool.copy(poolGroup = None) should not be pool
+    pool.copy(poolGroup = ids.last) should not be pool
+    a[NoSuchElementException] should be thrownBy Codec.decode(Codec.encode(pool).clearPoolGroup)
 
     val allocationGroup = AllocationGroupState(AllocationGroupId(UUID.randomUUID()), 0, "g", Nil, Nil, poolGroups = ids)
     AllocationGroupState(allocationGroup.toBytes) should be(allocationGroup)
@@ -424,8 +423,8 @@ class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
       group.nextSequence should be(3)
       val stores = Array.fill(3)(StoragePoolState.StoreEntry(device.hostId, net.storageDeviceId))
       pools should be(List(one -> "file-content-1", two -> "file-content-2").map: (id, name) =>
-        StoragePoolState(id, name, ida, Some(3000), stores, backend, setId, 0L, 5000L, List(first.uuid, second.uuid),
-          poolGroup = Some(groupId)))
+        StoragePoolState(id, name, ida, Some(3000), stores, backend, setId, groupId, 0L, 5000L,
+          List(first.uuid, second.uuid)))
       FsifIndexAllocationStrategy.decodeConfig(
         kvos.contents(StoragePoolState.AllocationStrategyConfigKey).value.bytes)._2.size should be(7)
       listed should contain allOf ("file-content-1" -> one, "file-content-2" -> two)
@@ -575,11 +574,9 @@ class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
     * host here runs the system task service */
   private def runEnrolledUsageTasks(): Future[Int] =
     given ExecutionContext = executionContext
-    val services = TieredKeyValueList(client, KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
     for
       executor <- net.smgr.getTaskExecutor()
-      vs <- services.get(Key(SystemTaskExecutorService.ServiceUUID))
-      enrolled <- SystemTaskServiceState.scan(client, ServiceEntry.decode(vs.get.value.bytes).statePointer)
+      enrolled <- enrolledTasks()
       _ <- Future.sequence(enrolled.map: (_, ptr) =>
         client.read(ptr).flatMap: kvos =>
           UpdateAllocationGroupUsageTask.createTask(client, DurableTaskPointer(ptr), kvos.revision, kvos.contents,

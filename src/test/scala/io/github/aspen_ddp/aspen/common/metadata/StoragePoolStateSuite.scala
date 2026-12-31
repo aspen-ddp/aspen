@@ -15,7 +15,7 @@ class StoragePoolStateSuite extends AnyFunSuite with Matchers:
 
   private def pool(ida: IDA, declared: Option[Int], backend: Option[Int] = None) =
     StoragePoolState(PoolId(UUID.randomUUID()), "p", ida, declared, Array.empty, RocksDBConfig(backend),
-      StorageDeviceSetId(UUID.randomUUID()))
+      StorageDeviceSetId(UUID.randomUUID()), StoragePoolGroupId(UUID.randomUUID()))
 
   test("a pool with no declared or backend limit is capped at the global object size"):
     idas.foreach: ida =>

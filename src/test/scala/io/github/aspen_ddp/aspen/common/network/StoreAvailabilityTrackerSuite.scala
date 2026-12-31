@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.TestNetwork
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceSetId, StorageDeviceState, StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.server.store.backend.RocksDBConfig
@@ -123,7 +123,7 @@ class StoreAvailabilityTrackerSuite extends AnyFunSuite with Matchers:
     override def getStoragePoolState(poolId: PoolId): Future[StoragePoolState] =
       Future.successful(StoragePoolState(poolId, "pool", Replication(2, 2), None,
         Array(StoragePoolState.StoreEntry(hostId, deviceA), StoragePoolState.StoreEntry(hostId, deviceB)),
-        RocksDBConfig(), setId))
+        RocksDBConfig(), setId, StoragePoolGroupId(new java.util.UUID(0, 1))))
 
     override def getStorageDeviceState(storageDeviceId: StorageDeviceId): Future[StorageDeviceState] =
       devices.get(storageDeviceId) match

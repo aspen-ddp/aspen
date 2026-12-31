@@ -63,12 +63,12 @@ final case class StoragePoolState(
                                    stores: Array[StoragePoolState.StoreEntry],
                                    backendConfig: BackendConfig,
                                    storageDeviceSet: StorageDeviceSetId,
+                                   poolGroup: StoragePoolGroupId,
                                    currentUsage: Long = 0,
                                    maximumStoreSize: Long = 0,
                                    allocationGroups: List[UUID] = Nil,
                                    migration: Option[StoragePoolState.Migration] = None,
-                                   isMetadataPool: Boolean = false,
-                                   poolGroup: Option[StoragePoolGroupId] = None
+                                   isMetadataPool: Boolean = false
                                  ):
 
   def encode(): Array[Byte] = Codec.encode(this).toByteArray

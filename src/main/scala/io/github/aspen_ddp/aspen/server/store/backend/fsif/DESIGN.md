@@ -976,8 +976,9 @@ missing directory is lost, ..." and "a directory whose FSIF files are all absent
   for `onServed`, but this restart and adoption path does not.
 - **StoreRepairer leaves errorTree entries behind** after a successful repair (pre-existing; `Backlog.txt`).
   Found during the FSIF integration test.
-- **FSIF metadata pools are refused.** `create-pool-group --backend fsif` works; `createNewMetadataPool` and
-  `create-pool-group --metadata` refuse FSIF, since the strategy's bitmaps live in the metadata group.
+- **FSIF metadata pools are refused.** `create-pool-group --backend fsif` works; `createStoragePoolGroup` for
+  metadata pools and `create-pool-group --metadata` refuse FSIF, since the strategy's bitmaps live in the metadata
+  group.
 - **Correlated lost-store declarations** (section 4) need system-level protection (`Backlog.txt`). A missing marker
   is no longer destructive (4.6), but a crash during a fresh store's `initialize` can still declare that new store
   lost.

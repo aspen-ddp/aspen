@@ -5,7 +5,7 @@ import org.scalatest.matchers.should.Matchers
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.{RandomAccessReedSolomon, IDA, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
-import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceState, StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.objects.*
 import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -656,14 +656,14 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
   test("StoragePoolState round-trip keeps the backend max slice size"):
     def pool(limit: Option[Int]) = StoragePoolState(
       PoolId(uuid(1)), "p", Replication(3, 2), Some(4096), Array.empty, RocksDBConfig(limit),
-      storageDeviceSet = StorageDeviceSetId(uuid(8)))
+      storageDeviceSet = StorageDeviceSetId(uuid(8)), poolGroup = StoragePoolGroupId(uuid(9)))
     Codec.decode(Codec.encode(pool(Some(2048)))).backendConfig shouldBe RocksDBConfig(Some(2048))
     Codec.decode(Codec.encode(pool(None))).backendConfig shouldBe RocksDBConfig(None)
 
   test("StoragePoolState round-trip keeps an FSIF backend config"):
     val original = StoragePoolState(
       PoolId(uuid(1)), "p", Replication(3, 2), Some(8192), Array.empty, FsifConfig(4097, 1000),
-      storageDeviceSet = StorageDeviceSetId(uuid(8)))
+      storageDeviceSet = StorageDeviceSetId(uuid(8)), poolGroup = StoragePoolGroupId(uuid(9)))
     val decoded = Codec.decode(Codec.encode(original))
     decoded.backendConfig shouldBe FsifConfig(4097, 1000)
     decoded shouldBe original
@@ -672,7 +672,7 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
   test("an FSIF backend config without a segment payload size or count does not decode"):
     val encoded = Codec.encode(StoragePoolState(
       PoolId(uuid(1)), "p", Replication(3, 2), None, Array.empty, FsifConfig(4097, 1000),
-      storageDeviceSet = StorageDeviceSetId(uuid(8))))
+      storageDeviceSet = StorageDeviceSetId(uuid(8)), poolGroup = StoragePoolGroupId(uuid(9))))
     an[EncodingError] should be thrownBy Codec.decode(encoded.withBackendMaxSliceSize(0))
     an[EncodingError] should be thrownBy Codec.decode(encoded.withFsifSegmentCount(0))
 
@@ -684,7 +684,7 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
         StoragePoolState.StoreEntry(HostId(uuid(4)), StorageDeviceId(uuid(5)))
       ),
       RocksDBConfig(),
-      storageDeviceSet = StorageDeviceSetId(uuid(8)),
+      storageDeviceSet = StorageDeviceSetId(uuid(8)), poolGroup = StoragePoolGroupId(uuid(9)),
       currentUsage = 500L,
       maximumStoreSize = 10000L,
       allocationGroups = List(uuid(6), uuid(7))
@@ -699,10 +699,11 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     decoded.maximumStoreSize shouldBe 10000L
     decoded.allocationGroups.size shouldBe 2
     decoded.storageDeviceSet shouldBe original.storageDeviceSet
+    decoded.poolGroup shouldBe StoragePoolGroupId(uuid(9))
 
     val noMaxSize = StoragePoolState(
       PoolId(uuid(10)), "pool2", ReedSolomon(5, 3, 4), None,
-      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(11))
+      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(11)), StoragePoolGroupId(uuid(9))
     )
     val decodedNoMax = Codec.decode(Codec.encode(noMaxSize))
     decodedNoMax.maxSliceSize shouldBe None
@@ -710,11 +711,11 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
   test("StoragePoolState round-trips isMetadataPool"):
     val s = StoragePoolState(
       PoolId(uuid(30)), "meta", Replication(3, 2), None,
-      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(31)), isMetadataPool = true)
+      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(31)), StoragePoolGroupId(uuid(9)), isMetadataPool = true)
     StoragePoolState(s.encode()).isMetadataPool shouldBe true
     val d = StoragePoolState(
       PoolId(uuid(32)), "plain", Replication(3, 2), None,
-      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(31)))
+      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(31)), StoragePoolGroupId(uuid(9)))
     StoragePoolState(d.encode()).isMetadataPool shouldBe false
 
   test("AllocationGroupState round-trips isMetadataGroup"):
@@ -728,7 +729,7 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
   test("StoragePoolState migration field round-trip"):
     val withMigration = StoragePoolState(
       PoolId(uuid(20)), "migrating-pool", Replication(3, 2), None,
-      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(21)),
+      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(21)), StoragePoolGroupId(uuid(9)),
       migration = Some(StoragePoolState.Migration(
         StorageDeviceSetId(uuid(22)), StoragePoolState.MigrationStatus.InProgress))
     )
@@ -744,7 +745,7 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     // Absent is the common case: every pool that has never been migrated.
     val noMigration = StoragePoolState(
       PoolId(uuid(23)), "plain-pool", Replication(3, 2), None,
-      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(24))
+      Array.empty, RocksDBConfig(), StorageDeviceSetId(uuid(24)), StoragePoolGroupId(uuid(9))
     )
     Codec.decode(Codec.encode(noMigration)).migration shouldBe None
 

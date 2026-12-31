@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.server.host.{ControlFixture, DeviceMetadata, Lo
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceState, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, StartStoreTransfer, StoreMoved}
 import io.github.aspen_ddp.aspen.common.objects.Insert
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -16,7 +16,7 @@ import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.util.runSequentially
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, StoreRecoveryState}
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildingStore
-import io.github.aspen_ddp.aspen.server.store.backend.{Backend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.Backend
 import io.github.aspen_ddp.aspen.server.transfer.StoreTransfer
 
 import java.util.UUID
@@ -82,10 +82,9 @@ class DeviceAdoptionSuite extends IntegrationTestSuite with ControlFixture:
   private def state(id: StorageDeviceId): Future[StorageDeviceState] = client.getStorageDeviceState(id)
 
   /** A fresh single-store pool. Its one store is placed on the bootstrap device; tests repoint it. */
-  private def newPool(name: String): Future[StoreId] =
+  private def newPoolStore(name: String): Future[StoreId] =
     given ExecutionContext = executionContext
-    client.createNewStoragePool(name, Replication(1, 1), None, RocksDBConfig(),
-                                StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+    newPool(name, Replication(1, 1))
       .map(StoreId(_, 0.toByte))
 
   private def setPoolEntry(storeId: StoreId, host: HostId, device: StorageDeviceId): Future[Unit] =
@@ -161,7 +160,7 @@ class DeviceAdoptionSuite extends IntegrationTestSuite with ControlFixture:
           Future.unit
       _ <- net.createDevice(device)
       // One at a time: pool creations write the same set and device objects, and would collide.
-      stores <- runSequentially((0 until count).toList)(i => newPool(s"adopt-pool-${device.uuid}-$i")).map(_.toList)
+      stores <- runSequentially((0 until count).toList)(i => newPoolStore(s"adopt-pool-${device.uuid}-$i")).map(_.toList)
       _ <- runSequentially(stores)(s => setPoolEntry(s, owner, device))
       _ <- setDeviceState(device)(_.copy(hostId = owner, status = status, stores = entries(stores)))
       _ <- if registerOldHost then addToHost(owner, device) else Future.unit

@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.{DataObjectState, KeyValueObjectState}
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, HostState, StorageDeviceId, StorageDeviceSetId, StoragePoolGroupId, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.config.BootstrapConfig
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyOrdering, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -363,7 +363,8 @@ trait MetadataManagerFixture extends BeforeAndAfterAll:
       None,
       stores.toArray,
       RocksDBConfig(),
-      StorageDeviceSetId(UUID.randomUUID()))
+      StorageDeviceSetId(UUID.randomUUID()),
+      StoragePoolGroupId(UUID.randomUUID()))
 
   private var templateConfig: String = scala.compiletime.uninitialized
 

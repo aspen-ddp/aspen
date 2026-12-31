@@ -1,14 +1,11 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceState}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.Insert
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry}
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{Duration, MILLISECONDS}
@@ -23,17 +20,6 @@ trait FailedStorageDeviceTestHarness:
   this: IntegrationTestSuite =>
 
   protected val fastPoll = Duration(50, MILLISECONDS)
-
-  /** The task state objects currently enrolled with the system task executor. */
-  protected def enrolledTasks(): Future[List[(java.util.UUID, KeyValueObjectPointer)]] =
-    given ExecutionContext = executionContext
-    val tkvl = TieredKeyValueList(client,
-      KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
-    for
-      vs <- tkvl.get(Key(SystemTaskExecutorService.ServiceUUID))
-      statePtr = ServiceEntry.decode(vs.get.value.bytes).statePointer
-      enrolled <- SystemTaskServiceState.scan(client, statePtr)
-    yield enrolled
 
   /** Build a task instance over the state object failStorageDevice enrolled. */
   protected def taskForEnrolled(deviceId: StorageDeviceId): Future[FailedStorageDeviceDurableTask] =

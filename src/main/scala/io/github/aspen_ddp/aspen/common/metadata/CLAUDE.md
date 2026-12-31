@@ -59,7 +59,7 @@ on changes: administration means writing desired state here, not sending message
   It cascades to a group's own parents only when usage or maximum size moved by more than 0.5%
 - Bootstrap creates pool `aspen-metadata-1` and group `aspen-default-storage-pool-metadata`; the group id is
   in the Radicle (`DefaultStoragePoolMetadataAllocator`, `AspenClient.getDefaultMetadataGroupId`).
-  `createNewStoragePool(..., metadataGroup)` defaults to it; `createNewMetadataPool` and CLI
+  `createStoragePoolGroup(..., metadataGroup)` defaults to it; its `isMetadataPool` and CLI
   `create-pool-group --metadata`, `create-pool-group --metadata-group`, `create-allocation-group --metadata` build on it
 
 #### Creating a pool from a pool group

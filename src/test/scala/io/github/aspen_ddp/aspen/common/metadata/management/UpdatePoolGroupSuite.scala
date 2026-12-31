@@ -11,12 +11,10 @@ import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, StorageDeviceId, StorageDeviceSetId,
                                                   StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{Read, ReadResponse, TxFinalized, TxMessage, TxPrepare, TxResolved}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer, ReadError}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer, ReadError}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, DurableTaskPointer, TaskStopped}
-import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
 import org.scalatest.{Assertion, ParallelTestExecution}
 
@@ -85,25 +83,12 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
              else UpdatePoolGroupDurableTask.prepareSystemTask(client, groupId)
       yield ()
 
-  /** The enrolled system tasks of one type: task id, state object, and the id the task is for */
-  private def enrolledOf(factory: DurableTaskFactory): Future[List[(UUID, KeyValueObjectPointer, UUID)]] =
-    given ExecutionContext = executionContext
-    val idKey = if factory == MigratePoolToSetDurableTask then MigratePoolToSetDurableTask.PoolIdKey
-                else UpdatePoolGroupDurableTask.GroupIdKey
-    for
-      enrolled <- enrolledTasks()
-      states <- Future.sequence(enrolled.map((_, ptr) => client.read(ptr)))
-    yield enrolled.zip(states).collect:
-      case ((taskId, ptr), kvos)
-        if byte2uuid(kvos.contents(SimpleTaskExecutor.TaskTypeKey).value.bytes) == factory.typeUUID =>
-          (taskId, ptr, byte2uuid(kvos.contents(idKey).value.bytes))
-
   /** A new instance of the one enrolled update task */
   private def startTask(groupId: StoragePoolGroupId, pollPeriod: Duration = fastPoll)
   : Future[UpdatePoolGroupDurableTask] =
     given ExecutionContext = executionContext
-    enrolledOf(UpdatePoolGroupDurableTask).map: enrolled =>
-      enrolled.map(_._3) should be(List(groupId.uuid))
+    enrolledPoolGroupUpdates().map: enrolled =>
+      enrolled.map(_._3) should be(List(groupId))
       stopAtEnd(new UpdatePoolGroupDurableTask(DurableTaskPointer(enrolled.head._2), client, groupId, pollPeriod))
 
   private def finished(task: UpdatePoolGroupDurableTask): Future[Unit] =
@@ -113,7 +98,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
   /** Starts every enrolled pool migration that is not yet running */
   private def startMigrations(): Future[Unit] =
     given ExecutionContext = executionContext
-    enrolledOf(MigratePoolToSetDurableTask).map: enrolled =>
+    enrolledOf(MigratePoolToSetDurableTask, MigratePoolToSetDurableTask.PoolIdKey).map: enrolled =>
       enrolled.filterNot(t => startedMigrations.contains(t._1)).foreach: (taskId, ptr, poolId) =>
         startedMigrations += taskId
         stopAtEnd(new MigratePoolToSetDurableTask(DurableTaskPointer(ptr), client, PoolId(poolId), fastPoll))
@@ -324,7 +309,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       _ = finish.release()
       _ <- finished(task)
       // The change found the task running, and enrolled no other
-      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+      enrolled <- enrolledPoolGroupUpdates()
       result <- checkInLine(groupId, net.storageDeviceId, first)
     yield
       enrolled.size should be(1)
@@ -561,7 +546,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       group <- client.getStoragePoolGroupState(groupId)
       ags <- Future.sequence(allocationGroups.map(client.getAllocationGroupState))
       setStates <- Future.sequence(sets.map(client.getStorageDeviceSetState))
-      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+      enrolled <- enrolledPoolGroupUpdates()
     yield (group, ags, setStates, enrolled.map(_._1))
 
   /** Makes the first change to an idle pool group with a pool and checks that it was one transaction, which updates
@@ -578,7 +563,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       _ <- change
       _ <- waitForTransactionsToComplete()
       prepares = net.takeRecordedTxMessages().collect { case p: TxPrepare => p }
-      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+      enrolled <- enrolledPoolGroupUpdates()
       group <- client.getStoragePoolGroupState(groupId)
       _ <- client.assignPoolGroup(groupId, further)
       (after, _, _, enrolledAfter) <- recorded(groupId, Nil, Nil)
@@ -586,7 +571,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       prepares.map(_.transactionId).toSet.size should be(1)
       (groupPtr :: others).foreach(ptr => updates(prepares.head, ptr) should be(true))
       prepares.head.txd.allocatingObjects should contain(enrolled.head._2.id)
-      enrolled.map(_._3) should be(List(groupId.uuid))
+      enrolled.map(_._3) should be(List(groupId))
       group.updateTaskRunning should be(true)
       after.allocationGroups should be(group.allocationGroups :+ further)
       after.updateTaskRunning should be(true)
@@ -829,7 +814,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       _ = task.completed.isCompleted should be(false)
       _ <- client.movePoolGroupToSet(groupId, bootSet)
       _ <- driveToFinish(task, List(bootSet))
-      enrolled <- enrolledOf(UpdatePoolGroupDurableTask)
+      enrolled <- enrolledPoolGroupUpdates()
       result <- checkInLine(groupId, net.storageDeviceId)
     yield
       stalled.map(isMigrating) should be(List(true, false))

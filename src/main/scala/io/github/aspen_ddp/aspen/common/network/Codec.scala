@@ -1445,7 +1445,7 @@ object Codec extends Logging:
       backendMaxSliceSize = o.backendConfig.maxSliceSize.getOrElse(0),
       fsifSegmentCount = encodeFsifSegmentCount(o.backendConfig),
       isMetadataPool = o.isMetadataPool,
-      poolGroup = o.poolGroup.map(g => encodeUUID(g.uuid))
+      poolGroup = Some(encodeUUID(o.poolGroup.uuid))
     )
 
   def decode(m: codec.StoragePoolState): StoragePoolState =
@@ -1460,11 +1460,11 @@ object Codec extends Logging:
     val maximumStoreSize = m.maximumStoreSize
     val allocationGroups = m.allocationGroups.map(decodeUUID).toList
     val storageDeviceSet = StorageDeviceSetId(decodeUUID(m.storageDeviceSet.get))
+    val poolGroup = StoragePoolGroupId(decodeUUID(m.poolGroup.get))
     val migration = m.migration.map(decode)
 
     StoragePoolState(poolId, name, ida, maxSliceSize, stores, backendConfig,
-      storageDeviceSet, currentUsage, maximumStoreSize, allocationGroups, migration, m.isMetadataPool,
-      m.poolGroup.map(u => StoragePoolGroupId(decodeUUID(u))))
+      storageDeviceSet, poolGroup, currentUsage, maximumStoreSize, allocationGroups, migration, m.isMetadataPool)
 
   def encode(o: StoragePoolGroupState): codec.StoragePoolGroupState =
     codec.StoragePoolGroupState(

@@ -69,7 +69,7 @@ object Bootstrap:
       storeEntrys,
       RocksDBConfig(backendMaxSliceSize),
       StorageDeviceSetId.BootstrapStorageDeviceSetId,
-      poolGroup = Some(StoragePoolGroupId.BootstrapPoolGroupId))
+      poolGroup = StoragePoolGroupId.BootstrapPoolGroupId)
 
     val metadataPoolState = StoragePoolState(
       PoolId.InitialMetadataPoolId,
@@ -81,7 +81,7 @@ object Bootstrap:
       StorageDeviceSetId.BootstrapStorageDeviceSetId,
       allocationGroups = List(AllocationGroupId.DefaultMetadataGroupId.uuid),
       isMetadataPool = true,
-      poolGroup = Some(StoragePoolGroupId.MetadataPoolGroupId))
+      poolGroup = StoragePoolGroupId.MetadataPoolGroupId)
 
     /** The pool group of `pool`, whose settings and assignments it takes. Neither pool's group names a metadata group,
       * since both pools' trees live in the bootstrap pool */

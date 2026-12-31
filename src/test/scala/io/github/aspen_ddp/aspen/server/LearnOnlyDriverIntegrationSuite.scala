@@ -4,13 +4,12 @@ import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceSetId
 import io.github.aspen_ddp.aspen.common.network.{TxMessage, TxPrepare}
 import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionHorizon, TransactionId}
-import io.github.aspen_ddp.aspen.server.store.backend.{MapBackend, RocksDBConfig}
+import io.github.aspen_ddp.aspen.server.store.backend.MapBackend
 
 import scala.concurrent.Future
 import scala.concurrent.duration.{Duration, MILLISECONDS, SECONDS}
@@ -71,8 +70,7 @@ class LearnOnlyDriverIntegrationSuite extends IntegrationTestSuite:
     @volatile var txd: Option[TransactionDescription] = None
     def leaderOf(t: TransactionDescription) = StoreId(t.primaryObject.poolId, t.designatedLeaderUID)
     for
-      poolId <- client.createNewStoragePool("learn-only", Replication(1, 1), None, RocksDBConfig(),
-                  StorageDeviceSetId.BootstrapStorageDeviceSetId, 0L)
+      poolId <- newPool("learn-only", Replication(1, 1))
       secondary = StoreId(poolId, 0)
       // The harness's host never picks a new pool's stores up itself (FsifIndexAllocationStrategySuite.createServedPool)
       load = net.smgr.loadStore(net.storageDeviceId, new MapBackend(secondary), None)

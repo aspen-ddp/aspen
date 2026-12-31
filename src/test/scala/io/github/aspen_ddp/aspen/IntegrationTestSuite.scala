@@ -1,20 +1,30 @@
 package io.github.aspen_ddp.aspen
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, RegisteredTypeFactory}
-import io.github.aspen_ddp.aspen.common.SizeLimits
+import io.github.aspen_ddp.aspen.client.{AspenClient, RegisteredTypeFactory, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.{Radicle, SizeLimits}
+import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, Replication}
-import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceState, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.metadata.{StorageDeviceId, StorageDeviceSetId, StorageDeviceState,
+                                                  StoragePoolGroupId, StoragePoolState}
+import io.github.aspen_ddp.aspen.common.metadata.management.UpdatePoolGroupDurableTask
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
-import io.github.aspen_ddp.aspen.common.util.long2byte
+import io.github.aspen_ddp.aspen.common.util.{byte2uuid, long2byte}
+import io.github.aspen_ddp.aspen.compute.{DurableTaskFactory, DurableTaskPointer, ServiceEntry}
+import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
+import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskServiceState}
 import io.github.aspen_ddp.aspen.server.host.{HostThreading, LockstepThreading}
+import io.github.aspen_ddp.aspen.server.store.backend.{BackendConfig, RocksDBConfig}
 import org.scalatest.{FutureOutcome, Tag, compatible}
 import org.scalatest.funsuite.AsyncFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import java.util.UUID
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration, MILLISECONDS}
 
 class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeAndAfter {
   var net: TestNetwork = scala.compiletime.uninitialized
@@ -102,6 +112,97 @@ class IntegrationTestSuite  extends AsyncFunSuite with Matchers { //with BeforeA
   /** Fails the test instead of hanging it when `f` does not complete within `limit` (real time) */
   def within[T](limit: FiniteDuration, what: String)(f: Future[T]): Future[T] =
     Future.firstCompletedOf(List(f, client.after(limit).map(_ => fail(s"$what did not complete within $limit"))))
+
+  /** A new pool named `<name>-1`, the only one of a new pool group `name` with these settings and assignments. Nothing
+    * serves its stores: see LaggingStores.servedPool.
+    *
+    * The parameters are those of `AspenClient.createStoragePoolGroup`. A test that needs its other ones, or more pools
+    * in the pool group, calls that and `createStoragePool` itself
+    */
+  def newPool(name: String,
+              ida: IDA,
+              maxSliceSize: Option[Int] = None,
+              backendConfig: BackendConfig = RocksDBConfig(),
+              storageDeviceSet: StorageDeviceSetId = StorageDeviceSetId.BootstrapStorageDeviceSetId,
+              allocationGroups: List[AllocationGroupId] = Nil,
+              isMetadataPool: Boolean = false,
+              metadataGroup: Option[AllocationGroupId] = None): Future[PoolId] =
+    given ExecutionContext = executionContext
+    for
+      groupId <- client.createStoragePoolGroup(name, "testing", ida, maxSliceSize, backendConfig, storageDeviceSet,
+        maximumStoreSize = 0L, isMetadataPool = isMetadataPool, metadataGroup = metadataGroup,
+        allocationGroups = allocationGroups)
+      _ <- waitForTransactionsToComplete()
+      poolId <- client.createStoragePool(groupId)
+    yield poolId
+
+  /** Brings the pools of a pool group into line with its allocation groups, after `AspenClient.assignPoolGroup` or
+    * `unassignPoolGroup`: no host of a TestNetwork runs the task that these enroll, so this runs it to completion and
+    * then removes it, as a host would. Does nothing if none is enrolled.
+    *
+    * It is only for changes of allocation groups. After `movePoolGroupToSet` the task also waits for the migrations it
+    * starts, which are tasks themselves, and for their transfers. Nothing here drives those, so this would fail after a
+    * minute. UpdatePoolGroupSuite and MigratePoolToSetSuite drive them themselves
+    */
+  def runPoolGroupUpdate(groupId: StoragePoolGroupId): Future[Unit] =
+    given ExecutionContext = executionContext
+
+    def run(taskId: UUID, statePtr: KeyValueObjectPointer): Future[Unit] =
+      val task = new UpdatePoolGroupDurableTask(DurableTaskPointer(statePtr), client, groupId, 50.millis)
+      within(60.seconds, s"The update of pool group ${groupId.uuid}")(task.completed)
+        .andThen(_ => task.stop())
+        .flatMap(_ => removeSystemTask(taskId, statePtr))
+
+    for
+      // An ordinary read can miss a change that has only just been committed
+      _ <- waitForTransactionsToComplete()
+      enrolled <- enrolledPoolGroupUpdates()
+      _ <- enrolled.collect { case (taskId, statePtr, `groupId`) => (taskId, statePtr) }
+        .foldLeft(Future.unit)((previous, task) => previous.flatMap(_ => run(task._1, task._2)))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  /** The enrolled system tasks: task id and state object */
+  private[aspen] def enrolledTasks(): Future[List[(UUID, KeyValueObjectPointer)]] =
+    given ExecutionContext = executionContext
+    systemTaskServiceState().flatMap(SystemTaskServiceState.scan(client, _))
+
+  /** The enrolled system tasks of one type: task id, state object, and the id the task is for, which its state holds
+    * under `idKey`
+    */
+  private[aspen] def enrolledOf(factory: DurableTaskFactory, idKey: Key)
+  : Future[List[(UUID, KeyValueObjectPointer, UUID)]] =
+    given ExecutionContext = executionContext
+    for
+      enrolled <- enrolledTasks()
+      states <- Future.sequence(enrolled.map((_, ptr) => client.read(ptr)))
+    yield enrolled.zip(states).collect:
+      case ((taskId, ptr), kvos)
+        if byte2uuid(kvos.contents(SimpleTaskExecutor.TaskTypeKey).value.bytes) == factory.typeUUID =>
+          (taskId, ptr, byte2uuid(kvos.contents(idKey).value.bytes))
+
+  /** The enrolled UpdatePoolGroupDurableTasks: task id, state object and pool group */
+  private[aspen] def enrolledPoolGroupUpdates(): Future[List[(UUID, KeyValueObjectPointer, StoragePoolGroupId)]] =
+    given ExecutionContext = executionContext
+    enrolledOf(UpdatePoolGroupDurableTask, UpdatePoolGroupDurableTask.GroupIdKey)
+      .map(_.map((taskId, ptr, groupId) => (taskId, ptr, StoragePoolGroupId(groupId))))
+
+  private def systemTaskServiceState(): Future[KeyValueObjectPointer] =
+    given ExecutionContext = executionContext
+    TieredKeyValueList(client, KVObjectRootManager(client, Radicle.ServicesTreeKey, Radicle.pointer))
+      .get(Key(SystemTaskExecutorService.ServiceUUID))
+      .map(vs => ServiceEntry.decode(vs.get.value.bytes).statePointer)
+
+  /** What SystemTaskRunner does once an enrolled task has completed */
+  private def removeSystemTask(taskId: UUID, statePtr: KeyValueObjectPointer): Future[Unit] =
+    given ExecutionContext = executionContext
+    client.transactUntilSuccessful: tx =>
+      given Transaction = tx
+      for
+        servicePtr <- systemTaskServiceState()
+        kvos <- client.read(statePtr)
+        _ <- SystemTaskServiceState.removeInTx(client, servicePtr, taskId)
+      yield tx.setRefcount(statePtr, kvos.refcount, kvos.refcount.decrement())
 
   /** Rewrite one device's state object in a single revision-guarded transaction. Metadata only:
     * no Host reacts to it. */

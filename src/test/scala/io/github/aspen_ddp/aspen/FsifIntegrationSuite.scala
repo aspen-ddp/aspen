@@ -181,7 +181,7 @@ class FsifIntegrationSuite extends IntegrationTestSuite with ControlFixture:
       _ = deviceDir = writeDevice(hostRoot, "dev0", deviceId, owner = Some(fsifHostId))
       _ = host = newFsifHost()
       // The set's only device takes every store of the pool
-      pid <- client.createNewStoragePool("fsif-pool", ida, None, fsifConfig, setId, 0L)
+      pid <- newPool("fsif-pool", ida, backendConfig = fsifConfig, storageDeviceSet = setId)
       _ = poolId = pid
       _ = net.poolHosts += poolId -> host
       _ = checkAllNow(host)

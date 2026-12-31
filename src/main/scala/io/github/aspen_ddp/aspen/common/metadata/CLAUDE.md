@@ -115,7 +115,8 @@ restarted instance picks up where a crashed one stopped.
 - `UpdateAllocationGroupUsageTask`: usage propagation, above
 - `MigratePoolToSetDurableTask`: moves a pool's stores onto its target set, as many transfers at once as
   `common.rebalancing.TransferSafety` admits. A store is migrated iff its device is in the target set; the target
-  is re-read every pass, so a retarget needs no task change
+  is re-read every pass, so a retarget needs no task change. `Complete` also requires that no store of the pool is in
+  transfer: one in flight is recorded on its source, and may land outside a set the pool was sent back to
 - Catching-up gate (`TransferStarter.start`, the one entry point for rebalance, migration and `transfer-store`): a
   transfer is admitted only if `TransferSafety.isSafe` still holds with every other store of the pool that is
   catching up counted offline (`TransferStarter.catchingUp`): one whose pool repoint key (`rp<index>`,

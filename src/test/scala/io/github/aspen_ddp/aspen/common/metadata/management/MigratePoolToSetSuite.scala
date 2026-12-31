@@ -442,6 +442,41 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       poolState.migration should be(Some(StoragePoolState.Migration(
         bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
 
+  atest("retargeting back with a transfer in flight does not complete until it lands and is moved back"):
+    given ExecutionContext = executionContext
+    val poolId = PoolId.BootstrapPoolId
+    val bootstrapSetId = StorageDeviceSetId.BootstrapStorageDeviceSetId
+    for
+      setA <- targetWithSecondDevice("retarget-back")
+      _ <- client.migratePoolToSet(poolId, setA)
+      _ <- waitForTransactionsToComplete()
+
+      // Nothing completes a transfer until the drive below, so this one stays in flight.
+      task <- taskForEnrolled(poolId)
+      _ <- awaitUntil("a transfer to start")(countTransferringOut(net.storageDeviceId).map(_ >= 1))
+
+      // The pool still names the bootstrap device for every store, so all of them already look migrated.
+      _ <- client.migratePoolToSet(poolId, bootstrapSetId)
+      _ <- waitForTransactionsToComplete()
+      // At least one of two more passes began after the retarget. A task that wrongly completes stops passing.
+      passes = task.testingOnlyCompletedPasses
+      _ <- awaitUntil("two more polling passes")(Future.successful(
+             task.completed.isCompleted || task.testingOnlyCompletedPasses >= passes + 2))
+      midPool <- client.getStoragePoolState(poolId)
+      _ = midPool.migration should be(Some(StoragePoolState.Migration(
+            bootstrapSetId, StoragePoolState.MigrationStatus.InProgress)))
+
+      _ <- driveUntilCompleteAcross(task, List(setA, bootstrapSetId), Duration(120000, MILLISECONDS))
+      poolState <- client.getStoragePoolState(poolId)
+      inFlight <- countTransferringOut(net.storageDeviceId)
+    yield
+      inFlight should be(0)
+      poolState.stores.size should be(3)
+      poolState.stores.foreach: entry =>
+        entry.storageDeviceId should be(net.storageDeviceId)
+      poolState.migration should be(Some(StoragePoolState.Migration(
+        bootstrapSetId, StoragePoolState.MigrationStatus.Complete)))
+
   atest("a destination selection failure backs the store off"):
     given ExecutionContext = executionContext
     val poolId = PoolId.BootstrapPoolId

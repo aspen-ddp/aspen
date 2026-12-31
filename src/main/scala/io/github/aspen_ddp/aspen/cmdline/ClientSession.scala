@@ -29,6 +29,8 @@ class NetworkBridge extends MessageHandler with Logging {
   def onHostMessageReceived(msg: HostMessage): Unit = ()
   def onClientGossipReceived(msg: ClientGossip): Unit =
     oclient.foreach(_.receiveClientGossip(msg))
+  override def onClientMessageReceived(msg: ClientMessage): Unit =
+    oclient.foreach(_.receiveClientMessage(msg))
 }
 
 /** What a client command starts from: its client config and the bootstrap config fetched

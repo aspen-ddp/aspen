@@ -3,7 +3,7 @@ package io.github.aspen_ddp.aspen
 import java.util.UUID
 import io.github.aspen_ddp.aspen
 import io.github.aspen_ddp.aspen.client.internal.BaseAspenClient
-import io.github.aspen_ddp.aspen.client.{AspenClient, ExponentialBackoffRetryStrategy, RegisteredTypeFactory, RetryStrategy, Transaction, TransactionStatusCache}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ClientEndpoint, ExponentialBackoffRetryStrategy, RegisteredTypeFactory, RetryStrategy, Transaction, TransactionStatusCache}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.internal.network.Messenger as ClientMessenger
 import io.github.aspen_ddp.aspen.client.internal.read.BaseReadDriver
@@ -15,7 +15,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValu
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ClientId, ClientRequest, ClientResponse, Gossip,
+import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ClientId, ClientMessage, ClientRequest, ClientResponse, Gossip,
   HostMessage, Read, ReadResponse, TxMessage, TxPrepare}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -363,6 +363,7 @@ class TestNetwork(executionContext: ExecutionContext,
   var capturedHostMessages: List[HostMessage] = Nil
   var capturedGossip: List[Gossip] = Nil
   private var capturedClientGossip: List[ClientGossip] = Nil
+  private var capturedClientMessages: List[(ClientEndpoint, ClientMessage)] = Nil
 
   val bootstrapSD = StorageDeviceState(
     storageDeviceId,
@@ -637,6 +638,9 @@ class TestNetwork(executionContext: ExecutionContext,
 
     override def sendClientGossip(msg: ClientGossip): Unit = TestNetwork.this.synchronized:
       capturedClientGossip = capturedClientGossip :+ msg
+
+    override def sendClientMessage(to: ClientEndpoint, msg: ClientMessage): Unit = TestNetwork.this.synchronized:
+      capturedClientMessages = capturedClientMessages :+ (to, msg)
 
     def dropCacheForStore(storeId: StoreId): Unit = ()
 
@@ -1005,6 +1009,12 @@ class TestNetwork(executionContext: ExecutionContext,
     val gs = capturedClientGossip
     capturedClientGossip = Nil
     gs
+
+  /** Remove and return all messages the client has sent other clients so far. They are not delivered to anyone. */
+  def takeCapturedClientMessages(): List[(ClientEndpoint, ClientMessage)] = synchronized:
+    val ms = capturedClientMessages
+    capturedClientMessages = Nil
+    ms
 
   /** Remove and return all currently-captured host messages (best-effort delivery is the
    *  caller's job). Mirrors how transfer tests inspect capturedHostMessages, but drains. */

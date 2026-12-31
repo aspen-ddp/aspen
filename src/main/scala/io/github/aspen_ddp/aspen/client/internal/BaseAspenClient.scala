@@ -819,6 +819,22 @@ abstract class BaseAspenClient(
 
   def receiveClientGossip(msg: ClientGossip): Unit = gossipDispatcher.receive(msg)
 
+  private val clientMessageDispatcher = new ClientMessageDispatcher(executionContext)
+
+  override def clientEndpoint: Option[ClientEndpoint] = messenger.clientEndpoint
+
+  override def registerClientMessageListener(listener: ClientMessageListener): Unit =
+    clientMessageDispatcher.register(listener)
+
+  override def sendClientMessage(to: ClientEndpoint, messageType: UUID, data: Array[Byte]): Unit =
+    if data.length > ClientMessage.MaxDataSize then
+      throw new IllegalArgumentException(
+        s"Client message data is limited to ${ClientMessage.MaxDataSize} bytes, not ${data.length}")
+    if to.clientId != clientId then
+      messenger.sendClientMessage(to, ClientMessage(to.clientId, messageType, data.clone()))
+
+  override def receiveClientMessage(msg: ClientMessage): Unit = clientMessageDispatcher.receive(msg)
+
   private[aspen] def sendHostMessage(msg: HostMessage): Unit =
     messenger.sendHostMessage(msg)
 

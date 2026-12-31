@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.aspen.client.internal.network
 
+import io.github.aspen_ddp.aspen.client.ClientEndpoint
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ClientRequest, HostMessage, TxMessage}
+import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ClientMessage, ClientRequest, HostMessage, TxMessage}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 
 import scala.concurrent.Future
@@ -18,6 +19,12 @@ trait Messenger:
 
   /** Spreads `msg` to every other client, best-effort. Networks without gossip ignore it. */
   def sendClientGossip(msg: ClientGossip): Unit = ()
+
+  /** Where other clients can send this one messages; None if it does not listen */
+  def clientEndpoint: Option[ClientEndpoint] = None
+
+  /** Sends `msg` directly to the client listening at `to`, best-effort. Networks without support ignore it. */
+  def sendClientMessage(to: ClientEndpoint, msg: ClientMessage): Unit = ()
 
   // Used in response to receiving an error message indicating that a host
   // received a message for a store it does not know about. Usually this

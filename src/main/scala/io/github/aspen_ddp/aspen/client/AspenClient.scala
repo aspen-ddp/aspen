@@ -11,7 +11,7 @@ import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventFactory, EventLogE
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.tls.{CertificateAuthority, Pem}
-import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientResponse, HostMessage, ServiceMessage}
+import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientMessage, ClientResponse, HostMessage, ServiceMessage}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -1021,6 +1021,33 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    */
   def sendGossip(messageType: UUID, data: Array[Byte]): Unit
 
+  /** Where other clients can send this one messages; None unless it was created with a `ClientListenConfig`. It changes
+   *  with every process, so publish it again at each start. See [[ClientEndpoint]].
+   */
+  def clientEndpoint: Option[ClientEndpoint]
+
+  /** Runs `listener` for every message of its types that another client sends this one from now on, for the life of the
+   *  client. See [[ClientMessageListener]] for what it may rely on.
+   */
+  def registerClientMessageListener(listener: ClientMessageListener): Unit
+
+  /** Sends a small message directly to the client that listens at `to`. This client need not listen itself.
+   *
+   *  Best-effort: it returns at once, the message can be lost, and the sender is never told (see
+   *  [[ClientMessageListener]]).
+   *  - A message to this client's own endpoint is dropped, so it can be sent to a whole list of peers. Apply the change
+   *    it announces locally as well.
+   *  - To announce a change made by a transaction, send only after the transaction commits. The receiver could otherwise
+   *    re-read the old state.
+   *  - Combine bursts: one message can announce many changes.
+   *  - A short-lived process must call `NetworkPlugin.awaitPendingMessagesSent` before it exits, or the message may
+   *    never leave it.
+   *
+   *  @param messageType a fixed random UUID per message type, chosen by the application
+   *  @throws IllegalArgumentException if `data` is larger than 8 KiB
+   */
+  def sendClientMessage(to: ClientEndpoint, messageType: UUID, data: Array[Byte]): Unit
+
   private[aspen] val radicle: KeyValueObjectPointer
 
   private[aspen] def receiveClientResponse(msg: ClientResponse): Unit
@@ -1030,6 +1057,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
     * To send one, use `sendGossip`
     */
   def receiveClientGossip(msg: ClientGossip): Unit
+
+  /** Delivers a message from another client to this one's listeners, as if it had arrived from the network. As for
+    * `receiveClientGossip`, applications call it only in tests. To send one, use `sendClientMessage`
+    */
+  def receiveClientMessage(msg: ClientMessage): Unit
 
   /** The allocations `stores` hold unfinalized, once `needed` of them have answered (`CurrentAllocationsRequest`,
    *  rebuild-process 5.3). Resends until then; fails with `CurrentAllocationsQuery.Abandoned` once `stopWhen` holds */

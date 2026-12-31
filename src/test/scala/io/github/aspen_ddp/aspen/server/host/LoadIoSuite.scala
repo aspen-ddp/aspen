@@ -83,7 +83,7 @@ class LoadIoSuite extends IntegrationTestSuite with CopyHostFixture:
         loadedDevices(host).keySet should be(Set(deviceB))
         releaseDevice(host, devA)
         // The job runs over the unloaded device's files; its apply changes nothing
-        pump(host, heldJobs(host, devA).isEmpty && !host.control.rebuilds.closesRunning(deviceA), rounds = 50)
+        pump(host, heldJobs(host, devA).isEmpty && !host.control.rebuilds.closesRunning(deviceA))
           .flatMap: _ =>
             loadedDevices(host).keySet should be(Set(deviceB))
             served(host, s) should be(false)

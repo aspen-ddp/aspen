@@ -72,8 +72,7 @@ here, not sending messages.
   `allocationBitmaps`. As settings never change, `AllocationGroupState.checkPoolGroup` passing once holds for every
   present and future pool. Other settings need another pool group
 - Changeable: `purpose` (never blank), `allocationGroups`, `storageDeviceSet`. Kept by the system: `pools` (in order of
-  creation), `nextSequence` (never reused) and `updateTask` (the
-  id of the update task while one runs)
+  creation), `nextSequence` (never reused) and `updateTask` (set while the update task runs, to its id)
 - It holds desired state; the pools hold what has taken effect. Likewise `poolGroups` on allocation groups and device
   sets lists what is assigned, while `members` and `assignedPools` list the pools that have followed. The two differ
   while the update task runs, and progress is computed by comparing them, never stored. The running system (data path,

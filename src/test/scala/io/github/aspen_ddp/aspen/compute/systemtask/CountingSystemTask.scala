@@ -19,6 +19,11 @@ object CountingSystemTask extends DurableTaskFactory:
   val TargetKey: Key = Key(10)
   val DoneCountKey: Key = Key(11)
 
+  private val instances = new java.util.concurrent.ConcurrentHashMap[AspenClient, Int]()
+
+  /** The number of instances created for `client` */
+  def created(client: AspenClient): Int = instances.getOrDefault(client, 0)
+
   def initialState(targetBumps: Long): Map[Key, Array[Byte]] =
     Map(TargetKey -> long2byte(targetBumps), DoneCountKey -> long2byte(0))
 
@@ -27,6 +32,7 @@ object CountingSystemTask extends DurableTaskFactory:
                  revision: ObjectRevision,
                  state: Map[Key, KeyValueObjectState.ValueState],
                  taskExecutor: TaskExecutor): DurableTask =
+    instances.merge(client, 1, _ + _)
     new CountingSystemTask(pointer, client)
 
 

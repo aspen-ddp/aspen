@@ -1104,7 +1104,9 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    *  The task id is fresh by default. A caller whose own guards would not stop a retry from enrolling again passes
    *  `taskId`, chosen outside its retry closure: once the registry holds it (an attempt that committed but was
    *  reported TransactionOutcomeUnknown), nothing is staged, so the retry does not enroll a second task
-   *  (paxos-transactions 10.11). That costs a registry read, so it is opt-in. */
+   *  (paxos-transactions 10.11). That costs a registry read, so it is opt-in.
+   *  A caller also passes `taskId` to record it for messages to the task (`sendSystemTaskMessage`). Choosing it inside
+   *  the retry closure is safe only if the transaction's own guards stop a retry from enrolling a second task. */
   def prepareSystemDurableTask(taskTypeUUID: UUID,
                                initialState: Map[Key, Array[Byte]],
                                pinned: Boolean = false,

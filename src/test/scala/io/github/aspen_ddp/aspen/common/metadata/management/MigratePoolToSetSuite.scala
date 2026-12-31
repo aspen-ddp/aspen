@@ -374,7 +374,7 @@ class MigratePoolToSetSuite extends MigratePoolToSetSuiteBase:
       enrolledSecond.map(_._1).toSet should be(Set(first, second))
       second should not be first
 
-  atest("a start held back only by a store catching up is tried again soon, without a wake-up or the poll"):
+  atest("a start held back only by a store catching up is tried again soon, without a message or the poll"):
     given ExecutionContext = executionContext
     val poolId = PoolId.BootstrapPoolId
     val arrived = StoreId(poolId, 1)

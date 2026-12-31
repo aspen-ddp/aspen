@@ -190,7 +190,8 @@ class SystemTaskExecutorServiceSuite extends IntegrationTestSuite:
     yield
       exec.shutdown()
       resetTuning()
-      after.collect { case m: ExecuteSystemTask => m.toHost }.exists(_ != firstHost) should be(true)
+      // The reassignment may have been captured together with the first delivery
+      (sent ++ after).collect { case m: ExecuteSystemTask => m.toHost }.exists(_ != firstHost) should be(true)
 
   atest("sending a message while no host runs the service does nothing, and an oversized one is refused"):
     given ExecutionContext = executionContext

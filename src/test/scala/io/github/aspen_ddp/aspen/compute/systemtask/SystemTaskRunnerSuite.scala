@@ -15,7 +15,7 @@ import scala.concurrent.duration.{Duration, MILLISECONDS}
 
 class SystemTaskRunnerSuite extends IntegrationTestSuite:
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = 
+  override def userTypeFactories: List[RegisteredTypeFactory] =
     List(CountingSystemTask, MessageRecordingTask, DeafTask)
 
   private def serviceStatePtr(): Future[io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer] =
@@ -106,16 +106,23 @@ class SystemTaskRunnerSuite extends IntegrationTestSuite:
       runner.shutdown()
       MessageRecordingTask.received(client).filterNot(_ == List(1)) should be(List(List(4)))
 
-  atest("a message to a task that has finished does not start it again"):
+  atest("a message starts no task, neither one that has finished nor one that was not assigned to this host"):
     given ExecutionContext = executionContext
     for
       statePtr <- serviceStatePtr()
       runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
-      taskId <- run(runner, CountingSystemTask, CountingSystemTask.initialState(1))
+      finishedId <- run(runner, CountingSystemTask, CountingSystemTask.initialState(1))
       _ <- pollUntil(() => SystemTaskServiceState.scan(client, statePtr).map(_.isEmpty), Duration(60000, MILLISECONDS))
-      _ = runner.receive(message(taskId, List(1)))
+      _ <- client.createSystemDurableTask(CountingSystemTask.typeUUID, CountingSystemTask.initialState(1))
+      (unassignedId, unassignedPtr) <- SystemTaskServiceState.scan(client, statePtr).map(_.head)
+      _ = runner.receive(message(finishedId, List(1)))
+      _ = runner.receive(message(unassignedId, List(1)))
+      // Time for the reads that starting a task takes
+      _ <- SystemTaskServiceState.scan(client, statePtr)
+      _ <- client.read(unassignedPtr)
       _ <- waitForTransactionsToComplete()
       enrolled <- SystemTaskServiceState.scan(client, statePtr)
     yield
       runner.shutdown()
-      enrolled shouldBe empty
+      CountingSystemTask.created(client) should be(1)
+      enrolled.map(_._1) should be(List(unassignedId))

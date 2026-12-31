@@ -1,7 +1,7 @@
 # Storage Pool Groups
 
 **Date:** 2026-12-30
-**Status:** Draft, awaiting approval
+**Status:** Approved
 **Branch:** `storage-pool-groups`, not `main`, because the change is high risk (Decided)
 
 "Decided" marks what the project owner decided. "Call" marks the author's choices, open to correction.

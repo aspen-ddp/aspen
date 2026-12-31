@@ -531,8 +531,9 @@ class Frontend(val storeId: StoreId,
   // joins T past its start plus the horizon (the forget floor), which inheritedVotesAfter adds to the pass start with
   // the clock margins. The vote is an abort, not a wait: one abort vote does not abort a transaction its peers commit
 
-  /** None: every object is locked (no query since the gate has completed) */
-  private var inheritedVotes: Option[Map[TransactionId, Set[ObjectId]]] =
+  /** None: every object is locked (no query since the gate has completed). Written on the store's executor.
+    * `awaitsGrowthScan` reads it from other threads */
+  @volatile private var inheritedVotes: Option[Map[TransactionId, Set[ObjectId]]] =
     if inheritedVotesAfter.isDefined then None else Some(Map())
   private var inheritedObjects: Set[ObjectId] = Set()
   private var heldVoteQueryInFlight: Boolean = false
@@ -607,6 +608,10 @@ class Frontend(val storeId: StoreId,
 
   /** Whether any object is guarded against growth: false, and free to test, on a store that was never rebuilt */
   def holdsInheritedGrowthLocks: Boolean = inheritedGrowthLocks.nonEmpty
+
+  /** Whether this store was rebuilt and its first held-vote round, whose scan marks the objects it may lack a
+    * transaction of, has yet to complete. Callable from any thread */
+  def awaitsGrowthScan: Boolean = inheritedVotes.isEmpty
 
   private def guardGrowth(oids: Iterable[ObjectId]): Unit =
     oids.foreach(oid => inheritedGrowthLocks += oid -> repairSnapshotSeq)

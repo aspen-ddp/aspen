@@ -4431,6 +4431,35 @@ class StoreRepairerSuite extends IntegrationTestSuite with ReadOutage with org.s
       third shouldBe true
       target.repairs shouldBe List(ptr.id)
 
+  test("a sweep part held up by hung UnackedCommits entries of earlier scans leaves the sweep unfinished"):
+    val held = HeldRepairs()
+    val target = HungTarget(held)
+    val repairer = StoreRepairer(client, target)
+    val control = ScanControl()
+    val progress = SweepProgress()
+    val state = newState()
+    for
+      hung <- allocateObjects(8)
+      last <- allocateObjectPointer()
+      _ = target.hung = hung.map(_.id).toSet
+      _ <- Future.traverse(hung.zipWithIndex)((ptr, i) => seedUnackedEntry(i + 1, List(ptr)))
+      scan = repairer.scan(storeId, RepairPolicy.Default, control = control, state = state)
+      _ <- held.begun(8)
+      _ = control.cancel()
+      _ <- seedUnackedEntry(20, List(last))
+      heldUp <- part(repairer, progress, state)
+      walked = progress.isFinished(RepairTree.Unacked)
+      startedMeanwhile = target.repairs.contains(last.id)
+      _ = held.endAll()
+      _ <- scan
+      afterwards <- part(repairer, progress, state)
+    yield
+      heldUp shouldBe false
+      walked shouldBe false
+      startedMeanwhile shouldBe false
+      afterwards shouldBe true
+      target.repairs should contain (last.id)
+
   test("a sweep does not finish on a store that left, or that its pool has moved elsewhere"):
     val target = RecordingTarget(List(storeId))
     // Nothing is deleted, so no delete finds out that the store has moved
@@ -4450,7 +4479,9 @@ class StoreRepairerSuite extends IntegrationTestSuite with ReadOutage with org.s
       _ = atRepair = () => movePoolEntry(storeId, HostId(new UUID(5, 5)), StorageDeviceId.BootstrapStorageDeviceId)
       afterMoving <- part(repairer, SweepProgress())
       elsewhere <- part(repairer, SweepProgress())
+      nodesElsewhere <- repairer.sweepBootstrapTrees(storeId, RepairPolicy.Default, DeferralState())
     yield
+      nodesElsewhere.allCurrent shouldBe false
       afterLeaving shouldBe false
       left.isFinished(RepairTree.Error) shouldBe false
       afterMoving shouldBe false

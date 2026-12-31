@@ -16,7 +16,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.Radicle
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.network.{ClientGossip, ClientId, ClientMessage, ClientRequest, ClientResponse, Gossip,
-  HostMessage, Read, ReadResponse, TxMessage, TxPrepare}
+  HostMessage, HostResponse, Read, ReadResponse, TxMessage, TxPrepare}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -361,6 +361,8 @@ class TestNetwork(executionContext: ExecutionContext,
 
   var handleDepth = 0
   var capturedHostMessages: List[HostMessage] = Nil
+  /** What the hosts answered to host messages. None of it reaches the client */
+  @volatile var capturedHostResponses: List[HostResponse] = Nil
   var capturedGossip: List[Gossip] = Nil
   private var capturedClientGossip: List[ClientGossip] = Nil
   private var capturedClientMessages: List[(ClientEndpoint, ClientMessage)] = Nil
@@ -1073,6 +1075,9 @@ class TestNetwork(executionContext: ExecutionContext,
       result
 
   // -------------------------------------------------------------------------------
+
+  override def sendHostResponse(msg: HostResponse): Unit = synchronized:
+    capturedHostResponses = capturedHostResponses :+ msg
 
   override def sendClientResponse(msg: ClientResponse): Unit = msg match {
     case rr: ReadResponse if readSilencedStores.contains(rr.fromStore) || isSilencedObjectRead(rr) =>

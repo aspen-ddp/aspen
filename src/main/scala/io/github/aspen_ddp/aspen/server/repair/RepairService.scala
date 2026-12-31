@@ -10,6 +10,7 @@ import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, runBoundedParallel}
 import scribe.Logging
 
+import java.util.concurrent.ConcurrentHashMap
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.{Duration, FiniteDuration, HOURS, SECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -34,6 +35,8 @@ case class MetadataReadTimedOut(what: String, after: Duration)
   * store that is actually behind is revisited promptly. A store of the bootstrap pool also sweeps its copies of the
   * bootstrap pool's own tree nodes on a schedule of its own (RepairPolicy.bootstrapSweepInterval), so the scan
   * back-off never stretches the window in which a missed untracked write to them stays unhealed.
+  *
+  * Apart from the tick, a store is swept when someone asks whether it is (`isSwept`, RequestedSweeps).
   *
   * @param clock monotonic milliseconds; injectable so pacing is testable without sleeping
   */
@@ -74,10 +77,40 @@ class RepairService(client: AspenClient,
   private val kept = TrieMap[StoreId, Kept]()
   private var policyCache: Map[PoolId, RepairPolicy] = Map()
 
+  /** The stores with a scan or sweep under way. A store has one at a time */
+  private val underWay = ConcurrentHashMap.newKeySet[StoreId]()
+
+  /** Shared by the parts of all requested sweeps, apart from the tick's gate, which admits only what is due at its
+    * tick
+    */
+  private val sweepPermits = RepairPermits(() => limits.maxConcurrentStoreScans)
+
+  private val requestedSweeps = RequestedSweeps(target, backgroundTasks, clock, sweepPermits, new RequestedSweeps.Work:
+    export RepairService.this.{ifIdle, ownedHere}
+    def scan(storeId: StoreId): Future[Unit] = scanOnce(storeId, policyOf(storeId.poolId)).map(_ => ())
+    def sweepEntries(storeId: StoreId, progress: SweepProgress): Future[RequestedSweeps.PartEnd] =
+      endOfPart(storeId, scanDeadline, ScanTimedOut(storeId, scanDeadline)):
+        sweepPart(storeId, policyOf(storeId.poolId), progress, _)
+    def sweepTreeNodes(storeId: StoreId): Future[RequestedSweeps.PartEnd] =
+      endOfPart(storeId, sweepDeadline, SweepTimedOut(storeId, sweepDeadline)):
+        sweepStore(storeId, policyOf(storeId.poolId), _).map(_.allCurrent))
+
   private val sweepTask = backgroundTasks.scheduleNonConcurrentPollingTask(
     "repair-sweep", TickPeriod, callNow = false, stallAfter = StallAfter)(sweep())
 
-  def cancel(): Unit = sweepTask.cancel()
+  def cancel(): Unit =
+    sweepTask.cancel()
+    requestedSweeps.cancel()
+
+  /** Whether everything the store missed until 30 s ago or longer has been repaired: a sweep of it that was asked for
+    * here has completed within `SweptFor`, and the store has not been loaded since. If not, a sweep is on its way, but
+    * for a store that is not repairable here. Callable from any thread. Neither blocks nor does I/O
+    */
+  def isSwept(storeId: StoreId): Boolean = requestedSweeps.isSwept(storeId)
+
+  private[repair] def testingOnlyRequestedSweeps: Set[StoreId] = requestedSweeps.testingOnlyStores
+
+  private[repair] def testingOnlyMarkSwept(storeId: StoreId): Unit = requestedSweeps.testingOnlyMarkSwept(storeId)
 
   /** Overridable so tests can count concurrency without doing I/O. `control` is cancelled when the scan's deadline
     * passes
@@ -92,6 +125,15 @@ class RepairService(client: AspenClient,
   protected def sweepStore(storeId: StoreId, policy: RepairPolicy, control: ScanControl): Future[SweepResult] =
     val k = keptOf(storeId)
     repairer.sweepBootstrapTrees(storeId, policy, k.deferral, control, k.repair)
+
+  /** Overridable like scanStore. Goes on with a requested sweep of the store's entries: true once it is complete */
+  protected def sweepPart(storeId: StoreId, policy: RepairPolicy, progress: SweepProgress,
+                          control: ScanControl): Future[Boolean] =
+    val k = keptOf(storeId)
+    repairer.sweepPart(storeId, policy, k.deferral, k.repair, progress, control)
+
+  /** Overridable for tests without I/O. Whether the store's pool records it on this host and device */
+  protected def ownedHere(storeId: StoreId): Future[Boolean] = repairer.ownedHere(storeId)
 
   /** Overridable so the sweep deadline can be tested without waiting for it. */
   protected def sweepDeadline: FiniteDuration = SweepDeadline
@@ -190,6 +232,7 @@ class RepairService(client: AspenClient,
   private[repair] def sweep(): Future[Unit] =
     val now = clock()
     val repairable = target.repairableStoreIds
+    requestedSweeps.forgetDeparted()
 
     for
       _ <- refreshLimits()
@@ -228,6 +271,7 @@ class RepairService(client: AspenClient,
     ).map: l =>
       limits = l
       permits.limitChanged()
+      sweepPermits.limitChanged()
     fl.recover:
       case t: Throwable =>
         logger.debug(s"Repair limits read failed for host $hostId; keeping $limits: $t")
@@ -261,18 +305,33 @@ class RepairService(client: AspenClient,
 
   /** runBoundedParallel fails fast, so every store's scan and sweep is recovered here: one bad store must not abort
     * the tick for the rest. When both are due the sweep runs after the entry scan settles (success or failure).
+    * A store with a requested sweep's part or scan under way is passed over, and stays due.
     */
   private def scanOne(due: Due): Future[Unit] =
-    for
-      _ <- if due.scan then scanEntries(due.storeId) else Future.unit
-      _ <- if due.sweep then sweepTrees(due.storeId) else Future.unit
-    yield ()
+    ifIdle(due.storeId):
+      for
+        _ <- if due.scan then scanEntries(due.storeId) else Future.unit
+        _ <- if due.sweep then sweepTrees(due.storeId) else Future.unit
+      yield ()
+    .getOrElse(Future.unit)
+
+  /** Runs `f` unless a scan or sweep of the store is under way. None is started before `f` has ended */
+  private def ifIdle[T](storeId: StoreId)(f: => Future[T]): Option[Future[T]] =
+    Option.when(underWay.add(storeId)):
+      Future.delegate(f).andThen(_ => underWay.remove(storeId))
 
   private def scanEntries(storeId: StoreId): Future[Unit] =
     val policy = policyOf(storeId.poolId)
+    scanOnce(storeId, policy).map: (foundEntries, cutOff) =>
+      synchronized:
+        scanStates.get(storeId).foreach: prev =>
+          scanStates = scanStates +
+            (storeId -> ScanState.advance(prev, clock(), foundEntries, cutOff, policy, rand))
+
+  /** One scan, which never fails: whether it found entries, and whether it was cut off */
+  private def scanOnce(storeId: StoreId, policy: RepairPolicy): Future[(Boolean, Boolean)] =
     val scanControl = ScanControl()
 
-    // Whether the scan found entries, and whether it was cut off
     val outcome = Future.unit
       .flatMap(_ => withDeadline(scanDeadline, ScanTimedOut(storeId, scanDeadline)):
         scanStore(storeId, policy, scanControl))
@@ -282,7 +341,7 @@ class RepairService(client: AspenClient,
                       s"seen, ${result.repaired} repaired, ${result.deferred} deferred")
         (result.foundEntries, result.cutOff)
 
-    val recovered = outcome.recover:
+    outcome.recover:
       case t: ScanTimedOut =>
         // The cut-off scan stops at its next entry and ends no lap from here on, so the store keeps its DeferralState:
         // lock deferral counts carry over to the next scan, which a proof needs when scans keep timing out. A scan cut
@@ -299,11 +358,25 @@ class RepairService(client: AspenClient,
         logger.warn(s"Repair scan of $storeId failed: $t")
         (false, false)
 
-    recovered.map: (foundEntries, cutOff) =>
-      synchronized:
-        scanStates.get(storeId).foreach: prev =>
-          scanStates = scanStates +
-            (storeId -> ScanState.advance(prev, clock(), foundEntries, cutOff, policy, rand))
+  /** Runs one part of a requested sweep, which says whether its sweep is complete. One that passes `deadline` is
+    * cancelled, and what it says later is ignored
+    */
+  private def endOfPart(storeId: StoreId, deadline: FiniteDuration, timeout: => Throwable)
+                       (part: ScanControl => Future[Boolean]): Future[RequestedSweeps.PartEnd] =
+    import RequestedSweeps.PartEnd
+    val control = ScanControl()
+    Future.unit
+      .flatMap(_ => withDeadline(deadline, timeout)(part(control)))
+      .map(complete => if complete then PartEnd.Complete else PartEnd.Incomplete)
+      .recover:
+        case _: ScanTimedOut | _: SweepTimedOut =>
+          // As for a cut-off scan. Expected of a large backlog
+          control.cancel()
+          logger.info(s"A part of the requested sweep of $storeId was cut off after $deadline")
+          PartEnd.CutOff
+        case t: Throwable =>
+          logger.warn(s"A part of the requested sweep of $storeId failed: $t")
+          PartEnd.Failed
 
   /** The bootstrap pool's trees are also written by untracked marker and deletion writes, so a store of it sweeps every
     * node on its own schedule. A sweep that failed or timed out counts as needing another pass.
@@ -332,6 +405,9 @@ class RepairService(client: AspenClient,
           sweepDue = sweepDue + (storeId -> ScanState.nextSweep(clock(), again, policy, rand))
 
 object RepairService:
+
+  /** How long a completed requested sweep counts. A transfer's check asks every few seconds, so it need not be long */
+  val SweptFor: FiniteDuration = FiniteDuration(60, SECONDS)
 
   /** A store with an entry scan, a bootstrap tree sweep, or both due on this tick */
   private case class Due(storeId: StoreId, scan: Boolean, sweep: Boolean)

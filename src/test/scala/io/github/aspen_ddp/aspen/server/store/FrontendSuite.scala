@@ -1436,6 +1436,25 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       frontend.inheritedVoteTransactions shouldBe None
   }
 
+  // A sweep of the store begins only once the marks of that scan are written (RequestedSweeps)
+  test("a rebuilt store awaits its inherited-growth scan until one has succeeded, and another store none") {
+    withPlainFrontend()((frontend, _, _) => frontend.awaitsGrowthScan shouldBe false)
+    withInheritedVotesClock(0L): (frontend, query, _, clock) =>
+      query.autoScan = None
+      frontend.awaitsGrowthScan shouldBe true
+      frontend.retryHeldVoteQuery()
+      query.answer(Success(List(HeldVote(inheritedTxid, ago(FiniteDuration(3, SECONDS)), Set(fenceOid)))))
+      frontend.awaitsGrowthScan shouldBe true
+      query.answerScan(Failure(new Exception("no tree")))
+      frontend.awaitsGrowthScan shouldBe true
+      clock.now += Frontend.InheritedVoteQueryInitialInterval.toMillis
+      frontend.retryHeldVoteQuery()
+      query.answer(Success(List(HeldVote(inheritedTxid, ago(FiniteDuration(3, SECONDS)), Set(fenceOid)))))
+      query.answerScan(Success(Set(fenceOid)))
+      withClue("though a vote is still inherited: ")(frontend.inheritedVoteTransactions shouldBe Some(Set(inheritedTxid)))
+      frontend.awaitsGrowthScan shouldBe false
+  }
+
   test("a rebuilt store votes abort only on the objects of the transactions its inherited votes may still back") {
     withInheritedVotes(): (frontend, query, dir) =>
       frontend.retryHeldVoteQuery()

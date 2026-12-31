@@ -36,7 +36,8 @@ final class SweepProgress(maxUnrepaired: Int = 1024):
   private[repair] def lap(tree: RepairTree): Lap = laps(tree)
 
   /** An entry found unrepaired is settled only by `Repaired`, never by `TooYoung`: a later mark may have rewritten it,
-    * and its new age says nothing of the miss it was found with
+    * and its new age says nothing of the miss it was found with. A sweep that starts over forgets this with the rest:
+    * an entry rewritten by then may pass as too young (repair-process 4.6)
     */
   def record(tree: RepairTree, key: Key, verdict: EntryVerdict): Unit = synchronized:
     verdict match

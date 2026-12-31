@@ -61,6 +61,17 @@ trait RepairTarget:
     */
   def localDevice(storeId: StoreId): Option[StorageDeviceId] = None
 
+  /** The store as it is loaded now, None if it is not. Another object each time the store is loaded, to be compared by
+    * reference: what was found out about an earlier one no longer holds, as the store may have been away since.
+    * Callable from any thread. One constant object by default (test targets)
+    */
+  def loadedInstance(storeId: StoreId): Option[AnyRef] = Some(RepairTarget.OnlyInstance)
+
+  /** Whether the store was rebuilt and its inherited-growth scan (StoreRepairer.inheritedGrowthScan) has yet to
+    * succeed. Until then marks of what the store may lack can be missing. Callable from any thread
+    */
+  def awaitsGrowthScan(storeId: StoreId): Boolean = false
+
   /** Records the store's copy of the object, the first step of a repair (`Reconcile`). Completes `p` with
     * Failure(StoreNotHosted) if the store has left this host.
     */
@@ -79,3 +90,6 @@ trait RepairTarget:
   def repairDelete(storeId: StoreId, objectId: ObjectId,
                    storePointer: Array[Byte], completion: Promise[Unit]): Unit
 
+object RepairTarget:
+  /** What a target whose stores are never loaded again gives for each */
+  private val OnlyInstance: AnyRef = new Object

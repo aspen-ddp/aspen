@@ -424,7 +424,7 @@ class Host(val client: AspenClient,
     * initialization: early sweeps simply find few stores, and RepairService falls back to
     * default policy for metadata that is not readable yet.
     */
-  private val repairService = new RepairService(client, hostId, this, backgroundTasks)(using ec)
+  private[server] val repairService = new RepairService(client, hostId, this, backgroundTasks)(using ec)
   if seams.suspectRepairs then
     deviceControl.onSuspect = repairService.suspect
 
@@ -507,6 +507,11 @@ class Host(val client: AspenClient,
   /** The device the store is loaded from here, from the published HostStoreView (the repair fence) */
   override def localDevice(storeId: StoreId): Option[StorageDeviceId] =
     deviceControl.currentView.storeDevices.get(storeId)
+
+  /** Each load of a store makes a new Store. Reads the router's concurrent map */
+  override def loadedInstance(storeId: StoreId): Option[AnyRef] = deviceControl.router.get(storeId)
+
+  override def awaitsGrowthScan(storeId: StoreId): Boolean = deviceControl.router.awaitsGrowthScan(storeId)
 
   /** Called from TestNetwork's checker thread: reads the router's concurrent map. */
   def hasTransactions: Boolean = deviceControl.router.hasTransactions
@@ -662,9 +667,9 @@ class Host(val client: AspenClient,
         case m: StartStoreTransfer => deviceControl.transfersOut.startOut(m)
         case m: CheckStorageDevice => reconciler.handleCheckMessage(m)
         case m: (ServiceMessage | ExecuteSystemTask | DeliverSystemTaskMessage) => services.deliver(m)
-        // No host sweeps on request yet
         case m: StoreSweptQuery =>
-          net.sendHostResponse(StoreSweptReply(m.fromClient, hostId, m.queryId, m.storeId, swept = false))
+          net.sendHostResponse(StoreSweptReply(m.fromClient, hostId, m.queryId, m.storeId,
+                                               repairService.isSwept(m.storeId)))
       
       case RecoveryEvent() =>
         handleRecoveryEvent()

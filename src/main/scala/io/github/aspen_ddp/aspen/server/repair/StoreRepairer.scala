@@ -56,9 +56,15 @@ object ScanResult:
   * A node skipped because the store stopped being repairable here (left the host, went offline, is rebuilding) counts
   * as incomplete: that may last only until the next tick, so the sweep reports needsAnotherPass = true and the store's
   * next sweep comes at the short retry interval (ScanState.nextSweep). If the store has left for good it drops out of the repairable set anyway.
+  *
+  * @param owned false if the store's pool records it elsewhere, so that no node was looked at
   */
-final case class SweepResult(nodes: Int, reconciled: Int, incomplete: Int, walkComplete: Boolean):
+final case class SweepResult(nodes: Int, reconciled: Int, incomplete: Int, walkComplete: Boolean,
+                             owned: Boolean = true):
   def needsAnotherPass: Boolean = reconciled > 0 || incomplete > 0 || !walkComplete
+
+  /** Whether the store's copy of every node is known to hold what was written to it before the sweep */
+  def allCurrent: Boolean = owned && incomplete == 0 && walkComplete
 
 object SweepResult:
   val Empty: SweepResult = SweepResult(0, 0, 0, walkComplete = true)
@@ -352,8 +358,8 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
             if timeUp() || abandoned(storeId, counts) then
               stopped = true
             else if heldUp then
-              logger.info(s"Repair scan of $storeId starts no further UnackedCommits entry: too many of earlier " +
-                          s"scans are still under way")
+              logger.info(s"This scan or sweep of $storeId starts no further UnackedCommits entry: too many of " +
+                          "earlier ones are still under way")
               counts.heldUp = true
               stopped = true
           stopped
@@ -461,7 +467,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
         if !owned then
           // The entry scan of the same pass has already warned
           logger.debug(s"Not sweeping store $storeId: its pool records it on another host or device")
-          Future.successful(SweepResult.Empty)
+          Future.successful(SweepResult.Empty.copy(owned = false))
         else
           for
             trees <- reads.trees(storeId.poolId)
@@ -481,7 +487,7 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
   /** Whether the pool's entry for the store names this host and the device the store is loaded from here, read
     * fresh. A store with no device here is not owned
     */
-  private def ownedHere(storeId: StoreId): Future[Boolean] = hostId match
+  private[repair] def ownedHere(storeId: StoreId): Future[Boolean] = hostId match
     case None => Future.successful(true)
     case Some(h) =>
       reads.poolObject(storeId.poolId).map: kvos =>
@@ -748,7 +754,10 @@ class StoreRepairer(client: AspenClient, target: RepairTarget,
     * after the entry's is complete without another read (repair-process 5.3): the store's copy matched a read that
     * new (the completion gate) and no mark followed that read, or the object was proven deleted, which is all the
     * entry asks of it. The marker marks every store that sent no
-    * TxCommitted, so a silent voter's entry usually costs only its delete.
+    * TxCommitted, so a silent voter's entry usually costs only its delete. The object's mark for this transaction may
+    * still be to come, if it committed after the errorTree pass read the object. For a scan that is enough: a later one
+    * repairs that mark's entry. A sweep does not wait for it either: such a transaction committed after the sweep
+    * began, so it is no miss the sweep has to find.
     *
     * True once the entry is handled, as for repairErrorEntry. One with an object passed over was not. `part` is told
     * that the entry is handled as soon as its first repair starts (repairUnackedObjects). `judge` is as for

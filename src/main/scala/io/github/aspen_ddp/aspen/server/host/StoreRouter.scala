@@ -328,6 +328,7 @@ class StoreRouter(ctx: DeviceControl) extends Logging:
    *  it is absent: an earlier removal failed (crlLoaded). Any thread. */
   private[host] def saveFileRemovalPending(saveFile: os.Path): Boolean = saveFileRemovals.contains(saveFile)
 
+  /** The store as loaded now: a new object with every load. Callable from any thread */
   def get(storeId: StoreId): Option[Store] = Option(stores.get(storeId)).map(_.store)
 
   /** The store's entry, if it is loaded */
@@ -352,6 +353,10 @@ class StoreRouter(ctx: DeviceControl) extends Logging:
     */
   def mayJoinTransaction(storeId: StoreId, start: HLCTimestamp): Boolean =
     start.wallTime >= ctx.wallClockMillis() - ctx.transactionHorizon.toMillis
+
+  /** Whether a loaded store was rebuilt and its inherited-growth scan has yet to succeed. Callable from any thread:
+    * Frontend.awaitsGrowthScan reads a volatile field */
+  def awaitsGrowthScan(storeId: StoreId): Boolean = get(storeId).exists(_.frontend.awaitsGrowthScan)
 
   /** Callable from any thread (TestNetwork's checker thread): Store.hasTransactions reads a volatile snapshot. */
   def hasTransactions: Boolean = stores.values.asScala.exists(_.store.hasTransactions)

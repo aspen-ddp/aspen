@@ -195,7 +195,8 @@ sweep():
                                            -- a store is due when its scan is, or (bootstrap pool) its sweep is
   refreshPolicies(pools of due)            -- per pool, 15 s deadline, last good or default
   runBoundedParallel(due, maxConcurrentStoreScans)(scanOne)
-scanOne(store):
+scanOne(store):                            -- skipped, and the store stays due, while a scan or part of a requested
+                                           -- sweep of it is under way (4.6)
   if scan due:
     kept = keptOf(store)                   -- the store's DeferralState and StoreRepairState
     (found, cutOff) = withDeadline(90 s)(StoreRepairer.scan(store, policy, kept.deferral, control, kept.repair))
@@ -255,6 +256,7 @@ Sweep intervals are jittered the same way; like the floor, one below the tick ac
 | Entry deletes per store and tree | one transaction outstanding, of up to 64 entries; at most one delete waiting per entry key; at most 3 batches before the entries left go singly (5.5) | `EntryDeleter` |
 | Suspects per store | 1,024 objects; an object is ignored until 10 s after its last handling ended, which is when its repair has, not its entry's delete (5.6) | `SuspectSet` |
 | Suspect lookups | one outstanding per store, 16 per host, each given up after 15 s | `SuspectRepairs` |
+| Requested sweeps (4.6) | parts of at most `maxConcurrentStoreScans` stores at once, apart from the tick's scans; each part ends after 90 s | `RequestedSweeps`; `RepairService.sweepPermits` |
 | A failing entry callback | logged at error by the walk, which continues | `TierEngine.walk` |
 
 A timed-out scan is cancelled (`ScanControl.cancel`), but what it has begun goes on in the background, since a hung
@@ -297,6 +299,67 @@ Every repair of an object, by a scan, a suspect or the bootstrap sweep, goes thr
 3. **Repair**, given up after `RepairDeadline` (60 s), counted from here. A queued claim or permit cannot be
    withdrawn: a repair whose scan stopped meanwhile takes it and gives it back unused.
 4. Both are released, whatever the outcome. The entry's delete (5.5) is queued after that and needs neither.
+
+### 4.6 Requested sweeps
+
+Before a store is taken away, the other stores of its pool must have repaired what they missed. So whoever starts the
+transfer asks their hosts whether they are *swept* (`StoreSweptQuery`, `RepairService.isSwept`, `RequestedSweeps`). The
+host answers at once, from memory:
+
+```
+isSwept(S):                                       -- on the control thread: no blocking, no I/O
+  S not repairable here: drop its request and completed sweep; no
+  instance = the Store object loaded now          -- a new one with every load, compared by reference
+  a sweep of this instance completed <= 60 s ago: yes
+  no request for this instance: record one at R = now (monotonic clock); scan S now, unless a scan is under way;
+                                run the sweep from R + 30 s (TransferSafety.SettleAfterPoolChange)
+  no
+sweep, from R + 30 s, in parts, each with a permit of the sweeps' own gate and no scan of S beside it:
+  drop the request if S is not repairable here, is another instance, or its pool records it elsewhere
+  wait while S is a rebuilt store whose inherited-growth scan has not succeeded (10.3)
+  bootstrap pool only: sweepBootstrapTrees (10.1), until a run is owned, walkComplete and has incomplete == 0
+  StoreRepairer.sweepPart, until it returns true
+  S still repairable and the same instance: completed
+```
+
+`sweepPart` walks all of the store's entries once, first the ErrorTree and then the UnackedCommits tree, over as many
+parts as that takes, and then retries those not repaired until each is (`SweepProgress`). An entry it cannot repair
+holds up the pool's transfers. What a sweep waits for is logged at warn once a minute.
+
+**What a completed sweep proves.** Every update that S missed before R, and whose mark was written by R + 30 s, is
+repaired at S:
+
+- *Its mark is in a tree when the walk begins*, or a repair has deleted it, having completed the object. A mark is
+  normally written at most about 22 s after the transaction started (the horizon plus `MaxStartLead`).
+- *The walk finds it.* It covers all of S's keys. A later mark may rewrite the entry but keeps its key, and an entry gone
+  by the time it is looked at was deleted by a complete repair.
+- *Found, it is repaired, or cannot stand for that miss.* Repaired means that the reconcile was complete, or the object
+  proven deleted. The entry itself may stay (5.4). A rewritten entry carries the newest miss, so a complete reconcile
+  covers the older ones too. The phase-A shortcut (5.3) can miss only a transaction that committed after the sweep began.
+- *S was not away after R.* Being loaded again makes it another instance, for which neither the request nor the sweep
+  counts. A reload is noticed at any moment, as the instance is read before R and compared after the last part. A
+  network cut is not noticed, but what it made S miss before R is covered.
+
+Two kinds of entry are too young to be repaired, and are passed over:
+
+- An UnackedCommits entry whose transaction S may still join. Its key is the transaction, so it never stands for another
+  one. That transaction started within the horizon of now, and now is at least 30 s after R: it is no miss from before R.
+- An ErrorTree entry of an object that the AllocationTree does not list, younger than
+  `RepairPolicy.minErrorEntryAgeForDeletion` (60 s). The object is still being allocated, so it has no older miss, or it is
+  deleted, so nothing of it is missing. An entry the sweep had found unrepaired before is not passed over for this: a
+  later mark may have made it look young.
+
+**Limits.** None of these is prevented:
+
+- A mark that could not be written by R + 30 s is not covered. Marks are retried until they succeed, so this takes
+  metadata trees that cannot be written, which the sweep can normally not read then either.
+- An ordinary miss after R may be left. The next transfer can leave its object with one copy too few.
+- An unlisted object's ErrorTree entry aged between 30 s and 60 s (or whatever `minErrorEntryAgeForDeletion` is set to) is
+  passed over although it may be from before R. It matters only if the object is live, so only if the finalization of its
+  allocation has been stuck for over 30 s.
+- The walk uses ordinary reads. An entry whose commit no store of the metadata pool has applied yet can be missed.
+- A sweep that finds more than 1024 unrepaired entries starts over, and forgets which they were. One of an unlisted object
+  that was rewritten meanwhile can then pass as too young. This too needs a stuck allocation.
 
 ---
 
@@ -434,7 +497,8 @@ still follows: every object of an UnackedCommits entry that the store did not ap
 the same finalization (a store that sent no TxCommitted is marked for every hosted object that is not lock-only, and a
 changed object is never lock-only; a `keptForReplay` store reported every object it did not apply as a commit error,
 and an object it applied owes nothing), T is not finalized before both are written, and the mark creates a fresh
-entry that a later pass repairs from a read after T's commit. Deleting the UnackedCommits entry early costs nothing
+entry that a later pass repairs from a read after T's commit. (A requested sweep, 4.6, does not wait for that pass: T
+committed after phase A's read, so after the sweep began, and is no miss the sweep has to find.) Deleting the UnackedCommits entry early costs nothing
 else: S cannot join T any more (5.4), so no Tx of S looks it up.
 
 ### 5.4 Waiting until the store can no longer join the transaction
@@ -1437,6 +1501,7 @@ resumes after them, so they keep no later entry waiting for good. Tree reads are
 
 ## 13. Accepted limitations
 
+- **What a requested sweep does not cover**: 4.6, Limits.
 - **Bootstrap tree sweep staleness window** (10.1): a missed untracked write to the bootstrap pool's own trees stays
   unhealed until the store's next sweep, about one `bootstrapSweepInterval` (60 s) plus a tick.
 - **Many unreadable objects** (12.8): each holds a slot of its scan and one of the host's permits for one or two

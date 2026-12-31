@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.server.repair
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
+import io.github.aspen_ddp.aspen.common.network.{ClientId, StoreSweptQuery, StoreSweptReply}
 import io.github.aspen_ddp.aspen.common.objects.ObjectId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -13,7 +14,7 @@ import io.github.aspen_ddp.aspen.server.store.{ReconcileResult, RepairSnapshot}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.{Future, Promise}
-import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS, SECONDS}
 import scala.util.{Success, Try}
 
 class HostRepairTargetSuite extends IntegrationTestSuite:
@@ -33,6 +34,37 @@ class HostRepairTargetSuite extends IntegrationTestSuite:
       net.smgr.localDevice(StoreId(PoolId.BootstrapPoolId, 0.toByte)) shouldBe
         Some(StorageDeviceId.BootstrapStorageDeviceId)
       net.smgr.localDevice(unhostedStore) shouldBe None
+
+  // A completed sweep counts only for the store as it was loaded then
+  test("loadedInstance changes when a store is loaded again, and is None for a store not loaded"):
+    val store0 = StoreId(PoolId.BootstrapPoolId, 0.toByte)
+    for
+      _ <- client.read(radicle, "warm up")
+      before = net.smgr.loadedInstance(store0)
+      again = net.smgr.loadedInstance(store0)
+      loaded = net.restartStore(net.stores.head)
+      _ = net.handleEvents()
+      _ <- loaded
+    yield
+      before.isDefined shouldBe true
+      again.exists(_ eq before.get) shouldBe true
+      val after = net.smgr.loadedInstance(store0)
+      after.isDefined shouldBe true
+      after.exists(_ eq before.get) shouldBe false
+      net.smgr.loadedInstance(unhostedStore) shouldBe None
+      withClue("a store never rebuilt inherits nothing: ")(net.smgr.awaitsGrowthScan(store0) shouldBe false)
+
+  test("a query whether a store is swept is answered with the repair service's answer and the query's id"):
+    val store1 = StoreId(PoolId.BootstrapPoolId, 1.toByte)
+    val asker = ClientId(new UUID(8, 8))
+    net.smgr.repairService.testingOnlyMarkSwept(store1)
+    val queries = List(unhostedStore -> false, store1 -> true).map: (storeId, swept) =>
+      StoreSweptQuery(net.smgr.hostId, asker, UUID.randomUUID(), storeId) -> swept
+    queries.foreach((query, _) => net.smgr.receiveHostMessage(query))
+    net.handleEvents()
+    val replies = queries.map: (query, swept) =>
+      StoreSweptReply(asker, net.smgr.hostId, query.queryId, query.storeId, swept)
+    net.capturedHostResponses shouldBe replies
 
   /** The host's wall clock while set: a test that needs exact boundaries stops it */
   @volatile private var stoppedClock: Option[Long] = None
@@ -136,3 +168,31 @@ class HostRepairTargetSuite extends IntegrationTestSuite:
     testFuture.andThen: _ =>
       svc.cancel()
       bgTasks.shutdown(FiniteDuration(2, SECONDS))
+
+  test("the live host's stores are swept on request end to end"):
+    val tasks = ClockedTasks()
+    val svc = new RepairService(client, net.smgr.hostId, net.smgr, tasks, () => tasks.now)
+    val stores = net.smgr.repairableStoreIds
+    val limit = System.nanoTime() + FiniteDuration(20, SECONDS).toNanos
+
+    // The parts' retries and the end of the scans they wait for go by the tests' clock
+    def untilSwept(): Future[Unit] =
+      if stores.forall(svc.isSwept) then
+        Future.unit
+      else if System.nanoTime() > limit then
+        Future.failed(AssertionError("the stores were not swept"))
+      else
+        Future { Thread.sleep(1); net.handleEvents(); tasks.advance(FiniteDuration(20, MILLISECONDS)) }
+          .flatMap(_ => untilSwept())
+
+    stores should not be empty
+    val swept = for
+      _ <- client.read(radicle, "warm up")
+      first = stores.map(svc.isSwept)
+      _ = tasks.advance(FiniteDuration(29, SECONDS))
+      early = stores.map(svc.isSwept)
+      _ <- untilSwept()
+    yield
+      first.toSet shouldBe Set(false)
+      early.toSet shouldBe Set(false)
+    swept.andThen(_ => svc.cancel())

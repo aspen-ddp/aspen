@@ -39,7 +39,7 @@
   retransmitted, never fails, and no answer within `BaseAspenClient.StoreSweptTimeout` (5 s) is a no. A host sends the
   reply with `server.network.Messenger.sendHostResponse`; it reaches `MessageHandler.onHostResponseReceived`. QUIC
   records the asker's route from the query, as for a `ClientRequest`, so an asker that has sent the host nothing else
-  still gets the reply. No host sweeps on request yet: every answer is no
+  still gets the reply. The answer comes from `RepairService.isSwept` (`server/repair/CLAUDE.md`)
 - Low-level networking dealing with things like network endpoints, transport protocols, and the like are mostly 
   handled by the networking plugin.
 - The Network Layer is pluggable via `common.network.NetworkPlugin`. QUIC is the only plugin

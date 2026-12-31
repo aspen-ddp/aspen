@@ -31,8 +31,9 @@ import io.github.aspen_ddp.aspen.compute.systemtask.{MessageForSystemTask, NewSy
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
-import scala.concurrent.duration.{Deadline, Duration, FiniteDuration, MILLISECONDS, NANOSECONDS}
+import scala.concurrent.duration.{Deadline, Duration, DurationInt, FiniteDuration, MILLISECONDS, NANOSECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.control.NonFatal
 
 private object Namespaces:
   val Pool = "pool"
@@ -40,6 +41,10 @@ private object Namespaces:
   val Group = "group"
   val DeviceSet = "device-set"
   val PoolGroup = "pool-group"
+
+object BaseAspenClient:
+  /** How long `isStoreSwept` waits for the host's answer before it gives false */
+  val StoreSweptTimeout: FiniteDuration = 5.seconds
 
 /** Shared implementation for all AspenClient implementations.
   *
@@ -1085,6 +1090,30 @@ abstract class BaseAspenClient(
     // A query that completed before it was registered must not stay registered
     if q.result.isCompleted then allocationQueries.remove(q.queryUUID)
     q.result
+
+  private val sweptQueries = new java.util.concurrent.ConcurrentHashMap[UUID, Promise[Boolean]]()
+
+  /** Tests only */
+  private[aspen] def testingOnlyPendingSweptQueries: Int = sweptQueries.size
+
+  override private[aspen] def isStoreSwept(hostId: HostId, storeId: StoreId): Future[Boolean] =
+    val queryId = UUID.randomUUID()
+    val answer = Promise[Boolean]()
+    sweptQueries.put(queryId, answer)
+    val timer = backgroundTaskManager.schedule(BaseAspenClient.StoreSweptTimeout)(answer.trySuccess(false))
+    answer.future.onComplete { _ =>
+      sweptQueries.remove(queryId)
+      timer.cancel()
+    }(using ExecutionContext.parasitic)
+    try messenger.sendHostMessage(StoreSweptQuery(hostId, clientId, queryId, storeId))
+    catch
+      case NonFatal(e) =>
+        logger.debug(s"Failed to ask host $hostId whether store $storeId is swept: $e")
+        answer.trySuccess(false)
+    answer.future
+
+  override private[aspen] def receiveHostResponse(msg: HostResponse): Unit = msg match
+    case m: StoreSweptReply => Option(sweptQueries.get(m.queryId)).foreach(_.trySuccess(m.swept))
 
   private val writeHolds = new java.util.concurrent.ConcurrentHashMap[UUID, WriteHoldSession]()
 

@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.common.eventlog.{Event, EventFactory, EventLogE
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, HostId, IDAPolicy, HostState, StorageDeviceId, StorageDeviceSetId, StorageDeviceSetState, StorageDeviceState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.tls.{CertificateAuthority, Pem}
-import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientMessage, ClientResponse, HostMessage, ServiceMessage}
+import io.github.aspen_ddp.aspen.common.network.{CheckStorageDevice, ClientGossip, ClientMessage, ClientResponse, HostMessage, HostResponse, ServiceMessage}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -1029,6 +1029,12 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
   private[aspen] val radicle: KeyValueObjectPointer
 
   private[aspen] def receiveClientResponse(msg: ClientResponse): Unit
+
+  private[aspen] def receiveHostResponse(msg: HostResponse): Unit
+
+  /** Asks `hostId` whether it has completed a repair sweep of `storeId`. Never fails: a query that cannot be sent, or
+   *  is not answered within `BaseAspenClient.StoreSweptTimeout`, gives false */
+  private[aspen] def isStoreSwept(hostId: HostId, storeId: StoreId): Future[Boolean]
 
   /** Delivers a gossip message to this client's listeners, as if it had arrived from the network. The network's
     * `MessageHandler` calls it (`cmdline.NetworkBridge`); applications call it only to inject a message in a test.

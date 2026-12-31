@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server.network
 
 import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.{ClientResponse, Gossip, TxMessage}
+import io.github.aspen_ddp.aspen.common.network.{ClientResponse, Gossip, HostResponse, TxMessage}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 
 import scala.concurrent.Future
@@ -9,6 +9,9 @@ import scala.concurrent.Future
 trait Messenger {
 
   def sendClientResponse(msg: ClientResponse): Unit
+
+  // Answers a HostMessage, best-effort. Networks without support ignore it.
+  def sendHostResponse(msg: HostResponse): Unit = ()
 
   def sendTransactionMessage(msg: TxMessage): Unit
 

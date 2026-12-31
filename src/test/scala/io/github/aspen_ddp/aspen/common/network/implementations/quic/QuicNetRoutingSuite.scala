@@ -155,6 +155,30 @@ class QuicNetRoutingSuite extends AnyFunSuite with Matchers with BeforeAndAfterA
     await(fx.a.handler.hostMessages, 1).map(_.message) shouldBe List(m)
     fx.b.handler.total shouldBe 0
 
+  private def sweptQuery(to: HostId, from: ClientId): StoreSweptQuery =
+    StoreSweptQuery(to, from, UUID.randomUUID(), fx.storesA.head)
+
+  private def sweptReply(q: StoreSweptQuery): StoreSweptReply =
+    StoreSweptReply(q.fromClient, q.toHost, q.queryId, q.storeId, swept = true)
+
+  test("a host's reply reaches a client that has sent it only a StoreSweptQuery"):
+    // No gossip relays: a subscription or a store request would record the client's route too
+    val c = fx.client(fx.config.copy(gossip = fx.config.gossip.copy(relayCount = 0)))
+    val query = sweptQuery(fx.hostIdB, c.net.clientId)
+    c.net.clientMessenger.sendHostMessage(query)
+    await(fx.b.handler.hostMessages, 1).map(_.message) shouldBe List(query)
+    val reply = sweptReply(query)
+    fx.b.net.serverMessenger.sendHostResponse(reply)
+    await(c.handler.hostResponses, 1).map(_.message) shouldBe List(reply)
+
+  test("a host's reply reaches its own client, which queried it"):
+    val query = sweptQuery(fx.hostIdA, fx.a.net.clientId)
+    fx.a.net.clientMessenger.sendHostMessage(query)
+    await(fx.a.handler.hostMessages, 1).map(_.message) shouldBe List(query)
+    val reply = sweptReply(query)
+    fx.a.net.serverMessenger.sendHostResponse(reply)
+    await(fx.a.handler.hostResponses, 1).map(_.message) shouldBe List(reply)
+
   test("TxPrepare with 8 MiB of updates arrives intact"):
     val updates = (0 until 8).toList.map(i => ObjectUpdate(ObjectId(UUID.randomUUID()), DataBuffer(bytes(1024 * 1024, i))))
     val m = prepare(fx.storesB.head, fx.storesA.head, updates)

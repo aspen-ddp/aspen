@@ -1119,6 +1119,33 @@ object Codec extends Logging:
     StartStoreTransfer(toHost, fromClient, fromDevice, storeId, timestamp, transferUUID)
 
 
+  def encode(o: StoreSweptQuery): codec.StoreSweptQuery =
+    codec.StoreSweptQuery(
+      toHost = Some(encodeUUID(o.toHost.uuid)),
+      fromClient = Some(encodeUUID(o.fromClient.uuid)),
+      queryId = Some(encodeUUID(o.queryId)),
+      storeId = Some(encode(o.storeId))
+    )
+
+  def decode(m: codec.StoreSweptQuery): StoreSweptQuery =
+    val toHost = HostId(decodeUUID(m.toHost.get))
+    val fromClient = ClientId(decodeUUID(m.fromClient.get))
+    StoreSweptQuery(toHost, fromClient, decodeUUID(m.queryId.get), decode(m.storeId.get))
+
+  def encode(o: StoreSweptReply): codec.StoreSweptReply =
+    codec.StoreSweptReply(
+      toClient = Some(encodeUUID(o.toClient.uuid)),
+      fromHost = Some(encodeUUID(o.fromHost.uuid)),
+      queryId = Some(encodeUUID(o.queryId)),
+      storeId = Some(encode(o.storeId)),
+      swept = o.swept
+    )
+
+  def decode(m: codec.StoreSweptReply): StoreSweptReply =
+    val toClient = ClientId(decodeUUID(m.toClient.get))
+    val fromHost = HostId(decodeUUID(m.fromHost.get))
+    StoreSweptReply(toClient, fromHost, decodeUUID(m.queryId.get), decode(m.storeId.get), m.swept)
+
   def encode(o: StoreMoved): codec.StoreMoved =
     codec.StoreMoved(
       storeId = Some(encode(o.storeId)),

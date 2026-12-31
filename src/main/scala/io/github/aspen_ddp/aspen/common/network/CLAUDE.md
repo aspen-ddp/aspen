@@ -34,6 +34,12 @@
   `SystemTaskExecutorService` to the host it assigned the task to, whose `SystemTaskRunner` hands it to the task if that
   mixes in `compute.DurableTaskMessageReceiver`. The sender reaches the service with a `ServiceMessage`. Best-effort: it
   is dropped wherever the task is not known
+- `StoreSweptQuery` (host message) / `StoreSweptReply` (host response, the only kind): whether a host has completed a
+  repair sweep of a store. The client call is the `private[aspen]` `AspenClient.isStoreSwept`: best-effort, never
+  retransmitted, never fails, and no answer within `BaseAspenClient.StoreSweptTimeout` (5 s) is a no. A host sends the
+  reply with `server.network.Messenger.sendHostResponse`; it reaches `MessageHandler.onHostResponseReceived`. QUIC
+  records the asker's route from the query, as for a `ClientRequest`, so an asker that has sent the host nothing else
+  still gets the reply. No host sweeps on request yet: every answer is no
 - Low-level networking dealing with things like network endpoints, transport protocols, and the like are mostly 
   handled by the networking plugin.
 - The Network Layer is pluggable via `common.network.NetworkPlugin`. QUIC is the only plugin

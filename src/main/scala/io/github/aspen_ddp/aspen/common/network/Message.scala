@@ -195,6 +195,22 @@ final case class DeliverSystemTaskMessage(
     java.util.Objects.hash(toHost, fromClient, taskId, java.util.Arrays.hashCode(content))
 
 
+/** Asks `toHost` whether it has completed a repair sweep of `storeId`. It answers with a StoreSweptReply */
+final case class StoreSweptQuery(
+                                  toHost: HostId,
+                                  fromClient: ClientId,
+                                  queryId: UUID,
+                                  storeId: StoreId
+                                ) extends HostMessage
+
+final case class StoreSweptReply(
+                                  toClient: ClientId,
+                                  fromHost: HostId,
+                                  queryId: UUID,
+                                  storeId: StoreId,
+                                  swept: Boolean
+                                ) extends HostResponse
+
 sealed abstract class TxMessage extends Message {
   val to: StoreId
   val from: StoreId

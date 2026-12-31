@@ -28,6 +28,8 @@ class NetworkBridge extends MessageHandler with Logging {
   def onClientRequestReceived(msg: ClientRequest): Unit = ()
   def onTransactionMessageReceived(msg: TxMessage): Unit = ()
   def onHostMessageReceived(msg: HostMessage): Unit = ()
+  override def onHostResponseReceived(msg: HostResponse): Unit =
+    oclient.foreach(_.receiveHostResponse(msg))
   def onClientGossipReceived(msg: ClientGossip): Unit =
     oclient.foreach(_.receiveClientGossip(msg))
   override def onClientMessageReceived(msg: ClientMessage): Unit =

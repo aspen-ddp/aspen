@@ -662,6 +662,9 @@ class Host(val client: AspenClient,
         case m: StartStoreTransfer => deviceControl.transfersOut.startOut(m)
         case m: CheckStorageDevice => reconciler.handleCheckMessage(m)
         case m: (ServiceMessage | ExecuteSystemTask | DeliverSystemTaskMessage) => services.deliver(m)
+        // No host sweeps on request yet
+        case m: StoreSweptQuery =>
+          net.sendHostResponse(StoreSweptReply(m.fromClient, hostId, m.queryId, m.storeId, swept = false))
       
       case RecoveryEvent() =>
         handleRecoveryEvent()

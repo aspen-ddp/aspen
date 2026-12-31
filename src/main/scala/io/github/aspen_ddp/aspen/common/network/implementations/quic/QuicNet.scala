@@ -110,7 +110,9 @@ object QuicNet:
     override def hostLivenessReady: Future[Unit] = net.livenessReady.future
 
   private class SrvMessenger(net: QuicNet) extends ServerMessenger:
-    def sendClientResponse(msg: ClientResponse): Unit = net.sendToClient(msg)
+    def sendClientResponse(msg: ClientResponse): Unit = net.sendToClient(msg.toClient, msg)
+
+    override def sendHostResponse(msg: HostResponse): Unit = net.sendToClient(msg.toClient, msg)
 
     def sendTransactionMessage(msg: TxMessage): Unit = net.sendToStore(msg.to, msg)
 
@@ -268,7 +270,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
   /** The outbound connection to each client we send `ClientMessage`s to. An entry goes when its connection closes */
   private val peerConnections = new ConcurrentHashMap[ClientEndpoint, QuicConnection]()
 
-  /** Most recent connection each client's `ClientRequest`s arrived on. Written on loops, read by any sender. */
+  /** Most recent connection each client's `ClientRequest`s and `StoreSweptQuery`s arrived on. Written on loops, read by any sender. */
   private val clientRouteMap = new ConcurrentHashMap[ClientId, QuicConnection]()
 
   /** Most recent connection each host's scalecube traffic arrived on. Written on loops, read by membership's sends.
@@ -978,18 +980,18 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     else
       sendToHostId(m.toHost, m)
 
-  private def sendToClient(msg: ClientResponse): Unit =
+  private def sendToClient(client: ClientId, msg: Message): Unit =
     if shuttingDown then
       droppedAfterShutdown(msg)
     else
       try
-        val conn = clientRouteMap.get(msg.toClient)
+        val conn = clientRouteMap.get(client)
         if conn == null then
-          logger.debug(s"Dropping ${msg.getClass.getSimpleName} for unknown client ${msg.toClient.uuid}")
+          logger.debug(s"Dropping ${msg.getClass.getSimpleName} for unknown client ${client.uuid}")
         else
           conn.submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT))
       catch
-        case NonFatal(e) => sendFailed(s"QUIC send of ${msg.getClass.getSimpleName} to client ${msg.toClient.uuid} failed: $e")
+        case NonFatal(e) => sendFailed(s"QUIC send of ${msg.getClass.getSimpleName} to client ${client.uuid} failed: $e")
 
   private def droppedAfterShutdown(msg: Message): Unit =
     logger.trace(s"QuicNet is shut down; dropping ${msg.getClass.getSimpleName}")
@@ -1537,8 +1539,16 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
       case tx: TxMessage =>
         messageHandler.onTransactionMessageReceived(tx)
 
+      case q: StoreSweptQuery =>
+        // Answered to the asker, which may have sent this host no ClientRequest
+        recordRoute(q.fromClient, conn)
+        messageHandler.onHostMessageReceived(q)
+
       case hm: HostMessage =>
         messageHandler.onHostMessageReceived(hm)
+
+      case resp: HostResponse =>
+        messageHandler.onHostResponseReceived(resp)
 
       case m: ClusterTransportMessage =>
         clusterMessage(conn, m)
@@ -1561,7 +1571,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
         if membership.isEmpty then
           hostOnlineStatus(m)
 
-      case _: HostResponse | _: HostHeartbeat =>
+      case _: HostHeartbeat =>
         // Not handled: liveness comes from host membership
 
       case m: HostEndpointQuery =>

@@ -611,6 +611,21 @@ message DeliverSystemTaskMessage {
   bytes content = 4;
 }
 
+message StoreSweptQuery {
+  UUID toHost = 1;
+  UUID fromClient = 2;
+  UUID queryId = 3;
+  StoreId storeId = 4;
+}
+
+message StoreSweptReply {
+  UUID toClient = 1;
+  UUID fromHost = 2;
+  UUID queryId = 3;
+  StoreId storeId = 4;
+  bool swept = 5;
+}
+
 
 //---------------------------------------------------------------------------
 //- Root Message
@@ -661,6 +676,8 @@ message Message {
     ReleaseWriteHold release_write_hold = 44;
     ClientMessage client_message = 45;
     DeliverSystemTaskMessage deliver_system_task_message = 46;
+    StoreSweptQuery store_swept_query = 47;
+    StoreSweptReply store_swept_reply = 48;
   }
   UUID to_host = 100; // Intended destination HostId. Absent when the sender did not say
 }

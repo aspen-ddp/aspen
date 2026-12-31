@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.common.metadata
 
-import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
+import io.github.aspen_ddp.aspen.{HeldPrepares, IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{AllocationError, AspenClient}
 import io.github.aspen_ddp.aspen.client.internal.allocation.{FsifIndexAllocationStrategy, FsifIndexPartition}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, ReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.metadata.management.UpdateAllocationGroupUsageTask
-import io.github.aspen_ddp.aspen.common.network.{Read, TxMessage, TxPrepare}
+import io.github.aspen_ddp.aspen.common.network.Read
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.compute.{DurableTaskPointer, ServiceEntry}
@@ -20,7 +20,7 @@ import org.scalatest.matchers.should.Matchers
 
 import java.util.UUID
 import scala.concurrent.duration.DurationInt
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Future}
 import scala.reflect.ClassTag
 
 class StoragePoolGroupCodecSuite extends AnyFunSuite with Matchers:
@@ -353,29 +353,10 @@ class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
     given ExecutionContext = executionContext
     client.createStorageDeviceSet(name, 0, None).flatMap(id => waitForTransactionsToComplete().map(_ => id))
 
-  /** A creation attempt's prepares, held back from the stores: the attempt has made all its reads, and doesn't commit
-    * until `release` */
-  private class HeldAttempt(groupPtr: ObjectPointer):
-    private var prepares: List[TxPrepare] = Nil
-    private val allHeld = Promise[Unit]()
-
-    /** Completes once the attempt has sent every store its prepare */
-    val held: Future[Unit] = allHeld.future
-
-    net.dropTxMessage = (msg: TxMessage) => msg match
-      case p: TxPrepare if p.fromClient && !allHeld.isCompleted && creates(p) =>
-        prepares = p :: prepares
-        if prepares.size == p.txd.allDataStores.size then allHeld.success(())
-        true
-      case _ => false
-
-    private def creates(p: TxPrepare): Boolean =
+  /** Holds back a creation attempt in the pool group: it has made all its reads, and doesn't commit until released */
+  private def holdAttempt(groupPtr: ObjectPointer): HeldPrepares =
+    HeldPrepares(net): p =>
       p.txd.allocatingObjects.nonEmpty && p.txd.allReferencedObjectsSet.exists(_.id == groupPtr.id)
-
-    def release(): Unit =
-      val ps = prepares.reverse
-      prepares = Nil
-      ps.foreach(net.deliverTransactionMessage)
 
   /** Moves the pool group between device sets as one transaction, as an operator's change does */
   private def moveGroup(groupId: StoragePoolGroupId, from: StorageDeviceSetId, to: StorageDeviceSetId): Future[Unit] =
@@ -490,7 +471,7 @@ class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
       groupId <- createGroup("overtaken")
       groupPtr <- client.getStoragePoolGroupPointer(groupId)
       setPtr <- client.getStorageDeviceSetPointer(setId)
-      first = new HeldAttempt(groupPtr)
+      first = holdAttempt(groupPtr)
       fone = client.createStoragePool(groupId)
       _ <- within(20.seconds, "The first attempt")(first.held)
       // The second creation reads the device set once it has read the pool group. The first commits just then
@@ -518,7 +499,7 @@ class PoolGroupPoolCreationSuite extends IntegrationTestSuite:
       _ <- waitForTransactionsToComplete()
       groupId <- createGroup("moving")
       groupPtr <- client.getStoragePoolGroupPointer(groupId)
-      attempt = new HeldAttempt(groupPtr)
+      attempt = holdAttempt(groupPtr)
       fpool = client.createStoragePool(groupId)
       _ <- within(20.seconds, "The first attempt")(attempt.held)
       _ <- moveGroup(groupId, setId, newSet)

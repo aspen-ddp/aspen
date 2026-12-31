@@ -121,13 +121,18 @@ on changes: administration means writing desired state here, not sending message
   selection: an upward walk could miss a device selection just used and loop the migration forever
 
 #### Management tasks (`management/`)
-All three keep no progress record of their own where they can avoid it: each re-reads the objects it changes, so a
+All four keep no progress record of their own where they can avoid it: each re-reads the objects it changes, so a
 restarted instance picks up where a crashed one stopped.
 - `UpdateAllocationGroupUsageTask`: usage propagation, above
 - `MigratePoolToSetDurableTask`: moves a pool's stores onto its target set, as many transfers at once as
   `common.rebalancing.TransferSafety` admits. A store is migrated iff its device is in the target set; the target
   is re-read every pass, so a retarget needs no task change. `Complete` also requires that no store of the pool is in
   transfer: one in flight is recorded on its source, and may land outside a set the pool was sent back to
+- `UpdatePoolGroupDurableTask`: brings a pool group's existing pools into line with it. Each pass compares every pool with
+  the group: allocation groups first (`addPool`/`removePool`), then the device set, by `migratePoolToSet`, one pool at a
+  time. It finishes by clearing `updateTaskRunning` at the group revision its last pass read, so a later change either
+  enrolls a new task or makes the finish collide and is applied by another pass. The last pass uses settled reads, since
+  no transaction checks what it read of the pools. A clear flag alone does not end it: a pool that differs is fixed first
 - Catching-up gate (`TransferStarter.start`, the one entry point for rebalance, migration and `transfer-store`): a
   transfer is admitted only if `TransferSafety.isSafe` still holds with every other store of the pool that is
   catching up counted offline (`TransferStarter.catchingUp`): one whose pool repoint key (`rp<index>`,

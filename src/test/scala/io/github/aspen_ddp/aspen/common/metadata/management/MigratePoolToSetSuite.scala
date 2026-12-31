@@ -1,6 +1,5 @@
 package io.github.aspen_ddp.aspen.common.metadata.management
 
-import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
@@ -13,7 +12,6 @@ import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPoin
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.compute.DurableTask
 import io.github.aspen_ddp.aspen.compute.DurableTaskFactory
 import io.github.aspen_ddp.aspen.compute.DurableTaskPointer
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
@@ -24,16 +22,7 @@ import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.util.Random
 
 /** Shared harness for the migration suites; subclasses pick the bootstrap pool's IDA. */
-abstract class MigratePoolToSetSuiteBase extends IntegrationTestSuite with FailedStorageDeviceTestHarness:
-
-  private var tasks: List[DurableTask] = Nil
-
-  // Runs on failure and timeout too, so a failed test cannot leave a task polling.
-  override def subFixtureSetup(): Unit = tasks = Nil
-
-  override def subFixtureTeardown(): Unit = synchronized:
-    tasks.foreach(_.stop())
-    tasks = Nil
+abstract class MigratePoolToSetSuiteBase extends MigrationTestHarness:
 
   /** Build a task instance over the state object migratePoolToSet enrolled. */
   protected def taskForEnrolled(poolId: PoolId,
@@ -43,8 +32,7 @@ abstract class MigratePoolToSetSuiteBase extends IntegrationTestSuite with Faile
       enrolled.size should be(1)
       val task = new MigratePoolToSetDurableTask(
         DurableTaskPointer(enrolled.head._2), client, poolId, fastPoll, rng)
-      synchronized { tasks ::= task }
-      task
+      stopAtEnd(task)
 
   /** Await the task's completion under a deadline. A bare `task.completed` would hang the whole
    *  suite rather than fail if the loop ever stopped making progress. */
@@ -140,18 +128,6 @@ abstract class MigratePoolToSetSuiteBase extends IntegrationTestSuite with Faile
               p.future.flatMap(_ => loop())
       yield result
     loop()
-
-  /** A new level-0 set holding only the second device, ready to be a migration target. */
-  protected def targetWithSecondDevice(name: String): Future[StorageDeviceSetId] =
-    given ExecutionContext = executionContext
-    for
-      _ <- net.createSecondDevice()
-      _ <- waitForTransactionsToComplete()
-      targetSetId <- client.createStorageDeviceSet(name, level = 0, parent = None)
-      _ <- waitForTransactionsToComplete()
-      _ <- client.moveDeviceToSet(net.secondDeviceId, targetSetId)
-      _ <- waitForTransactionsToComplete()
-    yield targetSetId
 
 /** Default Replication(3, 2): floor min(2 + 2, 3 - 1) = 2, so one store of the pool may be in
  *  flight at a time. */

@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Objec
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.metadata.{AllocationGroupState, StoragePoolGroupId, StoragePoolGroupState, StoragePoolState}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.rebalancing.State
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager.{NoTask, ScheduledTask}
 import io.github.aspen_ddp.aspen.common.util.{boundedSingleFlight, byte2uuid, runBoundedParallel, uuid2byte}
@@ -15,7 +15,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.util.{Failure, Success}
 
 object UpdatePoolGroupDurableTask extends DurableTaskFactory:
 
@@ -33,6 +32,11 @@ object UpdatePoolGroupDurableTask extends DurableTaskFactory:
   /** How long one read of a confirming pass may take. A settled read waits for the transactions that hold locks on the
     * object, which can last while a store is down */
   private val ConfirmReadLimit: FiniteDuration = Duration(30, SECONDS)
+
+  /** How many passes in a row may end because the pool group changed, each followed by another at once, before the task
+    * waits for the next poll: every pool created in the group changes it
+    */
+  private[management] val MaxChangesInARow: Int = 10
 
   def createTask(client: AspenClient,
                  pointer: DurableTaskPointer,
@@ -52,8 +56,10 @@ object UpdatePoolGroupDurableTask extends DurableTaskFactory:
   private enum Next:
     /** Wait for the next poll, or nothing more if the task has completed */
     case Wait
-    /** Make another pass at once: this one changed the pools, or the pool group changed under it */
+    /** Make another pass at once: this one changed the pools */
     case Again
+    /** Make another pass at once, unless too many in a row ended this way: the pool group changed since it was read */
+    case GroupChanged
     /** Every pool matched the pool group: make a confirming pass */
     case Confirm
 
@@ -65,12 +71,17 @@ object UpdatePoolGroupDurableTask extends DurableTaskFactory:
   * set they are on, migrating one pool at a time.
   *
   * It keeps no record of progress. Each pass compares every pool with the pool group and corrects what differs, so a
-  * new instance, a change made meanwhile and a second instance beside this one need no special handling.
+  * new instance simply carries on.
+  *
+  * Several instances can run at once, and one that was paused can go on with changes worked out from an old state of
+  * the pool group. So the transaction of every change locks the pool group at the revision the pass read: once the
+  * pool group has changed, or another instance has finished, no outdated change commits. The instance drops the rest of
+  * its changes too, and makes another pass.
   *
   * It finishes by clearing the pool group's `updateTaskRunning` in a transaction that requires the revision its last
   * pass read. A later change therefore either finds the flag clear and enrolls a new task, or makes this finish
-  * collide, and another pass applies it. A clear flag alone does not end the task: an instance that ran on after another one
-  * finished may have changed a pool to match an older state of the pool group, and must put that right first.
+  * collide, and another pass applies it. A clear flag alone does not end the task: that too waits for a pass that finds
+  * every pool matching.
   *
   * That last pass uses settled reads. No later transaction checks what it read of the pools, and an ordinary read can
   * miss a change another client made, for one an earlier instance of this task on another host.
@@ -82,7 +93,7 @@ final class UpdatePoolGroupDurableTask(
     pollPeriod: Duration
 ) extends DurableTask with Logging:
 
-  import UpdatePoolGroupDurableTask.{Change, ConfirmReadLimit, Next}
+  import UpdatePoolGroupDurableTask.{Change, ConfirmReadLimit, MaxChangesInARow, Next}
 
   private given ExecutionContext = client.clientContext
 
@@ -126,19 +137,26 @@ final class UpdatePoolGroupDurableTask(
 
   /** Makes passes until one leaves nothing to do before the next poll. Never fails: an error ends the passes, and the
     * next poll tries again */
-  private def runPasses(confirming: Boolean): Future[Unit] =
+  private def runPasses(confirming: Boolean, changesInARow: Int = 0): Future[Unit] =
     if isStopped then
       Future.unit
     else
       Future.unit.flatMap(_ => pass(confirming))
-        .recover: err =>
-          logger.warn(s"Update of pool group ${groupId.uuid}: transient error, will retry: $err")
-          Next.Wait
+        .recover:
+          case _: StoragePoolGroupState.RevisionChanged => Next.GroupChanged
+          case err =>
+            logger.warn(s"Update of pool group ${groupId.uuid}: transient error, will retry: $err")
+            Next.Wait
         .andThen(_ => passes.incrementAndGet())
         .flatMap:
           case Next.Wait => Future.unit
           case Next.Again => runPasses(confirming = false)
-          case Next.Confirm => runPasses(confirming = true)
+          case Next.Confirm => runPasses(confirming = true, changesInARow)
+          case Next.GroupChanged =>
+            if changesInARow + 1 < MaxChangesInARow then
+              runPasses(confirming = false, changesInARow + 1)
+            else
+              Future.unit
 
   private def pass(confirming: Boolean): Future[Next] =
     def reader: ObjectReader = if confirming then client.settledReaderBy(ConfirmReadLimit.fromNow) else client
@@ -146,14 +164,15 @@ final class UpdatePoolGroupDurableTask(
       groupPtr <- client.getStoragePoolGroupPointer(groupId)
       groupDos <- reader.read(groupPtr, "pool group update")
       group = StoragePoolGroupState(groupDos)
+      required = StoragePoolGroupState.Required(groupPtr, groupDos.revision)
       pools <- runBoundedParallel(group.pools, State.DefaultMaxConcurrentReads): poolId =>
                  client.getStoragePoolPointer(poolId)
                    .flatMap(ptr => reader.read(ptr, "pool group update"))
                    .map(StoragePoolState(_))
       // First, so that a slow migration never delays an assignment
-      assignments = pools.toList.flatMap(assignmentChanges(group, _))
+      assignments = pools.toList.flatMap(assignmentChanges(group, required, _))
       assigned <- makeAll(assignments)
-      inPlace <- migratePools(group, pools.toList)
+      inPlace <- migratePools(group, required, pools.toList)
       next <-
         if !assigned || !inPlace then
           Future.successful(Next.Wait)
@@ -162,25 +181,27 @@ final class UpdatePoolGroupDurableTask(
         else if !confirming then
           Future.successful(Next.Confirm)
         else
-          finish(groupPtr, groupDos.revision, group)
+          finish(required, group)
     yield next
 
   /** What makes the pool's allocation groups those of the pool group */
-  private def assignmentChanges(group: StoragePoolGroupState, pool: StoragePoolState): List[Change] =
+  private def assignmentChanges(group: StoragePoolGroupState, required: StoragePoolGroupState.Required,
+                                pool: StoragePoolState): List[Change] =
     val wanted = group.allocationGroups
     val current = pool.allocationGroups.map(AllocationGroupId(_))
     val added = wanted.filterNot(current.contains).map: id =>
       Change(s"adding pool ${pool.name} to allocation group ${id.uuid}",
-        () => AllocationGroupState.addPool(client, pool.poolId, id))
+        () => AllocationGroupState.addPool(client, pool.poolId, id, requiredGroup = Some(required)))
     val removed = current.filterNot(wanted.contains).map: id =>
       Change(s"removing pool ${pool.name} from allocation group ${id.uuid}",
-        () => AllocationGroupState.removePool(client, pool.poolId, id))
+        () => AllocationGroupState.removePool(client, pool.poolId, id, requiredGroup = Some(required)))
     added ++ removed
 
   /** Starts or redirects migrations to the pool group's device set, keeping to one pool at a time. True if there was
     * nothing to do: every pool is on that set and none is migrating
     */
-  private def migratePools(group: StoragePoolGroupState, pools: List[StoragePoolState]): Future[Boolean] =
+  private def migratePools(group: StoragePoolGroupState, required: StoragePoolGroupState.Required,
+                           pools: List[StoragePoolState]): Future[Boolean] =
     val migrating = pools.filter(_.migration.exists(_.status == StoragePoolState.MigrationStatus.InProgress))
     val misplaced = pools.filter(_.storageDeviceSet != group.storageDeviceSet)
     val toRedirect = misplaced.filter(migrating.contains)
@@ -195,11 +216,12 @@ final class UpdatePoolGroupDurableTask(
 
     makeAll(toMigrate.map: pool =>
       Change(s"migrating pool ${pool.name} to device set ${group.storageDeviceSet.uuid}",
-        () => client.migratePoolToSet(pool.poolId, group.storageDeviceSet)))
+        () => client.migratePoolToSet(pool.poolId, group.storageDeviceSet, Some(required))))
       .map(_ => migrating.isEmpty && misplaced.isEmpty)
 
   /** Makes the changes one after another, since those of one pool or one allocation group would collide. A failed one
-    * is logged and left to a later pass, and the rest go on. True if all were made. A stopped task starts no more of them
+    * is logged and left to a later pass, and the rest go on. True if all were made. A stopped task starts no more of
+    * them. Fails with `RevisionChanged`, making no more of them, if the pool group is not the one they were worked out from
     */
   private def makeAll(changes: List[Change]): Future[Boolean] =
     changes.foldLeft(Future.successful(true)): (previous, change) =>
@@ -207,17 +229,18 @@ final class UpdatePoolGroupDurableTask(
         if isStopped then
           Future.successful(false)
         else
-          change.make().map(_ => allMade).recover: err =>
-            logger.warn(s"Update of pool group ${groupId.uuid}: ${change.what} failed, will retry: $err")
-            false
+          change.make().map(_ => allMade).recover:
+            case err if !err.isInstanceOf[StoragePoolGroupState.RevisionChanged] =>
+              logger.warn(s"Update of pool group ${groupId.uuid}: ${change.what} failed, will retry: $err")
+              false
 
-  /** Every pool matches `group`, which was read at `revision`: clears its flag, if set, and completes the task */
-  private def finish(groupPtr: DataObjectPointer, revision: ObjectRevision,
-                     group: StoragePoolGroupState): Future[Next] =
+  /** Every pool matches `group`, the state `required` names: clears its flag, if set, and completes the task */
+  private def finish(required: StoragePoolGroupState.Required, group: StoragePoolGroupState): Future[Next] =
     val cleared =
       if group.updateTaskRunning then
         client.transact: tx =>
-          tx.overwrite(groupPtr, revision, DataBuffer(group.copy(updateTaskRunning = false).toBytes))
+          tx.overwrite(required.pointer, required.revision,
+            DataBuffer(group.copy(updateTaskRunning = false).toBytes))
           Future.unit
       else
         Future.unit
@@ -227,4 +250,4 @@ final class UpdatePoolGroupDurableTask(
       Next.Wait
     .recover:
       // The pool group changed since it was read, or the outcome is unknown: the next pass reads which
-      case _: TransactionAborted | _: TransactionOutcomeUnknown => Next.Again
+      case _: TransactionAborted | _: TransactionOutcomeUnknown => Next.GroupChanged

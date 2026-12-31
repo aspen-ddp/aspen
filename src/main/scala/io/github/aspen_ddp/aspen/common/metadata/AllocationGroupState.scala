@@ -124,10 +124,14 @@ object AllocationGroupState:
       _ <- prepareSystemUsageTasks(client, groups.map(_._3))
     yield ()
 
+  /** @param requiredGroup the state of the pool's pool group this change was worked out from, if it must not be made
+    *                      once that has changed. It then fails with `StoragePoolGroupState.RevisionChanged`
+    */
   def addPool(client: AspenClient,
               poolId: PoolId,
               parentId: AllocationGroupId,
-              taskExecutor: Option[TaskExecutor] = None): Future[Unit] =
+              taskExecutor: Option[TaskExecutor] = None,
+              requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit] =
 
     def mod(psPtr: KeyValueObjectPointer, psKvos: KeyValueObjectState,
             agsPtr: DataObjectPointer, agsDos: DataObjectState,
@@ -148,12 +152,14 @@ object AllocationGroupState:
 
         Some((nps, nags))
 
-    modifyPool(client, poolId, parentId, taskExecutor, mod)
+    modifyPool(client, poolId, parentId, taskExecutor, requiredGroup, mod)
 
+  /** @param requiredGroup as for `addPool` */
   def removePool(client: AspenClient,
                  poolId: PoolId,
                  parentId: AllocationGroupId,
-                 taskExecutor: Option[TaskExecutor] = None): Future[Unit] =
+                 taskExecutor: Option[TaskExecutor] = None,
+                 requiredGroup: Option[StoragePoolGroupState.Required] = None): Future[Unit] =
 
     def mod(psPtr: KeyValueObjectPointer, psKvos: KeyValueObjectState,
             agsPtr: DataObjectPointer, agsDos: DataObjectState,
@@ -174,7 +180,7 @@ object AllocationGroupState:
 
         Some((nps, nags))
 
-    modifyPool(client, poolId, parentId, taskExecutor, mod)
+    modifyPool(client, poolId, parentId, taskExecutor, requiredGroup, mod)
 
   /** Enroll the usage-cascade task for `nags`, whose members this transaction changes, when it has parent groups: they
    *  record its new usage and size. Uses the supplied TaskExecutor when present, otherwise the system durable task
@@ -202,6 +208,7 @@ object AllocationGroupState:
                          poolId: PoolId,
                          parentId: AllocationGroupId,
                          taskExecutor: Option[TaskExecutor],
+                         requiredGroup: Option[StoragePoolGroupState.Required],
                          mod: (KeyValueObjectPointer, KeyValueObjectState, DataObjectPointer, DataObjectState,
                            StoragePoolState, AllocationGroupState,
                            Transaction) => Option[(StoragePoolState, AllocationGroupState)]
@@ -211,6 +218,7 @@ object AllocationGroupState:
     def prep(tx: Transaction): Future[Unit] =
       given Transaction = tx
       for
+        _ <- StoragePoolGroupState.Required.check(client, requiredGroup)
         psPtr <- client.getStoragePoolPointer(poolId)
         agsPtr <- client.getAllocationGroupPointer(parentId)
         psKvos <- client.read(psPtr)
@@ -218,7 +226,9 @@ object AllocationGroupState:
         ps = StoragePoolState(psKvos)
         ags = AllocationGroupState(agsDos)
         _ <- mod(psPtr, psKvos, agsPtr, agsDos, ps, ags, tx) match
-          case Some((_, nags)) => prepareUsageTask(client, nags, taskExecutor)
+          case Some((_, nags)) =>
+            requiredGroup.foreach(_.lock())
+            prepareUsageTask(client, nags, taskExecutor)
           case None            => Future.unit
       yield ()
 

@@ -132,7 +132,10 @@ restarted instance picks up where a crashed one stopped.
   the group: allocation groups first (`addPool`/`removePool`), then the device set, by `migratePoolToSet`, one pool at a
   time. It finishes by clearing `updateTaskRunning` at the group revision its last pass read, so a later change either
   enrolls a new task or makes the finish collide and is applied by another pass. The last pass uses settled reads, since
-  no transaction checks what it read of the pools. A clear flag alone does not end it: a pool that differs is fixed first
+  no transaction checks what it read of the pools. Instances can overlap, and a paused one can resume with outdated
+  changes, so each change passes the group state it was worked out from (`StoragePoolGroupState.Required`): every attempt
+  checks the group's revision (`RevisionChanged`, not retried) and locks it, so no outdated change commits. The task then
+  makes another pass at once, or waits for the poll after 10 such passes in a row
 - Catching-up gate (`TransferStarter.start`, the one entry point for rebalance, migration and `transfer-store`): a
   transfer is admitted only if `TransferSafety.isSafe` still holds with every other store of the pool that is
   catching up counted offline (`TransferStarter.catchingUp`): one whose pool repoint key (`rp<index>`,

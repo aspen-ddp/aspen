@@ -451,7 +451,14 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
    *
    *  Fails with NoSuchElementException if the pool or the target set does not exist.
    */
-  def migratePoolToSet(poolId: PoolId, targetSetId: StorageDeviceSetId): Future[Unit]
+  def migratePoolToSet(poolId: PoolId, targetSetId: StorageDeviceSetId): Future[Unit] =
+    migratePoolToSet(poolId, targetSetId, None)
+
+  /** The public `migratePoolToSet`. With `requiredGroup`, the state of the pool's pool group this migration was worked
+    * out from, it fails with `StoragePoolGroupState.RevisionChanged` once that has changed
+    */
+  private[aspen] def migratePoolToSet(poolId: PoolId, targetSetId: StorageDeviceSetId,
+                                      requiredGroup: Option[StoragePoolGroupState.Required]): Future[Unit]
 
   /** Declare `deviceId` dead and begin reconstructing every store that lived on it.
    *

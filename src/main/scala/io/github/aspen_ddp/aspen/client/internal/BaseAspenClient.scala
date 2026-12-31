@@ -1028,8 +1028,9 @@ abstract class BaseAspenClient(
    *  transaction so nothing is staged: Aspen has no empty transactions. Recovered to unit. */
   private class SameSetNoOp extends Throwable("pool is already assigned to the target set")
 
-  override def migratePoolToSet(poolId: PoolId,
-                                targetSetId: StorageDeviceSetId): Future[Unit] =
+  override private[aspen] def migratePoolToSet(poolId: PoolId,
+                                               targetSetId: StorageDeviceSetId,
+                                               requiredGroup: Option[StoragePoolGroupState.Required]): Future[Unit] =
     given ExecutionContext = clientContext
 
     // SameSetNoOp stops the loop like any other non-collision error and is recovered below.
@@ -1037,6 +1038,7 @@ abstract class BaseAspenClient(
       given Transaction = tx
 
       for
+        _ <- StoragePoolGroupState.Required.check(this, requiredGroup)
         poolPtr <- getStoragePoolPointer(poolId)
         poolKvos <- read(poolPtr, "migrate pool to set")
         vs = poolKvos.contents(StoragePoolState.ConfigKey)
@@ -1068,6 +1070,7 @@ abstract class BaseAspenClient(
                 val poolReqs = List(KeyRevision(StoragePoolState.ConfigKey, vs.revision))
                 val poolOps = List(Insert(StoragePoolState.ConfigKey, updatedPool.encode()))
                 tx.update(poolPtr, None, None, poolReqs, poolOps)
+                requiredGroup.foreach(_.lock())
 
                 // Target set: gains the pool (dedup-guarded); defensively strip any pending
                 // transfers for it.

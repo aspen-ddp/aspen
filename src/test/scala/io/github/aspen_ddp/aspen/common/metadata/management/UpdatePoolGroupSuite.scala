@@ -19,7 +19,7 @@ import org.scalatest.{Assertion, ParallelTestExecution}
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{Duration, DurationInt}
 import scala.concurrent.{ExecutionContext, Future}
 
 /** No host here runs system tasks, so each test runs the update task itself and, where pools migrate, the migration
@@ -92,11 +92,12 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
           (taskId, ptr, byte2uuid(kvos.contents(idKey).value.bytes))
 
   /** A new instance of the one enrolled update task */
-  private def startTask(groupId: StoragePoolGroupId): Future[UpdatePoolGroupDurableTask] =
+  private def startTask(groupId: StoragePoolGroupId, pollPeriod: Duration = fastPoll)
+  : Future[UpdatePoolGroupDurableTask] =
     given ExecutionContext = executionContext
     enrolledOf(UpdatePoolGroupDurableTask).map: enrolled =>
       enrolled.map(_._3) should be(List(groupId.uuid))
-      stopAtEnd(new UpdatePoolGroupDurableTask(DurableTaskPointer(enrolled.head._2), client, groupId, fastPoll))
+      stopAtEnd(new UpdatePoolGroupDurableTask(DurableTaskPointer(enrolled.head._2), client, groupId, pollPeriod))
 
   private def finished(task: UpdatePoolGroupDurableTask): Future[Unit] =
     given ExecutionContext = executionContext
@@ -179,8 +180,9 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       unassigned.foreach(_.members should be(Nil))
       succeed
 
+  /** Whether a client's transaction changes the object, rather than only locking it */
   private def updates(p: TxPrepare, ptr: ObjectPointer): Boolean =
-    p.fromClient && p.txd.allReferencedObjectsSet.exists(_.id == ptr.id)
+    p.fromClient && p.txd.allReferencedObjectsSet.exists(_.id == ptr.id) && !p.txd.lockOnlyObjects.contains(ptr.id)
 
   test("UpdatePoolGroupDurableTask is registered in the client type registry"):
     client.typeRegistry.getType[DurableTaskFactory](UpdatePoolGroupDurableTask.typeUUID) should be(
@@ -390,7 +392,6 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
       after should be(group)
       result
 
-  // An instance that ran on after another one finished may have undone part of its work
   atest("a pool that differs is put right though the flag is clear"):
     given ExecutionContext = executionContext
     for
@@ -410,7 +411,7 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
   atest("a committed change to a pool that no store has applied yet is not missed by the finish"):
     given ExecutionContext = executionContext
     @volatile var outcomes: List[TxMessage] = Nil
-    @volatile var poolReads: Set[UUID] = Set()
+    @volatile var waiting = false
     for
       stale <- createAllocationGroup("stale")
       (groupId, pools) <- groupWithPools(1)
@@ -428,11 +429,12 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
         case _ => false
       _ <- withTimeout(AllocationGroupState.addPool(client, pools.head, stale), limit, "The late change")
       unapplied <- client.getStoragePoolState(pools.head)
-      _ = net.observeRead = (r: Read) => if r.objectPointer.id == poolPtr.id then poolReads += r.readUUID
+      _ = net.observeRead = (r: Read) =>
+        if r.objectPointer.id == poolPtr.id && r.awaitCommit.nonEmpty then waiting = true
       task <- startTask(groupId)
-      _ <- awaitUntil("the last pass to read the pool", limit)(Future.successful(poolReads.size >= 2))
-      // Only gives a finish that missed the change time to happen
-      _ <- sleep(200.millis)
+      // The last pass's read of the pool names the change it waits for. A finish that missed it completes the task
+      _ <- awaitUntil("the last pass to wait for the change", limit)(
+             Future.successful(waiting || task.completed.isCompleted))
       _ = task.completed.isCompleted should be(false)
       _ = net.dropTxMessage = _ => false
       _ = outcomes.reverse.foreach(net.deliverTransactionMessage)
@@ -441,3 +443,101 @@ class UpdatePoolGroupSuite extends MigrationTestHarness with ParallelTestExecuti
     yield
       unapplied.allocationGroups should be(Nil)
       result
+
+  /** Holds the first change an instance makes to the first pool, while `newer` changes the pool group and a second
+    * instance finishes. Then stops the first instance, lets its outdated change go on, and waits for its pass to end
+    */
+  private def outdatedChange(groupId: StoragePoolGroupId, pools: List[PoolId])
+                            (newer: StoragePoolGroupState => StoragePoolGroupState): Future[Unit] =
+    given ExecutionContext = executionContext
+    for
+      poolPtr <- client.getStoragePoolPointer(pools.head)
+      outdated = HeldPrepares(net)(updates(_, poolPtr))
+      first <- startTask(groupId)
+      _ <- withTimeout(outdated.held, limit, "The first instance's change")
+      _ <- change(groupId)(newer)
+      second <- startTask(groupId)
+      _ <- finished(second)
+      _ = first.stop()
+      _ = outdated.release()
+      _ <- awaitUntil("the stopped instance's pass to end")(Future.successful(first.testingOnlyCompletedPasses == 1))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  atest("an outdated instance's allocation group change does not commit after another instance finished"):
+    given ExecutionContext = executionContext
+    for
+      stale <- createAllocationGroup("stale")
+      (groupId, pools) <- groupWithPools(2)
+      _ <- change(groupId)(_.copy(allocationGroups = List(stale)))
+      _ <- outdatedChange(groupId, pools)(_.copy(allocationGroups = Nil))
+      result <- checkInLine(groupId, net.storageDeviceId, stale)
+    yield result
+
+  atest("an outdated instance's removal does not commit after another instance finished"):
+    given ExecutionContext = executionContext
+    for
+      kept <- createAllocationGroup("kept")
+      (groupId, pools) <- groupWithPools(2, List(kept))
+      _ <- change(groupId)(_.copy(allocationGroups = Nil))
+      _ <- outdatedChange(groupId, pools)(_.copy(allocationGroups = List(kept)))
+      result <- checkInLine(groupId, net.storageDeviceId)
+    yield result
+
+  atest("an outdated instance's migration does not start after another instance finished"):
+    given ExecutionContext = executionContext
+    for
+      target <- targetWithSecondDevice("target")
+      (groupId, pools) <- groupWithPools(2)
+      _ <- change(groupId)(_.copy(storageDeviceSet = target))
+      _ <- outdatedChange(groupId, pools)(_.copy(storageDeviceSet = bootSet))
+      result <- checkInLine(groupId, net.storageDeviceId)
+    yield result
+
+  atest("an instance whose pool group changed drops the rest of its changes and makes another pass at once"):
+    given ExecutionContext = executionContext
+    for
+      stale <- createAllocationGroup("stale")
+      wanted <- createAllocationGroup("wanted")
+      stalePtr <- client.getAllocationGroupPointer(stale)
+      (groupId, _) <- groupWithPools(3)
+      _ <- change(groupId)(_.copy(allocationGroups = List(stale)))
+      _ = net.recordTxMessage =
+        case p: TxPrepare => updates(p, stalePtr)
+        case _ => false
+      outdated = HeldPrepares(net)(updates(_, stalePtr))
+      task <- startTask(groupId, 1.hour)
+      _ <- withTimeout(outdated.held, limit, "The first change")
+      _ <- change(groupId)(_.copy(allocationGroups = List(wanted)))
+      _ = outdated.release()
+      _ <- finished(task)
+      result <- checkInLine(groupId, net.storageDeviceId, stale)
+    yield
+      net.takeRecordedTxMessages().map(_.transactionId).toSet.size should be(1)
+      result
+
+  atest("a pool group that keeps changing makes the task wait for the poll rather than loop"):
+    given ExecutionContext = executionContext
+    val most = UpdatePoolGroupDurableTask.MaxChangesInARow
+    def collide(groupPtr: ObjectPointer, groupId: StoragePoolGroupId, finish: HeldPrepares, left: Int): Future[Unit] =
+      for
+        _ <- withTimeout(finish.held, limit, "The finish")
+        _ <- change(groupId)(identity)
+        next = HeldPrepares(net)(updates(_, groupPtr))
+        _ = finish.release()
+        _ <- if left == 1 then Future.unit else collide(groupPtr, groupId, next, left - 1)
+      yield ()
+    for
+      (groupId, _) <- groupWithPools(1)
+      groupPtr <- client.getStoragePoolGroupPointer(groupId)
+      _ <- change(groupId)(identity)
+      finish = HeldPrepares(net)(updates(_, groupPtr))
+      task <- startTask(groupId, 1.hour)
+      _ <- collide(groupPtr, groupId, finish, most)
+      // Each finish took an ordinary and a confirming pass
+      _ <- awaitUntil("the last collision")(Future.successful(task.testingOnlyCompletedPasses >= 2 * most))
+      // Only gives a pass that should not follow time to happen
+      _ <- sleep(200.millis)
+    yield
+      task.testingOnlyCompletedPasses should be(2 * most)
+      task.completed.isCompleted should be(false)

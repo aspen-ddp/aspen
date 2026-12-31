@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import scribe.Logging
 
-import java.io.InputStream
+import java.io.{IOException, InputStream}
 import java.net.{InetSocketAddress, Socket, SocketException}
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.UUID
@@ -399,6 +399,20 @@ class StoreTransferManager(port: Int,
     else
       logger.info(s"Receiving store $storeId, transfer ${reg.transferUUID}, from ${sock.getRemoteSocketAddress}")
 
+      // `jar --extract` exits at the archive's central directory, without reading it, so writes of the rest of the
+      // archive may fail with a broken pipe although every file is extracted. Once the extractor has exited with 0
+      // the rest is only read and checksummed: the trailer still decides whether the archive arrived whole. An
+      // extractor that failed fails the transfer at once
+      var extracting = true
+      def toExtractor(write: => Unit): Unit =
+        if extracting then
+          try write catch
+            case e: IOException =>
+              extractor.waitFor()
+              if extractor.exitCode() != 0 then
+                throw new IOException(extractorFailure(extractor), e)
+              extracting = false
+
       // Everything but the final TrailerSize bytes goes to the extractor; those are held back
       // until EOF shows whether they are the trailer.
       val buf = new Array[Byte](chunkSize + TrailerSize)
@@ -413,7 +427,7 @@ class StoreTransferManager(port: Int,
         else
           held += n
           if held > TrailerSize then
-            extractor.stdin.write(buf, 0, held - TrailerSize)
+            toExtractor(extractor.stdin.write(buf, 0, held - TrailerSize))
             crc.update(buf, 0, held - TrailerSize)
             length += held - TrailerSize
             System.arraycopy(buf, held - TrailerSize, buf, 0, TrailerSize)
@@ -422,11 +436,10 @@ class StoreTransferManager(port: Int,
       if held != TrailerSize || !buf.take(TrailerSize).sameElements(encodeTrailer(storeId, length, crc.getValue)) then
         fail(storeId, reg, "stream ended without a valid trailer"): Unit
       else
-        extractor.stdin.close()
+        toExtractor(extractor.stdin.close())
         extractor.waitFor()
-        val exitCode = extractor.exitCode()
-        if exitCode != 0 then
-          fail(storeId, reg, s"extractor exited with code $exitCode: ${extractor.stderr.text().trim}"): Unit
+        if extractor.exitCode() != 0 then
+          fail(storeId, reg, extractorFailure(extractor)): Unit
         else
           if claim(storeId, reg) then
             // The directory is the caller's now: no removal of this attempt's may take it
@@ -434,6 +447,9 @@ class StoreTransferManager(port: Int,
             closeQuietly(sock)
             logger.info(s"Received store $storeId, transfer ${reg.transferUUID}")
             reg.promise.success(())
+
+  private def extractorFailure(extractor: os.SubProcess): String =
+    s"extractor exited with code ${extractor.exitCode()}: ${extractor.stderr.text().trim}"
 
   /** Marks `reg` settled and drops it from the registrations. False if it was already settled. */
   private def claim(storeId: StoreId, reg: Registration): Boolean = synchronized:

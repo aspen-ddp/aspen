@@ -12,16 +12,16 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Seconds, Span}
 
-import java.io.InputStream
+import java.io.{ByteArrayOutputStream, InputStream}
 import java.net.{InetSocketAddress, ServerSocket, SocketException}
 import java.util.UUID
-import java.util.zip.CRC32
+import java.util.zip.{CRC32, ZipEntry, ZipOutputStream}
 import java.security.KeyStore
 import javax.net.ssl.{KeyManagerFactory, SSLContext, SSLException, SSLServerSocket, SSLSocket}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
-import scala.util.{Random, Try}
+import scala.util.{Random, Success, Try}
 
 class StoreTransferManagerSuite extends AnyFunSuite with Matchers with BeforeAndAfterEach with Eventually:
 
@@ -146,6 +146,19 @@ class StoreTransferManagerSuite extends AnyFunSuite with Matchers with BeforeAnd
     val src = tempDir()
     mkTree(src)
     jarBytes(src)
+
+  /** An archive of small files whose central directory is about 60 KB per file: entry comments are stored only there */
+  private def archiveWithLargeCentralDirectory(names: Seq[String]): Array[Byte] =
+    val out = new ByteArrayOutputStream
+    val zip = new ZipOutputStream(out)
+    names.foreach: name =>
+      val entry = new ZipEntry(name)
+      entry.setComment("c" * 60000)
+      zip.putNextEntry(entry)
+      zip.write(name.getBytes)
+      zip.closeEntry()
+    zip.close()
+    out.toByteArray
 
   /** A source store holding `size` bytes of incompressible data: far more than the socket buffers hold */
   private def bigTree(size: Int = 32 * 1024 * 1024): os.Path =
@@ -333,6 +346,38 @@ class StoreTransferManagerSuite extends AnyFunSuite with Matchers with BeforeAnd
   test("archive cut short before a full trailer fails"):
     // The stream ends with a trailer that would be valid for the full archive
     assertRejectsTrailer(archive.take(archive.length - 1000), trailer(_, archive))
+
+  // The extractor stops reading at the archive's central directory and exits, while the rest is still being sent
+  test("an archive whose central directory exceeds the extractor's pipe buffer is received"):
+    val m = newManager()
+    val dest = tempDir()
+    val sid = newStoreId()
+    val u = UUID.randomUUID()
+    val f = m.beginTransferIn(sid, u, dest, inlineLane(dest))
+    val names = (0 until 32).map(i => s"file-$i")
+    val bytes = archiveWithLargeCentralDirectory(names)
+
+    val s = connect(m)
+    send(s, StoreTransferManager.encodeHeader(sid, u), bytes, trailer(sid, bytes))
+    s.close()
+
+    await(f) should be(Success(()))
+    names.foreach(n => os.read(dest / sid.directoryName / n) should be(n))
+
+  test("a transfer whose extractor has already finished still needs a valid trailer"):
+    val m = newManager()
+    val dest = tempDir()
+    val sid = newStoreId()
+    val u = UUID.randomUUID()
+    val f = m.beginTransferIn(sid, u, dest, inlineLane(dest))
+    val bytes = archiveWithLargeCentralDirectory((0 until 32).map(i => s"file-$i"))
+
+    val s = connect(m)
+    send(s, StoreTransferManager.encodeHeader(sid, u), bytes, trailer(newStoreId(), bytes))
+    s.close()
+
+    await(f).failed.get.getMessage should include("without a valid trailer")
+    os.exists(dest / sid.directoryName) should be(false)
 
   test("extractor failure fails the transfer"):
     val m = newManager()

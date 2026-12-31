@@ -1,6 +1,6 @@
 # A repair sweep, not empty trees, before the next store transfer
 
-Status: awaiting approval
+Status: approved
 
 ## Why
 

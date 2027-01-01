@@ -12,9 +12,9 @@ import io.github.aspen_ddp.aspen.common.transaction.{TransactionHorizon, Transac
 import io.github.aspen_ddp.aspen.common.util.{BackgroundTaskManager, ExecutorLagProbe, ExecutorLagProbes, SlowOpPolicy}
 import io.github.aspen_ddp.aspen.compute.{DurableServiceExecutor, TaskExecutor}
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
-import io.github.aspen_ddp.aspen.server.host.{BackgroundControlScheduler, ClientDeviceMetadata, ControlScheduler, DeviceControl, DeviceMetadata, HostThreading, JoinCeiling, LocalDevices, LocalStorageDeviceState, LockstepThreading, StoreRebuilds}
+import io.github.aspen_ddp.aspen.server.host.{ArrivedStores, BackgroundControlScheduler, ClientDeviceMetadata, ControlScheduler, DeviceControl, DeviceMetadata, HostThreading, JoinCeiling, LocalDevices, LocalStorageDeviceState, LockstepThreading, StoreRebuilds}
 import io.github.aspen_ddp.aspen.server.network.Messenger
-import io.github.aspen_ddp.aspen.server.rebuild.StoreRebuildFactory
+import io.github.aspen_ddp.aspen.server.rebuild.{RebuildingStore, StoreRebuildFactory}
 import io.github.aspen_ddp.aspen.server.repair.{RepairService, RepairTarget, StoreRepairer}
 import io.github.aspen_ddp.aspen.server.store.{Frontend, HeldVoteQuery, ReconcileResult, RepairSnapshot, Store, UnackedCommitLookup,
   UnackedLookupResult}
@@ -204,7 +204,9 @@ object Host:
                          suspectRepairs: Boolean = true,
                          /** The host's wall clock: its stores' (Frontend.wallClockMillis), and that of the join
                           *  ceiling, the status cache and the repair's join check (StoreRouter.mayJoinTransaction) */
-                         wallClockMillis: () => Long = () => System.currentTimeMillis())
+                         wallClockMillis: () => Long = () => System.currentTimeMillis(),
+                         /** The clock margin of an arrived copy's answers (ArrivedStores.answerLimit) */
+                         arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin)
 
   object Seams:
     val default: Seams = Seams()
@@ -374,7 +376,8 @@ class Host(val client: AspenClient,
     transactionHorizon = transactionHorizon,
     wallClockMillis = seams.wallClockMillis,
     joinCeiling = joinCeiling,
-    slowOps = slowOps)
+    slowOps = slowOps,
+    arrivedAnswerMargin = seams.arrivedAnswerMargin)
 
   private val shutdownPromise: Promise[Unit] = Promise()
 
@@ -399,6 +402,9 @@ class Host(val client: AspenClient,
     threading.controlEvents.execute(() => transfers.retransmitPendingStarts())
 
   private def transfers = deviceControl.transfers
+
+  private val announceArrivedTask = backgroundTasks.schedulePeriodic(ArrivedStores.AnnouncePeriod):
+    threading.controlEvents.execute(() => deviceControl.arrivedStores.announce())
 
   // Keeps the join ceiling ahead of what the stores may join. Its writes (fsyncs) run on a thread of their own
   private val joinCeilingTask = joinCeiling.renewPeriodically(backgroundTasks)
@@ -541,6 +547,9 @@ class Host(val client: AspenClient,
   def receiveClientRequest(msg: ClientRequest): Unit =
     deviceControl.router.deliverClient(msg)
 
+  /** Another host's announcement of a store that arrived there. Called on any thread */
+  def receiveStoreArrived(msg: StoreArrived): Unit = deviceControl.arrivedStores.heard(msg)
+
   def receiveHostMessage(msg: HostMessage): Unit =
     post(HostMsg(msg))
 
@@ -579,6 +588,7 @@ class Host(val client: AspenClient,
     deviceControl.deviceIos.closeAll()
     services.shutdown()
     pendingStartTask.cancel()
+    announceArrivedTask.cancel()
     heartbeatTask.cancel()
     synchronized(lagProbeTask).foreach(_.cancel())
     joinCeilingTask.cancel()
@@ -667,7 +677,7 @@ class Host(val client: AspenClient,
         case m: StartStoreTransfer => deviceControl.transfersOut.startOut(m)
         case m: CheckStorageDevice => reconciler.handleCheckMessage(m)
         case m: (ServiceMessage | ExecuteSystemTask | DeliverSystemTaskMessage) => services.deliver(m)
-        case _: ArrivedStoreStatusRequest => () // answered once ArrivedStores exists
+        case m: ArrivedStoreStatusRequest => deviceControl.arrivedStores.answer(m.request)
         case m: StoreSweptQuery =>
           net.sendHostResponse(StoreSweptReply(m.fromClient, hostId, m.queryId, m.storeId,
                                                repairService.isSwept(m.storeId)))

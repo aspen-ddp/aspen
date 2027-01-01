@@ -117,8 +117,13 @@ class ArrivedCopyStateSuite extends AnyFunSuite with Matchers:
     val dir = os.temp.dir(prefix = "aspen-arrived-copy")
     try f(dir) finally os.remove.all(dir)
 
-  test("a copy with no files has an empty state"):
-    withDir(dir => ArrivedCopyState.read(dir, storeId) shouldBe ArrivedCopyState(StoreRecoveryState.Empty, None))
+  test("a copy whose save file holds nothing has an empty state"):
+    withDir: dir =>
+      CrashRecoveryLog.saveStoreState(storeId, StoreRecoveryState.Empty, Backend.crlSaveFile(dir))
+      ArrivedCopyState.read(dir, storeId) shouldBe ArrivedCopyState(StoreRecoveryState.Empty, None)
+
+  test("a missing save file fails the read: what the store took part in is not known"):
+    withDir(dir => an[Exception] should be thrownBy ArrivedCopyState.read(dir, storeId))
 
   test("the save file and the acceptor's start are read"):
     withDir: dir =>

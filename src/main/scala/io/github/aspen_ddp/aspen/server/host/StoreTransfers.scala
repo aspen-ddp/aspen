@@ -566,6 +566,7 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
                          Work.TransferIn(transferId, TransferInStage.Receiving, Some(transferUUID))) then
               logger.info(s"Store $storeId has already arrived on device $toDeviceid. Resuming its " +
                           s"pool update")
+              ctx.arrivedStores.arrived(storeId, toDevice, fromDeviceId, transferId)
               recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceid)
 
           // A Live, Outbound, Rebuilt, Parked or Lost copy left by an earlier tenancy of the store on this device
@@ -731,6 +732,7 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
       else
         outcome match
           case Right(MoveResult.Durable) =>
+            ctx.arrivedStores.arrived(storeId, toDevice, fromDeviceId, transferId)
             recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceId)
           case Right(MoveResult.Unsynced(_)) =>
             // Arrived, but a crash could undo the rename: no pool update until it is forced

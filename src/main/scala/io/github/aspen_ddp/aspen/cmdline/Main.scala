@@ -95,6 +95,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
       ohost.foreach(_.receiveTransactionMessage(msg))
     override def onHostMessageReceived(msg: HostMessage): Unit =
       ohost.foreach(_.receiveHostMessage(msg))
+    override def onStoreArrived(msg: StoreArrived): Unit =
+      ohost.foreach(_.receiveStoreArrived(msg))
 
   /** Appends each record's plain text (no terminal colors) to `file`, creating it and its directory if needed.
    *  Every record is flushed: a crash-only host is stopped with kill -9, which would lose anything buffered.

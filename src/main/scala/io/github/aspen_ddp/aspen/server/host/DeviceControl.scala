@@ -11,7 +11,7 @@ import io.github.aspen_ddp.aspen.server.Host
 import io.github.aspen_ddp.aspen.server.transfer.StoreTransferService
 import io.github.aspen_ddp.aspen.server.crl.{AdmissionTier, CrashRecoveryLog, CrashRecoveryLogFactory}
 import io.github.aspen_ddp.aspen.server.network.Messenger
-import io.github.aspen_ddp.aspen.server.rebuild.StoreRebuildFactory
+import io.github.aspen_ddp.aspen.server.rebuild.{RebuildingStore, StoreRebuildFactory}
 import io.github.aspen_ddp.aspen.server.store.{Frontend, HeldVoteQuery, UnackedCommitLookup}
 import io.github.aspen_ddp.aspen.server.store.backend.{Backend, BackendOpener, CompletionHandler}
 import io.github.aspen_ddp.aspen.server.store.cache.ObjectCache
@@ -100,7 +100,10 @@ final class DeviceControl(val metadata: DeviceMetadata,
                           /** The host's wall clock, which its stores use (Frontend.wallClockMillis). A test seam
                             * (Host.Seams.wallClockMillis)
                             */
-                          val wallClockMillis: () => Long = () => System.currentTimeMillis()):
+                          val wallClockMillis: () => Long = () => System.currentTimeMillis(),
+                          /** By how much a transaction must be past every store's freeze before an arrived copy answers
+                            * for it (ArrivedStores.answerLimit). A test seam (Host.Seams.arrivedAnswerMargin) */
+                          arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin):
   given ExecutionContext = threading.control
 
   /** Every device's DeviceIo (control-owned), built over this host's threading */
@@ -110,6 +113,7 @@ final class DeviceControl(val metadata: DeviceMetadata,
   lazy val discovery: DeviceDiscovery = new DeviceDiscovery(this)
   lazy val transfers: StoreTransfers = new StoreTransfers(this)
   lazy val transfersOut: StoreTransfersOut = new StoreTransfersOut(this)
+  lazy val arrivedStores: ArrivedStores = new ArrivedStores(this, arrivedAnswerMargin)
   lazy val rebuilds: StoreRebuilds = new StoreRebuilds(this)
   lazy val copies: StoreCopies = new StoreCopies(this)
   lazy val shutdown: DeviceShutdown = new DeviceShutdown(this)

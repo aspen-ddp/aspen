@@ -4,7 +4,6 @@ import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.network.TxStatusResponse.TxStatus
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDisposition, TransactionId, TransactionStatus}
-import io.github.aspen_ddp.aspen.server.FileStat
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, StoreRecoveryState, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildDisk
 import io.github.aspen_ddp.aspen.server.store.backend.Backend
@@ -39,11 +38,9 @@ final case class ArrivedCopyState(saved: StoreRecoveryState, acceptorSince: Opti
           case None => None
 
 object ArrivedCopyState:
-  /** Runs on the device's lane. Throws where a file's presence or content cannot be known, or the save file is not
-   *  valid: the copy then says nothing */
+  /** Runs on the device's lane. Throws where the save file is missing or not valid, as every shipped copy has one
+   *  (TransferDisk.promote), or a file cannot be read: what the store took part in is then not known, and the copy says
+   *  nothing */
   def read(storePath: os.Path, storeId: StoreId): ArrivedCopyState =
-    val saveFile = Backend.crlSaveFile(storePath)
-    val saved =
-      if FileStat.exists(saveFile) then CrashRecoveryLog.loadValidStoreState(saveFile, storeId).fold(throw _, identity)
-      else StoreRecoveryState.Empty
+    val saved = CrashRecoveryLog.loadValidStoreState(Backend.crlSaveFile(storePath), storeId).fold(throw _, identity)
     ArrivedCopyState(saved, RebuildDisk.readAcceptorSince(storePath))

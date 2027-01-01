@@ -81,9 +81,9 @@ The same goes for things composition makes very hard:
   index entry can point straight at a block-device extent. They're all just Aspen objects.
 * **Requirements across applications.** Commit a search-index update *only if* the file it describes
   hasn't changed since you read it.
-* **Exactly-once workflows across applications.** A durable task that steps through several systems
-  records each step in the same transaction that does the work, so a crash resumes it without doing
-  anything twice.
+* **Exactly-once workflows across applications.** A
+  [durable task](docs/Architecture.md#durable-tasks) that steps through several systems records each
+  step in the same transaction that does the work, so a crash resumes it without doing anything twice.
 * **One operational model.** One cluster, one set of storage pools, one repair and rebuild process,
   whether the data underneath is a file system, a disk image or a graph.
 

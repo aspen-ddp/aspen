@@ -1,7 +1,7 @@
 # SQLite on Aspen
 
-**This has been built: the project aspen-sqlite**, in a repository of its own, normally checked out beside this one
-(`../aspen-sqlite`). It is a Scala library with a VFS in the JVM (Option A below), copy-on-write pages and true
+**This has been built: the project amoebasqlite**, in a repository of its own, normally checked out beside this one
+(`../amoebasqlite`). It is a Scala library with a VFS in the JVM (Option A below), copy-on-write pages and true
 snapshots. Its `docs/Design.md` describes what was built and why. An application can add its own updates and
 requirements to the Aspen transaction of an SQL commit.
 
@@ -43,7 +43,7 @@ register it. `jextract` can generate the bindings.
 * Serves JVM applications only
 * The xerial sqlite-jdbc driver works with a VFS written in Scala, its Java classes unmodified: its native library is
   built again with the `sqlite3_*` functions exported, and the VFS is registered in that same library through the FFM
-  API. aspen-sqlite does this, so applications have full JDBC
+  API. amoebasqlite does this, so applications have full JDBC
 
 ### Option B: native VFS plus an Aspen sidecar
 
@@ -202,7 +202,7 @@ connections in one sidecar:
 * With `ATTACH` on one connection, SQLite coordinates a multi-database commit with a super-journal (formerly the
   master journal), and **does not use batch atomic writes then**: every file is committed with a rollback journal of its
   own. So the group has to be made of separate connections, unless the VFS handles journals and treats the
-  super-journal's deletion (SQLite's commit point) as the moment to submit one Aspen transaction. aspen-sqlite makes
+  super-journal's deletion (SQLite's commit point) as the moment to submit one Aspen transaction. amoebasqlite makes
   attached databases read-only
 
 **Reading across databases.** A query that must see several databases at one moment reads their roots with
@@ -227,7 +227,7 @@ the default commit.
 
 ## Suggested phases
 
-These were for starting with the sidecar. aspen-sqlite started with step 8 and has the parts of steps 3 and 5 that
+These were for starting with the sidecar. amoebasqlite started with step 8 and has the parts of steps 3 and 5 that
 suit it.
 
 1. Baseline: stock SQLite on amoebadisk; record commit latency and read throughput

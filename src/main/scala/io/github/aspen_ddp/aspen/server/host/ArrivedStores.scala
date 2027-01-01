@@ -68,7 +68,7 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
     ctx.copyRegistry.pathOf(sds, storeId).foreach: path =>
       arrivals.put(storeId, arrival)
       announce(storeId)
-      ctx.onControl("arrived copy state", sds.io.submit(JobKind.LoadInputs, Some(storeId))(
+      ctx.onControl("copy arrived state", sds.io.submit(JobKind.LoadInputs, Some(storeId))(
         ArrivedCopyState.read(path, storeId))):
         case Success(state) => arrival.state = Some(state)
         case Failure(t) =>

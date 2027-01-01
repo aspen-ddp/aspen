@@ -1134,9 +1134,8 @@ class HostDeviceDiscoverySuite extends IntegrationTestSuite with ControlFixture:
     yield
       recorded(host).transferOutcomes.get(movingStore) should be(Some(DeviceMetadata.TransferOutcome.PoolRepointed))
       poolState.stores(movingStore.poolIndex).hostId should be(host.hostId)
-      val gossip = net.takeCapturedGossip()
-      gossip should have size 1
-      gossip.collect { case m: StoreMoved => (m.storeId, m.hostId, m.timestamp) } should be(
+      // StoreArrived, on its arrival, comes before it
+      net.takeCapturedGossip().collect { case m: StoreMoved => (m.storeId, m.hostId, m.timestamp) } should be(
         List((movingStore, host.hostId, poolTimestamp)))
 
   /** A host owning the transfer destination, with the receiving half of a transfer of

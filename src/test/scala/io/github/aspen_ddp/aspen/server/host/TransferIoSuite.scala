@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.aspen.server.host
 
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
+import io.github.aspen_ddp.aspen.common.network.StoreArrived
 import io.github.aspen_ddp.aspen.common.metadata.StorageDeviceId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
@@ -163,6 +164,78 @@ class TransferIoSuite extends IntegrationTestSuite with ControlFixture:
       // Released: the arrival written, then Live
       CopyFixtures.phaseOf(dev0, first) should be(Some(Phase.Live))
       CopyFixtures.copyPath(dev0, first).map(p => os.exists(p / StoreLoader.ArrivedAtFile)) should be(Some(true))
+
+  // ---- One metadata update at a time (TransferUpdateQueue) ----
+
+  /** receivingTwo, both arrived, and the metadata update of whichever was first held until the promise completes */
+  private def arrivedTwo(): Future[(Host, scala.concurrent.Promise[Unit], StoreId, StoreId)] =
+    given ExecutionContext = executionContext
+    for
+      (host, dev0, dev1, service) <- receivingTwo()
+      gate = recorded(host).holdTransferOutcomes()
+      _ = service.finishTransferIn(first)
+      _ = service.finishTransferIn(second)
+      _ <- pumpUntil(host.control.arrivedStores.ready(first) && host.control.arrivedStores.ready(second))
+    yield
+      CopyFixtures.phaseOf(dev0, first).exists(_.isInstanceOf[Phase.Arrived]) should be(true)
+      CopyFixtures.phaseOf(dev1, second).exists(_.isInstanceOf[Phase.Arrived]) should be(true)
+      val running = recorded(host).transferUpdates.head
+      (host, gate, running, if running == first then second else first)
+
+  atest("of two arrived stores one's metadata update runs, and the other's after it"):
+    given ExecutionContext = executionContext
+    for
+      (host, gate, running, waiting) <- arrivedTwo()
+      calledWhile = recorded(host).transferUpdates.toList
+      // The waiting one is announced, and answers for its store, like the other (ready)
+      announced = net.takeCapturedGossip().collect { case g: StoreArrived => g.storeId }
+      _ = gate.success(())
+      _ <- pumpPolling(recorded(host).transferOutcomes.contains(waiting))
+    yield
+      calledWhile should be(List(running))
+      announced.toSet should be(Set(first, second))
+      recorded(host).transferUpdates.toList should be(List(running, waiting))
+      recorded(host).transferOutcomes.keySet should be(Set(first, second))
+
+  atest("a shutdown of their device waits for the running update, and the waiting one never starts"):
+    given ExecutionContext = executionContext
+    val other = StoreId(PoolId.InitialMetadataPoolId, 0)
+    val hostRoot = newHostDir()
+    val dev = writeDevice(hostRoot, "dev0", net.secondDeviceId)
+    val service = new StagedTransferService
+    val host = newHost(hostRoot, transferService = service)
+    pumped.clear()
+    pumped += host
+    def arrived(storeId: StoreId): Boolean = host.control.arrivedStores.ready(storeId)
+    for
+      _ <- net.createSecondDevice()
+      _ <- waitForTransactionsToComplete()
+      _ <- client.transferStore(first, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ <- client.transferStore(other, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ = checkAllNow(host)
+      _ <- pumpUntil(service.startedTransfersIn == Set(first, other))
+      gate = recorded(host).holdTransferOutcomes()
+      _ = service.finishTransferIn(first)
+      _ <- pumpUntil(arrived(first))
+      _ = service.finishTransferIn(other)
+      _ <- pumpUntil(arrived(other))
+      bothArrived = arrived(first) && arrived(other)
+      _ <- client.shutdownStorageDevice(net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ = checkAllNow(host)
+      _ <- pumpUntil(recorded(host).shutdownWorkTimeouts.nonEmpty)
+      waited = recorded(host).shutdownWorkTimeouts.nonEmpty && loadedDevices(host).contains(net.secondDeviceId)
+      _ = gate.success(())
+      _ <- pumpPolling(!loadedDevices(host).contains(net.secondDeviceId))
+    yield
+      bothArrived should be(true)
+      waited should be(true)
+      loadedDevices(host).contains(net.secondDeviceId) should be(false)
+      recorded(host).transferUpdates.toList should be(List(first))
+      recorded(host).transferOutcomes.keySet should be(Set(first))
+      CopyFixtures.phaseOf(dev, other).exists(_.isInstanceOf[Phase.Arrived]) should be(true)
 
   // ---- Staging removal ----
 

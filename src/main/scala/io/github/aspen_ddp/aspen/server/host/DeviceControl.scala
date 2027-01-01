@@ -103,7 +103,9 @@ final class DeviceControl(val metadata: DeviceMetadata,
                           val wallClockMillis: () => Long = () => System.currentTimeMillis(),
                           /** By how much a transaction must be past every store's freeze before an arrived copy answers
                             * for it (ArrivedStores.answerLimit). A test seam (Host.Seams.arrivedAnswerMargin) */
-                          arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin):
+                          arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin,
+                          /** No TransferUpdateQueue. A test seam (Host.Seams.transferUpdatesTogether) */
+                          val transferUpdatesTogether: Boolean = false):
   given ExecutionContext = threading.control
 
   /** Every device's DeviceIo (control-owned), built over this host's threading */

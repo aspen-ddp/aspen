@@ -5,6 +5,7 @@ import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceState}
 import io.github.aspen_ddp.aspen.common.network.StartStoreTransfer
 import io.github.aspen_ddp.aspen.common.objects.Insert
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.TransferOutcome
@@ -117,6 +118,8 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
   // The stores whose promotion (TransferDisk.promote) is a job not yet applied, with the attempt's transfer UUID: no
   // receive of the store starts meanwhile, so no second copy is placed beside the one it may place (P2)
   private var promoting: Map[StoreId, UUID] = Map()
+  // The pool updates that wait for their turn. The store's work stays Receiving, with its attempt, until then
+  private val updates = new TransferUpdateQueue(TransferUpdateQueue.BootstrapWait)
 
   /** The receive attempts whose staging is recorded (stagings): tests */
   private[server] def stagedAttempts: Set[UUID] = stagings.keySet
@@ -376,6 +379,28 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
         logger.info(s"Not moving store $storeId live: $t")
         andThen(MoveResult.NotMoved(t))
 
+  /** Runs recordTransferIn for the arrived copy of receive attempt `transferUUID` when its turn comes */
+  private def queueUpdate(storeId: StoreId, transferUUID: UUID, fromDeviceId: StorageDeviceId,
+                          toDeviceId: StorageDeviceId): Unit =
+    if ctx.transferUpdatesTogether then recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceId)
+    else
+      updates.add(storeId, transferUUID, System.nanoTime()): () =>
+        recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceId)
+      startUpdates()
+      if storeId.poolId == PoolId.BootstrapPoolId && updates.isWaiting(storeId) then
+        ctx.scheduler.schedule(TransferUpdateQueue.BootstrapWait)(startUpdates()): Unit
+
+  /** Starts the pool updates whose turn it is. One whose attempt was dropped meanwhile, or whose copy is not Arrived on a
+   *  loaded device any more, ends: a later device check decides on its copy, as after a crash */
+  private def startUpdates(): Unit =
+    updates.startDue(System.nanoTime()): (storeId, attempt) =>
+      val current = registry.receiveAttempts.get(storeId).exists: (deviceId, held) =>
+        held == attempt && ctx.devices.devices.get(deviceId).flatMap(registry.copiesOf)
+          .flatMap(_.copies.get(storeId)).exists(_.phase.isInstanceOf[Phase.Arrived])
+      if !current then
+        dropAttempt(storeId, Some(attempt))
+      current
+
   /** Runs the metadata step for a transferred store that has been promoted to its final path,
    *  then loads or discards the arrived copy according to the outcome. Reached both straight
    *  after promotion and, via startIn, for a copy promoted before a crash.
@@ -416,6 +441,8 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
                                                           ctx.services.gossipRetransmitter)
       catch case t: Throwable => Future.failed(t)
     foutcome.onComplete: outcome =>
+      // The next update need not wait for what follows, which a hung device may never end
+      updates.ended(storeId, transferUUID)
       // The move to Live is a lane job: its outcome is acted on, and the update `finished`, once it is applied
       var deferred = false
       try
@@ -465,6 +492,7 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
                          s"not loaded here and the pool still names the source", t)
       finally
         if !deferred then finished()
+        startUpdates()
 
   def startIn(storeId: StoreId,
               fromHostId: HostId,
@@ -567,7 +595,7 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
               logger.info(s"Store $storeId has already arrived on device $toDeviceid. Resuming its " +
                           s"pool update")
               ctx.arrivedStores.arrived(storeId, toDevice, fromDeviceId, transferId)
-              recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceid)
+              queueUpdate(storeId, transferUUID, fromDeviceId, toDeviceid)
 
           // A Live, Outbound, Rebuilt, Parked or Lost copy left by an earlier tenancy of the store on this device
           // (re-placed away while this host was down, then transferred back; a store transferred back onto its old
@@ -733,7 +761,7 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
         outcome match
           case Right(MoveResult.Durable) =>
             ctx.arrivedStores.arrived(storeId, toDevice, fromDeviceId, transferId)
-            recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceId)
+            queueUpdate(storeId, transferUUID, fromDeviceId, toDeviceId)
           case Right(MoveResult.Unsynced(_)) =>
             // Arrived, but a crash could undo the rename: no pool update until it is forced
             dropAttempt(storeId, Some(transferUUID))

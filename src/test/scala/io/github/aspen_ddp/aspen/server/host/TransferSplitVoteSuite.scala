@@ -102,7 +102,7 @@ class TransferSplitVoteSuite extends IntegrationTestSuite with ControlFixture:
     // directory, which the check would report in the next test
     val host = newHost(hostRoot, transferService = service, verifyCopyRegistry = !voterOnReceiver, adjustSeams =
       // The CRL for the store left that the test may load here directly, of a device this host does not load
-      _.copy(arrivedAnswerMargin = 500.millis, unloadedDeviceCrl = Some(net.crl)))
+      _.copy(arrivedAnswerMargin = 500.millis, transferUpdatesTogether = true, unloadedDeviceCrl = Some(net.crl)))
     val both = Set(moving, other)
 
     def completed: Set[StoreId] = recorded(host).transferOutcomes.keySet.toSet

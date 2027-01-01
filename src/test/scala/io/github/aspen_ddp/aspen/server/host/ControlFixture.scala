@@ -125,6 +125,9 @@ final class RecordingSeams(ec: ExecutionContext, failFirstStoreLoad: Boolean = f
    *  hang the suite instead of failing it. */
   val transferOutcomes = mutable.Map[StoreId, TransferOutcome]()
 
+  /** The store of every post-transfer metadata update called, in order */
+  val transferUpdates = mutable.ListBuffer[StoreId]()
+
   private val transferOutcomeGate = new AtomicReference[Option[Promise[Unit]]](None)
 
   /** Holds every later post-transfer metadata update until the returned promise is completed, holding a completed
@@ -205,6 +208,8 @@ final class RecordingSeams(ec: ExecutionContext, failFirstStoreLoad: Boolean = f
                                                 fromDeviceId: StorageDeviceId,
                                                 toDeviceid: StorageDeviceId,
                                                 gossipRetransmitter: GossipRetransmitter): Future[TransferOutcome] =
+      synchronized:
+        transferUpdates += storeId
       val f = transferOutcomeGate.get match
         case None => base.updateStateForTransferredStore(storeId, fromDeviceId, toDeviceid, gossipRetransmitter)
         case Some(gate) =>

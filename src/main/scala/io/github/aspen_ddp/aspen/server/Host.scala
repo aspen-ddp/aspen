@@ -206,7 +206,9 @@ object Host:
                           *  ceiling, the status cache and the repair's join check (StoreRouter.mayJoinTransaction) */
                          wallClockMillis: () => Long = () => System.currentTimeMillis(),
                          /** The clock margin of an arrived copy's answers (ArrivedStores.answerLimit) */
-                         arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin)
+                         arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin,
+                         /** The metadata updates of stores that arrive together run together (TransferUpdateQueue) */
+                         transferUpdatesTogether: Boolean = false)
 
   object Seams:
     val default: Seams = Seams()
@@ -377,7 +379,8 @@ class Host(val client: AspenClient,
     wallClockMillis = seams.wallClockMillis,
     joinCeiling = joinCeiling,
     slowOps = slowOps,
-    arrivedAnswerMargin = seams.arrivedAnswerMargin)
+    arrivedAnswerMargin = seams.arrivedAnswerMargin,
+    transferUpdatesTogether = seams.transferUpdatesTogether)
 
   private val shutdownPromise: Promise[Unit] = Promise()
 

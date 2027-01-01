@@ -1044,6 +1044,107 @@ class UnlinkFileTask(
       case _ => Future.successful(state)
 ```
 
+### One Transaction, Inside Aspen and Out
+A customer signs a contract. You store the signed document, mark the contract as signed in the database, add an event to
+the audit log, and publish a copy to S3. If the process dies halfway through, which of those happened? The usual answer
+is an outbox table, a retry queue and a reconciliation job. This example does it first with everything in Aspen, and
+then with an S3 service that is not, as will often be the case in practice.
+
+#### Everything in Aspen
+Libraries that keep their data in Aspen can add their changes to a transaction of yours. Here three of them do:
+[amoebasqlite](https://github.com/aspen-ddp/amoebasqlite) stores SQLite databases,
+[amoebaevents](https://github.com/aspen-ddp/amoebaevents) event logs, and
+[amoebas3](https://github.com/aspen-ddp/amoebas3) is an S3-compatible object store. `db` is a database of the first,
+`auditLog` a log of the second and `s3` a session of the third:
+
+```scala
+db.transact: (conn, tx) =>
+  given Transaction = tx
+  given ExecutionContext = db.sqlContext
+  for
+    contract <- client.read(contractPtr)
+    _        <- auditLog.prepareAppend(List(event))                                              // an event log
+    _        <- s3.prepare(Put("contracts", s"$contractId/signed.pdf", signedPdf))               // an S3 object
+  yield
+    tx.overwrite(contractPtr, contract.revision, signedPdf)                                      // an Aspen object
+    Using.resource(conn.prepareStatement("update contracts set status = 'signed' where id = ?")): update =>
+      update.setInt(1, contractId)                                                               // ordinary JDBC
+      update.executeUpdate()
+```
+
+`db.transact` makes the transaction, and commits it once the block's Future completes. The row, the document, the audit
+event and the S3 object are all stored, or none of them is. If the SQL breaks a constraint, there is no event and
+nothing in S3. If someone else changed the document or the database first, nothing is stored and the block runs again on
+fresh data.
+
+#### Reaching outside Aspen
+Most services cannot take part in an Aspen transaction: S3 on another system, email, a payment. What can take part is
+the durable task that does the work. Suppose that the signed contract has to go to an S3 service outside Aspen, such as
+Amazon's. The block then records a task in place of the S3 object:
+
+```scala
+db.transact: (conn, tx) =>
+  given Transaction = tx
+  given ExecutionContext = db.sqlContext
+  for
+    contract <- client.read(contractPtr)
+    _        <- auditLog.prepareAppend(List(event))
+    _        <- publishToS3.prepareTask(tasks, contractPtr, s"$contractId/signed.pdf")           // only a promise
+  yield
+    ...                                                                                          // as before
+```
+
+The task is one that you write, on Aspen's `SteppedDurableTask`. This one uploads with the AWS SDK:
+
+```scala
+class PublishToS3(s3: S3AsyncClient) extends DurableTaskFactory:
+  val typeUUID = UUID.fromString("6f0d7c1e-3b52-4a86-9d14-c2e85b7fa903")
+
+  /** Records the task in the transaction: it exists if and only if that commits */
+  def prepareTask(tasks: TaskExecutor, contract: DataObjectPointer, key: String)
+                 (using Transaction): Future[Future[Option[AnyRef]]] =
+    val (stateKey, state) = SteppedDurableTask.getInitialContent(
+      Map("contract" -> contract.toArray, "key" -> key.getBytes("UTF-8")))
+    tasks.prepareTask(this, List(stateKey -> state.bytes))
+
+  /** Called once that has committed, and again by a later process if this one dies before the task is done */
+  def createTask(client: AspenClient, pointer: DurableTaskPointer, revision: ObjectRevision,
+                 state: Map[Key, KeyValueObjectState.ValueState], tasks: TaskExecutor): DurableTask =
+    PublishToS3Task(client, pointer, s3)
+
+class PublishToS3Task(client: AspenClient, pointer: DurableTaskPointer, s3: S3AsyncClient)
+  extends SteppedDurableTask(pointer, client):
+
+  val steps = Array(upload)                                       // a step that fails is retried until it succeeds
+
+  def upload(tx: Transaction, state: Map[String, Array[Byte]], revision: ObjectRevision) =
+    for
+      contract <- client.read(DataObjectPointer(state("contract")))
+      _        <- s3.putObject(
+                    _.bucket("contracts").key(String(state("key"), "UTF-8")),
+                    AsyncRequestBody.fromBytes(contract.data.getByteArray)).asScala
+    yield
+      state
+```
+
+`publishToS3` is a `PublishToS3` that is also among the `userTypeFactories` of the `AspenClient`, so that a later
+process can resume its tasks. `tasks` is the application's `TaskExecutor`, such as Aspen's `SimpleTaskExecutor`.
+
+The task is recorded by the same commit as the SQL. From then on a failed attempt is retried, and a task cut off by a
+crash is resumed by the next process to run your tasks. That is a weaker promise than the first example's. A step's
+changes to Aspen objects happen exactly once, but what it does outside Aspen may happen again, if the process dies
+before the step is recorded as done:
+
+| | S3 on Aspen: `s3.prepare` | S3 elsewhere: a durable task |
+|---|---|---|
+| What the commit stores | the S3 object itself | the promise to upload it |
+| When the object is there | with the row, at once | some time after the row, and late if S3 is down |
+| If S3 refuses the object | nothing is stored | the row is already stored, and the task keeps trying |
+| How often it is written | once | at least once, so the upload must be idempotent |
+
+A PUT of the same content to the same key, as here, is idempotent. An email or a payment needs more care, such as an
+idempotency key kept in the task's state.
+
 ## Loading Your Types into Hosts
 Your application passes its RegisteredTypeFactory instances to the AspenClient it creates. A Host
 started with `aspen host` has no knowledge of your code, though, and it is the Host that runs your

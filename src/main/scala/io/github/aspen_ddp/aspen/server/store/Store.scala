@@ -76,6 +76,8 @@ class Store(val storageDeviceId: StorageDeviceId,
               * (Frontend.onSuspect)
               */
             onSuspect: ObjectId => Unit = _ => (),
+            /** Called on the store's executor with each status query of an expiry round (Frontend.askArrived) */
+            askArrived: TxStatusRequest => Unit = _ => (),
             /** Which life of the store's data this is (Frontend.incarnation). None: StoreIncarnation.default(storeId) */
             incarnationOverride: Option[StoreIncarnation] = None,
             /** The IDA of the store's pool (Frontend.poolIDA). None: unchecked, tests only */
@@ -118,7 +120,7 @@ class Store(val storageDeviceId: StorageDeviceId,
     acceptorSince = acceptorSince, inheritedVotesAfter = inheritedVotesAfter, heldVoteQuery = heldVoteQuery,
     deferRecovery = deferRecovery, wallClockMillis = wallClockMillis,
     horizon = horizon, loadedAt = loadedAt, arrivedAt = arrivedAt, joinCeiling = joinCeiling, expiryMargin = expiryMargin,
-    driverSilence = driverSilence, onFailStop = err => onFailStop(this, err), onSuspect = onSuspect,
+    driverSilence = driverSilence, onFailStop = err => onFailStop(this, err), onSuspect = onSuspect, askArrived = askArrived,
     incarnationOverride = incarnationOverride, poolIDA = poolIDA, admissionTier = admissionTier,
     onCommitProven = txid => transactionDrivers.get(txid).foreach(giveProof(txid, _)),
     onExpiryCommit = txd => finalizeExpiryCommit(txd),

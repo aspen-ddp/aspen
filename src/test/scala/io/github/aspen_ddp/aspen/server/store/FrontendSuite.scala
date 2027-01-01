@@ -7921,7 +7921,8 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   private def withExpiryFrontendAdmitting(admission: CrlAdmission,
                                           onExpiryCommit: TransactionDescription => Unit = _ => (),
                                           slowOps: SlowOpPolicy = SlowOpPolicy.Default,
-                                          onKnownCommitHeld: Tx => Unit = _ => ())
+                                          onKnownCommitHeld: Tx => Unit = _ => (),
+                                          askArrived: TxStatusRequest => Unit = _ => ())
                                          (f: (Frontend, MapBackend, TestNet, TestCrl, ManualLookup, TestClock,
                                               TransactionStatusCache) => Unit): Unit =
     val clock = new TestClock(floorNow)
@@ -7935,7 +7936,7 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     val frontend = new Frontend(storeId, backend, cache, net, crl, statusCache, unackedLookup = lookup,
       wallClockMillis = () => clock.now, horizon = FiniteDuration(20, SECONDS), loadedAt = Some(floorNow - 60_000),
       admission = admission, onExpiryCommit = onExpiryCommit, slowOps = slowOps,
-      onKnownCommitHeld = onKnownCommitHeld)
+      onKnownCommitHeld = onKnownCommitHeld, askArrived = askArrived)
     lookup.frontend = Some(frontend)
     backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
     f(frontend, backend, net, crl, lookup, clock, statusCache)
@@ -7989,6 +7990,17 @@ class FrontendSuite extends AnyFunSuite with Matchers {
       rounds.values.foreach: round =>
         round.map(_.to).toSet shouldBe txd.allDataStores - storeId
         round.foreach(r => (r.from, r.transactionId, r.startTimestamp) shouldBe (storeId, txid1, txd.startTimestamp))
+  }
+
+  test("each status query of an expiry round is also offered to the hosts that stores have arrived on") {
+    var asked = List[TxStatusRequest]()
+    withExpiryFrontendAdmitting(CrlAdmission.Unlimited, askArrived = r => asked :+= r):
+      (frontend, _, net, _, _, clock, _) =>
+        frontend.receiveTransactionMessage(clientPrepare(expiringTxd(List(overwrite(op1)))))
+        passHorizon(clock)
+        frontend.expiryHeartbeat()
+        asked.map(_.to).toSet shouldBe Set(peer1, peer2)
+        asked shouldBe statusRequests(net)
   }
 
   // paxos-transactions 10.10, "Finalization past expiry": a Tx that knows T committed and whose expiry rounds hold has

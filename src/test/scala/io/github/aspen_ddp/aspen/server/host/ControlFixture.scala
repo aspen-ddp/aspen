@@ -605,8 +605,9 @@ trait ControlFixture:
     val host = new Host(client, hostId, systemId, hostRoot, ec, threading,
                         net.objectCacheFactory, net, BackgroundTaskManager.NoBackgroundTaskManager,
                         crlFactory, net.FinalizerFactory, TransactionDriver.noErrorRecoveryFactory,
-                        Duration(5, SECONDS), Duration(60, SECONDS), transferService, storeRebuildFactory,
-                        maxConcurrentRebuilds, seams = adjustSeams(recording.seams(scheduler, verifyCopyRegistry)))
+                        testHostOptions.heartbeatPeriod, Duration(60, SECONDS), transferService, storeRebuildFactory,
+                        maxConcurrentRebuilds, seams = adjustSeams(recording.seams(scheduler, verifyCopyRegistry)),
+                        transactionHorizon = testHostOptions.transactionHorizon)
     recording.attach(host)
     // The constructor's scan posts its jobs: run them, and only them, as the scan once ran inside the constructor
     runDiscovery(threading)

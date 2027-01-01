@@ -99,9 +99,7 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
   private def isFresh(at: Long, now: Long): Boolean = now - at <= HintLifetime.toMillis
 
   /** Another host's announcement. Any thread */
-  def heard(m: StoreArrived): Unit =
-    if m.hostId != ctx.hostId then
-      hints.put(m.storeId, (m.hostId, ctx.wallClockMillis()))
+  def heard(m: StoreArrived): Unit = hints.put(m.storeId, (m.hostId, ctx.wallClockMillis()))
 
   /** Called for each query a store of this host sends: if the store asked has a copy arrived here or on a host that
    *  announced it, that copy is asked as well. Any thread */

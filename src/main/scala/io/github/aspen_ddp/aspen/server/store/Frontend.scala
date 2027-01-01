@@ -210,6 +210,11 @@ class Frontend(val storeId: StoreId,
                  * constant time and not throw. The default does nothing
                  */
                val onSuspect: ObjectId => Unit = _ => (),
+               /** Called on the store's executor with each status query an expiry round sends: a store in transfer hears
+                 * none, but the host its copy has arrived on may answer for it (ArrivedStores.ask). It must take constant
+                 * time and not throw. The default does nothing
+                 */
+               val askArrived: TxStatusRequest => Unit = _ => (),
                /** Which life of the store's data this is. None: StoreIncarnation.default(storeId). A default cannot
                  * name storeId in the same parameter list
                  */
@@ -1482,7 +1487,9 @@ class Frontend(val storeId: StoreId,
     val txd = tx.txd
     // Every store of the transaction, since any outcome-bearing reply decides; only the primary pool's count otherwise
     (txd.allDataStores - storeId).foreach: to =>
-      net.sendTransactionMessage(TxStatusRequest(to, storeId, txd.transactionId, round.requestUUID, txd.startTimestamp))
+      val request = TxStatusRequest(to, storeId, txd.transactionId, round.requestUUID, txd.startTimestamp)
+      net.sendTransactionMessage(request)
+      askArrived(request)
     decideExpiry(tx, round)
 
   private def receiveStatusResponse(m: TxStatusResponse): Unit =

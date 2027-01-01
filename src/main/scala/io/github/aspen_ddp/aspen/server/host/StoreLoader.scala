@@ -795,7 +795,8 @@ class StoreLoader(ctx: DeviceControl) extends Logging:
                 // On the store's executor: only posts to the control thread
                 onFailStop = (s, err) => ctx.post(Host.StoreFailStopped(s, err, StoreRebuilds.FailStopped)),
                 // On the store's executor. Read at each call: the host sets it once its repair service exists
-                onSuspect = objectId => ctx.onSuspect(storeId, objectId))
+                onSuspect = objectId => ctx.onSuspect(storeId, objectId),
+                askArrived = ctx.arrivedStores.ask)
               madeStore = Some(store)
               val entry = new StoreRouter.Entry(store, executor)
               // Bound to this entry, so a reload's new backend gets its own; wrapped by the test seam if any

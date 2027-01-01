@@ -32,6 +32,7 @@ import io.github.aspen_ddp.aspen.compute.systemtask.{MessageForSystemTask, NewSy
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.{Deadline, Duration, DurationInt, FiniteDuration, MILLISECONDS, NANOSECONDS}
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -50,6 +51,9 @@ object BaseAspenClient:
 
   /** How long `sendServiceMessage` uses the host it found for a service */
   private val ServiceHostCacheDuration: FiniteDuration = 5.seconds
+
+  /** The transaction attachment (an AtomicBoolean) that says whether the transaction's one service is taken */
+  private object DurableServiceKey
 
 /** Shared implementation for all AspenClient implementations.
   *
@@ -1222,52 +1226,106 @@ abstract class BaseAspenClient(
   private lazy val settledServicesTkvl =
     TieredKeyValueList(this, KVObjectRootManager(this, Radicle.ServicesTreeKey, radicle, readWith = Some(settledReader)))
 
-  /** The service's entry and its revision */
+  /** The service's entry, or CorruptServiceEntry if it cannot be decoded, and its revision */
+  private def decodeServiceEntry(serviceUUID: UUID, vs: KeyValueObjectState.ValueState): (ServiceEntry, ObjectRevision) =
+    try
+      (ServiceEntry.decode(vs.value.bytes), vs.revision)
+    catch
+      case NonFatal(e) => throw AspenClient.CorruptServiceEntry(serviceUUID, e)
+
+  /** As `findDurableService`, with a settled read alone */
+  private def findDurableServiceSettled(serviceUUID: UUID): Future[Option[(ServiceEntry, ObjectRevision)]] =
+    given ExecutionContext = clientContext
+    settledServicesTkvl.get(Key(serviceUUID)).map(_.map(decodeServiceEntry(serviceUUID, _)))
+
+  /** The service's entry and its revision. Only None is confirmed with a settled read */
   private def findDurableService(serviceUUID: UUID): Future[Option[(ServiceEntry, ObjectRevision)]] =
     given ExecutionContext = clientContext
-    val key = Key(serviceUUID)
-    servicesTkvl.get(key).flatMap:
-      case None => settledServicesTkvl.get(key)
-      case found => Future.successful(found)
-    .map(_.map(vs => (ServiceEntry.decode(vs.value.bytes), vs.revision)))
+    servicesTkvl.get(Key(serviceUUID)).flatMap:
+      case None => findDurableServiceSettled(serviceUUID)
+      case Some(vs) => Future.successful(Some(decodeServiceEntry(serviceUUID, vs)))
 
   override def getDurableServiceState(serviceUUID: UUID): Future[Option[KeyValueObjectPointer]] =
     given ExecutionContext = clientContext
     findDurableService(serviceUUID).map(_.map((entry, _) => entry.statePointer))
+
+  /** Runs `stage`, which registers or unregisters a service in `tx` and yields its result and whether it staged
+    * anything. Refuses it with MultipleDurableServices if another call has staged a service in `tx`, or may yet. Any
+    * failure aborts `tx`: part of the change may be staged, such as the allocation of a state object that nothing would
+    * point to
+    */
+  private def stageDurableService[T](serviceUUID: UUID)(stage: => Future[(T, Boolean)])
+                                    (using tx: Transaction): Future[T] =
+    given ExecutionContext = clientContext
+    val taken = tx.attachment(BaseAspenClient.DurableServiceKey)(new AtomicBoolean(false))
+    val staging =
+      if taken.compareAndSet(false, true) then
+        Future.delegate(stage).transform: outcome =>
+          // After a failure `tx` is aborted, and its commit is to fail with that failure, not with a refusal
+          if !outcome.toOption.exists((_, staged) => staged) then
+            taken.set(false)
+          outcome.map((result, _) => result)
+      else
+        Future.failed(MultipleDurableServices(serviceUUID))
+    staging.recoverWith: err =>
+      try tx.abort(err)
+      catch
+        case _: AbortAfterCommit => () // Committed too early by the caller. `err` says more
+      Future.failed(err)
 
   override def prepareRegisterDurableService(typeUUID: UUID,
                                              serviceUUID: UUID,
                                              initialState: Map[Key, Array[Byte]])
                                             (using tx: Transaction): Future[KeyValueObjectPointer] =
     given ExecutionContext = clientContext
-    for
-      pool <- getStoragePool(Radicle.poolId)
-      statePtr <- new PoolObjectAllocator(this, pool).allocateKeyValueObject(initialState.map((k, v) => k -> Value(v)))
-      entry = ServiceEntry(typeUUID, ServiceEntry.UnclaimedHostId, HLCTimestamp.Zero, statePtr)
-      // The services tree node's revision pins the transaction: a replay after the service is unregistered would
-      // otherwise register it again, pointing at its freed state object
-      _ <- servicesTkvl.prepareSetPinned(Key(serviceUUID), Value(entry.encode()), PutRequirement.MustNotExist)
-    yield statePtr
+    stageDurableService(serviceUUID):
+      for
+        pool <- getStoragePool(Radicle.poolId)
+        statePtr <- new PoolObjectAllocator(this, pool).allocateKeyValueObject(initialState.map((k, v) => k -> Value(v)))
+        entry = ServiceEntry(typeUUID, ServiceEntry.UnclaimedHostId, HLCTimestamp.Zero, statePtr)
+        // The services tree node's revision pins the transaction: a replay after the service is unregistered would
+        // otherwise register it again, pointing at its freed state object
+        _ <- servicesTkvl.prepareSetPinned(Key(serviceUUID), Value(entry.encode()), PutRequirement.MustNotExist)
+      yield (statePtr, true)
 
-  override def prepareUnregisterDurableService(serviceUUID: UUID)(using tx: Transaction): Future[Unit] =
+  override def prepareUnregisterDurableService(serviceUUID: UUID)(using tx: Transaction): Future[Boolean] =
     given ExecutionContext = clientContext
     val key = Key(serviceUUID)
-    findDurableService(serviceUUID).flatMap:
-      case None => Future.unit
-      case Some((entry, revision)) =>
-        for
-          state <- read(entry.statePointer)
-          // Through the tree, which starts over if the node it would join with is removed meanwhile
-          deleted <- servicesTkvl.deleteIfPresent(key, None, List(KeyRevision(key, revision)))
-          _ <-
-            if deleted then
-              tx.setRefcount(entry.statePointer, state.refcount, state.refcount.decrement())
-              Future.unit
-            else
-              // Nothing is staged. The entry is gone, or was found by a settled read and the delete's ordinary read
-              // missed it
-              prepareUnregisterDurableService(serviceUUID)
-        yield ()
+
+    def removeRegistered(): Future[Boolean] =
+      findDurableService(serviceUUID).flatMap:
+        case None => Future.successful(false)
+        case Some((entry, revision)) => remove(entry, revision)
+
+    def remove(entry: ServiceEntry, revision: ObjectRevision): Future[Boolean] =
+      read(entry.statePointer).map(Some(_)).recover:
+        case e: InvalidObject if e.provesDeletion => None
+      .flatMap:
+        case Some(state) => removeEntry(revision, Some((entry.statePointer, state.refcount)))
+        case None =>
+          // Normally another unregistration has committed since the entry was read
+          findDurableServiceSettled(serviceUUID).flatMap:
+            case None => Future.successful(false)
+            case Some((current, currentRevision)) =>
+              // The same state object is gone for good, also if the lease was renewed meanwhile
+              if current.statePointer.id == entry.statePointer.id then
+                removeEntry(currentRevision, None)
+              else
+                remove(current, currentRevision) // Registered again
+
+    /** Pinned by the entry's revision. `state` is the state object to delete with the entry, as read */
+    def removeEntry(revision: ObjectRevision, state: Option[(KeyValueObjectPointer, ObjectRefcount)]): Future[Boolean] =
+      // Through the tree, which starts over if the node it would join with is removed meanwhile
+      servicesTkvl.deleteIfPresent(key, None, List(KeyRevision(key, revision))).flatMap: deleted =>
+        if deleted then
+          state.foreach((pointer, refcount) => tx.setRefcount(pointer, refcount, refcount.decrement()))
+          Future.successful(true)
+        else
+          // Nothing is staged. The entry is gone, or was found by a settled read and the delete's ordinary read
+          // missed it
+          removeRegistered()
+
+    stageDurableService(serviceUUID)(removeRegistered().map(removed => (removed, removed)))
 
   override def createSystemDurableTask(taskTypeUUID: UUID,
                                        initialState: Map[Key, Array[Byte]]): Future[Unit] =

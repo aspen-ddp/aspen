@@ -338,6 +338,38 @@ class DurableServiceSuite extends IntegrationTestSuite:
       exec.shutdown()
       succeed
 
+  atest("unregisterService of a service whose state object is gone removes its entry"):
+    given ExecutionContext = executionContext
+    val svcUUID = UUID.randomUUID()
+    val exec = makeExecutor()
+    for
+      _ <- exec.registerService(UUID.randomUUID(), svcUUID, Map.empty)
+      _ <- waitForTransactionsToComplete()
+      ptr <- client.getDurableServiceState(svcUUID).map(_.get)
+      state <- client.read(ptr)
+      _ <- client.transact: tx =>
+        tx.setRefcount(ptr, state.refcount, state.refcount.decrement())
+        Future.unit
+      _ <- waitForTransactionsToComplete()
+      _ <- within(Duration(10, SECONDS), "unregisterService")(exec.unregisterService(svcUUID))
+      vs <- exec.servicesTkvl.get(Key(svcUUID))
+    yield
+      exec.shutdown()
+      vs shouldBe None
+
+  atest("unregisterService fails if the service's entry cannot be decoded"):
+    given ExecutionContext = executionContext
+    val svcUUID = UUID.randomUUID()
+    val exec = makeExecutor()
+    for
+      _ <- exec.registerService(UUID.randomUUID(), svcUUID, Map.empty)
+      _ <- client.transact(tx => exec.servicesTkvl.set(Key(svcUUID), Value(Array[Byte](1)))(using tx))
+      _ <- waitForTransactionsToComplete()
+      err <- within(Duration(10, SECONDS), "unregisterService")(exec.unregisterService(svcUUID)).failed
+    yield
+      exec.shutdown()
+      err shouldBe an[AspenClient.CorruptServiceEntry]
+
   atest("deliverMessage routes to the owning service's receiveMessage"):
     given ExecutionContext = executionContext
     val svcUUID = UUID.randomUUID()

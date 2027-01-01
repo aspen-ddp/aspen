@@ -286,27 +286,52 @@ objects:
 ```scala
 // The id is chosen outside of the retried block: it is the same for every attempt
 def createQueue(root: KeyValueObjectPointer, serviceId: UUID): Future[Unit] =
-  client.transactUntilSuccessfulWithRecovery(StopRetrying.unlessCollision): tx =>
+  val retry = StopRetrying.collisionRetry()
+
+  client.transactUntilSuccessfulWithRecovery(retry.onFailure): tx =>
     given Transaction = tx
-    client.getDurableServiceState(serviceId).flatMap:
-      case Some(_) => Future.unit // an earlier attempt committed
-      case None =>
-        for
-          kvos <- client.read(root)
-          state <- client.prepareRegisterDurableService(QueueService.typeUUID, serviceId, Map(RootKey -> root.toArray))
-        yield
-          tx.update(root, Some(kvos.revision), None, Nil, List(Insert(ServiceStateKey, state.toArray)))
+    for
+      // If an earlier attempt may have committed, its service is registered and the root names that service's state
+      registered <- if retry.mayHaveCommitted then client.getDurableServiceState(serviceId) else Future.successful(None)
+      kvos <- client.settledReader.read(root)
+      stored = kvos.contents.get(ServiceStateKey).map(vs => KeyValueObjectPointer(vs.value.bytes))
+      _ <-
+        if registered.isDefined && registered == stored then
+          Future.unit // It did commit. An empty transaction always succeeds
+        else
+          // Fails with KeyAlreadyExists if something else uses the id
+          val initialState = Map(RootKey -> root.toArray)
+          client.prepareRegisterDurableService(QueueService.typeUUID, serviceId, initialState).map: state =>
+            tx.update(root, Some(kvos.revision), None, Nil, List(Insert(ServiceStateKey, state.toArray)))
+    yield ()
 ```
 
-`prepareUnregisterDurableService` removes the service and its state object in the same way, and `getDurableServiceState`
-finds the state object of a service by its id.
+This example runs as a test (`src/test/scala/io/github/aspen_ddp/aspen/examples/DurableServiceExampleSuite.scala`), also
+with an id that something else uses, and with an attempt that committed although its outcome was reported unknown.
+
+`prepareUnregisterDurableService` removes the service and its state object in the same way. It yields false, and stages
+nothing, if the service was not registered: then it does not [pin](#every-transaction-needs-a-pin) your transaction.
+`getDurableServiceState` finds the state object of a service by its id. Never delete that object yourself: unregistering
+does.
+
+`sendServiceMessage(serviceId, bytes)` sends a message to the service, on whichever host runs it, and the service's
+`receiveMessage` gets it. Messages can be lost. When a service's host dies, all of them are, until its lease expires
+(within 15 seconds), another host claims it, and the sender stops using the old host, which it remembers for up to 5
+seconds. So use messages only to make the service react sooner, and let it also poll for its work.
 
 * **Registering an id twice fails** with `KeyAlreadyExists`. Unregistering an unknown id does nothing.
-* **Register or unregister at most one service per transaction.**
-* **The service may run on for a while after it is unregistered.** Its host only notices at its next scan of the
-  services, so the service must tolerate its objects being gone.
-* **Every host needs the service's `DurableServiceFactory`.** See
-  [Loading Your Types into Hosts](#loading-your-types-into-hosts).
+* **Register or unregister at most one service per transaction.** A second one fails with `MultipleDurableServices`.
+* **A failed registration or unregistration aborts your transaction.**
+* **The service runs on for a while after it is unregistered.** Its host only notices at its next scan of the services:
+  within 30 seconds in a system of one host, but hosts scan less often the more of them there are, each about every 15
+  seconds times the number of hosts. With 100 hosts it can take over half an hour. The service must tolerate its objects
+  being gone.
+* **Use a new id for every service.** If an id is registered again soon after it was unregistered, the old and the new
+  service can run at the same time for a short while.
+* **Keep the state object small.** It lives in the bootstrap pool, along with Aspen's own metadata. Store anything sizable
+  in objects of your own, and only their pointers in the state.
+* **Hosts that should run the service need its `DurableServiceFactory`.** Other hosts leave the service alone. If no host
+  has the factory, the service waits. See [Loading Your Types into Hosts](#loading-your-types-into-hosts).
 * **Prefer few services.** Hosts scan all of them, and each one's lease is renewed every few seconds.
 
 ### Object Size Limits

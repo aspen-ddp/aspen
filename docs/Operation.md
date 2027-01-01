@@ -209,7 +209,8 @@ needs that code too. The hosts are the ones that run it:
 
 * **FinalizationActions** run on the hosts that store the objects a transaction changed.
 * **DurableTasks** are handed to a randomly chosen host to run.
-* **DurableServices** run on whichever host claims them, and move to another host if that one goes away.
+* **DurableServices** run on whichever host claims them (only hosts that have their code do), and move to
+  another host if that one goes away.
 
 Because any host may be asked to run any of these, **every host in the system must load the same
 application jars**. A host that is missing them cannot run your types.

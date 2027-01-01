@@ -56,9 +56,49 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
       _ <- waitForTransactionsToComplete()
     yield ptr
 
-  private def unregister(serviceUUID: UUID): Future[Unit] =
+  /** Whether the service was registered */
+  private def unregister(serviceUUID: UUID): Future[Boolean] =
     for
-      _ <- client.transact(tx => client.prepareUnregisterDurableService(serviceUUID)(using tx))
+      removed <- client.transact(tx => client.prepareUnregisterDurableService(serviceUUID)(using tx))
+      _ <- waitForTransactionsToComplete()
+    yield removed
+
+  /** Runs `op`, and `meanwhile` between `op`'s first read of the object being sent and its stores receiving it. Fails
+    * if `op` completes without reading the object
+    */
+  private def whileReading[T](pointer: KeyValueObjectPointer)(op: => Future[T])(meanwhile: => Future[Unit]): Future[T] =
+    val reading = Promise[Unit]()
+    @volatile var heldRead: Option[UUID] = None
+    var held = List[Read]()
+    net.observeRead = r =>
+      if heldRead.isEmpty && r.objectPointer.id == pointer.id then
+        heldRead = Some(r.readUUID)
+    net.dropClientRequest =
+      case r: Read if heldRead.contains(r.readUUID) =>
+        held = r :: held
+        reading.trySuccess(())
+        true
+      case _ => false
+    val running = op
+    for
+      _ <- Future.firstCompletedOf(List(reading.future, running))
+      _ = withClue("The object was not read: "):
+        reading.isCompleted shouldBe true
+      _ <- meanwhile
+      _ = net.dropClientRequest = _ => false
+      _ = net.observeRead = _ => ()
+      _ = held.foreach(r => net.hostFor(r.toStore).receiveClientRequest(r))
+      _ = handleEvents()
+      result <- running
+    yield result
+
+  /** Deletes a service's state object and leaves its entry, as unregistering never does */
+  private def deleteState(pointer: KeyValueObjectPointer): Future[Unit] =
+    for
+      state <- client.read(pointer)
+      _ <- client.transact: tx =>
+        tx.setRefcount(pointer, state.refcount, state.refcount.decrement())
+        Future.unit
       _ <- waitForTransactionsToComplete()
     yield ()
 
@@ -133,7 +173,7 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
     for
       ptr <- register(id)
       audit = new PinAudit(client)
-      _ <- client.transact: tx =>
+      removed <- client.transact: tx =>
         given Transaction = tx
         writeCallerKey()
         client.prepareUnregisterDurableService(id)
@@ -144,6 +184,7 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
       registered <- entry(id)
       err <- client.read(ptr).failed
     yield
+      removed shouldBe true
       written shouldBe true
       found shouldBe None
       registered shouldBe None
@@ -153,10 +194,11 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
   atest("unregistering an unknown id stages nothing"):
     val tx = client.newTransaction()
     for
-      _ <- client.prepareUnregisterDurableService(UUID.randomUUID())(using tx)
+      removed <- client.prepareUnregisterDurableService(UUID.randomUUID())(using tx)
       stagedNothing = tx.isEmpty
       _ <- tx.commit()
     yield
+      removed shouldBe false
       stagedNothing shouldBe true
 
   atest("a lease renewal under an unregistration aborts it, and the retry succeeds"):
@@ -201,9 +243,6 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
   atest("unregistering survives the removal of the neighboring node"):
     val id = new UUID(1, 0)
     val neighborId = new UUID(2, 0)
-    val reading = Promise[Unit]()
-    @volatile var heldRead: Option[UUID] = None
-    var held = List[Read]()
     val tx = client.newTransaction()
     for
       _ <- useOneEntryNodes()
@@ -215,37 +254,183 @@ class DurableServiceClientSuite extends IntegrationTestSuite with LaggingStores:
       _ = neighbor.keys shouldBe Set(Key(neighborId))
       neighborPtr = KeyValueObjectPointer(ObjectId(neighbor.nodeUUID), Radicle.poolId)
 
-      // Hold back the unregistration's first read of the neighbor
-      _ = net.observeRead = r =>
-        if heldRead.isEmpty && r.objectPointer.id == neighborPtr.id then
-          heldRead = Some(r.readUUID)
-      _ = net.dropClientRequest =
-        case r: Read if heldRead.contains(r.readUUID) =>
-          held = r :: held
-          reading.trySuccess(())
-          true
-        case _ => false
-      unregistering = client.prepareUnregisterDurableService(id)(using tx)
-      _ <- Future.firstCompletedOf(List(reading.future, unregistering))
-      sawNeighbor = reading.isCompleted
-
-      _ <- unregister(neighborId)
-      gone <- client.read(neighborPtr).failed
-      _ = net.dropClientRequest = _ => false
-      _ = net.observeRead = _ => ()
-      _ = held.foreach(r => net.hostFor(r.toStore).receiveClientRequest(r))
-      _ = handleEvents()
-
-      _ <- unregistering
+      removed <- whileReading(neighborPtr)(client.prepareUnregisterDurableService(id)(using tx)):
+        for
+          _ <- unregister(neighborId)
+          gone <- client.read(neighborPtr).failed
+        yield gone shouldBe an[InvalidObject]
       _ <- tx.commit()
       _ <- waitForTransactionsToComplete()
       found <- client.getDurableServiceState(id)
       err <- client.read(ptr).failed
     yield
-      sawNeighbor shouldBe true
-      gone shouldBe an[InvalidObject]
+      removed shouldBe true
       found shouldBe None
       err shouldBe an[InvalidObject]
+
+  atest("unregistering succeeds if another unregistration commits after the entry was read"):
+    val id = UUID.randomUUID()
+    val tx = client.newTransaction()
+    for
+      ptr <- register(id)
+      removed <- whileReading(ptr)(client.prepareUnregisterDurableService(id)(using tx)):
+        unregister(id).map(_ => ())
+      stagedNothing = tx.isEmpty
+      _ <- tx.commit()
+      found <- client.getDurableServiceState(id)
+    yield
+      removed shouldBe false
+      stagedNothing shouldBe true
+      found shouldBe None
+
+  atest("unregistering a service whose state object is gone removes its entry alone"):
+    val id = UUID.randomUUID()
+    for
+      ptr <- register(id)
+      _ <- deleteState(ptr)
+      audit = new PinAudit(client)
+      removed <- unregister(id)
+      _ = audit.stop()
+      registered <- entry(id)
+      again <- unregister(id)
+    yield
+      removed shouldBe true
+      registered shouldBe None
+      again shouldBe false
+      audit.unpinned shouldBe empty
+
+  atest("a renewal of a service whose state object is gone does not keep its entry"):
+    val id = UUID.randomUUID()
+    val tx = client.newTransaction()
+    for
+      ptr <- register(id)
+      removed <- whileReading(ptr)(client.prepareUnregisterDurableService(id)(using tx)):
+        for
+          _ <- deleteState(ptr)
+          _ <- claim(id, HostId(UUID.randomUUID()), ptr)
+        yield ()
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      registered <- entry(id)
+    yield
+      removed shouldBe true
+      registered shouldBe None
+
+  atest("unregistering removes a service registered again after the entry was read"):
+    val id = UUID.randomUUID()
+    val tx = client.newTransaction()
+    val registeredAgain = Promise[KeyValueObjectPointer]()
+    for
+      ptr <- register(id)
+      removed <- whileReading(ptr)(client.prepareUnregisterDurableService(id)(using tx)):
+        for
+          _ <- unregister(id)
+          newPtr <- register(id)
+        yield registeredAgain.success(newPtr)
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      newPtr <- registeredAgain.future
+      registered <- entry(id)
+      err <- client.read(newPtr).failed
+    yield
+      newPtr should not be ptr
+      removed shouldBe true
+      registered shouldBe None
+      err shouldBe an[InvalidObject]
+
+  atest("an entry that cannot be decoded is neither removed nor taken for an unknown id"):
+    val id = UUID.randomUUID()
+    val tx = client.newTransaction()
+    for
+      _ <- register(id)
+      _ <- setEntry(id, Array[Byte](1))
+      err <- client.prepareUnregisterDurableService(id)(using tx).failed
+      aborted <- tx.commit().failed
+      lookupErr <- client.getDurableServiceState(id).failed
+      kept <- servicesTkvl.get(Key(id))
+    yield
+      err shouldBe a[AspenClient.CorruptServiceEntry]
+      err.asInstanceOf[AspenClient.CorruptServiceEntry].serviceUUID shouldBe id
+      aborted shouldBe err
+      lookupErr shouldBe a[AspenClient.CorruptServiceEntry]
+      kept shouldBe defined
+
+  /** Makes every read of the services tree fail */
+  private def breakServicesTree(): Future[Unit] =
+    for
+      kvos <- client.read(radicle)
+      _ <- client.transact: tx =>
+        tx.update(radicle, None, None, List(KeyRevision(Radicle.ServicesTreeKey,
+          kvos.contents(Radicle.ServicesTreeKey).revision)), List(Insert(Radicle.ServicesTreeKey, Array[Byte](1))))
+        Future.unit
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  // The state object is staged by then. The caller ignores the failure, and has a transaction that could commit
+  atest("a failed registration or unregistration aborts the transaction"):
+    def failing(stage: Transaction => Future[Any]): Future[(Throwable, Throwable)] =
+      val tx = client.newTransaction()
+      writeCallerKey()(using tx)
+      tx.replaySafe("test")
+      for
+        err <- stage(tx).failed
+        aborted <- tx.commit().failed
+      yield (err, aborted)
+    for
+      _ <- breakServicesTree()
+      (registerErr, registerAborted) <- failing: tx =>
+        client.prepareRegisterDurableService(typeUUID, UUID.randomUUID(), initialState)(using tx)
+      (unregisterErr, unregisterAborted) <- failing: tx =>
+        client.prepareUnregisterDurableService(UUID.randomUUID())(using tx)
+      written <- callerKeyWritten()
+    yield
+      registerAborted shouldBe registerErr
+      unregisterAborted shouldBe unregisterErr
+      written shouldBe false
+
+  atest("a second service in one transaction is refused, and not retried"):
+    val id = UUID.randomUUID()
+    val other = UUID.randomUUID()
+    val registered = UUID.randomUUID()
+    val attempts = new AtomicLong(0)
+
+    def refused(second: Transaction => Future[Any]): Future[Throwable] =
+      within(10.seconds, "The refusal"):
+        client.transactUntilSuccessful: tx =>
+          attempts.incrementAndGet()
+          for
+            _ <- client.prepareRegisterDurableService(typeUUID, id, initialState)(using tx)
+            _ <- second(tx)
+          yield ()
+        .failed
+
+    for
+      // Each service has a tree node of its own, so that nothing else refuses the second one
+      _ <- useOneEntryNodes()
+      _ <- register(registered)
+      registerErr <- refused(client.prepareRegisterDurableService(typeUUID, other, initialState)(using _))
+      unregisterErr <- refused(client.prepareUnregisterDurableService(registered)(using _))
+      _ <- waitForTransactionsToComplete()
+      found <- Future.sequence(List(id, other, registered).map(client.getDurableServiceState))
+    yield
+      registerErr shouldBe MultipleDurableServices(other)
+      unregisterErr shouldBe MultipleDurableServices(registered)
+      attempts.get shouldBe 2
+      found.map(_.isDefined) shouldBe List(false, false, true)
+
+  atest("a transaction that found nothing to unregister can register a service"):
+    val id = UUID.randomUUID()
+    for
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        for
+          _ <- client.prepareUnregisterDurableService(UUID.randomUUID())
+          _ <- client.prepareRegisterDurableService(typeUUID, id, initialState)
+        yield ()
+      _ <- waitForTransactionsToComplete()
+      found <- client.getDurableServiceState(id)
+    yield
+      found shouldBe defined
 
   atest("a registration no store has applied yet is found"):
     val id = UUID.randomUUID()

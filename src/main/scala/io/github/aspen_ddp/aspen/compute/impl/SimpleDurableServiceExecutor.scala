@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.compute.impl
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.metadata.HostId
@@ -268,10 +268,11 @@ class SimpleDurableServiceExecutor(
         service.shutdown()
       ownedServices -= serviceUUID
 
-    // Unregistering an unknown id stages nothing, so this succeeds if the service is already gone
-    client.transactUntilSuccessful: tx =>
+    // Unregistering an unknown id stages nothing, so this succeeds if the service is already gone. Only collisions are
+    // retried: an entry that cannot be decoded, say, fails every attempt
+    client.transactUntilSuccessfulWithRecovery(StopRetrying.unlessCollision): tx =>
       given Transaction = tx
-      client.prepareUnregisterDurableService(serviceUUID)
+      client.prepareUnregisterDurableService(serviceUUID).map(_ => ())
 
 object SimpleDurableServiceExecutor:
 

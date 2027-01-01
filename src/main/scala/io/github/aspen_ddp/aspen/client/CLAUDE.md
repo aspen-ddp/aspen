@@ -59,11 +59,19 @@
   object, in the bootstrap pool, and its services tree entry) or removal into the caller's transaction;
   `SimpleDurableServiceExecutor.registerService` / `unregisterService` use them too. Commit and retry are the caller's.
   Both pin: registration by the tree node's revision (`prepareSetPinned`, so a replay after an unregistration adds
-  nothing), removal by the entry's revision as read, so a lease renewal or claim before the commit aborts it. One
-  service per transaction: two could update one tree node twice
-- A registered id fails registration with `KeyAlreadyExists`. An unknown id is no failure of an unregistration, which
-  then stages nothing and pins nothing. That, and a None from `getDurableServiceState`, is confirmed with a settled read,
-  as in the name registries. The owning host stops a removed service at its next scan
+  nothing), removal by the entry's revision as read, so a lease renewal or claim before the commit aborts it. Any
+  failure of either aborts the transaction, as the state object's allocation or part of a join may be staged
+- One service per transaction: two could update one tree node twice. A transaction attachment marks the one that is
+  staged, and a second fails with `MultipleDurableServices`, which the retry strategy never retries. A call that stages
+  nothing, or fails, frees the mark
+- A registered id fails registration with `KeyAlreadyExists`. An unregistration yields whether it staged a removal: an
+  unknown id is no failure, but stages nothing and pins nothing. That, and a None from `getDurableServiceState`, is
+  confirmed with a settled read, as in the name registries. The owning host stops a removed service at its next scan
+- A state object proven deleted does not stop an unregistration. A settled read then finds the entry gone (another
+  unregistration committed), or still naming that object, and the entry is removed alone. Nothing leaks: the object is
+  gone. An entry that cannot be decoded fails with `CorruptServiceEntry` and is kept, as removing it would leak the
+  state object it names. `unregisterService` retries only collisions, so it fails then too
+- The usage example is `docs/UsageGuide.md` "Durable Services", kept compiling by `examples/DurableServiceExampleSuite`
 - `sendServiceMessage` is best-effort and caches the host of a claimed service for 5 s per client (`serviceHosts` in
   `BaseAspenClient`), so frequent messages do not load the services tree. For up to 5 s after a service moves, messages
   may go to its old host and be lost, so services also poll. `getServiceHost` is not cached

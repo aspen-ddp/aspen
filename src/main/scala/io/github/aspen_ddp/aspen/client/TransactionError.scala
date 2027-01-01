@@ -6,6 +6,8 @@ import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ObjectRefcount}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
+import java.util.UUID
+
 sealed abstract class TransactionError extends AspenError
 
 abstract class TransactionCreationError extends TransactionError
@@ -98,6 +100,15 @@ final case class RefcountSerialNotAdvanced(objectPointer: ObjectPointer,
 
 /** Used if multiple refcount modifications are attempted on the same object within a single transaction */
 final case class MultipleRefcountUpdatesToObject(objectPointer:ObjectPointer) extends TransactionCreationError
+
+/** Thrown if a transaction that already registers or unregisters a DurableService is to do so for `serviceUUID` too.
+  * Both could update one node of the services tree, which a transaction may do only once. A programming error: the
+  * retry helpers do not retry it
+  */
+final case class MultipleDurableServices(serviceUUID: UUID) extends TransactionCreationError:
+  override def getMessage: String =
+    s"Refused to register or unregister DurableService $serviceUUID: the transaction already does so for a service, and " +
+      "may for only one"
 
 /** Thrown if attempts are made to add content to a transaction that has already had commit() called */
 final case class PostCommitTransactionModification() extends TransactionCreationError

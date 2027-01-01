@@ -8,9 +8,8 @@ import scala.util.{Failure, Success}
 
 import io.github.aspen_ddp.aspen.common.util.BackgroundTaskManager
 
-/** `UnpinnedTransaction`, `BlindKeyValueWrite`, `UnprovenCarriedRevision` and `RefcountSerialNotAdvanced` are
-  * programming errors that fail identically on every attempt, so
-  * they are never retried
+/** `UnpinnedTransaction`, `BlindKeyValueWrite`, `UnprovenCarriedRevision`, `RefcountSerialNotAdvanced` and
+  * `MultipleDurableServices` are programming errors that fail identically on every attempt, so they are never retried
   *
   * Each retry waits a uniformly random delay within a window that starts at `initialRetryDelay` and doubles with every
   * failed attempt, up to `backoffLimit`. After a `TransactionAborted` whose cause is `AbortCause.Stale` the window is
@@ -71,6 +70,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
           case e: BlindKeyValueWrite => p.failure(e)
           case e: UnprovenCarriedRevision => p.failure(e)
           case e: RefcountSerialNotAdvanced => p.failure(e)
+          case e: MultipleDurableServices => p.failure(e)
           case _ => scheduleNextAttempt(retryCount, cause)
 
       try
@@ -111,6 +111,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
           case e: BlindKeyValueWrite => p.failure(e)
           case e: UnprovenCarriedRevision => p.failure(e)
           case e: RefcountSerialNotAdvanced => p.failure(e)
+          case e: MultipleDurableServices => p.failure(e)
           case _ =>
             try
               onAttemptFailure(cause) onComplete {

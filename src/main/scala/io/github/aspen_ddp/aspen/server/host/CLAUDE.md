@@ -277,7 +277,7 @@
   copy). The pool updates run one at a time (`TransferUpdateQueue`, `queueUpdate`): a store whose turn has not come stays
   Receiving with its attempt, in no `recordingTransfersIn`, so a shutdown drops it rather than waiting; the next one starts
   once an outcome is known, not once its copy is Live; a bootstrap-pool store goes first and waits 5 s at most, as the
-  running update may need it. From its arrival a copy answers expiry's status queries (`ArrivedStores`). When it may, and
+  running update may need it; any other 60 s, as a failing update is retried for ever. From its arrival a copy answers expiry's status queries (`ArrivedStores`). When it may, and
   why that is safe: `docs/safety/paxos-transactions.md` 10.10, "An arrived store's answer". Its reads must stay plain, and
   what it says must stay what a loaded Frontend would (ArrivedCopyStateSuite). The pool update's PoolRepointed moves the copy Live (T9, `StoreTransfers.bringArrivedLive(sds,
   storeId)(andThen: MoveResult => Unit)`, a `Move` job with `arrived-at` written durably first in it, while it is

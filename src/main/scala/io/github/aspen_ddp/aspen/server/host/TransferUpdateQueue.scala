@@ -13,16 +13,25 @@ object TransferUpdateQueue:
    *  store's return completes */
   val BootstrapWait: FiniteDuration = 5.seconds
 
+  /** How long any other store waits for a running update, which is retried for as long as it fails */
+  val MaxWait: FiniteDuration = 60.seconds
+
 /** Which of a host's end-of-transfer metadata updates (StoreTransfers.recordTransferIn) runs next. One at a time, in order
  *  of arrival: they write the same objects, so two that run together can split the votes of the stores left, and neither
  *  then ends before it expires (ArrivedStores). A bootstrap-pool store, without which every update has one vote less, goes
- *  first, and waits `maxBootstrapWait` at most.
+ *  first, and waits `maxBootstrapWait` at most. Any other waits `maxWait` at most: a running update is retried for as long
+ *  as it fails, and must not keep the host's other stores out of service. A split that follows ends by expiry.
  *
  *  Runs on the control thread. No I/O, and the time is the caller's (System.nanoTime) */
-final class TransferUpdateQueue(maxBootstrapWait: FiniteDuration) extends Logging:
+final class TransferUpdateQueue(maxBootstrapWait: FiniteDuration, maxWait: FiniteDuration) extends Logging:
 
   private final case class Waiting(storeId: StoreId, attempt: UUID, since: Long, run: () => Unit):
     def isBootstrap: Boolean = storeId.poolId == PoolId.BootstrapPoolId
+    def isOverdue(nowNanos: Long): Boolean = nowNanos - since >= waitLimit(storeId).toNanos
+
+  /** How long the update of `storeId` waits for a running one at most */
+  def waitLimit(storeId: StoreId): FiniteDuration =
+    if storeId.poolId == PoolId.BootstrapPoolId then maxBootstrapWait else maxWait
 
   /** In order of arrival */
   private var waiting: Vector[Waiting] = Vector()
@@ -40,10 +49,11 @@ final class TransferUpdateQueue(maxBootstrapWait: FiniteDuration) extends Loggin
   /** Starts what may start. An attempt that is not `current` any more is forgotten */
   def startDue(nowNanos: Long)(current: (StoreId, UUID) => Boolean): Unit =
     waiting = waiting.filter(w => current(w.storeId, w.attempt))
-    val next =
-      if running.isEmpty then waiting.find(_.isBootstrap).orElse(waiting.headOption)
-      else waiting.find(w => w.isBootstrap && nowNanos - w.since >= maxBootstrapWait.toNanos)
-    next.foreach: w =>
+    val startable = if running.isEmpty then waiting else waiting.filter(_.isOverdue(nowNanos))
+    startable.find(_.isBootstrap).orElse(startable.headOption).foreach: w =>
+      if running.nonEmpty then
+        logger.warn(s"Updating the metadata of the transferred store ${w.storeId} beside that of " +
+                    s"${running.map(_._1).mkString(", ")}, which has not ended within ${waitLimit(w.storeId)}")
       waiting = waiting.filterNot(_ eq w)
       running += ((w.storeId, w.attempt))
       try w.run()

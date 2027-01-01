@@ -17,7 +17,7 @@ class TransferUpdateQueueSuite extends AnyFunSuite with Matchers:
   private val boot = StoreId(PoolId.BootstrapPoolId, 0)
 
   private final class Fixture:
-    val queue = new TransferUpdateQueue(5.seconds)
+    val queue = new TransferUpdateQueue(5.seconds, 60.seconds)
     var now = 0L
     var held = Map[StoreId, UUID]()
     var started = Vector[StoreId]()
@@ -56,7 +56,7 @@ class TransferUpdateQueueSuite extends AnyFunSuite with Matchers:
     f.end(storeA, first)
     f.started shouldBe Vector(storeA, boot)
 
-  test("a bootstrap-pool store waits for a running update for 5 s at most, and another store for as long as it takes"):
+  test("a bootstrap-pool store waits for a running update for 5 s at most, and another store for 60 s"):
     val f = new Fixture
     f.add(storeA)
     f.add(boot)
@@ -67,9 +67,12 @@ class TransferUpdateQueueSuite extends AnyFunSuite with Matchers:
     f.now = 5_000_000_000L
     f.start()
     f.started shouldBe Vector(storeA, boot)
-    f.now = 3_600_000_000_000L
+    f.now = 59_999_999_999L
     f.start()
     f.started shouldBe Vector(storeA, boot)
+    f.now = 60_000_000_000L
+    f.start()
+    f.started shouldBe Vector(storeA, boot, storeB)
 
   test("the next store waits for every running update"):
     val f = new Fixture

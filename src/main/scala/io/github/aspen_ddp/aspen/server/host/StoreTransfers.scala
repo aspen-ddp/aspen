@@ -5,7 +5,6 @@ import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceState}
 import io.github.aspen_ddp.aspen.common.network.StartStoreTransfer
 import io.github.aspen_ddp.aspen.common.objects.Insert
-import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.server.host.DeviceMetadata.TransferOutcome
@@ -119,7 +118,7 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
   // receive of the store starts meanwhile, so no second copy is placed beside the one it may place (P2)
   private var promoting: Map[StoreId, UUID] = Map()
   // The pool updates that wait for their turn. The store's work stays Receiving, with its attempt, until then
-  private val updates = new TransferUpdateQueue(TransferUpdateQueue.BootstrapWait)
+  private val updates = new TransferUpdateQueue(TransferUpdateQueue.BootstrapWait, TransferUpdateQueue.MaxWait)
 
   /** The receive attempts whose staging is recorded (stagings): tests */
   private[server] def stagedAttempts: Set[UUID] = stagings.keySet
@@ -384,16 +383,18 @@ class StoreTransfers(ctx: DeviceControl) extends Logging:
                           toDeviceId: StorageDeviceId): Unit =
     if ctx.transferUpdatesTogether then recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceId)
     else
-      updates.add(storeId, transferUUID, System.nanoTime()): () =>
+      updates.add(storeId, transferUUID, ctx.updateQueueNanos()): () =>
         recordTransferIn(storeId, transferUUID, fromDeviceId, toDeviceId)
       startUpdates()
-      if storeId.poolId == PoolId.BootstrapPoolId && updates.isWaiting(storeId) then
-        ctx.scheduler.schedule(TransferUpdateQueue.BootstrapWait)(startUpdates()): Unit
+      if updates.isWaiting(storeId) then
+        logger.info(s"Store $storeId has arrived on device $toDeviceId. Its metadata is updated after that of another " +
+                    "store that arrived")
+        ctx.scheduler.schedule(updates.waitLimit(storeId))(startUpdates()): Unit
 
   /** Starts the pool updates whose turn it is. One whose attempt was dropped meanwhile, or whose copy is not Arrived on a
    *  loaded device any more, ends: a later device check decides on its copy, as after a crash */
   private def startUpdates(): Unit =
-    updates.startDue(System.nanoTime()): (storeId, attempt) =>
+    updates.startDue(ctx.updateQueueNanos()): (storeId, attempt) =>
       val current = registry.receiveAttempts.get(storeId).exists: (deviceId, held) =>
         held == attempt && ctx.devices.devices.get(deviceId).flatMap(registry.copiesOf)
           .flatMap(_.copies.get(storeId)).exists(_.phase.isInstanceOf[Phase.Arrived])

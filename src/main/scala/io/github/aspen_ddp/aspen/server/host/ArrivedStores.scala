@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.aspen.server.host
 
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceState}
+import io.github.aspen_ddp.aspen.common.metadata.{HostId, StorageDeviceId, StorageDeviceState, StoragePoolState}
 import io.github.aspen_ddp.aspen.common.network.{ArrivedStoreStatusRequest, StoreArrived, TxStatusRequest, TxStatusResponse}
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.server.Host
@@ -9,8 +9,8 @@ import io.github.aspen_ddp.aspen.server.store.Frontend
 import scribe.Logging
 
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import scala.concurrent.Future
+import java.util.concurrent.{ConcurrentHashMap, TimeoutException}
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
@@ -27,6 +27,9 @@ object ArrivedStores:
   def answerLimit(horizon: FiniteDuration, heartbeatPeriod: Duration, margin: FiniteDuration): FiniteDuration =
     def finite(d: Duration): FiniteDuration = FiniteDuration(d.toMillis, MILLISECONDS)
     horizon + Frontend.expiryMargin(finite(Host.txHeartbeatTimeout(heartbeatPeriod)), finite(heartbeatPeriod)) + margin
+
+  /** How long a check of the transfer may take before it counts as failed */
+  val CheckLimit: FiniteDuration = 10.seconds
 
   /** A copy that arrived on this host. `state` is None until its files are read, and for good if they cannot be */
   private final class Arrival(val sds: LocalStorageDeviceState, val fromDeviceId: StorageDeviceId,
@@ -56,8 +59,9 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
   /** Written on the control thread, read by `ask` on any */
   private val arrivals = new ConcurrentHashMap[StoreId, Arrival]()
 
-  /** The other hosts' announcements: each store's host, and when it was last heard, in wallClockMillis */
-  private val hints = new ConcurrentHashMap[StoreId, (HostId, Long)]()
+  /** The other hosts' announcements: each store's hosts, and when each was last heard, in wallClockMillis. More than one
+   *  while a host has not heard that its transfer was aborted: only the one of the current transfer answers */
+  private val hints = new ConcurrentHashMap[StoreId, Map[HostId, Long]]()
 
   private[server] val answerLimit: FiniteDuration =
     ArrivedStores.answerLimit(ctx.transactionHorizon, ctx.heartbeatPeriod, answerMargin)
@@ -88,7 +92,8 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
     arrivals.forEach: (storeId, arrival) =>
       if isArrived(storeId, arrival) then announce(storeId) else arrivals.remove(storeId, arrival)
     val now = ctx.wallClockMillis()
-    hints.values.removeIf((_, at) => !isFresh(at, now))
+    hints.replaceAll((_, hosts) => hosts.filter((_, at) => isFresh(at, now)))
+    hints.values.removeIf(_.isEmpty)
 
   /** The device is still the loaded one, and its copy still this transfer's and Arrived */
   private def isArrived(storeId: StoreId, arrival: Arrival): Boolean =
@@ -101,18 +106,19 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
   private def isFresh(at: Long, now: Long): Boolean = now - at <= HintLifetime.toMillis
 
   /** Another host's announcement. Any thread */
-  def heard(m: StoreArrived): Unit = hints.put(m.storeId, (m.hostId, ctx.wallClockMillis()))
+  def heard(m: StoreArrived): Unit =
+    hints.merge(m.storeId, Map(m.hostId -> ctx.wallClockMillis()), _ ++ _): Unit
 
-  /** Called for each query a store of this host sends: if the store asked has a copy arrived here or on a host that
-   *  announced it, that copy is asked as well. Any thread */
+  /** Called for each query a store of this host sends: if the store asked has a copy arrived here, or on hosts that
+   *  announced one, those are asked as well. Any thread */
   def ask(request: TxStatusRequest): Unit =
     if arrivals.containsKey(request.to) then
       // Gossip is not delivered to its sender, so this host knows of its own arrivals only from here
       ctx.threading.controlEvents.execute(() => answer(request))
-    else
-      Option(hints.get(request.to)).foreach: (hostId, at) =>
-        if isFresh(at, ctx.wallClockMillis()) then
-          ctx.client.sendBestEffortHostMessage(ArrivedStoreStatusRequest(hostId, ctx.client.clientId, request))
+    val now = ctx.wallClockMillis()
+    hints.getOrDefault(request.to, Map()).foreach: (hostId, at) =>
+      if isFresh(at, now) then
+        ctx.client.sendBestEffortHostMessage(ArrivedStoreStatusRequest(hostId, ctx.client.clientId, request))
 
   /** Replies to `request` if its store's copy is Arrived here and the reply can never become false. Silent otherwise, as
    *  a store in transfer is: the asker asks again */
@@ -137,7 +143,13 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
         val source = ctx.metadata.readTransferSourceState(arrival.fromDeviceId)
         pool.flatMap(p => source.map((p, _)))
       catch case NonFatal(t) => Future.failed(t)
-    reads.onComplete: result =>
+    // A read has no time limit of its own, and one that never ended would keep the copy silent for good
+    val checked = Promise[(StoragePoolState, StorageDeviceState)]()
+    val timer = ctx.scheduler.schedule(CheckLimit):
+      checked.tryFailure(new TimeoutException(s"no answer within $CheckLimit")): Unit
+    reads.onComplete(checked.tryComplete)
+    checked.future.onComplete: result =>
+      timer.cancel()
       arrival.checking = false
       result match
         case Success((pool, source)) =>

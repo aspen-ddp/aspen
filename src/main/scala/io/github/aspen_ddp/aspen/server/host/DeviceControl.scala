@@ -105,7 +105,9 @@ final class DeviceControl(val metadata: DeviceMetadata,
                             * for it (ArrivedStores.answerLimit). A test seam (Host.Seams.arrivedAnswerMargin) */
                           arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin,
                           /** No TransferUpdateQueue. A test seam (Host.Seams.transferUpdatesTogether) */
-                          val transferUpdatesTogether: Boolean = false):
+                          val transferUpdatesTogether: Boolean = false,
+                          /** The clock of the TransferUpdateQueue. A test seam (Host.Seams.updateQueueNanos) */
+                          val updateQueueNanos: () => Long = () => System.nanoTime()):
   given ExecutionContext = threading.control
 
   /** Every device's DeviceIo (control-owned), built over this host's threading */

@@ -208,7 +208,9 @@ object Host:
                          /** The clock margin of an arrived copy's answers (ArrivedStores.answerLimit) */
                          arrivedAnswerMargin: FiniteDuration = RebuildingStore.AcceptorSinceMargin,
                          /** The metadata updates of stores that arrive together run together (TransferUpdateQueue) */
-                         transferUpdatesTogether: Boolean = false)
+                         transferUpdatesTogether: Boolean = false,
+                         /** The clock that waiting metadata updates are timed by (TransferUpdateQueue) */
+                         updateQueueNanos: () => Long = () => System.nanoTime())
 
   object Seams:
     val default: Seams = Seams()
@@ -380,7 +382,8 @@ class Host(val client: AspenClient,
     joinCeiling = joinCeiling,
     slowOps = slowOps,
     arrivedAnswerMargin = seams.arrivedAnswerMargin,
-    transferUpdatesTogether = seams.transferUpdatesTogether)
+    transferUpdatesTogether = seams.transferUpdatesTogether,
+    updateQueueNanos = seams.updateQueueNanos)
 
   private val shutdownPromise: Promise[Unit] = Promise()
 

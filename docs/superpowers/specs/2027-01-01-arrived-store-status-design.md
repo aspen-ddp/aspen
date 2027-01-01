@@ -116,6 +116,7 @@ A host runs its `updateStateForTransferredStore` calls one at a time, in order o
 - A waiting bootstrap-pool store goes before the others, and waits at most 5 s: then it starts beside the running update.
   The running one may be waiting for a read that only this store's return completes, so an unbounded wait could
   deadlock.
+- Any other store waits at most 60 s, as a failing update is retried without end. (Added after the review.)
 - A waiting store is not yet recording. An abandon, an abort, or its device's shutdown or unload removes it, and its
   copy stays Arrived as after a crash. Its turn starts by checking that the copy is still this transfer's.
 - While it waits, its receive attempt stays registered, so no second one starts, and its copy answers queries.

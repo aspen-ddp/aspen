@@ -235,6 +235,48 @@ class ArrivedStoresSuite extends IntegrationTestSuite with ControlFixture:
       last.size should be(1)
       forwarded() should be(Nil)
 
+  atest("every host that announced the store lately is asked"):
+    given ExecutionContext = executionContext
+    for
+      a <- arrived()
+      q = a.query(to = asker)
+      other = HostId(new UUID(8, 8))
+      _ = a.host.receiveStoreArrived(StoreArrived(asker, elsewhere, HLCTimestamp.now))
+      _ = a.host.receiveStoreArrived(StoreArrived(asker, other, HLCTimestamp.now))
+      _ = forwarded()
+      _ = a.arrivals.ask(q)
+    yield forwarded().map(_.toHost).toSet should be(Set(elsewhere, other))
+
+  // Its copy here may be of an aborted transfer that this host has not heard the end of
+  atest("a store with a copy arrived here is also asked for where it was announced"):
+    given ExecutionContext = executionContext
+    for
+      a <- arrived()
+      q = a.query()
+      _ = a.host.receiveStoreArrived(StoreArrived(store, elsewhere, HLCTimestamp.now))
+      _ = forwarded()
+      _ = replies = Vector()
+      _ = a.arrivals.ask(q)
+      _ <- settle(a.host)
+    yield
+      forwarded().map(_.toHost) should be(List(elsewhere))
+      replies should be(Vector(unknown(q)))
+
+  atest("a check that does not end is given up, and later queries are answered"):
+    given ExecutionContext = executionContext
+    for
+      a <- arrived()
+      _ = recorded(a.host).hangTransferSourceReads = true
+      during <- ask(a, a.query())
+      _ = recorded(a.host).hangTransferSourceReads = false
+      _ = scheduler(a.host).runWhere(_ == ArrivedStores.CheckLimit)
+      _ <- settle(a.host)
+      q = a.query()
+      after <- ask(a, q)
+    yield
+      during should be(Vector())
+      after should be(Vector(unknown(q)))
+
   atest("a query of a store of the same host is answered here, and sent nowhere"):
     given ExecutionContext = executionContext
     for

@@ -197,6 +197,46 @@ class TransferIoSuite extends IntegrationTestSuite with ControlFixture:
       recorded(host).transferUpdates.toList should be(List(running, waiting))
       recorded(host).transferOutcomes.keySet should be(Set(first, second))
 
+  /** Two arrived stores of which one's update never ends: whether the other's has started just before `limit`, and at it */
+  private def waitsAtMost(limit: scala.concurrent.duration.FiniteDuration, waitingStore: StoreId): Future[(Boolean, Boolean)] =
+    given ExecutionContext = executionContext
+    val hostRoot = newHostDir()
+    writeDevice(hostRoot, "dev0", net.secondDeviceId)
+    val service = new StagedTransferService
+    var nanos = 0L
+    val host = newHost(hostRoot, transferService = service, adjustSeams = _.copy(updateQueueNanos = () => nanos))
+    pumped.clear()
+    pumped += host
+    for
+      _ <- net.createSecondDevice()
+      _ <- waitForTransactionsToComplete()
+      _ <- client.transferStore(first, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ <- client.transferStore(waitingStore, net.secondDeviceId)
+      _ <- waitForTransactionsToComplete()
+      _ = checkAllNow(host)
+      _ <- pumpUntil(service.startedTransfersIn == Set(first, waitingStore))
+      _ = recorded(host).holdTransferOutcomes()
+      _ = service.finishTransferIn(first)
+      _ <- pumpUntil(host.control.arrivedStores.ready(first))
+      _ = service.finishTransferIn(waitingStore)
+      _ <- pumpUntil(host.control.arrivedStores.ready(waitingStore))
+      _ = nanos = limit.toNanos
+      before = recorded(host).transferUpdates.toList
+      _ = scheduler(host).runWhere(_ == limit)
+      _ <- pumpUntil(false, rounds = 2)
+    yield
+      before should be(List(first))
+      (before.contains(waitingStore), recorded(host).transferUpdates.contains(waitingStore))
+
+  atest("a store starts its update beside one that does not end, after 60 s"):
+    given ExecutionContext = executionContext
+    waitsAtMost(TransferUpdateQueue.MaxWait, StoreId(PoolId.InitialMetadataPoolId, 0)).map(_ should be((false, true)))
+
+  atest("a bootstrap-pool store starts its update beside one that does not end, after 5 s"):
+    given ExecutionContext = executionContext
+    waitsAtMost(TransferUpdateQueue.BootstrapWait, second).map(_ should be((false, true)))
+
   atest("a shutdown of their device waits for the running update, and the waiting one never starts"):
     given ExecutionContext = executionContext
     val other = StoreId(PoolId.InitialMetadataPoolId, 0)

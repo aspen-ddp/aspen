@@ -197,6 +197,9 @@ final class RecordingSeams(ec: ExecutionContext, failFirstStoreLoad: Boolean = f
    *  did with the read. */
   val transferSourceReads = mutable.ListBuffer[StorageDeviceId]()
 
+  /** While set, a readTransferSourceState never completes */
+  @volatile var hangTransferSourceReads = false
+
   /** (deviceId, previousHostId) for every adoptDevice call, in order. */
   val adoptCalls = mutable.ListBuffer[(StorageDeviceId, HostId)]()
 
@@ -262,7 +265,8 @@ final class RecordingSeams(ec: ExecutionContext, failFirstStoreLoad: Boolean = f
         case None              => base.lookupStorageDeviceState(storageDeviceId)
 
     override def readTransferSourceState(fromDeviceId: StorageDeviceId): Future[StorageDeviceState] =
-      base.readTransferSourceState(fromDeviceId).map: state =>
+      if hangTransferSourceReads then Future.never
+      else base.readTransferSourceState(fromDeviceId).map: state =>
         synchronized:
           transferSourceReads += fromDeviceId
         state

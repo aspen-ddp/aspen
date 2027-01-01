@@ -1332,7 +1332,8 @@ transaction eventually resolves without operator action given a healthy quorum.
   a single host, or after most of a pool restarts, they end `TransactionOutcomeUnknown` at about 22 s and are retried.
 * **A split on a transfer's own pool update** locks that metadata for about 45 s: its stores' expiry rounds are at 28, 29,
   31, 35 and 43 s after its start, and the arrived copy answers from 38 s (10.10). A host runs the updates of the stores
-  it receives one at a time (`TransferUpdateQueue`), so it takes the updates of two hosts, or one and another metadata
+  it receives one at a time (`TransferUpdateQueue`; beside one that has not ended after 60 s, or 5 s for a store of the
+  bootstrap pool), so it takes the updates of two hosts, or one and another metadata
   transaction. An arrived copy whose files cannot be read answers nothing, and such a split then lasts until it is served.
 * **Size eviction** can raise the floor to about "now" on its host, making its stores refuse every not-yet-held
   transaction started before it. It needs about 130 k transactions/s per host sustained; it fails safe and is counted

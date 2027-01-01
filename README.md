@@ -9,22 +9,40 @@
   </picture>
 </p>
 
-<h3 align="center">One transactional foundation for every kind of distributed data.</h3>
+<h3 align="center">A general-purpose distributed data platform.</h3>
 
 ---
 
-## The problem nobody solves
+## What it is
+
+Aspen provides a general-purpose distributed data management platform for building higher-level
+distributed applications. It takes a unique approach to solving the problem of managing distributed
+data at scale that provides both application designers and runtime operators with unprecedented
+degrees of flexility.
+
+Rather than trying to be the best solution for a single domain, Aspen instead aims to be a good
+solution across many domains. You can use it to build a 
+[distributed file system](https://github.com/aspen-ddp/amoebafs), an 
+[S3 object storage syatem](https://github.com/aspen-ddp/amoebas3), a 
+[relational database](https://github.com/aspen-ddp/amoebasqlite), a 
+[graph database](https://github.com/aspen-ddp/amoebagraph), an 
+[event logging system](https://github.com/aspen-ddp/amoebafs)... pretty much any kind of system you 
+can imagine. Due to Aspen's general-purpose nature, it may not match the performance of a system designed
+specifically for its niche. You won't, for example, be able to build an event streaming system on
+Aspen to rival Kafka. However, Aspen does do one thing better than almost anyone else and that's
+**integration between various applications**.
+
+## The problem almost nobody solves
 
 Here's a routine request: *close a customer's account.*
 
-Delete their files from the object store. Remove their rows from the database. Drop their documents
-from the search index. Publish an "account closed" event. Four systems, four APIs, four failure modes,
-and **no way to make them agree**.
+Delete their files from the object store. Remove their rows from the database. Publish an "account 
+closed" event. Three systems, three APIs, three failure modes, and **no way to make them agree**.
 
 If the search cluster times out after the files are gone, you're left half done. So you build an
 outbox table, a saga, a retry queue, an idempotency layer and a reconciliation job, and then you test
-them against every way each of the four systems can fail. Every feature that crosses a system boundary
-needs another one of these. Your ops team, meanwhile, learns four different ways to replicate,
+them against every way each of the three systems can fail. Every feature that crosses a system boundary
+needs another one of these. Your ops team, meanwhile, learns three different ways to replicate,
 rebalance, back up and recover.
 
 This is the price of building distributed applications by **composition**. The only alternative so far
@@ -40,19 +58,22 @@ substrate of transactional objects, instead of separate clusters that can't talk
 Because they share one data model and one transaction model, **they integrate by default**:
 
 ```scala
-// Sketch: one Aspen transaction spanning three applications' data
-given tx: Transaction = client.newTransaction()
-
-for
-  _ <- customerDir.prepareDelete("statements")            // a directory in AmoebaFS, a file system
-  _ <- accounts.prepareSetPinned(id, closed, requirement)  // a key in a distributed B+tree
-  _ <- auditLog.prepareAppend(AccountClosed(id))           // an event in an append-only log
-  _ <- tx.commit()
-yield ()
+// One Aspen transaction spanning three applications' data
+def sign(id: Int, pdf: Array[Byte]): Future[Unit] =
+    db.transact: (conn, tx) =>
+      given Transaction = tx
+      for
+        stored <- s3.prepare(Put(bucket, pdfKey(id), pdf))
+        _ <- auditLog.prepareAppend(List(signedEvent(id).getBytes))
+        _ = markSigned(conn, id, etagOf(stored.head))
+      yield
+        ()
 ```
 
 All of it commits, or none of it does. No outbox, no saga, no two-phase-commit coordinator to run.
-If a host crashes halfway through, nothing is half applied.
+If a host crashes halfway through, nothing is half applied. And this isn't just theoretical pseudocode.
+It's an [integration test](https://github.com/aspen-ddp/aspen-integration-tests) between real 
+applications built on Aspen.
 
 The same goes for things composition makes very hard:
 
@@ -139,8 +160,7 @@ all share one Aspen system:
 
 Design sketches for [Apache Iceberg](docs/potential_integrations/iceberg.md),
 [JuiceFS](docs/potential_integrations/juicefs.md), [Apache Pekko](docs/potential_integrations/pekko.md),
-[an S3 API](docs/potential_integrations/s3.md) and [SQLite](docs/potential_integrations/sqlite.md) show
-where this could go next.
+show where this could go next.
 
 ## The honest trade-off
 

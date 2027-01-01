@@ -2,14 +2,14 @@ package io.github.aspen_ddp.aspen.server.host
 
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.network.{TxStatusRequest, TxStatusResponse}
+import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage, TxPrepare, TxStatusRequest, TxStatusResponse}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Metadata, ObjectId, ObjectRefcount, ObjectRevision, ObjectType}
 import io.github.aspen_ddp.aspen.common.paxos.{PersistentState, ProposalId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.store.StoreId
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, ObjectUpdate, TransactionDescription, TransactionDisposition, TransactionId, TransactionStatus}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, DataUpdateOperation, ObjectUpdate, TransactionDescription, TransactionDisposition, TransactionHorizon, TransactionId, TransactionStatus}
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, StoreRecoveryState, TransactionRecoveryState}
-import io.github.aspen_ddp.aspen.server.rebuild.RebuildDisk
+import io.github.aspen_ddp.aspen.server.rebuild.{RebuildDisk, RebuildingStore}
 import io.github.aspen_ddp.aspen.server.store.{Frontend, FrontendSuite}
 import io.github.aspen_ddp.aspen.server.store.backend.{Backend, MapBackend}
 import io.github.aspen_ddp.aspen.server.store.cache.HostObjectCache
@@ -18,6 +18,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import java.util.UUID
+import scala.concurrent.duration.*
 
 /** What an arrived copy says of a transaction must be what its store would say once loaded: every case is checked against
  *  a Frontend recovered from the same saved state */
@@ -112,6 +113,32 @@ class ArrivedCopyStateSuite extends AnyFunSuite with Matchers:
   test("a transaction the copy does not hold, or holds only an applied stub for, is unknown"):
     check(ArrivedCopyState(StoreRecoveryState.Empty, None), None)
     check(ArrivedCopyState(StoreRecoveryState(Nil, Map(txid -> start)), None), None)
+
+  /** What a store reloaded from a copy that holds T without a vote sends when T's client and a driver go on: its host's
+   *  clock is 8 s, the most assumed, behind that of a host that just became able to answer for T, given `margin` */
+  private def sentBySourceReloadedAfterAnswer(margin: FiniteDuration): List[TxMessage] =
+    val age = ArrivedStores.answerLimit(TransactionHorizon.Horizon, 1.second, margin).toMillis + 1
+    val sourceClock = start.wallTime + age - 8_000
+    val backend = new MapBackend(storeId)
+    backend.bootstrapAllocate(oid, ObjectType.Data, Metadata(revision, ObjectRefcount(1, 1), HLCTimestamp(1)),
+      DataBuffer(new Array[Byte](0)))
+    val net = new FrontendSuite.TestNet
+    val crl = new FrontendSuite.TestCrl
+    val frontend = new Frontend(storeId, backend, new HostObjectCache(1024 * 1024).forStore(storeId), net, crl,
+      new TransactionStatusCache(wallClockMillis = () => sourceClock), wallClockMillis = () => sourceClock,
+      deferRecovery = true)
+    backend.setCompletionHandler(op => frontend.backendOperationComplete(op))
+    frontend.recover(saved(TransactionDisposition.Undetermined))
+    val proposal = ProposalId.initialProposal(1.toByte)
+    frontend.receiveTransactionMessage(TxPrepare(storeId, asker, txd, proposal,
+      List(ObjectUpdate(oid, DataBuffer(Array[Byte](1)))), fromClient = true))
+    frontend.receiveTransactionMessage(TxAccept(storeId, asker, txid, proposal))
+    net.sentTx
+
+  test("a source whose clock is 8 s behind, reloaded after an abort, neither votes nor accepts once it was answered for"):
+    sentBySourceReloadedAfterAnswer(RebuildingStore.AcceptorSinceMargin) shouldBe Nil
+    // What the margin is for
+    sentBySourceReloadedAfterAnswer(Duration.Zero) should not be Nil
 
   private def withDir(f: os.Path => Unit): Unit =
     val dir = os.temp.dir(prefix = "aspen-arrived-copy")

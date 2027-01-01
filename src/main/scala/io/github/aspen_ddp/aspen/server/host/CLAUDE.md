@@ -5,7 +5,8 @@
   of the device in turn, below), `DeviceShutdown` (shutdown, relinquish, CRL failure, Failed retirement),
   `DeviceMetadata` (the tree and pool transactions), `StoreLoader` (loads, opens, closes, load retries), `StoreRebuilds`
   (rebuilds, backend failures), `StoreTransfers` (the receiving end of a transfer), `StoreTransfersOut` (the sending
-  end: close with CRL extraction, answering a receiver's request, reinstating an abandoned transfer), `StoreCopies`
+  end: close with CRL extraction, answering a receiver's request, reinstating an abandoned transfer), `ArrivedStores`
+  (answers expiry's status queries for Arrived copies, and sends this host's to those of others), `StoreCopies`
   (retire, release and rename-first delete of store copies) and `LocalDevices` (the loaded devices). `StoreRouter`,
   `StoreThreadPool`/`StoreMailbox`/`StoreBalancer` and `HostStoreView` are the store-side and cross-thread pieces
 - No copy carries a marker file, and there is no flat store path (store copy state machine stage 2): every copy is
@@ -273,7 +274,12 @@
   on a device still loaded, records the transfer in; a stale one only checks a loaded device again. An unusable save
   file or a NotMoved promotion restarts the transfer after its delay; an Unsynced one ends the attempt and checks the
   device, whose resync forces it before `startIn` resumes the pool update (no pool update ever runs over an unsynced
-  copy). The pool update's PoolRepointed moves the copy Live (T9, `StoreTransfers.bringArrivedLive(sds,
+  copy). The pool updates run one at a time (`TransferUpdateQueue`, `queueUpdate`): a store whose turn has not come stays
+  Receiving with its attempt, in no `recordingTransfersIn`, so a shutdown drops it rather than waiting; the next one starts
+  once an outcome is known, not once its copy is Live; a bootstrap-pool store goes first and waits 5 s at most, as the
+  running update may need it. From its arrival a copy answers expiry's status queries (`ArrivedStores`). When it may, and
+  why that is safe: `docs/safety/paxos-transactions.md` 10.10, "An arrived store's answer". Its reads must stay plain, and
+  what it says must stay what a loaded Frontend would (ArrivedCopyStateSuite). The pool update's PoolRepointed moves the copy Live (T9, `StoreTransfers.bringArrivedLive(sds,
   storeId)(andThen: MoveResult => Unit)`, a `Move` job with `arrived-at` written durably first in it, while it is
   Arrived; the pool update's `settled`, which a shutdown waits on, completes once its result is applied); a NotMoved
   move leaves it Arrived and

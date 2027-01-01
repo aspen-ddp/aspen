@@ -22,6 +22,12 @@ object ArrivedStores:
   /** How long after a host last announced a store queries are sent to it */
   val HintLifetime: FiniteDuration = 30.seconds
 
+  /** How old a transaction must be for an answer: past the freeze of a store that holds it (Tx.frozen), which comes after
+   *  the forget floor of one that does not, by `margin`, which is more than hosts' clocks differ */
+  def answerLimit(horizon: FiniteDuration, heartbeatPeriod: Duration, margin: FiniteDuration): FiniteDuration =
+    def finite(d: Duration): FiniteDuration = FiniteDuration(d.toMillis, MILLISECONDS)
+    horizon + Frontend.expiryMargin(finite(Host.txHeartbeatTimeout(heartbeatPeriod)), finite(heartbeatPeriod)) + margin
+
   /** A copy that arrived on this host. `state` is None until its files are read, and for good if they cannot be */
   private final class Arrival(val sds: LocalStorageDeviceState, val fromDeviceId: StorageDeviceId,
                               val transferId: Option[UUID]):
@@ -53,12 +59,8 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
   /** The other hosts' announcements: each store's host, and when it was last heard, in wallClockMillis */
   private val hints = new ConcurrentHashMap[StoreId, (HostId, Long)]()
 
-  /** How old a transaction must be for an answer: past the freeze of a store that holds it (Tx.frozen), which comes after
-   *  the forget floor of one that does not, by more than hosts' clocks differ */
   private[server] val answerLimit: FiniteDuration =
-    val heartbeat = FiniteDuration(ctx.heartbeatPeriod.toMillis, MILLISECONDS)
-    val silence = FiniteDuration(Host.txHeartbeatTimeout(ctx.heartbeatPeriod).toMillis, MILLISECONDS)
-    ctx.transactionHorizon + Frontend.expiryMargin(silence, heartbeat) + answerMargin
+    ArrivedStores.answerLimit(ctx.transactionHorizon, ctx.heartbeatPeriod, answerMargin)
 
   /** `storeId`'s copy on `sds` is Arrived, for transfer `transferId` from `fromDeviceId`: announces it, and reads what it
    *  can say. Called again for the same transfer when an earlier update of its metadata is resumed */

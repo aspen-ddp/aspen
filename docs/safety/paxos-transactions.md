@@ -1023,6 +1023,42 @@ cache entry; a rebuilt store for T before its `acceptorSince` answers `amnesiac`
 answers `None` ("unknown") only if T is below its floor, which makes the answer permanent, and stays silent above it
 (`Frontend.receiveStatusRequestWithoutTx`). A store still loading its CRL holds the request with every other message.
 
+**An arrived store's answer** (`server/host/ArrivedStores`, `ArrivedCopyState`). A store in transfer is silent from the
+source's close until the destination has loaded it, which waits for the pool update that ends the transfer. For a store
+of the bootstrap pool that update is a transaction of the store's own pool: if the two stores left split their votes on
+it, rule G would hold it for as long as the store is silent, and the store would be silent until it committed. So the
+destination answers a status query for the store while its copy is still Arrived, from the copy's save file,
+`acceptorSince` and the host's status cache: what the store would answer once loaded, compared with a loaded Frontend in
+ArrivedCopyStateSuite. The copy is not served: it votes, accepts, applies and proves nothing. The destination announces
+it by gossip (`StoreArrived`, on arrival and every 5 s), and each query of an expiry round whose store has been announced
+within 30 s is sent there as well (`Frontend.askArrived`, `ArrivedStoreStatusRequest`). Gossip is a hint only.
+
+It answers only if all of these hold, and is silent otherwise:
+1. T started more than `horizon + expiryMargin + AcceptorSinceMargin` (20 + 8 + 10 = 38 s) ago by its host's wall clock
+   (`ArrivedStores.answerLimit`).
+2. The copy is Arrived, for transfer X, on a loaded device, and its files could be read.
+3. A read of the pool state and of the source's device state, begun after 1 held, shows that the pool names the source,
+   and that the source's entry is TransferringOut to this device with transfer X. 2 is checked again after it.
+
+*Why the answer stays true.* It would become false only if a copy of the store later voted or accepted in T. A loaded
+store does neither, by its own host's clock, once T is below its forget floor (T not held: at most 20 s after T's start)
+or frozen (T held, a recovered Tx included: 28 s after it). The floor does not cover held transactions, so 1 is measured
+from the freeze.
+* This copy, loaded here or by a host that adopts the device: T is past both on any clock less than 10 s behind this
+  host's, and 8 s is the most assumed.
+* The source's copy is served again only once the tree shows its entry Active without a transfer (`CopyDecision`,
+  ReinstateOut; an adoption alike). By 3 that had not happened when T was already 38 s old, so the same margin covers
+  every later load of it. Without 3 a host that had not heard of an abort would answer for a store served at its source.
+* A rebuilt copy needs the entry changed first, which 3 excludes up to the read; afterwards `acceptorSince` mutes it.
+
+An applied stub is answered as "unknown": a loaded store drops one of that age (`Frontend.expireStubs`). The reads are
+plain ones. One that waited for undecided transactions to settle (`AspenClient.settledReader`) could wait for the very T
+that the answer is to end.
+
+ArrivedCopyStateSuite "a source whose clock is 8 s behind, reloaded after an abort, neither votes nor accepts once it was
+answered for"; ArrivedStoresSuite (each condition); TransferSplitVoteSuite "transfer updates that split the votes of the
+stores left end while the moving store is offline".
+
 **Freeze.** A Tx past T's expiry by its own store's clock (`Tx.frozen` = `Frontend.pastExpiry`) promises and accepts
 nothing more, as if offline, which Paxos allows. A frozen Tx decides no vote and sends no delayed prepare response, so
 one still undecided then (an in-flight commit, a collision, a client prepare arriving late) is a final non-voter. A
@@ -1294,6 +1330,10 @@ transaction eventually resolves without operator action given a healthy quorum.
   host, bootstrap stores, a ceiling that cannot be read) it is `load + MaxStartLead`; within the arrival margin of a
   transfer or adoption it is `load + 10 s`. Such Ts see the store as offline and usually commit through the others; on
   a single host, or after most of a pool restarts, they end `TransactionOutcomeUnknown` at about 22 s and are retried.
+* **A split on a transfer's own pool update** locks that metadata for about 45 s: its stores' expiry rounds are at 28, 29,
+  31, 35 and 43 s after its start, and the arrived copy answers from 38 s (10.10). A host runs the updates of the stores
+  it receives one at a time (`TransferUpdateQueue`), so it takes the updates of two hosts, or one and another metadata
+  transaction. An arrived copy whose files cannot be read answers nothing, and such a split then lasts until it is served.
 * **Size eviction** can raise the floor to about "now" on its host, making its stores refuse every not-yet-held
   transaction started before it. It needs about 130 k transactions/s per host sustained; it fails safe and is counted
   and logged. The refusal warning is limited to once per 10 s per store (`Frontend.RefusalLogPeriod`).

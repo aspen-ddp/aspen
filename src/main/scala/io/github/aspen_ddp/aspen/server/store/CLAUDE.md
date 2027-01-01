@@ -443,6 +443,9 @@
 - Suspects (repair-process 5.6): `Frontend.onSuspect` is called on the executor for each object an abort vote found this
   copy possibly behind on (`server/transaction/CLAUDE.md`, Lifecycle). It must take constant time and not throw. The
   host's repair service then looks for an ErrorTree entry (`server/repair/CLAUDE.md`)
+- `Frontend.askArrived` is called on the executor with every `TxStatusRequest` an expiry round sends, as a store in
+  transfer answers only through the host its copy arrived on (`server/host/ArrivedStores`). It must take constant time
+  and not throw. What `receiveStatusRequestWithoutTx` and `Tx.statusForExpiry` report, `ArrivedCopyState` must report too
 - Parked repairs (repair-process 8.2): a reconcile whose `RepairSnapshot.awaitSettle` is set, finding its object
   unsettled (`settledForRepair`: a commit or repair write in flight or held, a committed transaction changing it
   waiting in lock order, `lockOrderWaiters`, or saving object data it adopted from a late client prepare,

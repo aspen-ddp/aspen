@@ -28,7 +28,8 @@ import java.util.UUID
   * joined T, or forgot it, replies "unknown" (no Tx, below its floor); any other replies as a frozen holder. In a
   * secondary pool an abort voter and a store that never joined count the same in every rule (neither is a commit
   * voter, amnesiac or silent), so they are one state there. In the primary pool they differ: F counts "unknown" replies
-  * as possibly hiding an accept.
+  * as possibly hiding an accept. A store in transfer replies through its arrived copy (ArrivedCopyState), with one of the
+  * same replies: what the store would say once loaded. A copy that holds T undecided replies as an abort voter.
   *
   * Pools: changed or lock-only primary, and a changed or lock-only secondary. Stores of a pool with the same true state
   * are interchangeable, so the true states are enumerated as multisets of per-store states, and silent sets as

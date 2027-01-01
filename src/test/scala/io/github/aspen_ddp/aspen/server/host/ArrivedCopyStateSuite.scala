@@ -147,20 +147,20 @@ class ArrivedCopyStateSuite extends AnyFunSuite with Matchers:
   test("a copy whose save file holds nothing has an empty state"):
     withDir: dir =>
       CrashRecoveryLog.saveStoreState(storeId, StoreRecoveryState.Empty, Backend.crlSaveFile(dir))
-      ArrivedCopyState.read(dir, storeId) shouldBe ArrivedCopyState(StoreRecoveryState.Empty, None)
+      TransferDisk.readArrivedCopy(dir, storeId) shouldBe ArrivedCopyState(StoreRecoveryState.Empty, None)
 
   test("a missing save file fails the read: what the store took part in is not known"):
-    withDir(dir => an[Exception] should be thrownBy ArrivedCopyState.read(dir, storeId))
+    withDir(dir => an[Exception] should be thrownBy TransferDisk.readArrivedCopy(dir, storeId))
 
   test("the save file and the acceptor's start are read"):
     withDir: dir =>
       CrashRecoveryLog.saveStoreState(storeId, saved(TransactionDisposition.VoteCommit), Backend.crlSaveFile(dir))
       RebuildDisk.writeAcceptorSince(dir, start)
-      val state = ArrivedCopyState.read(dir, storeId)
+      val state = TransferDisk.readArrivedCopy(dir, storeId)
       state.acceptorSince shouldBe Some(start)
       state.answer(txid, start, None) shouldBe status(votedCommit = true)
 
   test("an invalid save file fails the read"):
     withDir: dir =>
       os.write(Backend.crlSaveFile(dir), Array[Byte](1, 2, 3))
-      an[Exception] should be thrownBy ArrivedCopyState.read(dir, storeId)
+      an[Exception] should be thrownBy TransferDisk.readArrivedCopy(dir, storeId)

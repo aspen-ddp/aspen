@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.server.host
 import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.server.FileStat
 import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, StoreRecoveryState}
+import io.github.aspen_ddp.aspen.server.rebuild.RebuildDisk
 import io.github.aspen_ddp.aspen.server.store.backend.Backend
 import scribe.Logging
 
@@ -78,6 +79,13 @@ object TransferDisk extends Logging:
         catch case NonFatal(t) =>
           logger.error(s"Failed to remove the staging directory $staging of the transfer in of store $storeId: $t")
     promotion
+
+  /** What the Arrived copy at `path` can answer status queries from (ArrivedStores). Throws where the save file is missing
+   *  or not valid, as every shipped copy has one (promote), or a file cannot be read: what the store took part in is then
+   *  not known, and the copy says nothing */
+  def readArrivedCopy(path: os.Path, storeId: StoreId): ArrivedCopyState =
+    val saved = CrashRecoveryLog.loadValidStoreState(Backend.crlSaveFile(path), storeId).fold(throw _, identity)
+    ArrivedCopyState(saved, RebuildDisk.readAcceptorSince(path))
 
   /** T9's disk steps for the Arrived copy at `from`: its arrival (StoreLoader.ArrivedAtFile) written durably while it
    *  is still Arrived and never loaded, then the move to `target` in `to` (CopyDisk.relocate). A failed write moves

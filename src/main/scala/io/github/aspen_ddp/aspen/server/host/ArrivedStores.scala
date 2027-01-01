@@ -71,7 +71,7 @@ class ArrivedStores(ctx: DeviceControl, answerMargin: FiniteDuration) extends Lo
       arrivals.put(storeId, arrival)
       announce(storeId)
       ctx.onControl("copy arrived state", sds.io.submit(JobKind.LoadInputs, Some(storeId))(
-        ArrivedCopyState.read(path, storeId))):
+        TransferDisk.readArrivedCopy(path, storeId))):
         case Success(state) => arrival.state = Some(state)
         case Failure(t) =>
           logger.warn(s"Not answering for store $storeId until it is served: the files of its arrived copy on device " +

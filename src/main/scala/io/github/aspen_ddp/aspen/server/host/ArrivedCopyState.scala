@@ -2,14 +2,11 @@ package io.github.aspen_ddp.aspen.server.host
 
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.network.TxStatusResponse.TxStatus
-import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDisposition, TransactionId, TransactionStatus}
-import io.github.aspen_ddp.aspen.server.crl.{CrashRecoveryLog, StoreRecoveryState, TransactionRecoveryState}
-import io.github.aspen_ddp.aspen.server.rebuild.RebuildDisk
-import io.github.aspen_ddp.aspen.server.store.backend.Backend
+import io.github.aspen_ddp.aspen.server.crl.{StoreRecoveryState, TransactionRecoveryState}
 import io.github.aspen_ddp.aspen.server.transaction.TransactionStatusCache
 
-/** What an Arrived copy's files say of the transactions its store took part in: what the store, loaded from the copy,
+/** What an Arrived copy's files (TransferDisk.readArrivedCopy) say of the transactions its store took part in: what the store, loaded from the copy,
  *  would report to expiry's status queries (Frontend.receiveStatusRequestWithoutTx, Tx.statusForExpiry).
  *  ArrivedCopyStateSuite compares the two; a change to either belongs in both */
 final case class ArrivedCopyState(saved: StoreRecoveryState, acceptorSince: Option[HLCTimestamp]):
@@ -36,11 +33,3 @@ final case class ArrivedCopyState(saved: StoreRecoveryState, acceptorSince: Opti
             Some(TxStatus(TransactionStatus.Unresolved, finalized = false, late = false, holdsAcceptorState = true,
               amnesiac = true))
           case None => None
-
-object ArrivedCopyState:
-  /** Runs on the device's lane. Throws where the save file is missing or not valid, as every shipped copy has one
-   *  (TransferDisk.promote), or a file cannot be read: what the store took part in is then not known, and the copy says
-   *  nothing */
-  def read(storePath: os.Path, storeId: StoreId): ArrivedCopyState =
-    val saved = CrashRecoveryLog.loadValidStoreState(Backend.crlSaveFile(storePath), storeId).fold(throw _, identity)
-    ArrivedCopyState(saved, RebuildDisk.readAcceptorSince(storePath))

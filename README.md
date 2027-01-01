@@ -23,10 +23,10 @@ degrees of flexility.
 Rather than trying to be the best solution for a single domain, Aspen instead aims to be a good
 solution across many domains. You can use it to build a 
 [distributed file system](https://github.com/aspen-ddp/amoebafs), an 
-[S3 object storage syatem](https://github.com/aspen-ddp/amoebas3), a 
+[S3 object storage system](https://github.com/aspen-ddp/amoebas3), a 
 [relational database](https://github.com/aspen-ddp/amoebasqlite), a 
 [graph database](https://github.com/aspen-ddp/amoebagraph), an 
-[event logging system](https://github.com/aspen-ddp/amoebafs)... pretty much any kind of system you 
+[event logging system](https://github.com/aspen-ddp/amoebaevents)... pretty much any kind of system you 
 can imagine. Due to Aspen's general-purpose nature, it may not match the performance of a system designed
 specifically for its niche. You won't, for example, be able to build an event streaming system on
 Aspen to rival Kafka. However, Aspen does do one thing better than almost anyone else and that's
@@ -153,13 +153,17 @@ all share one Aspen system:
 |---|---|
 | [AmoebaFS](https://github.com/aspen-ddp/amoebafs) | A distributed file system served over NFSv4.1 |
 | [amoebadisk](https://github.com/aspen-ddp/amoebadisk) | Replicated or erasure-coded virtual block devices, exported over iSCSI |
+| [amoebas3](https://github.com/aspen-ddp/amoebas3) | An S3-compatible object store. Applications on Aspen can also change its objects inside their own transactions |
+| [amoebasqlite](https://github.com/aspen-ddp/amoebasqlite) | SQLite databases stored in Aspen, where SQL changes can commit in the same transaction as any other Aspen data |
+| [AmoebaEvents](https://github.com/aspen-ddp/amoebaevents) | An event log library for audit trails, work queues and change feeds: durable, consecutively numbered events that all readers see in one order |
 | [AmoebaGraph](https://github.com/aspen-ddp/amoebagraph) | A transactional graph database library |
 | [amoebagraph-tinkerpop](https://github.com/aspen-ddp/amoebagraph-tinkerpop) | An Apache TinkerPop provider: run Gremlin over AmoebaGraph, embedded or through Gremlin Server |
 | [lucene-aspen](https://github.com/aspen-ddp/lucene-aspen) | Apache Lucene indexes stored in Aspen instead of on local disk, with writers that can move between hosts |
 | [lucene-aspen-opensearch](https://github.com/aspen-ddp/lucene-aspen-opensearch) | An OpenSearch plugin that stores each shard once in Aspen, replicated or erasure coded, as an alternative to OpenSearch's full copy per replica. Replicas, failover and relocation copy no data, nodes need no RAID or disk headroom, and acknowledged writes survive the loss of every OpenSearch node |
+| [lucene-aspen-elasticsearch](https://github.com/aspen-ddp/lucene-aspen-elasticsearch) | An Elasticsearch plugin that does the same for Elasticsearch, as a self-hosted alternative to its stateless mode. Currently needs a [fork of Elasticsearch](https://github.com/aspen-ddp/lucene-aspen-elasticsearch#project-status) |
 
 Design sketches for [Apache Iceberg](docs/potential_integrations/iceberg.md),
-[JuiceFS](docs/potential_integrations/juicefs.md), [Apache Pekko](docs/potential_integrations/pekko.md),
+[JuiceFS](docs/potential_integrations/juicefs.md), and [Apache Pekko](docs/potential_integrations/pekko.md)
 show where this could go next.
 
 ## The honest trade-off

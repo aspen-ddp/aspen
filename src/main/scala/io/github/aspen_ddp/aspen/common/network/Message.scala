@@ -34,6 +34,12 @@ final case class StoreMoved(storeId: StoreId,
 /** `storeId` went offline at `timestamp` for a transfer out or a rebuild. A later StoreMoved brings it back. */
 final case class StoreOffline(storeId: StoreId, timestamp: HLCTimestamp) extends Gossip
 
+/** `hostId` holds a complete copy of `storeId`, arrived by a transfer whose metadata update has not committed: the pool
+  * still names the source, which has closed its copy, and nothing serves the store. The host answers expiry's status
+  * queries for it (ArrivedStoreStatusRequest). Sent repeatedly while that lasts, and only to hosts
+  */
+final case class StoreArrived(storeId: StoreId, hostId: HostId, timestamp: HLCTimestamp) extends Gossip
+
 /** `hostId`'s new endpoint. `timestamp` is that of the HostState value holding it, so receivers can ignore a message
   * older than the entry they already hold.
   */
@@ -202,6 +208,15 @@ final case class StoreSweptQuery(
                                   queryId: UUID,
                                   storeId: StoreId
                                 ) extends HostMessage
+
+/** `request`, also sent to its store as usual, for the host that announced the store's arrival (StoreArrived). If that
+  * host can answer, it does so with an ordinary TxStatusResponse from the store; otherwise it says nothing
+  */
+final case class ArrivedStoreStatusRequest(
+                                            toHost: HostId,
+                                            fromClient: ClientId,
+                                            request: TxStatusRequest
+                                          ) extends HostMessage
 
 final case class StoreSweptReply(
                                   toClient: ClientId,

@@ -517,6 +517,12 @@ message StoreOffline {
   uint64 timestamp = 2;
 }
 
+message StoreArrived {
+  StoreId storeId = 1;
+  UUID hostId = 2;
+  uint64 timestamp = 3;
+}
+
 message StoreAvailability {
   StoreId storeId = 1;
   bool offline = 2;
@@ -588,6 +594,12 @@ message CheckStorageDevice {
   UUID toHost = 1;
   UUID fromClient = 2;
   StorageDeviceId deviceId = 3;
+}
+
+message ArrivedStoreStatusRequest {
+  UUID toHost = 1;
+  UUID fromClient = 2;
+  TxStatusRequest request = 3;
 }
 
 message ServiceMessage {
@@ -678,6 +690,8 @@ message Message {
     DeliverSystemTaskMessage deliver_system_task_message = 46;
     StoreSweptQuery store_swept_query = 47;
     StoreSweptReply store_swept_reply = 48;
+    StoreArrived store_arrived = 49;
+    ArrivedStoreStatusRequest arrived_store_status_request = 50;
   }
   UUID to_host = 100; // Intended destination HostId. Absent when the sender did not say
 }

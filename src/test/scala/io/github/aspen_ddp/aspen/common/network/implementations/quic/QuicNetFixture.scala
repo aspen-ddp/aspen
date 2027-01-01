@@ -222,6 +222,8 @@ object QuicNetFixture:
     val clientMessages = new LinkedBlockingQueue[Delivery[ClientMessage]]()
     val hostResponses = new LinkedBlockingQueue[Delivery[HostResponse]]()
 
+    val storeArrivals = new LinkedBlockingQueue[Delivery[StoreArrived]]()
+
     private def name = Thread.currentThread().getName
 
     def onClientResponseReceived(msg: ClientResponse): Unit = clientResponses.add(Delivery(msg, name))
@@ -231,9 +233,10 @@ object QuicNetFixture:
     override def onHostResponseReceived(msg: HostResponse): Unit = hostResponses.add(Delivery(msg, name))
     def onClientGossipReceived(msg: ClientGossip): Unit = clientGossip.add(Delivery(msg, name))
     override def onClientMessageReceived(msg: ClientMessage): Unit = clientMessages.add(Delivery(msg, name))
+    override def onStoreArrived(msg: StoreArrived): Unit = storeArrivals.add(Delivery(msg, name))
 
     def total: Int = clientResponses.size + clientRequests.size + txMessages.size + hostMessages.size + clientGossip.size +
-      clientMessages.size + hostResponses.size
+      clientMessages.size + hostResponses.size + storeArrivals.size
 
   /** Takes exactly `n` deliveries from `q`, failing if they do not all arrive within `timeoutMillis` */
   def await[M](q: LinkedBlockingQueue[Delivery[M]], n: Int, timeoutMillis: Long = AwaitMillis): List[Delivery[M]] =

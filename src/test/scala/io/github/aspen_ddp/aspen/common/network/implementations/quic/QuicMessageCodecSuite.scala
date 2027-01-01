@@ -102,6 +102,9 @@ class QuicMessageCodecSuite extends AnyFunSuite with Matchers with BeforeAndAfte
       KeyValueObjectPointer(ObjectId(uuid(9)), PoolId(uuid(109)), Array[Byte](9))),
     DeliverSystemTaskMessage(HostId(uuid(1)), ClientId(uuid(2)), uuid(3), bytes(5)),
     StoreSweptQuery(HostId(uuid(1)), ClientId(uuid(2)), uuid(3), storeId(4)),
+    ArrivedStoreStatusRequest(HostId(uuid(1)), ClientId(uuid(2)),
+      TxStatusRequest(storeId(1), storeId(2), TransactionId(uuid(3)), uuid(4), HLCTimestamp(123456789L))),
+    StoreArrived(storeId(1), HostId(uuid(2)), HLCTimestamp(1234L)),
     StoreSweptReply(ClientId(uuid(2)), HostId(uuid(1)), uuid(3), storeId(4), swept = true),
     StoreSweptReply(ClientId(uuid(2)), HostId(uuid(1)), uuid(3), storeId(4), swept = false)
   )

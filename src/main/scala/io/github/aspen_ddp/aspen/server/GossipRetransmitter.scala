@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.server
 
-import io.github.aspen_ddp.aspen.common.network.{ClientGossip, Codec, Gossip, HostEndpointChanged, StoreMoved, StoreOffline}
+import io.github.aspen_ddp.aspen.common.network.{ClientGossip, Codec, Gossip, HostEndpointChanged, StoreArrived, StoreMoved, StoreOffline}
 import io.github.aspen_ddp.aspen.common.util.YamlFormat.*
 import scribe.Logging
 
@@ -100,6 +100,7 @@ object GossipRetransmitter extends Logging:
     case m: StoreMoved => m.storeId
     case m: StoreOffline => m.storeId
     case m: HostEndpointChanged => m.hostId
+    case m: StoreArrived => m.storeId // never retransmitted here: its host repeats it itself (ArrivedStores)
     case m: ClientGossip => m.messageId // never retransmitted: only host announcements are broadcast here
 
   private object YGossip extends Format[Gossip]:

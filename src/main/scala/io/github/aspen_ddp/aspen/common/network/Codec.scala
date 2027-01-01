@@ -1167,6 +1167,26 @@ object Codec extends Logging:
     StoreOffline(decode(m.storeId.get), HLCTimestamp(m.timestamp))
 
 
+  def encode(o: StoreArrived): codec.StoreArrived =
+    codec.StoreArrived(storeId = Some(encode(o.storeId)), hostId = Some(encodeUUID(o.hostId.uuid)),
+      timestamp = o.timestamp.asLong)
+
+  def decode(m: codec.StoreArrived): StoreArrived =
+    StoreArrived(decode(m.storeId.get), HostId(decodeUUID(m.hostId.get)), HLCTimestamp(m.timestamp))
+
+
+  def encode(o: ArrivedStoreStatusRequest): codec.ArrivedStoreStatusRequest =
+    codec.ArrivedStoreStatusRequest(
+      toHost = Some(encodeUUID(o.toHost.uuid)),
+      fromClient = Some(encodeUUID(o.fromClient.uuid)),
+      request = Some(encode(o.request))
+    )
+
+  def decode(m: codec.ArrivedStoreStatusRequest): ArrivedStoreStatusRequest =
+    ArrivedStoreStatusRequest(HostId(decodeUUID(m.toHost.get)), ClientId(decodeUUID(m.fromClient.get)),
+      decode(m.request.get))
+
+
   def encode(o: ClientGossip): codec.ClientGossip =
     codec.ClientGossip(
       messageId = Some(encodeUUID(o.messageId)),
@@ -1297,6 +1317,7 @@ object Codec extends Logging:
       case m: StoreMoved => codec.Message.Msg.StoreMoved(encode(m))
       case m: HostEndpointChanged => codec.Message.Msg.HostEndpointChanged(encode(m))
       case m: StoreOffline => codec.Message.Msg.StoreOffline(encode(m))
+      case m: StoreArrived => codec.Message.Msg.StoreArrived(encode(m))
       case m: ClientGossip => codec.Message.Msg.ClientGossip(encode(m))
     codec.Message(msg = msg).toByteArray
 
@@ -1306,6 +1327,7 @@ object Codec extends Logging:
         case codec.Message.Msg.StoreMoved(r) => Right(decode(r))
         case codec.Message.Msg.HostEndpointChanged(r) => Right(decode(r))
         case codec.Message.Msg.StoreOffline(r) => Right(decode(r))
+        case codec.Message.Msg.StoreArrived(r) => Right(decode(r))
         case codec.Message.Msg.ClientGossip(r) => Right(decode(r))
         case other => Left(s"Not a gossip message: $other")
     catch

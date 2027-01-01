@@ -345,6 +345,20 @@ class QuicNetLivenessSuite extends AnyFunSuite with Matchers with BeforeAndAfter
     fx.b.net.isStoreOffline(store) shouldBe false
     c.net.isStoreOffline(store) shouldBe false
 
+  test("StoreArrived reaches the other hosts' handlers and no subscribed client"):
+    awaitOnline()
+    val c = fx.client()
+    eventually("A and B hold the client's subscription", WaitMillis):
+      fx.a.net.subscribersForTests.contains(c.net.clientId) && fx.b.net.subscribersForTests.contains(c.net.clientId)
+    val g = StoreArrived(fx.storesA.head, fx.hostIdA, HLCTimestamp.now)
+    fx.a.net.serverMessenger.broadcastGossip(g)
+    await(fx.b.handler.storeArrivals, 1, WaitMillis).map(_.message) shouldBe List(g)
+    // Sent after it, from both hosts, and seen by the client
+    List(fx.a, fx.b).zip(List(fx.storesA.head, fx.storesB.head)).foreach: (h, store) =>
+      h.net.serverMessenger.broadcastGossip(StoreOffline(store, HLCTimestamp.now))
+      eventually("the client sees the store offline", WaitMillis)(c.net.isStoreOffline(store))
+    c.handler.storeArrivals.size shouldBe 0
+
   test("a new subscriber learns the stores its relay holds offline"):
     awaitOnline()
     val store = fx.storesB.head

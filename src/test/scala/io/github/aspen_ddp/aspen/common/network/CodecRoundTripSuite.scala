@@ -894,6 +894,10 @@ class CodecRoundTripSuite extends AnyFunSuite with Matchers:
     decodedEmptyStep shouldBe 0
     decodedEmptyState shouldBe empty
 
+  test("StoreArrived gossip round-trip"):
+    val m = StoreArrived(storeId(1), HostId(uuid(2)), HLCTimestamp(1234L))
+    Codec.decodeGossip(Codec.encodeGossip(m)) shouldBe Right(m)
+
   test("StoreMoved round trips"):
     val m = StoreMoved(StoreId(PoolId(UUID.randomUUID()), 3), HostId(UUID.randomUUID()), HLCTimestamp(12345), HLCTimestamp(23456))
     Codec.decodeGossip(Codec.encodeGossip(m)) shouldBe Right(m)

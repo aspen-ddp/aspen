@@ -27,6 +27,8 @@
 - `ClientGossip` is the one `Gossip` message applications send (`AspenClient.sendGossip`); the others are hosts'
   announcements. It reaches the client through `MessageHandler.onClientGossipReceived`, on hosts too, and is never
   retransmitted by `GossipRetransmitter`
+- `StoreArrived` goes to hosts only (`MessageHandler.onStoreArrived`), never to clients, and not to its own sender. It is
+  a hint for where to send an `ArrivedStoreStatusRequest`; nothing else is routed by it
 - `ClientMessage` goes directly from one client to another that listens (`AspenClient.sendClientMessage`), never through
   a host. It reaches the client through `MessageHandler.onClientMessageReceived`. It names the intended `ClientId`, so a
   process that took over an address drops its predecessor's messages

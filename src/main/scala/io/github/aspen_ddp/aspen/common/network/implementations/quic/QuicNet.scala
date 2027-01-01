@@ -128,7 +128,7 @@ object QuicNet:
       */
     override def broadcastGossip(g: Gossip): Unit =
       net.membership.foreach(_.broadcast(g))
-      net.forwardToSubscribers(g)
+      net.forwardToClients(g)
       net.storeAvailability.gossipReceived(g)
 
 
@@ -603,7 +603,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
     // Gossip that arrived through membership is never re-broadcast
     override def gossipReceived(g: Gossip): Unit =
       applyGossip(g)
-      forwardToSubscribers(g)
+      forwardToClients(g)
 
   /** Whether membership (host mode) or our relays (client mode) last reported `hostId` online */
   private def reportedOnline(hostId: HostId): Boolean = membership match
@@ -618,6 +618,7 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
       case m: StoreMoved => metadataManager.storeMoved(m.storeId, m.hostId, m.timestamp)
       case m: HostEndpointChanged => endpointChanged(m)
       case _: StoreOffline => ()
+      case m: StoreArrived => messageHandler.onStoreArrived(m)
       case m: ClientGossip => messageHandler.onClientGossipReceived(m)
     storeAvailability.gossipReceived(g)
 
@@ -1388,6 +1389,11 @@ class QuicNet(initialBootstrapConfig: BootstrapConfig.Config,
           subscribers.remove(id, s)
         else
           forward(s.conn, msg)
+
+  /** Gossip to this host's subscribers, but for what only hosts act on */
+  private def forwardToClients(g: Gossip): Unit = g match
+    case _: StoreArrived => ()
+    case _ => forwardToSubscribers(g)
 
   private def forward(conn: QuicConnection, msg: Message): Unit =
     try conn.submit(QuicMessageCodec.encode(msg, PooledByteBufAllocator.DEFAULT))

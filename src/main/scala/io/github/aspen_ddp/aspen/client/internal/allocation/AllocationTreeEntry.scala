@@ -86,4 +86,5 @@ private[allocation] object AllocationTreeEntry:
       group = tree.groupByNode,
       commit = commit,
       backoff = retries.backoff,
-      schedule = (delay, retry) => client.backgroundTaskManager.schedule(delay)(retry()))(using client.clientContext)
+      schedule = (delay, retry) => client.backgroundTaskManager.schedule(delay)(retry()),
+      stopped = () => client.isShutDown)(using client.clientContext)

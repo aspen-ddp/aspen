@@ -87,6 +87,11 @@ trait AspenClient extends ObjectReader, ReadDriverClient, Logging:
 
   def shutdown(): Unit = ()
 
+  /** True from the start of `shutdown`. For work that is started by the end of other work, which no timer or retry
+    * loop of the client would stop
+    */
+  private[aspen] def isShutDown: Boolean = false
+
   /** A reader whose reads give up after `timeout`, failing with ReadTimeout and sending no further requests.
     *
     * Reads are untimed by default: they retry until they restore the object or fail fatally, so a partition or

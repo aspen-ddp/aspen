@@ -25,8 +25,10 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
   * Two entries can have one key (a leader's and a recovery driver's finalizer both run an action). They share its place
   * in a batch when they wait together, and each completes, fails or is cancelled by itself.
   *
+  * Once `stopped` holds no grouping or batch starts. A running batch still settles its entries; the others stay pending.
+  *
   * The functions are called without the lock, `group` and `commit` possibly on the thread that adds an entry. `backoff`
-  * and `schedule` must not throw.
+  * and `schedule` must not throw, nor may `stopped`.
   *
   * @param group    names the node of each key; None is an empty tree, which is treated as one node. The answer may be
   *                 out of date: `commit` must find the real nodes itself. A key it leaves out is grouped again after a
@@ -35,6 +37,7 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
   *                 each with the reason: these go back alone to wait, and the rest are recorded. If it fails, none is
   * @param backoff  the delay before an entry is tried again, from its number of failures and the last one's cause
   * @param schedule runs the function once the delay has passed
+  * @param stopped  true for good once the batcher's owner has shut down. Cheap: it is asked for every entry added
   * @param maxBatch the keys in one batch at most
   * @param maxNodes the batches running at once at most, each of which may hold a node in memory
   */
@@ -42,6 +45,7 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
                                               commit: List[(Key, V)] => Future[Map[Key, Throwable]],
                                               backoff: (Int, Throwable) => Duration,
                                               schedule: (Duration, () => Unit) => Unit,
+                                              stopped: () => Boolean = () => false,
                                               maxBatch: Int = AllocationTreeBatcher.MaxBatch,
                                               maxNodes: Int = AllocationTreeBatcher.MaxNodes)
                                              (using ExecutionContext):
@@ -109,7 +113,7 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
     */
   private def groupWaiting(): Unit =
     val round = synchronized:
-      if grouping || running.size >= maxNodes then Nil
+      if grouping || running.size >= maxNodes || stopped() then Nil
       else
         val free = waiting.valuesIterator.filterNot(_.node.exists(running.contains)).toList
         grouping = free.nonEmpty
@@ -131,7 +135,7 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
           val (named, omitted) = present.partition(e => nodes.contains(e.key))
           named.foreach(e => e.node = nodes.get(e.key))
           omitted.foreach(take)
-          (startable(), omitted, NotGrouped)
+          (if stopped() then Nil else startable(), omitted, NotGrouped)
     batches.foreach: batch =>
       attempt(commit(batch.content)).onComplete(ended(batch, _))
     sendBack(left, cause)

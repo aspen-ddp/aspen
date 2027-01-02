@@ -320,6 +320,33 @@ class AllocationTreeBatcherSuite extends AnyFunSuite with Matchers:
     f.succeed(1)
     a.complete.value should be(Some(Success(())))
 
+  test("once stopped, no grouping or batch starts, and a batch that ends still completes its entries"):
+    val f = new Fixture(nodeOf = k => node(k % 2), manualGrouping = true)
+    val List(a, waiting) = List(0, 2).map: k =>
+      val e = f.add(k)
+      f.finishGrouping()
+      e
+    : @unchecked
+    val grouped = f.add(1)
+    f.stopped = true
+    f.finishGrouping() // it began before the stop
+    f.running should be(List(List(0)))
+    f.succeed(0)
+    a.complete.value should be(Some(Success(())))
+    val late = f.add(3)
+    f.running should be(Nil)
+    f.groupings should be(List(List(0), List(2), List(1)))
+    List(waiting, grouped, late).exists(_.complete.isCompleted) should be(false)
+
+  test("once stopped, the entries of a batch that fails are not tried again"):
+    val f = new Fixture()
+    f.add(1)
+    f.stopped = true
+    f.fail(1)
+    f.runTimers()
+    f.groupings should be(List(List(1)))
+    f.running should be(Nil)
+
   test("randomized: every entry completes only with its commit, none is lost or overtaken, and the limits hold"):
     for seed <- 1 to 300 do
       withClue(s"seed $seed: "):
@@ -408,7 +435,7 @@ class AllocationTreeBatcherSuite extends AnyFunSuite with Matchers:
           e.failures == failures && e.unscheduled.exists(_.forall(_ eq cause))
         returning.foreach(_.unscheduled = None)
         timers += returning.toList -> fn,
-      maxBatch, maxNodes)(using ExecutionContext.parasitic)
+      maxBatch = maxBatch, maxNodes = maxNodes)(using ExecutionContext.parasitic)
 
     def check(): Unit =
       violations.headOption.foreach(throw _)
@@ -578,6 +605,7 @@ object AllocationTreeBatcherSuite:
     var groupingError: Option[Throwable] = None
     var groupingThrows = false
     var commitThrows = false
+    var stopped = false
     var backoffs: List[(Int, Throwable)] = Nil
     var timers: List[() => Unit] = Nil
 
@@ -602,6 +630,7 @@ object AllocationTreeBatcherSuite:
         backoffs = backoffs :+ (failures, cause)
         Duration.Zero,
       (_, fn) => timers = timers :+ fn,
+      stopped = () => stopped,
       maxBatch = maxBatch, maxNodes = maxNodes)(using ExecutionContext.parasitic)
 
     def add(key: Int): AllocationTreeBatcher.Pending = batcher.add(Key(key), key)

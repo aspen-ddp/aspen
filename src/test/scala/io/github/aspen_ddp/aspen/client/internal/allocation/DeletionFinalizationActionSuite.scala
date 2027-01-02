@@ -271,6 +271,29 @@ class DeletionFinalizationActionSuite extends IntegrationTestSuite:
       updating(audit, node) should (be >= 2 and be <= 5)
       after should be (Set(key(cancelled)))
 
+  // Not an atest: finalizers wait on the timers of the client, so after its shutdown transactions may never be forgotten
+  test("no batch starts once the client is shut down"):
+    val List(first, second) = pointers(2): @unchecked
+    for
+      _ <- record(List(first, second).map(key))
+      pool <- client.getStoragePool(Radicle.poolId)
+      node <- nodeOf(pool, key(first))
+      audit = new PinAudit(client)
+      transaction = new HeldTransaction(node)
+      running = started(first)
+      _ <- waitUntil("the first batch's prepares")(transaction.isHeld)
+      waiting = started(second)
+      _ <- client.after(20.millis)
+      _ = client.shutdown()
+      _ = transaction.release()
+      _ <- running.complete
+      // Time, in steps of the executor, for the batch that should not start
+      _ <- (1 to 1000).foldLeft(Future.unit)((previous, _) => previous.map(_ => handleEvents()))
+      _ = audit.stop()
+    yield
+      updating(audit, node) should be (1)
+      waiting.complete.isCompleted should be (false)
+
   atest("an action cancelled before its entry reaches the batcher fails and removes nothing"):
     val List(before, during) = pointers(2): @unchecked
     for

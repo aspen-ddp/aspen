@@ -1076,13 +1076,19 @@ abstract class BaseAspenClient(
   // ---- Misc plumbing ----
 
   /** Terminal: its timers stop, a timer not yet due never fires (BackgroundTaskManager.shutdown), and its retry loops
-   *  start no further attempt (RetryStrategy.shutdown), so no work of a shut-down client reaches its executor */
+   *  start no further attempt (RetryStrategy.shutdown), and its allocation tree batchers no further batch
+   *  (isShutDown), so no work of a shut-down client reaches its executor */
   override def shutdown(): Unit =
+    shutDown = true
     slowOpTask.cancel()
     retryStrategy.shutdown()
     backgroundTaskManager.shutdown(Duration(50, MILLISECONDS))
 
   private val allocationQueries = new java.util.concurrent.ConcurrentHashMap[UUID, CurrentAllocationsQuery]()
+
+  @volatile private var shutDown = false
+
+  override private[aspen] def isShutDown: Boolean = shutDown
 
   override private[aspen] def currentAllocations(stores: List[StoreId], needed: Int, stopWhen: () => Boolean)
     : Future[Map[StoreId, List[PendingAllocation]]] =

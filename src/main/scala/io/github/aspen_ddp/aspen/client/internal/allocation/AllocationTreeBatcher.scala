@@ -57,7 +57,7 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
     var failures = 0
     /** The size of the largest batch it may join */
     var limit: Int = maxBatch
-    /** The node the last grouping named for it */
+    /** The node the last grouping that held it named. It can be out of date, which is harmless */
     var node: Option[Node] = None
     /** Cancelled while in a batch: it is not tried again */
     var cancelled = false
@@ -131,21 +131,24 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
           val (named, omitted) = present.partition(e => nodes.contains(e.key))
           named.foreach(e => e.node = nodes.get(e.key))
           omitted.foreach(take)
-          (startable(named), omitted, NotGrouped)
+          (startable(), omitted, NotGrouped)
     batches.foreach: batch =>
       attempt(commit(batch.content)).onComplete(ended(batch, _))
     sendBack(left, cause)
     groupWaiting()
 
-  /** Takes the next batch of each node that has none running, while fewer than `maxNodes` run. `entries` is in arrival
-    * order, which both the nodes and the entries of each batch follow. Needs the lock
+  /** Takes the next batch of each node that has none running, while fewer than `maxNodes` run. Both the nodes and the
+    * entries of each batch go in arrival order. Needs the lock
+    *
+    * It chooses from every waiting entry with a known node, not only those just grouped: a batch that ended during the
+    * grouping freed older entries that the grouping left out, and newer ones must not overtake them
     */
-  private def startable(entries: List[Entry]): List[Batch] =
+  private def startable(): List[Batch] =
     val byNode = mutable.LinkedHashMap[Node, mutable.ListBuffer[Entry]]()
-    for e <- entries; node <- e.node do
+    for e <- waiting.valuesIterator; node <- e.node if !running.contains(node) do
       byNode.getOrElseUpdate(node, mutable.ListBuffer()) += e
     byNode.iterator
-      .filter((node, _) => running.size < maxNodes && !running.contains(node))
+      .takeWhile(_ => running.size < maxNodes)
       .map: (node, candidates) =>
         running += node
         val batch = new Batch(node, oldest(candidates.toList))

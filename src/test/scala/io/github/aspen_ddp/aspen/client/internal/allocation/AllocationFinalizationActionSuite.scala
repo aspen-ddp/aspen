@@ -13,8 +13,9 @@ import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
 import scala.util.Random
 
-/** AllocationFinalizationAction's allocation tree insert, in batches with others. Finalization actions run at least once, possibly long after
-  * their transaction was finalized: a run must succeed whatever became of the object meanwhile.
+/** AllocationFinalizationAction's allocation tree insert, in batches with others. Finalization actions run at least
+  * once, possibly long after their transaction was finalized: a run must succeed whatever became of the object
+  * meanwhile.
   */
 class AllocationFinalizationActionSuite extends IntegrationTestSuite:
 
@@ -184,7 +185,8 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       _ <- removeEntry(node)
       pool <- bootstrapPool
       batch = (node :: ptrs).map(p => key(p) -> p)
-      failed <- within(60.seconds, "the batch")(AllocationFinalizationAction.record(client, pool.allocationTree, batch))
+      failed <- within(60.seconds, "the batch")(AllocationFinalizationAction.record(client, pool.allocationTree, batch,
+                  5.seconds))
       _ <- waitForTransactionsToComplete()
       after <- leaves()
       held <- tree()
@@ -296,6 +298,29 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       failed.values.foreach(_ shouldBe a [ReadTimeout])
       after.get(key(unreadable)) should be (Some(unreadable.toArray.toList))
 
+  // The look for the entries that are there is an untimed read of the tree: made after the commit, it would leave the
+  // recorded entries pending for as long as the tree's pool is silent
+  atest("once its transaction commits, a batch with an unreadable entry waits for no read of the tree"):
+    for
+      ptrs <- unrecorded(3)
+      List(unreadable, recorded, inserted) = ptrs: @unchecked
+      _ <- run(recorded)
+      pool <- bootstrapPool
+      List(node) <- leaves(): @unchecked
+      _ = net.readSilencedObjects = Set(unreadable.id, recorded.id)
+      transaction = holdInsertOf(inserted)
+      batch = AllocationFinalizationAction.record(client, pool.allocationTree, ptrs.map(p => key(p) -> p), 500.millis)
+      _ <- within(60.seconds, "the batch's prepares")(transaction.held)
+      _ = net.readSilencedObjects = Set(unreadable.id, recorded.id, node.id)
+      _ = transaction.release()
+      failed <- within(60.seconds, "the batch")(batch)
+      _ = net.readSilencedObjects = Set()
+      _ <- waitForTransactionsToComplete()
+      held <- tree()
+    yield
+      failed.keySet should be (Set(key(unreadable)))
+      entries(List(recorded, inserted)).toSet.diff(held.toSet) shouldBe empty
+
   atest("entries already recorded are left alone, one with another value is overwritten"):
     for
       ptrs <- unrecorded(40)
@@ -306,7 +331,7 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       List(node) <- leaves(): @unchecked
       audit = new PinAudit(client)
       (failed, reads) <- net.countReads(AllocationFinalizationAction.record(client, pool.allocationTree,
-                           ptrs.map(p => key(p) -> p)))
+                           ptrs.map(p => key(p) -> p), 5.seconds))
       _ <- waitForTransactionsToComplete()
       _ = audit.stop()
       after <- pool.allocationTree.get(key(present.head))

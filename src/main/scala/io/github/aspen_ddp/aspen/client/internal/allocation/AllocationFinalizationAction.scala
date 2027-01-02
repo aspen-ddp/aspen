@@ -58,7 +58,8 @@ object AllocationFinalizationAction extends RegisteredTypeFactory with Finalizat
     *  - the read proves it deleted (`InvalidObject.provesDeletion`): there is nothing to record
     *  - any other read failure, a timeout included: it is not recorded, unless its entry is present
     *
-    * Makes no transaction if nothing is left to insert.
+    * Makes no transaction if nothing is left to insert. The tree is searched for the unread objects' entries before
+    * the insert: that read is untimed, so nothing waits for it once the insert has committed.
     *
     * A read straight after resolution can precede the stores applying the allocation. Its commit voters then answer
     * `AllocationPending`, not `ObjectNotFound`, and the read waits for them to apply it (BaseReadDriver re-reads such
@@ -77,7 +78,7 @@ object AllocationFinalizationAction extends RegisteredTypeFactory with Finalizat
   private[allocation] def record(client: AspenClient,
                                  tree: TieredKeyValueList,
                                  entries: List[(Key, ObjectPointer)],
-                                 readTimeout: FiniteDuration = MetadataReadTimeout): Future[Map[Key, Throwable]] =
+                                 readTimeout: FiniteDuration): Future[Map[Key, Throwable]] =
     given ExecutionContext = client.clientContext
     val reader = client.withReadTimeout(readTimeout)
     for
@@ -86,8 +87,8 @@ object AllocationFinalizationAction extends RegisteredTypeFactory with Finalizat
       live = read.collect { case (key, pointer, Success(state)) => (key, pointer, state.revision) }
       unread = read.collect:
         case (key, pointer, Failure(cause)) if !provesDeletion(cause) => (key, pointer, cause)
-      _ <- if live.isEmpty then Future.unit else insert(client, tree, live)
       present <- presentAmong(tree, unread.map((key, pointer, _) => key -> pointer))
+      _ <- if live.isEmpty then Future.unit else insert(client, tree, live)
     yield
       unread.collect { case (key, _, cause) if !present.contains(key) => key -> cause }.toMap
 

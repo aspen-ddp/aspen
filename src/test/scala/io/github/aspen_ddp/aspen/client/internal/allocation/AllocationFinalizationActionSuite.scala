@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{ExclusiveRevisionLock, Shar
 
 import java.util.UUID
 import scala.concurrent.Future
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.Random
 
 /** AllocationFinalizationAction's allocation tree insert, in batches with others. Finalization actions run at least
@@ -298,6 +298,18 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       failed.values.foreach(_ shouldBe a [ReadTimeout])
       after.get(key(unreadable)) should be (Some(unreadable.toArray.toList))
 
+  /** Records `ptrs`, of which only `inserted` can be read, holding the prepares of the transaction. Yields once they
+    * are held. A loaded machine can time out that read too, and then no transaction is made: records again, with twice
+    * the timeout
+    */
+  private def recordHeld(pool: StoragePool, ptrs: List[KeyValueObjectPointer], inserted: KeyValueObjectPointer,
+                         timeout: FiniteDuration): Future[(HeldPrepares, Future[Map[Key, Throwable]])] =
+    val transaction = holdInsertOf(inserted)
+    val batch = AllocationFinalizationAction.record(client, pool.allocationTree, ptrs.map(p => key(p) -> p), timeout)
+    Future.firstCompletedOf(List(transaction.held.map(_ => true), batch.map(_ => false))).flatMap: held =>
+      if held then Future.successful((transaction, batch))
+      else recordHeld(pool, ptrs, inserted, timeout * 2)
+
   // The look for the entries that are there is an untimed read of the tree: made after the commit, it would leave the
   // recorded entries pending for as long as the tree's pool is silent
   atest("once its transaction commits, a batch with an unreadable entry waits for no read of the tree"):
@@ -308,9 +320,8 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       pool <- bootstrapPool
       List(node) <- leaves(): @unchecked
       _ = net.readSilencedObjects = Set(unreadable.id, recorded.id)
-      transaction = holdInsertOf(inserted)
-      batch = AllocationFinalizationAction.record(client, pool.allocationTree, ptrs.map(p => key(p) -> p), 500.millis)
-      _ <- within(60.seconds, "the batch's prepares")(transaction.held)
+      (transaction, batch) <- within(60.seconds, "the batch's prepares"):
+                                recordHeld(pool, ptrs, inserted, 500.millis)
       _ = net.readSilencedObjects = Set(unreadable.id, recorded.id, node.id)
       _ = transaction.release()
       failed <- within(60.seconds, "the batch")(batch)

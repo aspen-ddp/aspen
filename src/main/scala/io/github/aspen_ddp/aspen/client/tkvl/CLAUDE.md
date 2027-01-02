@@ -276,5 +276,4 @@
   Nodes may split while the list is deleted (or a split be first seen then), so each deletion requires the revision the
   node's link was read at: the head takes over the link of the state deleted, never one read before the node was
   emptied, and a head found linked again is not deleted but walked again. Either omission leaks the split's new nodes
-- TKVL's finalization actions run at once, as every action does: a tier's split actions insert side by side (per-key
-  checks, above), so running them one at a time per tree and tier would only serialize them
+- A tier's split actions insert side by side, under per-key checks (above)

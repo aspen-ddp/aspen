@@ -53,7 +53,7 @@ that arrive during a node's batch form its next one.
 
 The two kinds are not mixed. An insert batch locks its new objects in their own pool, so it needs CRL admission there; a
 removal writes only the tree's pool. Mixed, a removal would wait on admission to the pool whose backlog it is clearing,
-against the rule that finalization depends only upward (`CrlAdmission`).
+although a removal depends only on a higher tier (`CrlAdmission`).
 
 ### 4.2 Grouping
 

@@ -209,9 +209,10 @@ private[aspen] class AllocationTreeBatcher[V](what: String,
       (cancelled, retried.groupBy(_.failures))
     if cancelled.nonEmpty then
       settle(cancelled, Failure(cancellation()))
-    warnOfFailing(retried, cause)
     retried.foreach: (failures, together) =>
       schedule(backoff(failures, cause), () => requeue(together))
+    // Last: an entry's retry never depends on the logging
+    warnOfFailing(retried, cause)
 
   /** Logs the cause if any of the entries, given by their number of failures, has failed `WarnAfter` times */
   private def warnOfFailing(retried: Map[Int, List[Entry]], cause: Throwable): Unit =

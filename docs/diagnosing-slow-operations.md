@@ -131,6 +131,15 @@ Logged at error, at most once per minute per store while a committed transaction
 a finalization action keeps failing, a metadata pool cannot take the marker, or an entry is too large. `others` lists
 up to 10 more, then `and N more`. This is not governed by the threshold.
 
+The actions that record an allocation or a deletion in a pool's allocation tree retry by themselves, so they show here
+with 0 finalizer failures. Their cause is in the next message.
+
+### `Allocation tree <inserts|removals> of pool <pool>: <n> failed 5 times or more and will be tried again. <key> failed <n> times, now with: <error>`
+
+Logged at warning by the host running the actions, at most once a minute per pool and kind, while entries of the pool's
+allocation tree cannot be recorded. Usually the pool holding the tree, or for inserts the objects' own pool, is
+unavailable. Nothing is lost: the transactions stay in the CRL until their entries are recorded.
+
 ### `Abort votes over <ms>ms: <n>. <Reason>: <errors> from <t> transactions on <o> objects (most: <objects>); Collision waits: ...`
 
 Logged at info about once a second while abort votes happen, one per host. Per failed requirement type: error count,

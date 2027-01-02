@@ -19,6 +19,9 @@ class TieredKeyValueListNode(val tkvl: TieredKeyValueList,
 
   def contains(key: Key): Boolean = node.contents.contains(key)
 
+  /** True if this is the node that holds `key` when the tree does */
+  def keyInRange(key: Key): Boolean = node.keyInRange(key)
+
   def keys: Set[Key] = node.contents.keySet
 
   def set(key: Key,

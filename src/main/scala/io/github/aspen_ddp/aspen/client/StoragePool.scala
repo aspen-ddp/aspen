@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.client
 import io.github.aspen_ddp.aspen.client.internal.allocation.AllocationTreeBatcher
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.ida.IDA
+import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 
 trait StoragePool:
@@ -29,6 +30,9 @@ trait StoragePool:
   def allocator: ObjectAllocator
 
   private[aspen] def allocationTree: TieredKeyValueList
+
+  /** Inserts the entries of allocated objects into `allocationTree`, in batches (AllocationFinalizationAction) */
+  private[aspen] def allocationTreeInserts: AllocationTreeBatcher[ObjectPointer]
 
   /** Removes the entries of deleted objects from `allocationTree`, in batches (DeletionFinalizationAction) */
   private[aspen] def allocationTreeRemovals: AllocationTreeBatcher[Unit]

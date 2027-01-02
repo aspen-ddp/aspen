@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.aspen.client.internal.allocation
 
-import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.{HeldPrepares, IntegrationTestSuite, PinAudit}
+import io.github.aspen_ddp.aspen.client.{ReadTimeout, StoragePool, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.network.{TxMessage, TxPrepare, TxResolved}
@@ -9,8 +10,10 @@ import io.github.aspen_ddp.aspen.common.transaction.{ExclusiveRevisionLock, Shar
 
 import java.util.UUID
 import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
+import scala.util.Random
 
-/** AllocationFinalizationAction's allocation tree insert. Finalization actions run at least once, possibly long after
+/** AllocationFinalizationAction's allocation tree insert, in batches with others. Finalization actions run at least once, possibly long after
   * their transaction was finalized: a run must succeed whatever became of the object meanwhile.
   */
 class AllocationFinalizationActionSuite extends IntegrationTestSuite:
@@ -42,7 +45,7 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
     val action = new AllocationFinalizationAction(client, txdFor(ptr), ptr)
     action.execute()
     for
-      _ <- action.complete
+      _ <- within(60.seconds, "the action")(action.complete)
       _ <- waitForTransactionsToComplete()
     yield ()
 
@@ -60,6 +63,309 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
              client.getStoragePool(ptr.poolId).flatMap(_.allocationTree.delete(Key(ptr.id.toBytes)))
       _ <- waitForTransactionsToComplete()
     yield ()
+
+  private def key(ptr: KeyValueObjectPointer): Key = Key(ptr.id.toBytes)
+
+  private def bootstrapPool: Future[StoragePool] = client.getStoragePool(Radicle.poolId)
+
+  /** Live objects with no entry in the allocation tree, as if their actions had not run yet */
+  private def unrecorded(count: Int): Future[List[KeyValueObjectPointer]] =
+    for
+      pool <- bootstrapPool
+      ptrs <- client.transactUntilSuccessful(allocateIn(pool, count))
+      _ <- waitForTransactionsToComplete()
+      _ <- write(Nil, ptrs.map(key))
+    yield ptrs
+
+  private def allocateIn(pool: StoragePool, count: Int)(tx: Transaction): Future[List[KeyValueObjectPointer]] =
+    given Transaction = tx
+    tx.replaySafe("test")
+    val allocator = new PoolObjectAllocator(client, pool)
+    Future.sequence(List.fill(count)(allocator.allocateKeyValueObject(Map(Key(1) -> Value(Array[Byte](1))))))
+
+  private def write(inserts: List[(Key, Array[Byte])], deletes: List[Key]): Future[Unit] =
+    for
+      pool <- bootstrapPool
+      _ <- client.transactUntilSuccessful: tx =>
+             given Transaction = tx
+             tx.replaySafe("test")
+             pool.allocationTree.prepareUpdates(inserts.map((k, v) => TKVLInsert(k, Value(v))), deletes)
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  private def delete(ptr: KeyValueObjectPointer): Future[Unit] =
+    client.transactUntilSuccessful: tx =>
+      client.read(ptr).map(s => tx.setRefcount(ptr, s.refcount, s.refcount.setCount(0)))
+
+  private def started(ptr: KeyValueObjectPointer): AllocationFinalizationAction =
+    val action = new AllocationFinalizationAction(client, txdFor(ptr), ptr)
+    action.execute()
+    action
+
+  private def allComplete(actions: List[AllocationFinalizationAction]): Future[Unit] =
+    within(60.seconds, "the actions")(Future.sequence(actions.map(_.complete)).map(_ => ()))
+
+  /** Runs an action for each of `ptrs`, all at once */
+  private def runAll(ptrs: List[KeyValueObjectPointer]): Future[Unit] =
+    for
+      _ <- allComplete(ptrs.map(started))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  /** The whole tree, as the keys it holds and the values that are object pointers' */
+  private def tree(): Future[Map[Key, List[Byte]]] =
+    bootstrapPool.flatMap(_.allocationTree.foldLeft(Map[Key, List[Byte]]()): (found, contents) =>
+      found ++ contents.view.mapValues(_.value.bytes.toList))
+
+  private def entries(ptrs: List[KeyValueObjectPointer]): Map[Key, List[Byte]] =
+    ptrs.map(p => key(p) -> p.toArray.toList).toMap
+
+  /** The tier-0 nodes of the tree */
+  private def leaves(): Future[List[KeyValueObjectPointer]] =
+    var found = List[KeyValueObjectPointer]()
+    for
+      pool <- bootstrapPool
+      _ <- pool.allocationTree.foreachNode: (tier, node) =>
+             if tier == 0 then found = node :: found
+             Future.unit
+    yield found.reverse
+
+  /** Leaves a few KiB of the tree's only node free, room for some 100 entries. Yields the keys written */
+  private def fillNode(): Future[Set[Key]] =
+    for
+      pool <- bootstrapPool
+      size <- pool.allocationTree.leafNodeSize
+      // An entry takes up to 64 bytes beside its value
+      (large, room) = (32 * 1024, size - 8 * 1024)
+      sizes = room % (large + 64) :: List.fill(room / (large + 64))(large)
+      filler = sizes.map(n => Key(UUID.randomUUID()) -> new Array[Byte](n))
+      _ <- write(filler, Nil)
+    yield filler.map(_._1).toSet
+
+  private def locks(audit: PinAudit, ptr: KeyValueObjectPointer): Int =
+    audit.built.count(_.description.requirements.exists:
+      case SharedRevisionLock(p, _) => p.id == ptr.id
+      case _ => false)
+
+  /** Holds back the first transaction that records `ptr` */
+  private def holdInsertOf(ptr: KeyValueObjectPointer): HeldPrepares =
+    HeldPrepares(net)(_.txd.requirements.exists:
+      case SharedRevisionLock(p, _) => p.id == ptr.id
+      case _ => false)
+
+  atest("a burst of inserts shares transactions, splits a full node, and records every object"):
+    for
+      ptrs <- unrecorded(250)
+      _ <- fillNode()
+      before <- leaves()
+      audit = new PinAudit(client)
+      _ <- runAll(ptrs)
+      _ = audit.stop()
+      after <- leaves()
+      held <- tree()
+    yield
+      // One for the first entry and ceil(249 / 64) for the rest, unless some are retried
+      audit.replaySafeWith(reason).size should (be >= 5 and be <= 30)
+      before.size should be (1)
+      after.size should be > 1
+      entries(ptrs).toSet.diff(held.toSet) shouldBe empty
+      audit.unpinned shouldBe empty
+
+  // The node's entry is its own: the batch updates the node, so it cannot also lock it
+  atest("a batch that updates or splits the tree node that one of its entries is for records it"):
+    for
+      List(node) <- leaves(): @unchecked
+      _ <- removeEntry(node)
+      _ <- run(node)
+      alone <- entry(node)
+      ptrs <- unrecorded(200)
+      _ <- fillNode()
+      List(full) <- leaves(): @unchecked
+      _ <- removeEntry(node)
+      pool <- bootstrapPool
+      batch = (node :: ptrs).map(p => key(p) -> p)
+      failed <- within(60.seconds, "the batch")(AllocationFinalizationAction.record(client, pool.allocationTree, batch))
+      _ <- waitForTransactionsToComplete()
+      after <- leaves()
+      held <- tree()
+    yield
+      alone should be (Some(node.toArray.toList))
+      full should be (node)
+      failed shouldBe empty
+      after.size should be > 1
+      entries(node :: ptrs).toSet.diff(held.toSet) shouldBe empty
+
+  atest("a batch whose keys are in several nodes records them all"):
+    for
+      _ <- write(List.fill(24)(Key(UUID.randomUUID()) -> new Array[Byte](128 * 1024)), Nil)
+      nodes <- leaves()
+      // Tree nodes other than the first are allocated objects too, and may lie in one another
+      _ <- write(Nil, nodes.map(key))
+      ptrs <- unrecorded(30)
+      _ <- runAll(nodes ::: ptrs)
+      held <- tree()
+    yield
+      nodes.size should be > 1
+      entries(nodes ::: ptrs).toSet.diff(held.toSet) shouldBe empty
+
+  atest("an object deleted before its batch gets no entry, and the others are recorded"):
+    for
+      ptrs <- unrecorded(12)
+      (deleted, live) = ptrs.splitAt(4)
+      _ <- Future.sequence(deleted.map(delete))
+      _ <- waitForTransactionsToComplete()
+      audit = new PinAudit(client)
+      _ <- runAll(ptrs)
+      _ = audit.stop()
+      held <- tree()
+    yield
+      held.view.filterKeys(ptrs.map(key).toSet).toMap should be (entries(live))
+      deleted.map(locks(audit, _)).sum should be (0)
+
+  atest("an object deleted during its batch gets no entry, and the others are recorded"):
+    for
+      ptrs <- unrecorded(12)
+      victim = ptrs(5)
+      audit = new PinAudit(client)
+      transaction = holdInsertOf(victim)
+      actions = ptrs.map(started)
+      _ <- within(60.seconds, "the batch's prepares")(transaction.held)
+      _ <- delete(victim)
+      _ = transaction.release()
+      _ <- allComplete(actions)
+      _ <- waitForTransactionsToComplete()
+      _ = audit.stop()
+      held <- tree()
+    yield
+      held.view.filterKeys(ptrs.map(key).toSet).toMap should be (entries(ptrs.filterNot(_ == victim)))
+      locks(audit, victim) should be (1)
+      audit.unpinned shouldBe empty
+
+  atest("an object updated during its batch fails the batch, and all its entries are recorded in the end"):
+    for
+      ptrs <- unrecorded(12)
+      updated = ptrs(5)
+      before <- client.read(updated)
+      audit = new PinAudit(client)
+      transaction = holdInsertOf(updated)
+      actions = ptrs.map(started)
+      _ <- within(60.seconds, "the batch's prepares")(transaction.held)
+      tx = client.newTransaction()
+      _ = tx.update(updated, Some(before.revision), None, Nil, List(Insert(Key(2), Array[Byte](2))))
+      _ <- tx.commit()
+      early = actions(5).complete.isCompleted
+      _ = transaction.release()
+      _ <- allComplete(actions)
+      _ <- waitForTransactionsToComplete()
+      _ = audit.stop()
+      after <- client.read(updated)
+      held <- tree()
+    yield
+      early should be (false)
+      entries(ptrs).toSet.diff(held.toSet) shouldBe empty
+      locks(audit, updated) should be >= 2
+      audit.built.flatMap(_.description.requirements) should contain (SharedRevisionLock(updated, after.revision))
+
+  // A read does not fail while the object's stores are silent or have yet to apply its allocation: it must not hold up
+  // the others for as long. A loaded machine can time out other reads too, which are then tried again
+  atest("an object whose metadata cannot be read waits alone, and is recorded once it can be"):
+    for
+      ptrs <- unrecorded(12)
+      unreadable :: recorded :: others = ptrs: @unchecked
+      _ <- run(recorded)
+      pool <- bootstrapPool
+      batcher = AllocationFinalizationAction.batcher(client, pool.allocationTree, 300.millis)
+      _ = net.readSilencedObjects = Set(unreadable.id, recorded.id)
+      waiting = batcher.add(key(unreadable), unreadable)
+      rest = (recorded :: others).map(p => batcher.add(key(p), p).complete)
+      // The entry that is there needs no read of its object
+      _ <- within(60.seconds, "the other entries")(Future.sequence(rest))
+      early = waiting.complete.isCompleted
+      during <- tree()
+      failed <- AllocationFinalizationAction.record(client, pool.allocationTree,
+                  List(unreadable, recorded).map(p => key(p) -> p), 50.millis)
+      _ = net.readSilencedObjects = Set()
+      _ <- within(60.seconds, "the entry that waited")(waiting.complete)
+      _ <- waitForTransactionsToComplete()
+      after <- tree()
+    yield
+      early should be (false)
+      entries(recorded :: others).toSet.diff(during.toSet) shouldBe empty
+      during.keySet should not contain key(unreadable)
+      failed.keySet should be (Set(key(unreadable)))
+      failed.values.foreach(_ shouldBe a [ReadTimeout])
+      after.get(key(unreadable)) should be (Some(unreadable.toArray.toList))
+
+  atest("entries already recorded are left alone, one with another value is overwritten"):
+    for
+      ptrs <- unrecorded(40)
+      (present, rest) = ptrs.splitAt(30)
+      _ <- write(present.map(p => key(p) -> p.toArray) ::: List(key(rest.head) -> Array[Byte](1)), Nil)
+      pool <- bootstrapPool
+      before <- pool.allocationTree.get(key(present.head))
+      List(node) <- leaves(): @unchecked
+      audit = new PinAudit(client)
+      (failed, reads) <- net.countReads(AllocationFinalizationAction.record(client, pool.allocationTree,
+                           ptrs.map(p => key(p) -> p)))
+      _ <- waitForTransactionsToComplete()
+      _ = audit.stop()
+      after <- pool.allocationTree.get(key(present.head))
+      held <- tree()
+    yield
+      failed shouldBe empty
+      entries(ptrs).toSet.diff(held.toSet) shouldBe empty
+      present.map(locks(audit, _)).sum should be (0)
+      rest.map(locks(audit, _)) should be (rest.map(_ => 1))
+      after.map(_.revision) should be (before.map(_.revision))
+      reads.getOrElse(node.id, 0) should (be >= 1 and be <= 4)
+
+  atest("a batch whose entries are all recorded or deleted makes no transaction"):
+    for
+      ptrs <- unrecorded(20)
+      (present, deleted) = ptrs.splitAt(10)
+      _ <- write(present.map(p => key(p) -> p.toArray), Nil)
+      _ <- Future.sequence(deleted.map(delete))
+      _ <- waitForTransactionsToComplete()
+      audit = new PinAudit(client)
+      _ <- runAll(ptrs)
+      _ <- runAll(deleted)
+      _ = audit.stop()
+      held <- tree()
+    yield
+      audit.builtExceptMarks shouldBe empty
+      held.view.filterKeys(ptrs.map(key).toSet).toMap should be (entries(present))
+
+  // Through the actions that the transactions' own finalizers run. Objects are deleted at any point of their insert's
+  // life: before its batch, during it and after it. The tree starts nearly full, so it splits on the way
+  atest("randomized: concurrent allocations and deletions leave exactly the live objects in the tree"):
+    val seed = 20270101L
+    /** One of several that run at once: allocates a few objects, then deletes some of its own, and again */
+    def worker(pool: StoragePool, rand: Random, rounds: Int, live: List[KeyValueObjectPointer])
+    : Future[List[KeyValueObjectPointer]] =
+      if rounds == 0 then Future.successful(live)
+      else
+        for
+          allocated <- client.transactUntilSuccessful(allocateIn(pool, 1 + rand.nextInt(6)))
+          _ <- (0 until rand.nextInt(20)).foldLeft(Future.unit)((previous, _) => previous.map(_ => handleEvents()))
+          (deleted, kept) = (allocated ::: live).partition(_ => rand.nextInt(3) == 0)
+          _ <- Future.sequence(deleted.map(delete))
+          left <- worker(pool, rand, rounds - 1, kept)
+        yield left
+    for
+      filler <- fillNode()
+      pool <- bootstrapPool
+      lives <- within(90.seconds, "the workers")(
+                 Future.sequence((1 to 24).toList.map(i => worker(pool, new Random(seed + i), 6, Nil))))
+      _ <- waitForTransactionsToComplete()
+      nodes <- leaves()
+      held <- tree()
+    yield
+      val stored = net.stores.flatMap(_.m.valuesIterator.filter(_.metadata.refcount.count > 0).map(_.objectId)).toSet
+      withClue(s"seed $seed: "):
+        nodes.size should be > 1
+        lives.flatten.map(_.id).toSet.diff(stored) shouldBe empty
+        entries(lives.flatten).toSet.diff(held.toSet) shouldBe empty
+        (held.keySet -- filler) should be (stored.map(id => Key(id.toBytes)))
 
   atest("an allocation FA run a second time after the first committed completes without change"):
     for

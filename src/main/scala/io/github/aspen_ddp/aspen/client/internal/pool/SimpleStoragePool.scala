@@ -1,11 +1,12 @@
 package io.github.aspen_ddp.aspen.client.internal.pool
 
-import io.github.aspen_ddp.aspen.client.internal.allocation.{AllocationTreeBatcher, DeletionFinalizationAction, PoolObjectAllocator}
+import io.github.aspen_ddp.aspen.client.internal.allocation.{AllocationFinalizationAction, AllocationTreeBatcher,
+                                                                    DeletionFinalizationAction, PoolObjectAllocator}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, PoolObjectAllocatorId, StoragePool, StoragePoolAllocationStrategy}
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.metadata.StoragePoolState
-import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
+import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
@@ -34,6 +35,9 @@ class SimpleStoragePool(val client: AspenClient,
   val allocationTree: TieredKeyValueList = new TieredKeyValueList(client,
     new KVObjectRootManager(client, StoragePoolState.AllocationTreeKey, kvos.pointer))
   
+  private[aspen] val allocationTreeInserts: AllocationTreeBatcher[ObjectPointer] =
+    AllocationFinalizationAction.batcher(client, allocationTree)
+
   private[aspen] val allocationTreeRemovals: AllocationTreeBatcher[Unit] =
     DeletionFinalizationAction.batcher(client, allocationTree)
 

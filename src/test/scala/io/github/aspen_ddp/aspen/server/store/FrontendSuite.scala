@@ -7255,6 +7255,43 @@ class FrontendSuite extends AnyFunSuite with Matchers {
     bootCrl.txSaved shouldBe true
   }
 
+  /** A transaction as an allocation tree insert is: it locks an object of the store's pool, and updates and allocates
+    * tree nodes in another pool */
+  def insertTxd(txid: TransactionId): TransactionDescription =
+    val treePool = PoolId(new UUID(0, 4242))
+    val node = DataObjectPointer(ObjectId(new UUID(0, 4243)), treePool, Array[Byte]())
+    val newNode = DataObjectPointer(ObjectId(new UUID(0, 4244)), treePool, Array[Byte]())
+    ledTxd(txid, List(overwrite(node), RefcountUpdate(newNode, ObjectRefcount(0, 0), ObjectRefcount(1, 1)),
+      SharedRevisionLock(op1, rev0))).copy(poolIDAMap = Map(poolId -> ida, treePool -> ida),
+        allocatingObjects = Set(newNode.id))
+
+  // cross-document-review 3: the allocations that fill a lane drain only once their allocation tree inserts commit,
+  // and an insert locks the new objects at the same stores
+  for tier <- List(AdmissionTier.Data, AdmissionTier.Metadata) do
+    test(s"past the $tier lane a store admits a transaction that only locks objects there, up to a higher ceiling") {
+      val admission = new CrlAdmission(1024 * 1024)
+      admission.charge(admission.ceiling(tier))
+      val crl = new TestCrl
+      val (store, _, _) = admissionStore(admission, crl, tier)
+
+      store.frontend.admitPrepare(dataPrepare(ledTxd(txid1, List(overwrite(op1))))) shouldBe PrepareAdmission.Full
+      // It changes an object here beside the one it locks
+      val mixed = dataPrepare(ledTxd(txid1, List(overwrite(op1), SharedRevisionLock(fencePtr, rev0))))
+      store.frontend.admitPrepare(mixed) shouldBe PrepareAdmission.Full
+      val insert = mkPrepare(insertTxd(txid2), fromClient = true)
+      // Object data has no place in it here
+      val withData = insert.copy(objectUpdates = List(ObjectUpdate(oid1, DataBuffer(Array[Byte](1)))))
+      store.frontend.admitPrepare(withData) shouldBe PrepareAdmission.Full
+
+      store.receiveTransactionMessage(insert)
+      store.frontend.transactions.keySet shouldBe Set(txid2)
+      crl.txSaved shouldBe true
+      admission.admittedBytes shouldBe admission.ceiling(tier) + admissionBytes(insert)
+
+      admission.charge(admission.ceiling(tier, lockOnly = true) - admission.admittedBytes)
+      store.frontend.admitPrepare(mkPrepare(insertTxd(txid3), fromClient = true)) shouldBe PrepareAdmission.Full
+    }
+
   test("a stub write is not subject to CrlAdmission backpressure") {
     val admission = new CrlAdmission(100)
     admission.tryAdmit(100) shouldBe true

@@ -547,26 +547,34 @@ store config at creation (`AdmissionTier`, `CrlAdmission.ceiling`): a device adm
 below 3/4 of its limit `L` (crash-recovery-log.md section 6; it rises with each CRL growth), a metadata-pool one below
 7/8 `L`, a bootstrap-pool one up to `L`. A data transaction's marker batch writes trees in a metadata pool, a metadata
 transaction's in the bootstrap pool, and the bootstrap pool's own tree writes track nothing
-(`MissedUpdateFinalizationAction.limitTracking`). So each higher tier keeps about `L/8` of headroom on every device, and
-lower-tier load cannot prevent the part of a transaction's finalization that depends upward. An AllocationTree insert
-also depends on its own tier: it holds a shared lock on each new object, so that object's own pool must admit it, in the
-lane of the allocating transactions (`StoreAdmission.check` exempts no lock-only store). `TxFinalized` is a message and
-never admitted. Charges made without a check (one transaction crossing its ceiling, data arriving after admission,
-records recovered at load, applied stubs) are bounded by the transactions already admitted, plus 41 bytes per unoffset
-stub (crash-recovery-log.md, Lemma C), and one transaction's bytes on a store by `maxTransactionBytes`, past which its
-prepare is dropped (crash-recovery-log.md section 6, Oversized). The limit charges the rotations' evacuation headers, so
-live bytes within it always leave room for them, at every stream and ring size (crash-recovery-log.md 6.1, "The limit").
-The device reconciler's leftover drop (`DeviceReconciler.dropLeftoverCrlState`) releases only the charge retained for
-the store when it was issued, and only if it is unchanged when the drop completes, so a store landing meanwhile keeps
-its loaded state counted until its recovery counts it (crash-recovery-log.md 3.5). What can still fill a lane is the
-tier's own traffic, including same-tier finalizers (TKVL split, join, tail removal, and AllocationTree inserts). That is
-ordinary back-pressure while the lane also holds transactions that can finalize without the tier. Residual: if committed
-transactions that wait for same-tier finalizers (all of them, in the bootstrap pool, which has no tier above) fill the
-lane by themselves, allocating ones say, on more than `w - t` of a pool's stores, and their CRLs cannot grow
-(crash-recovery-log.md 5.11), the finalizers' transactions are dropped as `Full` and nothing drains. A restart does not
-help, as it counts the recovered transactions again; only letting the CRL grow does (a higher `crl-max-streams`, free
-space). Inserts go in batches, one transaction to a tree node for up to 64 objects, so an allocation backlog that fills
-a lane is unlikely, not impossible. Data-only devices give up a quarter of their headroom (Backlog.txt).
+(`MissedUpdateFinalizationAction.limitTracking`). So each higher tier keeps headroom on every device, and lower-tier
+load cannot prevent the part of a transaction's finalization that depends upward. An AllocationTree insert also depends
+on its own tier: it holds a shared lock on each new object, so that object's own pool must admit it, in the lane of the
+allocating transactions. So a store admits a transaction that only locks objects there, and brings it no object data, up
+to a higher ceiling (`AdmissionTier.lockOnlyReserve`, `StoreAdmission.check`): 13/16 `L` in a data pool, 15/16 `L` in a
+metadata pool. Allocations, which change objects at the store, stop at the lane's ceiling, so they leave `L/16` for the
+inserts, whose tree writes are a tier up; and `L/16` stays between a tier's lock-only ceiling and the next tier's
+ceiling. An insert whose tree node splits allocates the new node in the tree's pool, a tier up, so its own finalization
+depends only upward. `TxFinalized` is a message and never admitted. Charges made without a check (one transaction
+crossing its ceiling, data arriving after admission, records recovered at load, applied stubs) are bounded by the
+transactions already admitted, plus 41 bytes per unoffset stub (crash-recovery-log.md, Lemma C), and one transaction's
+bytes on a store by `maxTransactionBytes`, past which its prepare is dropped (crash-recovery-log.md section 6,
+Oversized). The limit charges the rotations' evacuation headers, so live bytes within it always leave room for them, at
+every stream and ring size (crash-recovery-log.md 6.1, "The limit"). The device reconciler's leftover drop
+(`DeviceReconciler.dropLeftoverCrlState`) releases only the charge retained for the store when it was issued, and only
+if it is unchanged when the drop completes, so a store landing meanwhile keeps its loaded state counted until its
+recovery counts it (crash-recovery-log.md 3.5). What can still fill a lane is the tier's own traffic, including
+same-tier finalizers (TKVL split, join, tail removal). That is ordinary back-pressure while the lane also holds
+transactions that can finalize without the tier. Residual: if committed transactions that wait for same-tier finalizers
+(all of them, in the bootstrap pool, which has no tier above and whose AllocationTree inserts write the pool itself)
+fill the lane by themselves on more than `w - t` of a pool's stores, and their CRLs cannot grow (crash-recovery-log.md
+5.11), the finalizers' transactions are dropped as `Full` and nothing drains. A restart does not help, as it counts the
+recovered transactions again; only letting the CRL grow does (a higher `crl-max-streams`, free space). The same holds
+for AllocationTree inserts outside the bootstrap pool only if the room above the lane fills too: with lock-only
+transactions that wait for same-tier finalizers themselves (each locks in one pool and allocates in another of the same
+tier, with stores of both on the device), or with one transaction that crossed the lane's ceiling by more than `L/16`
+(at most 32 MiB, which `L/16` exceeds at the default growth cap of 20 streams). Data-only devices give up a quarter of
+their headroom (Backlog.txt).
 
 **State kept outside admission's turnover.** A transaction's CRL state kept for a failed backend commit stays charged
 for the life of the loaded store. A store whose duplicate copies the device load retired (`DeviceDiscovery.retireDuplicates`)

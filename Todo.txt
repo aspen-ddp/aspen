@@ -2,11 +2,6 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Let allocation tree inserts through a full CRL lane. An insert batch locks its new objects in their own pool, so it needs
-CRL admission in the lane that allocations fill. If committed allocations alone fill a lane while the CRL is at its growth
-cap, their inserts are refused, nothing drains, and a restart does not help (found 2027-01-01 by review, never seen; see
-CrlAdmission's residuals). Possible solution: admit transactions that only lock objects at a store up to a higher ceiling.
-
 Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
 The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then

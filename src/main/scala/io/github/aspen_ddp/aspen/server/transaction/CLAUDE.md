@@ -78,7 +78,8 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   CRL admission is the back-pressure on the backlog of entries waiting in a batcher. A batcher serves one pool and kind,
   so an entry never waits behind one of another pool's tree, nor a removal behind an insert. A removal writes only the
   tree, a tier up. An insert also locks its new objects, so their own pool's stores must admit it, in the lane of the
-  transactions it finalizes: it depends on its own tier too (`CrlAdmission`, Residual)
+  transactions it finalizes. They admit a transaction that only locks objects there past the lane's ceiling, so the
+  backlog cannot shut out the inserts that clear it, except in the bootstrap pool (`CrlAdmission`, Lanes and Residual)
 - Stall alarm (paxos-transactions 7.7): a committed transaction its driver has not finalized `FinalizationStallAfter`
   (60 s) after resolving it is a stall (`TransactionDriver.finalizationStall`; `Store.stalledFinalizations` is the
   metric). Each store logs one `FINALIZATION STALLED` error line a minute while it has any (`FinalizationStallReport`).

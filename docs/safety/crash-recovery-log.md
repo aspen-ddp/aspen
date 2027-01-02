@@ -814,7 +814,9 @@ cannot discharge. W1-W6 and S1 are SimpleCRL's, A1-A4 the Frontend's and the sto
   while the total is below its store's tier ceiling (`AdmissionTier`, the store's pool's, persisted in its StoreConfig):
   3/4 of the limit for data pools, 7/8 for metadata pools, the whole limit for the bootstrap pool. A data transaction's
   finalization writes trees in a metadata pool, and a metadata transaction's in the bootstrap pool, so lower-tier load
-  never takes the headroom a higher tier's finalization needs (cross-document-review.md). It charges the description,
+  never takes the headroom a higher tier's finalization needs (cross-document-review.md). A transaction that only locks
+  objects at the store, and brings no object data, has a higher ceiling, 13/16 for data pools and 15/16 for metadata
+  pools: an AllocationTree insert is one at the stores of the objects it records. It charges the description,
   object data and static record (`63 + 30 per update` + data). Otherwise the prepare is dropped silently
   (`Store.receiveTransactionMessage`) and the client retransmits. The check is against the total before the
   admission, so one admission may cross the ceiling by its own size, at most `T`.
@@ -1344,9 +1346,9 @@ entry larger than a stream is still refused at `writeHead`'s `require`, which on
   floor, `crl-min-free-percent`), it stays offline, warned once a minute, until space is freed or an operator acts; it
   is not rebuilt. The same holds once the growth thread has died (5.11), until the CRL is reopened.
 - Admission lanes reserve a quarter of the limit on devices with only data stores (Backlog.txt, "CRL admission lanes
-  waste headroom on data-only devices"); same-tier finalizers (TKVL split, join, tail removal, and AllocationTree
-  inserts, which lock the new objects in their own pool) still compete with their tier's traffic, and can stall for good
-  if the transactions waiting for them fill the lane of a CRL that cannot grow (cross-document-review.md 3).
+  waste headroom on data-only devices"); same-tier finalizers (TKVL split, join, tail removal, and the bootstrap
+  pool's AllocationTree inserts) still compete with their tier's traffic, and can stall for good if the transactions
+  waiting for them fill the lane of a CRL that cannot grow (cross-document-review.md 3).
 
 ---
 

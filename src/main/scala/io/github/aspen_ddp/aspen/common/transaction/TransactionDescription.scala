@@ -94,6 +94,12 @@ final case class TransactionDescription (
       case _ => false
     locks.map(_.objectPointer.id).toSet -- changes.map(_.objectPointer.id)
 
+  /** Whether the transaction locks objects of the pool and changes none there */
+  def locksOnlyIn(poolId: PoolId): Boolean =
+    val lockOnly = lockOnlyObjects
+    val here = allReferencedObjectsSet.filter(_.poolId == poolId)
+    here.nonEmpty && here.forall(p => lockOnly.contains(p.id))
+
   def primaryObjectDataStores: Set[StoreId] =
     (0 until primaryObjectIDA.width).map(i => StoreId(primaryObject.poolId, i.toByte)).toSet
 

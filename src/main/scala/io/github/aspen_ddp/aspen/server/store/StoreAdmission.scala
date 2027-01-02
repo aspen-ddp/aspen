@@ -54,8 +54,9 @@ final class StoreAdmission(storeId: StoreId,
     * answers with its outcome (Tx.stateDeleted, A4). So is one finalized in the status cache, which is answered from
     * the cache and never reaches the CRL. Any other is counted for its description, object data and CRL record, and
     * admitted only while the device's admission is below this store's tier's ceiling (CrlAdmission lanes: a metadata
-    * or bootstrap store keeps room for the marker batches data transactions finalize with). The status cache is
-    * host-wide, so a transaction merely started on another store is not known here.
+    * or bootstrap store keeps room for the marker batches data transactions finalize with), or its higher one for a
+    * transaction that only locks objects here (an allocation tree insert, which the lane's allocations wait for). The
+    * status cache is host-wide, so a transaction merely started on another store is not known here.
     *
     * Oversized: the transaction's counted bytes, with data already counted for an admitted one, would exceed
     * `maxTransactionBytes`: the device CRL's `crl.maxTransactionBytes` (saving more would kill the CRL,
@@ -88,18 +89,26 @@ final class StoreAdmission(storeId: StoreId,
           PrepareAdmission.Full
       case None if holdsTx(txid) || statusCache.getStatus(txid).exists(_.finalized) =>
         PrepareAdmission.Admitted
-      // Checked before serializing: a prepare that will be dropped costs nothing more
-      case None if admission.full(tier) => PrepareAdmission.Full
       case None =>
-        val stxd = m.txd.serialize()
-        val bytes = SizeLimits.storeTransactionBytes(stxd.size, m.objectUpdates.iterator.map(_.data.size.toLong))
-        if bytes > maxTransactionBytes then
-          oversized(txid, bytes)
-        else if admission.tryAdmit(bytes, tier) then
-          admitted(txid) = new Admitted(bytes, m.objectUpdates.iterator.map(_.objectId).toSet, Some(stxd))
-          PrepareAdmission.Admitted
-        else
+        // Looked at only once the lane is full
+        val lockOnly = admission.full(tier) && m.objectUpdates.isEmpty && m.txd.locksOnlyIn(storeId.poolId)
+        // Checked before serializing: a prepare that will be dropped costs little more
+        if admission.full(tier, lockOnly) then
           PrepareAdmission.Full
+        else
+          admitNew(m, lockOnly)
+
+  private def admitNew(m: TxPrepare, lockOnly: Boolean): PrepareAdmission =
+    val txid = m.txd.transactionId
+    val stxd = m.txd.serialize()
+    val bytes = SizeLimits.storeTransactionBytes(stxd.size, m.objectUpdates.iterator.map(_.data.size.toLong))
+    if bytes > maxTransactionBytes then
+      oversized(txid, bytes)
+    else if admission.tryAdmit(bytes, tier, lockOnly) then
+      admitted(txid) = new Admitted(bytes, m.objectUpdates.iterator.map(_.objectId).toSet, Some(stxd))
+      PrepareAdmission.Admitted
+    else
+      PrepareAdmission.Full
 
   /** The most CRL bytes one transaction may hold here: the device CRL's bound, at most the per-store cap */
   private def maxTransactionBytes: Long = crl.maxTransactionBytes.min(SizeLimits.MaxStoreTransactionBytes)

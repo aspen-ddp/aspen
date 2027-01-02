@@ -37,12 +37,18 @@ import scala.annotation.tailrec
   * shared device never takes the headroom a higher tier's finalization needs. The tier is the receiving store's own
   * pool's, so nothing in the description is trusted for it.
   *
+  * Allocation tree inserts depend on their own tier too: they lock the new objects in their own pool, whose lane the
+  * allocations waiting for them may have filled. So a transaction that only locks objects at a store (`lockOnly`) is
+  * admitted there up to a higher ceiling, halfway to the next tier's: 13/16 of the limit for data pools, 15/16 for
+  * metadata pools. What an insert writes, the tree, is a tier up.
+  *
   * Residual: finalizers that need their own tier can stall if that tier's traffic fills its lane on more devices than
-  * the pool's write threshold leaves spare. They are the TKVL split, join and tail removal, and the allocation tree
-  * inserts, which also lock the new objects in their own pool (a lock-only store admits a transaction as any other).
-  * The bootstrap pool has no tier above, so there it is all of them. If committed transactions that wait for such
-  * finalizers fill the lane by themselves and the CRL is at its growth cap, nothing drains the lane, and a restart
-  * counts them again. Only a higher cap (`crl-max-streams`) helps.
+  * the pool's write threshold leaves spare. They are the TKVL split, join and tail removal. The bootstrap pool has no
+  * tier above and holds its own allocation tree, so there it is all of them. An allocation tree insert can still stall
+  * if lock-only transactions fill the room above the lane while they wait for such finalizers themselves, as ones that
+  * lock in one pool and allocate in another of the same tier on the same device do. If committed transactions that wait
+  * for such finalizers fill the lane by themselves and the CRL is at its growth cap, nothing drains the lane, and a
+  * restart counts them again. Only a higher cap (`crl-max-streams`) helps.
   */
 final class CrlAdmission(initialLimitBytes: Long):
   private val total = new AtomicLong(0)
@@ -56,28 +62,32 @@ final class CrlAdmission(initialLimitBytes: Long):
   def raiseLimit(bytes: Long): Unit =
     limit.accumulateAndGet(bytes, math.max(_, _))
 
-  /** The total below which a new transaction of `tier` is admitted */
-  def ceiling(tier: AdmissionTier): Long =
+  /** The total below which a new transaction of `tier` is admitted
+    *
+    * @param lockOnly the transaction only locks objects at the store */
+  def ceiling(tier: AdmissionTier, lockOnly: Boolean = false): Long =
     val l = limitBytes
-    l - tier.reserveParts * (l / tier.reserveDivisor)
+    val reserved = if lockOnly then tier.lockOnlyReserve else tier.reserve
+    l - reserved * (l / AdmissionTier.Parts)
 
   /** Admits `bytes` if the total admitted is below the ceiling of `tier` */
   @tailrec
-  def tryAdmit(bytes: Long, tier: AdmissionTier = AdmissionTier.Bootstrap): Boolean =
+  def tryAdmit(bytes: Long, tier: AdmissionTier = AdmissionTier.Bootstrap, lockOnly: Boolean = false): Boolean =
     val current = total.get
-    if current >= ceiling(tier) then
+    if current >= ceiling(tier, lockOnly) then
       false
     else if total.compareAndSet(current, current + bytes) then
       true
     else
-      tryAdmit(bytes, tier)
+      tryAdmit(bytes, tier, lockOnly)
 
   /** Adds `bytes` whatever the total: for what the CRL already holds (recovered state) and applied stubs, which
     * must not be dropped */
   def charge(bytes: Long): Unit = total.addAndGet(bytes)
 
   /** Whether the total is at or past the ceiling of `tier`, so no new transaction of that tier is admitted */
-  def full(tier: AdmissionTier = AdmissionTier.Bootstrap): Boolean = total.get >= ceiling(tier)
+  def full(tier: AdmissionTier = AdmissionTier.Bootstrap, lockOnly: Boolean = false): Boolean =
+    total.get >= ceiling(tier, lockOnly)
 
   def release(bytes: Long): Unit = total.addAndGet(-bytes)
 
@@ -150,16 +160,24 @@ final class CrlAdmission(initialLimitBytes: Long):
   def admittedBytes: Long = total.get
 
 /** Which admission lane a store's new transactions use, by the store's pool (CrlAdmission). The ceiling is
-  * `limit - reserveParts * (limit / reserveDivisor)`, computed without overflow for any limit */
-enum AdmissionTier(val reserveParts: Long, val reserveDivisor: Long):
-  /** Ordinary pools: 3/4 of the limit */
-  case Data extends AdmissionTier(1, 4)
-  /** Metadata pools (their trees hold data pools' ErrorTree, UnackedCommits and AllocationTree): 7/8 */
-  case Metadata extends AdmissionTier(1, 8)
+  * `limit - reserve * (limit / Parts)`, computed without overflow for any limit.
+  *
+  * @param reserve         the sixteenths of the limit kept from the tier's transactions
+  * @param lockOnlyReserve those kept from its transactions that only lock objects at the store
+  */
+enum AdmissionTier(val reserve: Long, val lockOnlyReserve: Long):
+  /** Ordinary pools: 3/4 of the limit, 13/16 for lock-only transactions */
+  case Data extends AdmissionTier(4, 3)
+  /** Metadata pools (their trees hold data pools' ErrorTree, UnackedCommits and AllocationTree): 7/8 of the limit,
+    * 15/16 for lock-only transactions */
+  case Metadata extends AdmissionTier(2, 1)
   /** The bootstrap pool: the whole limit */
-  case Bootstrap extends AdmissionTier(0, 1)
+  case Bootstrap extends AdmissionTier(0, 0)
 
 object AdmissionTier:
+  /** What the reserves are counted in: parts of the limit */
+  val Parts: Long = 16
+
   /** The tier of a pool's stores */
   def forPool(poolId: PoolId, isMetadataPool: Boolean): AdmissionTier =
     if poolId == fixed_ids.BootstrapPoolId then

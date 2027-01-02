@@ -28,6 +28,18 @@ class CrlAdmissionSuite extends AnyFunSuite with Matchers:
     a.release(250)
     a.tryAdmit(1, AdmissionTier.Data) shouldBe true
 
+  test("lock-only transactions have a higher ceiling, below where the next tier's ends"):
+    val a = new CrlAdmission(1600)
+    a.ceiling(AdmissionTier.Data, lockOnly = true) shouldBe 1300
+    a.ceiling(AdmissionTier.Metadata, lockOnly = true) shouldBe 1500
+    a.ceiling(AdmissionTier.Bootstrap, lockOnly = true) shouldBe 1600
+    a.tryAdmit(1200, AdmissionTier.Data) shouldBe true
+    a.tryAdmit(1, AdmissionTier.Data) shouldBe false
+    a.tryAdmit(100, AdmissionTier.Data, lockOnly = true) shouldBe true
+    a.full(AdmissionTier.Data, lockOnly = true) shouldBe true
+    a.tryAdmit(1, AdmissionTier.Data, lockOnly = true) shouldBe false
+    a.full(AdmissionTier.Metadata) shouldBe false
+
   test("raiseLimit only raises the limit, and ceilings follow it"):
     val l = 800L
     val a = new CrlAdmission(l)

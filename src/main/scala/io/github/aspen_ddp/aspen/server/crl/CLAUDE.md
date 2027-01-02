@@ -171,7 +171,8 @@
   `CrlSizingDefaults.MaxMaxStreams`, never at this open's `crl-max-streams` (a lowered or invalid cap must not declare
   states lost fleet-wide): `StoreLoader.neverFits` judges a `crl_save.log` state against it. Lanes (`AdmissionTier`, the store's pool's, persisted in its
   StoreConfig): data stores admit below 3/4 of it, metadata stores below 7/8, bootstrap stores up to it, so the marker
-  batches each tier's finalization needs keep headroom (cross-document-review 3, CRL admission lanes).
+  batches each tier's finalization needs keep headroom (cross-document-review 3, CRL admission lanes). A transaction
+  that only locks objects at the store is admitted up to 13/16 and 15/16, for the allocation tree inserts.
   `Stream.writeEntry`'s `require` stays the fail-stop backstop. The admission counts everything the CRL holds from the
   device's open (`recoveredBytesByStore`, `CrlAdmission.recoveredBytes`), retained per store until the store loads and
   has counted its own, or its entries leave the CRL: records of stores that do not load are evacuated too

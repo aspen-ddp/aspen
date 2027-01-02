@@ -2,9 +2,10 @@ package io.github.aspen_ddp.aspen.client.internal.allocation
 
 import io.github.aspen_ddp.aspen.{HeldPrepares, IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.client.{ReadTimeout, StoragePool, Transaction}
+import io.github.aspen_ddp.aspen.client.internal.pool.SimpleStoragePool
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectId, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.network.{TxMessage, TxPrepare, TxResolved}
 import io.github.aspen_ddp.aspen.common.transaction.{ExclusiveRevisionLock, SharedRevisionLock, TransactionDescription, TransactionId}
 
@@ -276,7 +277,7 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
       unreadable :: recorded :: others = ptrs: @unchecked
       _ <- run(recorded)
       pool <- bootstrapPool
-      batcher = AllocationFinalizationAction.batcher(client, pool.allocationTree, 300.millis)
+      batcher = AllocationFinalizationAction.batcher(client, pool.poolId, pool.allocationTree, 300.millis)
       _ = net.readSilencedObjects = Set(unreadable.id, recorded.id)
       waiting = batcher.add(key(unreadable), unreadable)
       rest = (recorded :: others).map(p => batcher.add(key(p), p).complete)
@@ -402,6 +403,53 @@ class AllocationFinalizationActionSuite extends IntegrationTestSuite:
         lives.flatten.map(_.id).toSet.diff(stored) shouldBe empty
         entries(lives.flatten).toSet.diff(held.toSet) shouldBe empty
         (held.keySet -- filler) should be (stored.map(id => Key(id.toBytes)))
+
+  // As the finalizers of two hosts do. Each StoragePool has batchers, a tree and caches of its own, so the two know
+  // nothing of each other's batches and contend for the nodes. A leader's and a recovery driver's finalizer, on two
+  // hosts, both record or remove one entry. The tree starts nearly full, so it splits on the way
+  atest("randomized: two batchers of each kind on one tree leave exactly the live objects in it"):
+    val seed = 20270102L
+    /** What the finalizers do for one object: its insert and, once it is deleted, its removal */
+    def finalizers(pools: List[StoragePool], ptr: KeyValueObjectPointer, deleted: Boolean, rand: Random): Future[Unit] =
+      def pause(): Future[Unit] =
+        (0 until rand.nextInt(20)).foldLeft(Future.unit)((previous, _) => previous.map(_ => handleEvents()))
+      def onSome(add: StoragePool => AllocationTreeBatcher.Pending): Future[Unit] =
+        val chosen = rand.nextInt(3) match
+          case 2 => pools
+          case one => List(pools(one))
+        Future.sequence(chosen.map(add(_).complete)).map(_ => ())
+      for
+        _ <- pause()
+        inserted = onSome(_.allocationTreeInserts.add(key(ptr), ptr))
+        _ <- pause()
+        _ <- if deleted then delete(ptr).flatMap(_ => onSome(_.allocationTreeRemovals.add(key(ptr), ())))
+             else Future.unit
+        _ <- inserted
+      yield ()
+    for
+      ptrs <- unrecorded(200)
+      // Entries of objects that are gone: only these batchers remove them, no finalizer of the client's
+      gone = List.fill(60)(new KeyValueObjectPointer(ObjectId(UUID.randomUUID()), Radicle.poolId, Array[Byte]()))
+      filler <- fillNode()
+      _ <- write(gone.map(p => key(p) -> p.toArray), Nil)
+      first <- bootstrapPool
+      poolPtr <- client.getStoragePoolPointer(Radicle.poolId)
+      second <- client.read(poolPtr).map(SimpleStoragePool(client, _))
+      pools = List(first, second)
+      rand = new Random(seed)
+      (deleted, live) = ptrs.partition(_ => rand.nextInt(3) == 0)
+      objects = ptrs.map(p => finalizers(pools, p, deleted.contains(p), new Random(rand.nextLong())))
+      removals = gone.zipWithIndex.flatMap: (p, i) =>
+        (if i % 3 == 2 then pools else List(pools(i % 3))).map(_.allocationTreeRemovals.add(key(p), ()).complete)
+      _ <- within(90.seconds, "the entries")(Future.sequence(objects ::: removals))
+      _ <- waitForTransactionsToComplete()
+      nodes <- leaves()
+      held <- tree()
+    yield
+      withClue(s"seed $seed: "):
+        nodes.size should be > 1
+        held.view.filterKeys((ptrs ::: gone).map(key).toSet).toMap should be (entries(live))
+        filler.diff(held.keySet) shouldBe empty
 
   atest("an allocation FA run a second time after the first committed completes without change"):
     for

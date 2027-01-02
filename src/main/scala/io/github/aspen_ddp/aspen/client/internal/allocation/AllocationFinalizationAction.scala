@@ -11,6 +11,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, FinalizationAction,
                                          FinalizationActionFactory, InvalidObject, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
 
 /** Records a new object in its pool's allocation tree, in a batch with the other inserts that wait for the same pool
@@ -47,9 +48,11 @@ object AllocationFinalizationAction extends RegisteredTypeFactory with Finalizat
 
   /** The batcher of the inserts into a pool's allocation tree */
   private[aspen] def batcher(client: AspenClient,
+                             poolId: PoolId,
                              allocationTree: TieredKeyValueList,
                              readTimeout: FiniteDuration = MetadataReadTimeout): AllocationTreeBatcher[ObjectPointer] =
-    AllocationTreeEntry.batcher(client, allocationTree)(record(client, allocationTree, _, readTimeout))
+    AllocationTreeEntry.batcher(client, allocationTree, s"Allocation tree inserts of pool ${poolId.uuid}"):
+      record(client, allocationTree, _, readTimeout)
 
   /** Records objects, each under its key, in one transaction, whichever nodes of `tree` hold the keys. Yields the keys
     * it did not record, each with the reason. For each object:

@@ -77,12 +77,14 @@ private[allocation] object AllocationTreeEntry:
   /** A batcher of entries for `tree`, with the backoff and the timer of the client's retries. Neither throws, as the
     * batcher requires: the backoff's window is never empty, and a timer that was shut down drops what it is given
     *
+    * @param what   as AllocationTreeBatcher's
     * @param commit as AllocationTreeBatcher's
     */
-  def batcher[V](client: AspenClient, tree: TieredKeyValueList)
+  def batcher[V](client: AspenClient, tree: TieredKeyValueList, what: String)
                 (commit: List[(Key, V)] => Future[Map[Key, Throwable]]): AllocationTreeBatcher[V] =
     val retries = new ExponentialBackoffRetryStrategy(client)
     new AllocationTreeBatcher[V](
+      what = what,
       group = tree.groupByNode,
       commit = commit,
       backoff = retries.backoff,

@@ -37,6 +37,8 @@
   (64) entries for each pool and kind. It does not bound the backlog: each waiting entry keeps its action, finalizer and
   transaction description alive, so the backlog's memory grows with the unfinalized transactions. CRL admission limits
   those, as each holds its CRL entries until it is finalized
+- An entry is tried for as long as it fails, and its action only waits. From its 5th failure on the batcher warns of
+  the cause (`WarnAfter`), at most once a minute: what a stalled finalization's log line cannot say
 - `AllocationTreeEntry` is what the two actions share: the pool lookup with its retries, the hand-over to the batcher,
   cancel, and (`AllocationTreeEntry.batcher`) a batcher with the client's backoff and timer. A batch's keys may be in
   several nodes by the time it commits, so its transaction must find the nodes itself

@@ -36,10 +36,10 @@ class SimpleStoragePool(val client: AspenClient,
     new KVObjectRootManager(client, StoragePoolState.AllocationTreeKey, kvos.pointer))
   
   private[aspen] val allocationTreeInserts: AllocationTreeBatcher[ObjectPointer] =
-    AllocationFinalizationAction.batcher(client, allocationTree)
+    AllocationFinalizationAction.batcher(client, poolId, allocationTree)
 
   private[aspen] val allocationTreeRemovals: AllocationTreeBatcher[Unit] =
-    DeletionFinalizationAction.batcher(client, allocationTree)
+    DeletionFinalizationAction.batcher(client, poolId, allocationTree)
 
   val errorTree: TieredKeyValueList = new TieredKeyValueList(client,
     new KVObjectRootManager(client, StoragePoolState.ErrorTreeKey, kvos.pointer))

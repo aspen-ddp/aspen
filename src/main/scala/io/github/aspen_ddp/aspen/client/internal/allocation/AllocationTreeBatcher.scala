@@ -3,13 +3,15 @@ package io.github.aspen_ddp.aspen.client.internal.allocation
 import java.util.concurrent.CancellationException
 
 import scala.collection.mutable
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.control.NoStackTrace
 import scala.util.{Failure, Success, Try}
 
 import io.github.aspen_ddp.aspen.client.ExponentialBackoffRetryStrategy.NeverRetried
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
+import io.github.aspen_ddp.aspen.common.util.LogRateLimit
+import scribe.Logging
 
 /** Gathers the entries waiting to be written to a pool's allocation tree, so that one commit of a tree node carries
   * many of them. Stores persist the commits to one object one at a time, so with a commit for each entry the queue for
@@ -25,11 +27,15 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
   * Two entries can have one key (a leader's and a recovery driver's finalizer both run an action). They share its place
   * in a batch when they wait together, and each completes, fails or is cancelled by itself.
   *
+  * An entry is tried for as long as it fails, and its action only waits meanwhile. So once one has failed `WarnAfter`
+  * times the cause is logged, at most once per `WarnPeriod`. Contention seldom fails an entry that often.
+  *
   * Once `stopped` holds no grouping or batch starts. A running batch still settles its entries; the others stay pending.
   *
   * The functions are called without the lock, `group` and `commit` possibly on the thread that adds an entry. `backoff`
   * and `schedule` must not throw, nor may `stopped`.
   *
+  * @param what     names the entries in the log
   * @param group    names the node of each key; None is an empty tree, which is treated as one node. The answer may be
   *                 out of date: `commit` must find the real nodes itself. A key it leaves out is grouped again after a
   *                 backoff, as all are when it fails
@@ -40,15 +46,18 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
   * @param stopped  true for good once the batcher's owner has shut down. Cheap: it is asked for every entry added
   * @param maxBatch the keys in one batch at most
   * @param maxNodes the batches running at once at most, each of which may hold a node in memory
+  * @param wallClockMillis paces the warnings
   */
-private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Option[ObjectId], List[Key]]],
+private[aspen] class AllocationTreeBatcher[V](what: String,
+                                              group: List[Key] => Future[Map[Option[ObjectId], List[Key]]],
                                               commit: List[(Key, V)] => Future[Map[Key, Throwable]],
                                               backoff: (Int, Throwable) => Duration,
                                               schedule: (Duration, () => Unit) => Unit,
                                               stopped: () => Boolean = () => false,
                                               maxBatch: Int = AllocationTreeBatcher.MaxBatch,
-                                              maxNodes: Int = AllocationTreeBatcher.MaxNodes)
-                                             (using ExecutionContext):
+                                              maxNodes: Int = AllocationTreeBatcher.MaxNodes,
+                                              wallClockMillis: () => Long = () => System.currentTimeMillis())
+                                             (using ExecutionContext) extends Logging:
   import AllocationTreeBatcher.*
 
   require(maxBatch > 0, s"maxBatch must be positive, not $maxBatch")
@@ -94,6 +103,8 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
   private var grouping = false
 
   private var arrivals = 0L
+
+  private val failureLog = new LogRateLimit(WarnPeriod.toMillis, wallClockMillis)
 
   /** Queues an entry, which completes once a commit has recorded it */
   def add(key: Key, value: V): Pending =
@@ -198,8 +209,19 @@ private[aspen] class AllocationTreeBatcher[V](group: List[Key] => Future[Map[Opt
       (cancelled, retried.groupBy(_.failures))
     if cancelled.nonEmpty then
       settle(cancelled, Failure(cancellation()))
+    warnOfFailing(retried, cause)
     retried.foreach: (failures, together) =>
       schedule(backoff(failures, cause), () => requeue(together))
+
+  /** Logs the cause if any of the entries, given by their number of failures, has failed `WarnAfter` times */
+  private def warnOfFailing(retried: Map[Int, List[Entry]], cause: Throwable): Unit =
+    val failing = retried.filter((failures, _) => failures >= WarnAfter)
+    if failing.nonEmpty then
+      failureLog.admit().foreach: held =>
+        val (failures, entries) = failing.maxBy(_._1)
+        logger.warn(s"$what: ${failing.values.map(_.size).sum} failed $WarnAfter times or more and will be tried " +
+                    s"again. ${entries.minBy(_.arrival).key} failed $failures times, now with: $cause" +
+                    LogRateLimit.heldText(held))
 
   private def requeue(entries: List[Entry]): Unit =
     synchronized:
@@ -229,6 +251,12 @@ private[aspen] object AllocationTreeBatcher:
 
   /** The batches of one batcher running at once at most. Each may read a tree node, up to 1 MiB from every store */
   val MaxNodes: Int = 16
+
+  /** The failures of one entry from which on they are logged */
+  val WarnAfter: Int = 5
+
+  /** A batcher warns of failing entries at most this often */
+  val WarnPeriod: FiniteDuration = 1.minute
 
   /** An entry handed to a batcher */
   trait Pending:

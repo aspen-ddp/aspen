@@ -4,6 +4,7 @@ import java.util.UUID
 import io.github.aspen_ddp.aspen.client.{AspenClient, FinalizationAction, FinalizationActionFactory, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.{FinalizationActionId, SerializedFinalizationAction, TransactionDescription}
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -34,9 +35,11 @@ object DeletionFinalizationAction extends RegisteredTypeFactory with Finalizatio
   val typeUUID: UUID = UUID.fromString("35A0AA38-F066-406F-9778-287F7C49012C")
 
   /** The batcher of the removals from a pool's allocation tree */
-  private[aspen] def batcher(client: AspenClient, allocationTree: TieredKeyValueList): AllocationTreeBatcher[Unit] =
+  private[aspen] def batcher(client: AspenClient,
+                             poolId: PoolId,
+                             allocationTree: TieredKeyValueList): AllocationTreeBatcher[Unit] =
     given ExecutionContext = client.clientContext
-    AllocationTreeEntry.batcher(client, allocationTree): entries =>
+    AllocationTreeEntry.batcher(client, allocationTree, s"Allocation tree removals of pool ${poolId.uuid}"): entries =>
       remove(client, allocationTree, entries.map(_._1)).map(_ => Map())
 
   /** Removes `keys` from `tree` in one transaction, whichever nodes hold them. Keys it does not hold stage nothing. One

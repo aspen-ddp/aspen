@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.client.internal.allocation
 
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{StopRetrying, UnpinnedTransaction}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
@@ -181,6 +182,34 @@ class AllocationTreeBatcherSuite extends AnyFunSuite with Matchers:
     f.runTimers()
     f.running should be(List(List(40)))
     entries.filterNot(_._2.complete.isCompleted).keySet should be(Set(40))
+
+  test("an entry's fifth failure and later ones are logged with their cause, once a minute at most"):
+    val f = new Fixture()
+    def failOnce(cause: Throwable = Boom): List[String] = f.warnings:
+      f.fail(1, cause)
+      f.runTimers()
+    f.add(1)
+    (1 to 4).flatMap(_ => failOnce()) shouldBe empty
+    val List(first) = failOnce(new Exception("no room")): @unchecked
+    first should (include (f.name) and include (Key(1).toString) and include ("5 times") and include ("no room"))
+    first should not include "boom"
+    f.now += 1.minute.toMillis - 1
+    failOnce() shouldBe empty
+    f.now += 1
+    val List(second) = failOnce(): @unchecked
+    second should (include ("7 times") and include ("boom") and include ("1 more"))
+    f.now += 1.hour.toMillis
+    f.warnings(f.succeed(1)) shouldBe empty
+
+  test("one warning covers all the entries that failed together"):
+    val f = new Fixture()
+    (0 to 3).foreach(f.add(_))
+    f.groupingError = Some(Boom)
+    val lines = f.warnings:
+      f.succeed(0)
+      (1 to 4).foreach(_ => f.runTimers())
+    lines.size should be(1)
+    lines.head should (include ("3 failed") and include (Key(1).toString))
 
   test("a commit that throws fails its batch"):
     val f = new Fixture()
@@ -404,6 +433,7 @@ class AllocationTreeBatcherSuite extends AnyFunSuite with Matchers:
     def busy(e: Entry): Boolean = e.node.exists(n => batches.exists(_.node == n))
 
     val batcher = new AllocationTreeBatcher[Int](
+      "Entries",
       keys => checked:
         grouping should be(empty)
         batches.size should be < maxNodes
@@ -534,6 +564,7 @@ class AllocationTreeBatcherSuite extends AnyFunSuite with Matchers:
       def nodeOf(key: Key): Long = key.longValue % 5
 
       val batcher = new AllocationTreeBatcher[Unit](
+        "Entries",
         keys => Future:
           if attempts.incrementAndGet() % 7 == 0 then throw Boom
           keys.groupBy(k => Option(ObjectId(new UUID(0, nodeOf(k))))),
@@ -608,8 +639,13 @@ object AllocationTreeBatcherSuite:
     var stopped = false
     var backoffs: List[(Int, Throwable)] = Nil
     var timers: List[() => Unit] = Nil
+    var now = 1_000_000L
+
+    /** Unlike any other batcher's, as suites that run in parallel log too */
+    val name: String = s"Entries of ${UUID.randomUUID()}"
 
     private val batcher = new AllocationTreeBatcher[Int](
+      name,
       keys =>
         groupings = groupings :+ keys.map(_.intValue)
         val p = Promise[Map[Option[ObjectId], List[Key]]]()
@@ -631,7 +667,17 @@ object AllocationTreeBatcherSuite:
         Duration.Zero,
       (_, fn) => timers = timers :+ fn,
       stopped = () => stopped,
-      maxBatch = maxBatch, maxNodes = maxNodes)(using ExecutionContext.parasitic)
+      maxBatch = maxBatch, maxNodes = maxNodes,
+      wallClockMillis = () => now)(using ExecutionContext.parasitic)
+
+    /** What the batcher logs while `f` runs */
+    def warnings(f: => Unit): List[String] =
+      var lines = List[String]()
+      val handler = scribe.handler.LogHandler(scribe.Level.Warn): r =>
+        val text = r.logOutput.plainText
+        if text.contains(name) then lines = lines :+ text
+      LogCapture.during(LogCapture.Aspen, handler)(f)
+      lines
 
     def add(key: Int): AllocationTreeBatcher.Pending = batcher.add(Key(key), key)
 

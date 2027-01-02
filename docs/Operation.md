@@ -1,23 +1,171 @@
 # Operating Aspen Deployments
 
-This page will likely see a lot of updates in the future. Aspen is a young system and currently
-everything must be done by hand. This is sufficient for early adopters but, obviously, more
-advanced solutions will be needed to reach non-trivial scales. For the moment though,
-everything is managed through a simple CLI.
+This guide explains how to set up an Aspen system, grow it, and keep it healthy.
 
-The CLI is structured similar to Git where there is a top-level binary and all operations
-are performed via sub commands such as `aspen list-hosts`. There are quite a few commands
-and the majority of them are self-explanitory so not all commands will
-be covered here. `aspen <command> --help` can be used to get command-specific details when
-needed. Instead, this guide will walk through the overall workflow and implementation
-details to provide and understanding of how everything is intended to work together and the
-process of setting up and maintaining an Aspen deployment. Again, this tooling is very much
-"early days" so expect changes.
+There are a lot of concepts to cover, and meeting them all at once can be a little overwhelming. None of them is
+particularly complex on its own, though, and they fit together in a simple way. Start with
+[The Big Picture](#the-big-picture), which introduces each part of the system in a few sentences. Don't worry about
+remembering it all. The rest of the guide takes the parts one at a time. Each section starts with what the part is and
+how it fits in, and then goes into the details, which you can skip until you need them.
+
+Everything is managed with one command line program, `aspen`. Like Git, it has a subcommand for each operation, such as
+`aspen list-hosts`. This guide covers the important ones. `aspen <command> --help` describes any of them in detail.
+
+## The Big Picture
+
+Aspen stores data on many drives in many machines, and presents them to applications as one system. This is how the
+main parts fit together, with the names used as examples in this guide:
+
+```
+ Your application
+        │  asks for new objects from
+        ▼
+ Allocation group     app-files
+        │  picks a pool for each new object
+        ▼
+ Storage pools        file-content-1, file-content-2, ...      ◄── all created from one
+        │  are made of DataStores, which are placed on             pool group, file-content
+        ▼
+ Device set           hdd
+        │  is a named group of
+        ▼
+ Storage devices      one drive each
+        │  are attached to
+        ▼
+ Hosts                the Aspen server processes
+```
+
+The physical parts are at the bottom: machines and drives. The parts above them decide how the data is protected and
+where it goes. We'll start at the bottom and work upwards.
+
+### Hosts and storage devices: the hardware
+
+A **host** is an Aspen server process, normally one per machine. A **storage device** is one drive that belongs to a
+host. Together, they provide the system's storage and do its work. To make the system larger, you add more of them.
+
+More: [Running a Host](#running-a-host), [Adding a Host](#adding-a-host),
+[Adding a Storage Device](#adding-a-storage-device)
+
+### Device sets: which drives to use
+
+A **storage device set** is a named group of drives, such as `ssd` or `hdd`. Drives differ in speed, size and location,
+and sets are how you tell Aspen which ones to use for what. Data is assigned to a set rather than to individual drives.
+Aspen keeps the drives in a set evenly filled, so a drive you add to a set gradually takes its share of the data.
+
+More: [Storage Device Sets](#storage-device-sets)
+
+### Storage pools: where data is stored
+
+Everything stored in Aspen is an **object**, a piece of data of up to 8 MiB. Applications build larger things, such as
+files and databases, out of many objects. A **storage pool** is where objects are kept, and it protects them against
+failures.
+
+A pool is divided into a fixed number of **DataStores**. Each holds its own copy or piece of every object in the pool.
+Aspen puts each one on a different drive, and on a different host, where it can. If a drive is lost, the pool's other
+DataStores still have what is needed, and Aspen can rebuild the missing one from them. DataStores aren't tied to a
+drive. Aspen can move them while the system is running, which is what makes it possible to add and replace hardware.
+
+**You will have many pools, not one.** DataStores are easiest to move and to spread evenly if they are small compared
+to the drives, so you add more pools as your data grows instead of making one pool larger.
+
+More: [Storage Pools and Pool Groups](#storage-pools-and-pool-groups)
+
+### IDAs: how data is protected
+
+Each pool has an **IDA** (Information Dispersal Algorithm), which decides how an object is spread over the pool's
+DataStores. There are two basic choices:
+
+* **Replication** keeps a full copy of the object in every DataStore. It is simple and fast but takes the most space.
+* **Erasure coding** (Reed-Solomon) splits the object into pieces and adds some extra ones, so that it can be rebuilt
+  when some pieces are missing. It takes much less space.
+
+An IDA comes with three numbers. For erasure coding with a width of 16, a read threshold of 10 and a write threshold of
+12:
+
+* **Width, 16:** the pool has 16 DataStores, and each object is stored as 16 pieces.
+* **Read threshold, 10:** any 10 pieces are enough to read the object. It takes 16/10 = 1.6 times its size on disk.
+* **Write threshold, 12:** a write succeeds once 12 DataStores have accepted it, so writes continue with four offline.
+
+More: the [IDA guide](IDA.md)
+
+### Pool groups: settings for pools
+
+A **pool group** is a template for pools. It holds the IDA, the device set and all other settings. Since you'll be adding
+pools for as long as the system grows, you choose the settings once, and then create each pool with a command that needs
+only the name of the pool group. Later changes, such as moving to new drives, are also made to the whole pool group at
+once.
+
+More: [Creating a Pool Group](#creating-a-pool-group), [Creating Pools](#creating-pools)
+
+### Allocation groups: where new objects go
+
+An **allocation group** is a named group of pools that an application puts its new objects in. Aspen picks one of the
+pools for each object and favors the emptier ones. The application knows only the name of the allocation group, so you
+can add pools without changing or restarting it.
+
+Pool groups and allocation groups sound alike, but they answer different questions. The pool group is for you, the
+operator: *how are these pools set up?* The allocation group is for the application: *where do I put this new object?*
+You connect the two by assigning a pool group to an allocation group, and all of its pools then become available there.
+
+More: [Allocation Groups](#allocation-groups)
+
+### Aspen's own pools: how the system keeps track of itself
+
+Aspen stores its own records in pools too. Two are created along with the system:
+
+* The **bootstrap pool**, `aspen-bootstrap`, describes the system itself: its hosts, devices, pools and so on.
+* The first **metadata pool**, `aspen-metadata-1`, keeps track of what is in the other pools. Aspen needs this to repair
+  and rebuild them.
+
+You rarely have to deal with them, but everything else depends on them, and both start out on a single drive. **Spread
+them over more drives and hosts early on**, by adding devices to the device set named `bootstrap`.
+
+More: [Metadata Pools](#metadata-pools)
+
+### The client config: how programs connect
+
+The **client config**, `aspen-client-config.yaml`, is a small file that lets a program connect to the system. It says
+where to find some of the hosts, and holds the key that grants access. The `aspen` command needs it, and so does every
+application. Keep it as safe as a password.
+
+More: [The Client Config and the Bootstrap Config](#the-client-config-and-the-bootstrap-config)
+
+### Following an object through the system
+
+To see the parts working together, suppose an application stores a piece of a file, using the names in the diagram and
+the 16/10/12 erasure coding from above:
+
+1. The application asks the allocation group `app-files` for a new object. Aspen picks one of its pools, say
+   `file-content-2`.
+2. The object is encoded as 16 pieces, and each one is sent to the host that currently has the DataStore it belongs to.
+3. Once 12 of the DataStores have accepted their piece, the object is safely stored. If some were offline, Aspen gives
+   them their pieces in the background after they return.
+4. The application gets a pointer to the object, which says which pool it is in. To read it later, the application
+   follows the pointer straight to the pool and needs any 10 of the pieces. The allocation group is no longer involved.
+
+### Setting up and growing a system
+
+Setting up a system follows the same path. You [bootstrap](#bootstrapping-an-aspen-system) it on one host, add hosts and
+drives, and then create a device set, an allocation group, a pool group and its first pool. After that, most changes take
+one or two commands:
+
+| When | Do this |
+|---|---|
+| The pools are filling up | [Create another pool](#creating-pools) in the pool group |
+| The drives are filling up | [Add drives](#adding-a-storage-device) to the device set, and [hosts](#adding-a-host) to hold them if needed |
+| You want to move to new hardware or another site | [Move the pool group](#moving-a-pool-group-to-other-devices) to another device set |
+| A host goes down | Restart it. It catches up on its own |
+| A drive is dead | [Declare it failed](#failed-and-hung-devices). Aspen rebuilds its data on other drives |
+
+That is the whole system in outline. The rest of this guide fills in the details.
 
 ## Bootstrapping an Aspen System
-Bootstrapping a new Aspen system is done by way of the `bootstrap` CLI command and the key
-arguments are the IDA configuration to use for the `aspen-bootstrap` pool which will contain
-the metadata needed to bring up an Aspen system. 
+
+Bootstrapping creates a new Aspen system. You do it once, on one machine, and the result is a small but complete system
+with a single host. Everything else is added to it later, while it is running.
+
+It is done with the `bootstrap` command. The most important choice is the IDA of the `aspen-bootstrap` pool, which will
+contain the metadata needed to bring up the system:
 
 ```shell
 aspen bootstrap [options] <host-directory> <hostname> <address> <ida-type> <read-threshold> <write-threshold> <width>
@@ -61,18 +209,17 @@ ensure that at most one DataStore per pool is stored on a single storage device 
 machine. It will only double-up on devices and hosts if insufficient devices or hosts are
 available.
 
+Systems bootstrapped by earlier versions are not supported: a fresh bootstrap is required.
+
 ## The Client Config and the Bootstrap Config
 
-The `aspen-bootstrap-config.yaml` file is **not** static. Each host maintains a writeable copy in
-its root host directory and updates it as the DataStores backing the `aspen-bootstrap` pool are
-migrated throughout the system. Every host serves the current copy over plain HTTP on its
-`http-port` (default 4751, `--http-port`): `GET /bootstrap` returns the Radicle copy, falling back
-to the host's on-disk copy if the Radicle cannot be read within two seconds, and responds 503 if
-both fail. This endpoint is unauthenticated, which is an accepted risk for now.
+These two files let programs find and connect to the system. The **client config** is the one you work with: a small
+file that you copy to each machine that uses Aspen. The **bootstrap config** says where the DataStores of the
+`aspen-bootstrap` pool currently are, which is where a client starts reading. Aspen maintains it, and clients fetch it
+from a host by themselves, so you normally never touch it.
 
-Clients never need a hand-maintained copy of the bootstrap config. Instead, every client command
-(everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and `amoebadisk`) starts from
-an `aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
+Every client command (everything except `bootstrap` and `host`, including those of applications such as `amoebafs` and
+`amoebadisk`) starts from an `aspen-client-config.yaml` file. `bootstrap` writes it with owner-only (0600) permissions to the
 current working directory, to the file named by `--output-client-config <file>`, or, given
 `--system <name>`, to the named system's file (see "Selecting a system" below). Before creating
 anything, it checks that the file's directory exists and is writable and that the file does not
@@ -98,10 +245,21 @@ differs from the cache, the client config is rewritten if it is writable; otherw
 printed to stderr. Long-running `amoebafs serve` and `amoebadisk serve` processes update the cache
 whenever they refresh.
 
+The `aspen-bootstrap-config.yaml` file is **not** static. Each host maintains a writeable copy in
+its root host directory and updates it as the DataStores backing the `aspen-bootstrap` pool are
+migrated throughout the system. Every host serves the current copy over plain HTTP on its
+`http-port` (default 4751, `--http-port`): `GET /bootstrap` returns the Radicle copy, falling back
+to the host's on-disk copy if the Radicle cannot be read within two seconds, and responds 503 if
+both fail. (The Radicle is the object at the root of all system metadata.) This endpoint is
+unauthenticated, which is an accepted risk for now.
+
 ### Selecting a system
 
-A client command uses the first of these that applies, so one machine can administer several
-systems:
+One machine can administer several Aspen systems, each with its own client config. This section explains how a command
+decides which one to use. If you have only one system, run your commands from the directory that holds its client config,
+and you can skip the rest.
+
+A client command uses the first of these that applies:
 
 1. `--config <file>` (or `-c <file>`), or `--system <name>`. Passing both is a usage error.
 2. The `ASPEN_CLIENT_CONFIG=<file>` or `ASPEN_SYSTEM=<name>` environment variable. Setting both is
@@ -123,18 +281,20 @@ variables last only as long as the shell, and the directory search depends on wh
 The same rules apply to the client commands of applications built on Aspen, such as `amoebafs` and
 `amoebadisk`.
 
-Bootstrapping also creates the Aspen certificate authority (CA). Each host's config file
-(`aspen-host-config.yaml`) contains that host's TLS certificate and private key, signed by the CA.
-The bootstrap yaml holds only the CA certificate. The client key is not stored in the bootstrap
-yaml, in the host directories, or in the Radicle.
-
-Systems bootstrapped by earlier versions are not supported: a fresh bootstrap is required.
-
 ## Networking
+
+Hosts and clients talk to each other over encrypted connections, and each side proves its identity with a certificate.
+Aspen creates and manages the certificates. Your part is to make sure the machines can reach each other, and that their
+clocks are synchronized.
 
 Hosts and clients communicate with Netty QUIC over UDP on each host's `data-port`. Every connection
 is mutual TLS against the Aspen CA: hosts present the certificate in their host config, clients the
 one in the client config.
+
+Bootstrapping creates the Aspen certificate authority (CA). Each host's config file
+(`aspen-host-config.yaml`) contains that host's TLS certificate and private key, signed by the CA.
+The bootstrap yaml holds only the CA certificate. The client key is not stored in the bootstrap
+yaml, in the host directories, or in the Radicle.
 
 **Synchronize the clocks of every machine** that runs a host or a client, using NTP or similar. Aspen
 bounds the lifetime of each transaction to 20 seconds by comparing the start time chosen by the client with
@@ -148,13 +308,8 @@ application that appears to be stuck is usually waiting for a pool that has too 
 
 ## Operation
 
-Once the system is bootstrapped, the storage device sets, allocation groups, and pool groups
-will need to be created to support the application and runtime environment. How best
-to set up and manage this is currently and open-ended question. Given that Aspen is
-presently in the late alpha/early-beta stage, there isn't much practical experience 
-to guide decisions so a few trailblazers will be needed to figure this out.
-
-The rest of this section walks through the everyday tasks of growing a system: running hosts, adding hosts and storage
+A newly bootstrapped system has one host, one device and only the pools Aspen needs for itself. This section walks
+through the everyday tasks of growing it into one that can store your data: running hosts, adding hosts and storage
 devices, organizing devices into sets, and creating the allocation groups and pools your application stores its data
 in. The examples build a small system step by step. They assume the client config written by `bootstrap` has been
 copied to `~/aspen/aspen-client-config.yaml` on every machine you run commands from, and that commands are run from
@@ -175,8 +330,10 @@ aspen list-allocation-groups
 
 ### Running a Host
 
-A host is a long-running process that serves the DataStores on the storage devices it owns. Start it by
-pointing `aspen host` at its host directory:
+A host is a long-running server process that serves the DataStores on the storage devices it owns. A system is made up of
+its hosts: clients send their reads and writes to them, and they do all of the background work, such as repairs.
+
+Start a host by pointing `aspen host` at its host directory:
 
 ```shell
 aspen host /srv/aspen/bootstrap-host
@@ -203,6 +360,9 @@ The defaults should suit most hosts, but a few options are available for tuning:
 | `--device-hang-threshold <seconds>` | 120 | How long a probe may go unanswered before the device is reported as Hung |
 
 #### Hosts and your application's code
+
+Most of the work an application does happens in the application itself, but some of it can run inside the hosts. If yours
+makes use of that, the hosts need its code. Otherwise, you can skip this section.
 
 If your application defines its own FinalizationActions, DurableTasks, or DurableServices, every host
 needs that code too. The hosts are the ones that run it:
@@ -240,6 +400,9 @@ If a jar cannot be loaded, the host refuses to start and prints the reason. Typi
 missing dependency, a missing `META-INF/services` registration, or two types sharing a UUID.
 
 ### Adding a Host
+
+Adding a host makes another machine part of the system. It gives you a place to attach more drives, and lets Aspen spread
+each pool over more machines, so that losing one of them matters less.
 
 To add a machine to the system, copy the client config to it and run `add-host` **on the new machine**.
 It registers the host in the system and sets up its host directory locally:
@@ -279,8 +442,9 @@ them may be found below.
 ### Storage Device Sets
 
 A storage device set is a named group of storage devices. Sets let you decide where each storage pool
-keeps its data. A pool is placed on a set and spreads its DataStores across that set's devices. Sets are
-usually organized by the kind of storage, by location, or by both. For example:
+keeps its data. A pool is placed on a set and spreads its DataStores across that set's devices.
+
+Sets are usually organized by the kind of storage, by location, or by both. For example:
 
 * `ssd`: the fast NVMe drives, for the upper tiers of B-trees and other hot data
 * `hdd`: the large, slow drives, for bulk data
@@ -313,7 +477,10 @@ that go into them. A device that is in the wrong set can be moved later with `mo
 
 ### Adding a Storage Device
 
-A storage device is one physical drive (or volume) owned by a host. Aspen treats each device as a single
+A storage device is one physical drive (or volume) owned by a host. It is where DataStores, and so all data, are
+physically kept. Each one belongs to a device set, which decides which pools may use it.
+
+Aspen treats each device as a single
 unit that either works or has failed entirely, so give it a whole drive rather than a folder shared with
 other things.
 
@@ -361,11 +528,15 @@ host is stopped and edit the file before starting the host again.
 
 ### Storage Pools and Pool Groups
 
-A storage pool is where objects are actually stored. Its DataStores should be small compared to the devices that hold
+A storage pool is where objects are actually stored. It is made up of DataStores on different drives, which together
+protect each object against failures. A pool group holds the settings that a number of pools have in common, and is what
+you create pools from.
+
+A pool's DataStores should be small compared to the devices that hold
 them, so a system needs many pools, and more of them as it grows. Pools that hold the same kind of data
 should all have the same settings.
 
-A **pool group** takes care of that. You enter the settings once, when you create the pool group, and then create
+The pool group takes care of that. You enter the settings once, when you create the pool group, and then create
 pools in it with a command that needs nothing but its name. A pool group also records what its pools are for, which
 allocation groups they belong to, and which devices they are on. Every pool belongs to exactly one pool group, and
 stays in it for good.
@@ -423,9 +594,11 @@ they are not limits of the system's design.
 
 ### Allocation Groups
 
-An application can allocate new objects directly from a pool, but pools fill up and a single pool limits
-how far the data can spread. An **allocation group** lets the application allocate from a named group
-instead, and Aspen picks a pool inside the group for each new object. Emptier pools get proportionally
+An allocation group is a named group of pools that an application allocates its new objects from. It stands between the
+application and the pools, so that you can add pools without the application having to know.
+
+An application can also allocate new objects directly from a pool, but pools fill up and a single pool limits
+how far the data can spread. With an allocation group, Aspen picks a pool inside the group for each new object. Emptier pools get proportionally
 more of the new objects. This gives you room to grow: when the group is getting full,
 [create another pool](#creating-pools). The application keeps allocating from the same group name and never
 needs to know.
@@ -489,6 +662,10 @@ yield allocator
 
 ### Creating a Pool Group
 
+Creating a pool group is where you make the decisions described in
+[Storage Pools and Pool Groups](#storage-pools-and-pool-groups): how the data is protected, which devices it is kept on,
+and which allocation group it is for. It doesn't create any pools yet.
+
 The command is `create-pool-group <name> <ida-type> <width> <read-threshold> <write-threshold> <device-set>
 [maximum-store-size]`. Here `app-index` is the allocation group created above:
 
@@ -529,6 +706,9 @@ and `aspen-metadata`.
 
 ### Creating Pools
 
+Creating a pool adds room for more objects. All of the decisions were made when its pool group was created, so this is a
+short command, and the one you'll use most often as your data grows.
+
 A new pool group has no pools. Create the first one, and every later one, with `create-pool <pool-group>`:
 
 ```shell
@@ -556,6 +736,9 @@ If there are fewer, some devices hold more than one of the pool's DataStores, so
 costs the pool more than one DataStore. A set with no devices cannot hold a pool at all.
 
 ### FSIF Pools
+
+FSIF is one of the two backends, the formats in which DataStores keep their objects on disk. The default, `rocksdb`, suits
+most pools. Consider FSIF for large amounts of bulk data in objects of similar size.
 
 An `fsif` DataStore is a flat file divided into fixed-size segments, each holding one object. It handles appends and
 small writes into large objects efficiently, which makes it the backend of choice for virtual disks and the
@@ -587,6 +770,9 @@ The segment size is also an object size limit. An allocation group must therefor
 
 ### Assigning a Pool Group to an Allocation Group
 
+Assigning connects the two kinds of group: it makes the pools of a pool group available to the applications that allocate
+from an allocation group. Until then, no new objects reach the pools through that allocation group.
+
 A pool group can be assigned to any number of allocation groups, when it is created or later:
 
 ```shell
@@ -615,7 +801,11 @@ assigned. Assign the replacement first. This matters most for `aspen-default-sto
 
 ### Moving a Pool Group to Other Devices
 
-To move all pools of a pool group to another device set, from old hardware to new for example, create the set, add
+A pool group isn't tied to the devices it started out on. You can move all of its pools to another device set, from old
+hardware to new for example, while applications keep using them. You start the move with one command, and Aspen does the
+rest in the background.
+
+To move a pool group, create the set, add
 devices to it, and move the pool group:
 
 ```shell
@@ -680,6 +870,9 @@ If a pool can't move, it keeps trying and the pools after it wait. There are two
 
 ### Using Different Settings
 
+Most settings of a pool group can't be changed, but that doesn't lock you in. An allocation group can have several pool
+groups, so new data can go to pools with new settings while the old data stays where it is.
+
 To use other settings for new data, such as another backend or a larger segment count, create a second pool group and
 assign it to the same allocation group. The application allocates from both and notices nothing:
 
@@ -697,6 +890,9 @@ application's data, it therefore has to allocate from another allocation group.
 To stop filling the old pools, unassign the old pool group from the allocation group. Their objects stay where they are.
 
 ### Metadata Pools
+
+Metadata pools are where Aspen keeps its own records about the content of all other pools. They are what makes it possible
+to repair a DataStore that missed updates and to rebuild one that was lost. Applications don't use them directly.
 
 Aspen records every object allocated from a pool, and every update that one of its DataStores missed, in trees that are
 stored outside of the pool. They are kept in metadata pools, which hold nothing else. `bootstrap` creates one,
@@ -737,7 +933,11 @@ record new allocations or rebuild a lost DataStore.
 
 ### Moving Data Between Devices
 
-Aspen moves DataStores while the system is running. A DataStore is offline while it is being copied, so Aspen
+DataStores aren't tied to the device they were created on. Aspen moves them between devices while the system is running,
+mostly by itself, to keep devices evenly filled. This section covers the ways in which DataStores move and how to control
+them.
+
+A DataStore is offline while it is being copied, so Aspen
 only starts as many transfers at once as the pools involved can tolerate.
 
 * **Rebalancing** evens out the usage of the devices in a level-0 set. It happens every 8 hours by default.
@@ -763,6 +963,9 @@ only starts as many transfers at once as the pools involved can tolerate.
 
 ### Moving a Drive to Another Host
 
+Sometimes it is easier to move the drive than the data on it, for example when a machine is being replaced or has died. You
+can take a drive out of one host and put it in another, and Aspen carries on with the data that is on it.
+
 Everything a storage device needs is stored on the device itself, including the transactions it was working on. A
 drive can therefore be moved to another host. For a planned move, shut the device down first:
 
@@ -780,6 +983,9 @@ If a host dies, its drives can be moved the same way without being shut down fir
 the same drive at the same time.
 
 ### Failed and Hung Devices
+
+Drives fail, and pools are designed for it: the other DataStores of each affected pool still have what is needed to
+rebuild what was lost. Your part is to tell Aspen that a drive is gone for good. Aspen does the rest.
 
 Aspen does not decide on its own that a drive is dead. When a drive has failed and its data cannot be recovered, declare
 it failed:
@@ -813,7 +1019,8 @@ replace it and declare it failed.
 
 ### Log Messages to Watch For
 
-The following messages in a host's log deserve an operator's attention:
+Hosts deal with most problems by themselves, and most of what they log needs no action. The following messages in a
+host's log are the exceptions and deserve an operator's attention:
 
 | Message | Meaning |
 |---|---|

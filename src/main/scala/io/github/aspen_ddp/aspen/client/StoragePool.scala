@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.aspen.client
 
+import io.github.aspen_ddp.aspen.client.internal.allocation.AllocationTreeBatcher
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.ida.IDA
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -28,6 +29,9 @@ trait StoragePool:
   def allocator: ObjectAllocator
 
   private[aspen] def allocationTree: TieredKeyValueList
+
+  /** Removes the entries of deleted objects from `allocationTree`, in batches (DeletionFinalizationAction) */
+  private[aspen] def allocationTreeRemovals: AllocationTreeBatcher[Unit]
 
   private[aspen] def errorTree: TieredKeyValueList
 

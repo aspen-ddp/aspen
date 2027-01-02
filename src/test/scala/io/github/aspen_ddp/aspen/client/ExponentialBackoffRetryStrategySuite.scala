@@ -39,3 +39,9 @@ class ExponentialBackoffRetryStrategySuite extends AnyFunSuite with Matchers:
   test("a later failure of another kind grows the window past the stale cap again"):
     strategy.window(10, TransactionAborted(txd, AbortCause.Stale)) should be(256)
     strategy.window(11, TransactionAborted(txd, AbortCause.Other)) should be(32768)
+
+  test("the backoff is a random delay within the window"):
+    val stale = TransactionAborted(txd, AbortCause.Stale)
+    val delays = List.fill(1000)(strategy.backoff(20, stale).toMillis)
+    delays.foreach(_ should (be >= 0L and be < 256L))
+    delays.distinct.size should be > 1

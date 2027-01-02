@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.aspen.client.internal.pool
 
-import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import io.github.aspen_ddp.aspen.client.internal.allocation.{AllocationTreeBatcher, DeletionFinalizationAction, PoolObjectAllocator}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, PoolObjectAllocatorId, StoragePool, StoragePoolAllocationStrategy}
 import io.github.aspen_ddp.aspen.common.ida.IDA
@@ -34,6 +34,9 @@ class SimpleStoragePool(val client: AspenClient,
   val allocationTree: TieredKeyValueList = new TieredKeyValueList(client,
     new KVObjectRootManager(client, StoragePoolState.AllocationTreeKey, kvos.pointer))
   
+  private[aspen] val allocationTreeRemovals: AllocationTreeBatcher[Unit] =
+    DeletionFinalizationAction.batcher(client, allocationTree)
+
   val errorTree: TieredKeyValueList = new TieredKeyValueList(client,
     new KVObjectRootManager(client, StoragePoolState.ErrorTreeKey, kvos.pointer))
 

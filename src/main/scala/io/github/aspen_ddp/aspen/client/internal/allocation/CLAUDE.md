@@ -19,3 +19,11 @@
   object already below writeThreshold live copies reads as deleted and gets no entry. A deletion straight after the
   allocation meets the lock; the stores' votes on it wait for the lock's release rather than colliding
   (`Tx.awaitableHolders`), so the deletion does not abort
+- `DeletionFinalizationAction` removes a deleted object's entry through the pool's batcher,
+  `StoragePool.allocationTreeRemovals` (`AllocationTreeBatcher`): the removals that wait for one tree node commit
+  together, because stores persist the commits to one object one at a time. `AspenClient.getStoragePool` shares one
+  StoragePool, so there is one batcher per client and pool. An action completes only once the transaction holding its
+  removal has committed. A cancelled one fails, unless its entry is in a batch, which runs to its end
+- `AllocationTreeEntry` is what such an action shares with others of its kind: the pool lookup with its retries, the
+  hand-over to the batcher, cancel, and (`AllocationTreeEntry.batcher`) a batcher with the client's backoff and timer.
+  A batch's keys may be in several nodes by the time it commits, so its transaction must find the nodes itself

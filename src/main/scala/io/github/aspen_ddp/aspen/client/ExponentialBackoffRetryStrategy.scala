@@ -39,6 +39,12 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
       countdown -= 1
     math.min(window, limit)
 
+  /** The delay before the retry after `retryCount` failed attempts, the last of which failed with `cause`: random
+    * within `window`
+    */
+  private[client] def backoff(retryCount: Int, cause: Throwable): Duration =
+    Duration(ThreadLocalRandom.current().nextInt(window(retryCount, cause)), TimeUnit.MILLISECONDS)
+
   private def scheduler: BackgroundTaskManager = timers.getOrElse(client.backgroundTaskManager)
 
   private  var exit = false
@@ -51,9 +57,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
     given ExecutionContext = client.clientContext
 
     def scheduleNextAttempt(retryCount: Int, cause: Throwable): Unit =
-      val delay = ThreadLocalRandom.current().nextInt(window(retryCount, cause))
-
-      scheduler.schedule(Duration(delay, TimeUnit.MILLISECONDS)) {
+      scheduler.schedule(backoff(retryCount, cause)) {
         retry(retryCount + 1)
       }
 
@@ -87,9 +91,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
     given ExecutionContext = client.clientContext
 
     def scheduleNextAttempt(retryCount: Int, cause: Throwable): Unit =
-      val delay = ThreadLocalRandom.current().nextInt(window(retryCount, cause))
-
-      scheduler.schedule(Duration(delay, TimeUnit.MILLISECONDS)) {
+      scheduler.schedule(backoff(retryCount, cause)) {
         retry(retryCount + 1)
       }
 

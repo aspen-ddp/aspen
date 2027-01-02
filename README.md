@@ -18,7 +18,7 @@
 Aspen provides a general-purpose distributed data management platform for building higher-level
 distributed applications. It takes a unique approach to solving the problem of managing distributed
 data at scale that provides both application designers and runtime operators with unprecedented
-degrees of flexility.
+degrees of flexibility.
 
 Rather than trying to be the best solution for a single domain, Aspen instead aims to be a good
 solution across many domains. You can use it to build a 

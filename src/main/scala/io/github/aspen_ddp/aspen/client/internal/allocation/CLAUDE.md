@@ -18,6 +18,7 @@
   failure sends that entry alone back to wait, and the batch goes on without it. So does a read longer than
   `MetadataReadTimeout` (5 s): untimed, one object whose stores are silent would hold up its whole node. Entries
   already present stage nothing and take no lock: the batch's one read of the node decides (`TKVLInsert.replaces`).
+  Entries of unread objects are looked for before the insert, so that a committed batch waits on no further read.
   The locks are staged after the tree's updates, and skipped for an object that is itself a tree node the batch
   updates, as in the bootstrap pool, whose tree lives in the pool: the update requires the node to exist. Read
   straight after resolution, the object's commit voters answer `AllocationPending` until they apply it
@@ -32,6 +33,9 @@
   holding its entry has committed, or if there is nothing to write. A cancelled one fails, unless its entry is in a
   batch, which runs to its end. Once the client is shut down (`AspenClient.isShutDown`) a batcher starts nothing more,
   and the entries still waiting stay pending
+- The batcher is what bounds the recording: at most `MaxNodes` (16) batches of up to `MaxBatch` (64) entries run for
+  each pool and kind, and a waiting entry holds only its pointer and a promise. The actions themselves are not limited.
+  A waiting entry keeps its transaction in the CRL, so CRL admission is the back-pressure on the backlog
 - `AllocationTreeEntry` is what the two actions share: the pool lookup with its retries, the hand-over to the batcher,
   cancel, and (`AllocationTreeEntry.batcher`) a batcher with the client's backoff and timer. A batch's keys may be in
   several nodes by the time it commits, so its transaction must find the nodes itself

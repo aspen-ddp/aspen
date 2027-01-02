@@ -71,17 +71,12 @@ Designs: `docs/superpowers/specs/2026-11-13-transaction-horizon-design.md` (forg
   the missed stores unmarked. `complete` waits for every action, then fails with the first failure.
   An action whose type cannot be loaded, or whose factory throws, is a failed action (`Finalizer.of`), not a failed
   finalizer creation; so is one whose `execute()` throws (caught in `Finalizer`), so the marker is never orphaned
-- Finalization gates (`server/FinalizationGates`, one set per host in its `RegisteredTransactionFinalizerFactory`):
-  at most `finalization-concurrency` (host config, default 16) actions of each class and key that asks
-  (`FinalizationAction.limitKey`: AllocationFinalizationAction and DeletionFinalizationAction, keyed by pool) execute at once on a host; keys keep
-  finalization's upward dependency (CrlAdmission): an action never waits behind one writing another pool; the rest wait in
-  arrival order, holding only their description. Others, the marker and TKVL's actions included, are never gated
-  (a tier's split actions insert side by side, `client/tkvl/CLAUDE.md`). An action keeps its place
-  until it settles, even when cancelled; one cancelled before its turn never executes. Without them a burst of
-  allocations or deletions ran every action at once, each reading the allocation tree's shared node and holding its
-  own decoded copies of it, until the host ran out of heap (the updates themselves lock only their own keys and do not
-  collide). Gated actions delay their
-  finalizer's `complete`, so their transactions hold CRL entries longer: CRL admission is the back-pressure
+- No limit on the actions running at once: each finalizer executes all of its own when it is created. A kind of action
+  whose work needs a bound sets it itself: the allocation tree's actions hand their entries to an
+  `AllocationTreeBatcher`, which runs at most 16 batches, one to a tree node, at once for each pool and kind
+  (`client/internal/allocation/CLAUDE.md`). A waiting entry's transaction is unfinalized and holds its CRL entries:
+  CRL admission is the back-pressure on the backlog of entries waiting in a batcher. A batcher serves one pool, so an
+  entry never waits behind one of another pool's tree: finalization depends only upward (`CrlAdmission`)
 - Stall alarm (paxos-transactions 7.7): a committed transaction its driver has not finalized `FinalizationStallAfter`
   (60 s) after resolving it is a stall (`TransactionDriver.finalizationStall`; `Store.stalledFinalizations` is the
   metric). Each store logs one `FINALIZATION STALLED` error line a minute while it has any (`FinalizationStallReport`).

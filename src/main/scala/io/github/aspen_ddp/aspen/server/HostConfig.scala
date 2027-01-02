@@ -16,7 +16,6 @@ data-port: 4750
 http-port: 4751
 store-transfer-port: 4752
 object-cache-mb: 8192         # optional. Shared by all stores on the host. default: 25% of the JVM's max heap
-finalization-concurrency: 16  # optional. Finalization actions of one type running at once on the host. default: 16
 rocksdb:                      # optional, as is each entry. Shared by all RocksDB stores on the host
   memory-mb: 4096             # default: 25% of physical RAM
   write-buffer-mb: 1024       # default: 25% of memory-mb
@@ -39,16 +38,12 @@ case class HostConfig(hostId: HostId,
                       tlsCertificate: String,
                       tlsPrivateKey: String,
                       rocksdb: HostConfig.RocksDBResources = HostConfig.RocksDBResources(),
-                      objectCacheMb: Option[Int] = None,
-                      finalizationConcurrency: Option[Int] = None):
+                      objectCacheMb: Option[Int] = None):
 
   /** Capacity of the object cache shared by all stores on the host */
   def objectCacheBytes: Long = objectCacheMb match
     case Some(mb) => mb.toLong * 1024 * 1024
     case None => (Runtime.getRuntime.maxMemory * HostConfig.DefaultObjectCacheFraction).toLong
-
-  /** The finalization actions of one type that may run at once on the host (FinalizationGates) */
-  def finalizationPerType: Int = finalizationConcurrency.getOrElse(FinalizationGates.DefaultPerType)
 
   def yamlConfig: String =
     val base = s"""host-id: ${hostId.uuid}
@@ -70,9 +65,8 @@ case class HostConfig(hostId: HostId,
         "rocksdb:\n" + entries.mkString
 
     val objectCacheCfg = objectCacheMb.map(v => s"object-cache-mb: $v\n").getOrElse("")
-    val finalizationCfg = finalizationConcurrency.map(v => s"finalization-concurrency: $v\n").getOrElse("")
 
-    base + objectCacheCfg + finalizationCfg + rocksdbCfg +
+    base + objectCacheCfg + rocksdbCfg +
       yamlBlockScalar("tls-certificate", tlsCertificate) +
       yamlBlockScalar("tls-private-key", tlsPrivateKey)
 
@@ -115,7 +109,6 @@ object HostConfig extends YObject[HostConfig]:
   val tlsPrivateKey: Required[String]  = Required("tls-private-key", YString)
   val rocksdb: Optional[RocksDBResources] = Optional("rocksdb", RocksDBResources)
   val objectCacheMb: Optional[Int]     = Optional("object-cache-mb", YInt)
-  val finalizationConcurrency: Optional[Int] = Optional("finalization-concurrency", YInt)
 
   val attrs: List[Attr] = List(
     hostId,
@@ -128,8 +121,7 @@ object HostConfig extends YObject[HostConfig]:
     tlsCertificate,
     tlsPrivateKey,
     rocksdb,
-    objectCacheMb,
-    finalizationConcurrency
+    objectCacheMb
   )
 
   def create(o: Object): HostConfig = HostConfig(
@@ -143,11 +135,7 @@ object HostConfig extends YObject[HostConfig]:
     tlsCertificate.get(o),
     tlsPrivateKey.get(o),
     rocksdb.get(o).getOrElse(RocksDBResources()),
-    objectCacheMb.get(o),
-    finalizationConcurrency.get(o).map { n =>
-      require(n > 0, s"finalization-concurrency must be positive, not $n")
-      n
-    }
+    objectCacheMb.get(o)
   )
 
   def loadHostConfig(file: os.Path): HostConfig =

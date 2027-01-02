@@ -1369,8 +1369,8 @@ transaction eventually resolves without operator action given a healthy quorum.
 * **Re-adoption inside the horizon.** If `t` commit voters per object all miss `TxFinalized` (lost messages, or
   crashes and recovery) while the stores that never saw T still answer prepares inside the window, a driver's tally
   is commit-certain again and resolves commit non-late; the finalization actions then re-run (idempotent; the
-  allocation action's orphan entry is left for repair, `transaction-recovery.md`), and T applies only at never-saw
-  stores, which are owed it. A single voter that missed `TxFinalized` resolves late (10.5).
+  allocation action records nothing for an object deleted meanwhile, cross-document-review.md 2.6), and T applies
+  only at never-saw stores, which are owed it. A single voter that missed `TxFinalized` resolves late (10.5).
 * **Expiry without rule B.** Past expiry with its driver lost, a committed T whose commit voters dropped below `t` in a
   pool (a rebuilt voter, counted amnesiac) holds (rule G) while any store of T is silent, where an accepted commit used
   to let rule B commit it at once; once every store replies, F decides. Holding through transient silence is intended.

@@ -1344,8 +1344,9 @@ entry larger than a stream is still refused at `writeHead`'s `require`, which on
   floor, `crl-min-free-percent`), it stays offline, warned once a minute, until space is freed or an operator acts; it
   is not rebuilt. The same holds once the growth thread has died (5.11), until the CRL is reopened.
 - Admission lanes reserve a quarter of the limit on devices with only data stores (Backlog.txt, "CRL admission lanes
-  waste headroom on data-only devices"); same-tier finalizers (TKVL split, join, tail removal) still compete with
-  their tier's traffic.
+  waste headroom on data-only devices"); same-tier finalizers (TKVL split, join, tail removal, and AllocationTree
+  inserts, which lock the new objects in their own pool) still compete with their tier's traffic, and can stall for good
+  if the transactions waiting for them fill the lane of a CRL that cannot grow (cross-document-review.md 3).
 
 ---
 

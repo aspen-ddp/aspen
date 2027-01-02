@@ -643,10 +643,12 @@ The walk visits every `(ObjectId -> ObjectPointer)` entry of `pool.allocationTre
 objects; the pointer carries the store-pointer bytes FSIF and RocksDB stores need.
 
 * Allocation: `TransactionBuilder.addAllocatingObject` adds an `AllocationFinalizationAction` for every allocated
-  object, so no allocation can be built without one. After commit the action runs a second transaction that
-  `allocationTree.set`s the entry, retried until it succeeds. The object exists before it is listed.
+  object, so no allocation can be built without one. After commit the action hands the entry to the pool's batcher,
+  which inserts it in a transaction shared with other objects' entries (`AllocationFinalizationAction.record`), under a
+  shared lock on the object's revision, and tries again until one commits or a read proves the object deleted. The
+  action completes only then. The object exists before it is listed.
 * Deletion: the transaction that sets the refcount to zero carries a `DeletionFinalizationAction`, which later deletes
-  the entry, so an entry can name an object already gone.
+  the entry, likewise in a batch, so an entry can name an object already gone.
 * Bootstrap creates every object through its local `allocate`/`allocateData`, which list it in the tree root written
   last. Tree nodes are objects allocated the same way. Metadata layout: an ordinary pool's trees live in a metadata
   pool, the metadata pools' trees in the bootstrap pool, the bootstrap pool's in itself.

@@ -2,60 +2,17 @@ TODO
 ====
 * Note: Remove items from this file when they are completed.
 
-Record allocations and deletions in the allocation tree in batches (paused 2026-12-29: about 6 more hours of work,
-some 3 of them amoebas3 benchmarks). This is the current plan for the "Make recording object deletions cheaper" item
-below; remove both when it is done.
+Let allocation tree inserts through a full CRL lane. An insert batch locks its new objects in their own pool, so it needs
+CRL admission in the lane that allocations fill. If committed allocations alone fill a lane while the CRL is at its growth
+cap, their inserts are refused, nothing drains, and a restart does not help (found 2027-01-01 by review, never seen; see
+CrlAdmission's residuals). Possible solution: admit transactions that only lock objects at a store up to a higher ceiling.
 
-   Why: every allocation and deletion commits its own one-key transaction to the pool's allocation tree, and a store
-   commits to one object one at a time, so inserts and removals on one tier-0 node share about 90-110 commits/s. Under
-   lucene-aspen both queues grow without limit (to ~6,200 removals and ~5,700 inserts after 2,200 commits, a wait of
-   ~70 s). Reads are not the limit: making them cheap left the throughput unchanged. The slowdown of lucene-aspen's
-   commits described below did not reproduce.
-
-   Design (approved): docs/superpowers/specs/2026-12-29-allocation-tree-batching-design.md
-   Done, on main: a removal reads only its own key (aec64665). Removals went from 41-43/s to 54-58/s.
-   Branch: allocation-tree-batching. Its one WIP commit has tests and a stub for step 1, not yet compiled or run.
-   Work there, tests first, one commit per step. No merge into main without Tom's word.
-   Local notes: .superpowers/sdd/plan-for-review/ (git-ignored, so `git clean -fdx` deletes it) holds plan.md (the full
-   plan), progress.md (decisions and all measurements), task2-impl.py (step 1's implementation), the frozen "before"
-   build and the benchmark scripts (lrun.sh, a3run.sh)
-
-   Steps:
-   1. groupByNode on TieredKeyValueList: groups keys by the tier-0 node that holds them, reading no tier-0 node.
-      Returns Map[Option[ObjectId], List[Key]] (None: empty tree), since the batcher must know which node is busy. See
-      TKVLGroupByNodeSuite fail, then apply task2-impl.py
-   2. AllocationTreeBatcher in client/internal/allocation: queue and scheduling only, with grouping and committing
-      passed in as functions. A lone entry starts at once; entries arriving during a node's batch form its next one (64
-      at most); one batch per node, 16 per batcher, oldest entry first. A failed batch retries at half the size after a
-      backoff. No entry completes before its commit, and none is lost
-   3. Use it for removals (DeletionFinalizationAction), then for inserts (AllocationFinalizationAction). Separate
-      batches per kind, because inserts also lock objects in the data pool. Add a randomized test: concurrent
-      allocations and deletions leave exactly the live objects in the tree
-   4. Delete FinalizationGates, limitKey and the finalization-concurrency setting. Check what a host does with a config
-      file that still has the setting. Update the client/tkvl, client/internal/allocation and server/transaction guides
-   5. Full tests, the new suites 20 times under CPU load, amoebafs and amoebadisk against a privately published build,
-      and an independent review of the whole branch. Steps 2 to 4 each get a fresh agent and a review
-   6. Measure again. lucene-aspen (2-5 minutes a run; "before" runs done): neither queue may grow from commit 900 to
-      2,200, with commit times and peak heap no worse. amoebas3 delete-beside (~40 minutes a run; one "before" run
-      done, a second stopped part way): decide how many runs are worth it. Drop deleteByKeyRead if batches of one gain
-      nothing from it. Also look into the one run whose pool creation timed out (run d2 in progress.md)
-
-Make recording object deletions cheaper. A burst of them filled a host's heap (found 2026-12-26 by lucene-aspen, which
-frees files in groups of up to 64) until DeletionFinalizationAction got a limit on how many run at once. Each deleted object gets its own DeletionFinalizationAction, and each action reads the whole tier-0 node of
-the pool's allocation tree (up to 1 MiB, from every store, and again from a store whose reply still holds a lock of a
-committed transaction) to remove one key. The updates themselves do not collide: each requires and locks only its own
-key, and up to 159 transactions were seen holding locks on the node at once. The cost is the reads: they are not
-shared, and each holds its replies and decoded copies while it waits. A 2 GB and a 6 GB host heap both filled within
-minutes. The limit (`FinalizationAction.limitKey`, as AllocationFinalizationAction has) bounds the memory but makes no
-removal cheaper: lucene-aspen's commits still take about twice as long while files are being freed. Potential
-solutions:
-   - Batch removals across finalization actions: gather the pending removals of a pool's tree, whichever transactions
-     they belong to, and apply those that share a node in one transaction, with one read of the node. An action
-     completes only once the transaction holding its removal has committed. The same would serve
-     AllocationFinalizationAction's inserts, and overlaps with the StreamingTKVL idea above
-   - Read only the key being removed rather than the whole node. The issue is knowing whether the removal empties the
-     node, which must then be joined with its right neighbor or taken out of the list: a read of one key does not say
-     what else the node holds
+A transaction begun before a store has loaded is refused for good (found 2027-01-01). A host answers GET /bootstrap before
+its stores have loaded, so a command run straight after its start can time out after 22 s: the client resends the same
+transaction, below the stores' forget floor, until it gives up (Frontend.refusePrepare). Seen twice with create-pool and
+create-pool-group. Potential solutions:
+   - Answer /bootstrap only once the host's stores have loaded
+   - Have the store say that it refuses, so the client can start a new transaction at once
 
 Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.

@@ -1,6 +1,6 @@
 # Recording allocations and deletions in batches
 
-Status: design, awaits approval (2026-12-29). Source: Todo.txt, first item. Follows
+Status: built and measured (2027-01-01, section 8). Source: Todo.txt, first item. Follows
 `2026-12-29-one-key-deletion-removal-design.md`, whose section 8 it replaces.
 
 ## 1. Intent
@@ -115,3 +115,31 @@ The lucene-aspen runs of 2026-12-29, unchanged: three of 900 commits and one of 
 
 Also amoebas3 `delete-beside`, three runs before and three after. If a batch of one gains nothing from `deleteByKeyRead`,
 that method is removed. The results go here, and the item leaves Todo.txt.
+
+## 8. Results
+
+Measured 2027-01-01 against `main` as of that day (40734721), since `main` had moved 75 commits since the first baseline:
+lucene-aspen commits in a row, one host, builds alternating, three runs of 900 commits and two of 2,200 each. Times are
+from an action's creation to its completion.
+
+| | Before | After |
+|---|---|---|
+| Insert, 900 commits | 20.7 to 22.3 s | 61 to 82 ms |
+| Insert, 2,200 commits | 49.3 and 51.7 s | 81 and 94 ms |
+| Removal, all runs | 15.1 to 26.8 s | 60 to 100 ms |
+| Inserts waiting at most, 900 / 2,200 commits | 3,177 / 5,549 | 12 / 24 |
+| Removals waiting at most, 900 / 2,200 commits | 2,545 / 3,406 | 126 / 127 |
+| Commit p50 while files are freed, per run | 110, 100, 108, 122, 108 ms | 76, 121, 76, 94, 121 ms |
+| Heap after a collection, at most (2,200 commits) | 359 MB | 195 MB |
+| Heap in use, sampled peak (same run) | 475 MB | 477 MB |
+
+- Neither queue grows from commit 900 to 2,200. Before, the insert queue levelled off at about 5,000 to 5,500 rather than
+  growing for ever.
+- Commits are no slower on average (110 against 98 ms), but the runs vary: two of the five pairs were slower after.
+- Insert batches held 5.5 entries on average and about 1% failed; removal batches held 41 to 45 and none failed. So the
+  locks on a batch's new objects cost little in this workload. One that writes its objects again at once is not measured.
+- `deleteByKeyRead` stays: lone removals from a tree of 10,000 entries took 18 ms with it and 34 to 41 ms without.
+- amoebas3 `delete-beside` was not repeated: its one baseline run predates the changes on `main`.
+
+Decided while building: a batch's metadata reads are limited to 5 s, so that one object whose stores are silent does not
+hold up its node. Its entry is tried again after a backoff.

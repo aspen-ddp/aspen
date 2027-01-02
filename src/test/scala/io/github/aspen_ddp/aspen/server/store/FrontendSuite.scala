@@ -2685,14 +2685,17 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   test("a store logs at most maxDetailed slow completions per heartbeat, and counts the rest in one summary") {
     val (frontend, _, net) = lockFixture(SlowOpPolicy.Default.copy(threshold = Duration.Zero, maxDetailed = 1))
     val lines = new LinkedBlockingQueue[String]()
-    val handler = scribe.handler.LogHandler(scribe.Level.Warn)(r => lines.add(r.logOutput.plainText))
+    val testThread = Thread.currentThread()
+    // Only this thread's lines: suites running in parallel log slow transactions meanwhile, StoreSuite with these ids
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn): r =>
+      if Thread.currentThread() eq testThread then
+        lines.add(r.logOutput.plainText)
     LogCapture.during(LogCapture.Aspen, handler):
       List(txid1 -> op1, txid2 -> fencePtr).foreach: (txid, ptr) =>
         prepare(frontend, net, lockTxd(txid, List(overwrite(ptr))))
         resolve(frontend, net, txid, committed = true)
         frontend.receiveTransactionMessage(TxFinalized(storeId, storeId, txid, committed = true, late = false,
           owed = Set(), startTimestamp = HLCTimestamp.now))
-    // Only the lines naming these transactions: suites running in parallel log slow transactions of their own meanwhile
     val all = lines.toArray(Array.empty[String]).toList.filter: l =>
       List(txid1, txid2).exists(t => l.contains(t.toString))
     // The threshold is zero, so each Tx's client prepare and TxResolved are late too, and the three lines of each Tx
@@ -4230,9 +4233,11 @@ class FrontendSuite extends AnyFunSuite with Matchers {
   /** Runs `f`, returning the log lines at `minLevel` or above naming `txid`, with their levels */
   private def logNaming(txid: TransactionId, minLevel: scribe.Level = scribe.Level.Info)(f: => Unit): List[(scribe.Level, String)] =
     val lines = new LinkedBlockingQueue[(scribe.Level, String)]()
+    val testThread = Thread.currentThread()
+    // Only this thread's lines: suites running in parallel, StoreSuite among them, log transactions with these ids
     val handler = scribe.handler.LogHandler(minLevel): r =>
       val text = r.logOutput.plainText
-      if text.contains(txid.toString) then
+      if (Thread.currentThread() eq testThread) && text.contains(txid.toString) then
         lines.add(r.level -> text)
     // Every Aspen logger: the assertions are about all the lines naming `txid`, whichever class logs them
     LogCapture.during(LogCapture.Aspen, handler)(f)

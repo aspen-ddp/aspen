@@ -7,13 +7,6 @@ CRL admission in the lane that allocations fill. If committed allocations alone 
 cap, their inserts are refused, nothing drains, and a restart does not help (found 2027-01-01 by review, never seen; see
 CrlAdmission's residuals). Possible solution: admit transactions that only lock objects at a store up to a higher ceiling.
 
-A transaction begun before a store has loaded is refused for good (found 2027-01-01). A host answers GET /bootstrap before
-its stores have loaded, so a command run straight after its start can time out after 22 s: the client resends the same
-transaction, below the stores' forget floor, until it gives up (Frontend.refusePrepare). Seen twice with create-pool and
-create-pool-group. Potential solutions:
-   - Answer /bootstrap only once the host's stores have loaded
-   - Have the store say that it refuses, so the client can start a new transaction at once
-
 Consider adding a BatchingTKVL subclass of the TieredKeyValueList that is optimized for batched updates. The
 use case is driven by amoebas3 which often sees large numbers of inserts with similar keys like prefix + timestamp.
 The current, non-optimized case reads the entire tier-0 node for each insert, inserts a single key, and commits. Then

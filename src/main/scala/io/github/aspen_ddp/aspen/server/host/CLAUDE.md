@@ -650,6 +650,13 @@
   times through `Host.Seams.storeLoadedAt`, and the wall clock of the host's stores, join ceiling, status cache and
   repair target through `Host.Seams.wallClockMillis`. `LoadDisk`'s arrival file and the rebuild code still read the
   system clock
+- Letting clients in after a start: `GET /bootstrap` (`BootstrapHttpServer`) answers only once
+  `Host.joinsNewTransactions` holds: the startup scan decided, no copy Opening, every loaded store past its load floor
+  (loaded is not enough: the floor outlasts the load by up to `MaxStartLead`, and always by that on a first start). A
+  client let in earlier has its first transaction refused for good and learns it only past the horizon. A request
+  waits 3 s, then gets a 503; 60 s after the start the config is served regardless, so a hung open cannot keep the
+  endpoint down. It covers only this host's stores and clients that bootstrap from it: a client already running, or
+  let in by another host, can still have a transaction refused by too many stores that just loaded
 - Join ceiling (`JoinCeiling`, paxos-transactions 10.10): `Host` keeps a durable upper bound on the start of every
   transaction its stores joined. It is one file, `<host-root>/join-ceiling`, written with `DurableFiles`. The bound is
   renewed once at construction, then every `RenewPeriod` (250 ms), to now + `MaxStartLead` + `Step` (1 s), and only

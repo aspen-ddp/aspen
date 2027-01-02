@@ -525,6 +525,18 @@ class Host(val client: AspenClient,
 
   override def awaitsGrowthScan(storeId: StoreId): Boolean = deviceControl.router.awaitsGrowthScan(storeId)
 
+  /** Whether a transaction begun now is refused by no store here for want of memory of it: the startup scan has decided
+   *  every device it listed, no store is being opened, and every loaded store is past its load floor, which outlasts
+   *  its load by up to MaxStartLead (Frontend.loadFloorPassed). Stores left offline (a failed open awaiting its retry,
+   *  a lost copy) do not count. What the bootstrap endpoint waits for before it lets clients in
+   *  (BootstrapHttpServer). Callable from any thread; decided on the control thread */
+  def joinsNewTransactions(): Future[Boolean] =
+    val p = Promise[Boolean]()
+    threading.controlEvents.execute: () =>
+      p.complete(Try(deviceControl.discovery.startupScanDecided && !deviceControl.copyRegistry.anyOpening &&
+        deviceControl.router.loaded.values.forall(_.frontend.loadFloorPassed)))
+    p.future
+
   /** Called from TestNetwork's checker thread: reads the router's concurrent map. */
   def hasTransactions: Boolean = deviceControl.router.hasTransactions
 

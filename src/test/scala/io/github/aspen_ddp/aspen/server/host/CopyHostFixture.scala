@@ -109,10 +109,11 @@ trait CopyHostFixture extends ControlFixture:
                        rebuilds: StoreRebuildFactory = StoreRebuildFactory.Filesystem,
                        transfers: StoreTransferService = StoreTransferService.Disabled,
                        threadingOf: ExecutionContext => LockstepThreading = new LockstepThreading(_),
-                       crlFactory: CrashRecoveryLogFactory = TestNetwork.TestCRL): Host =
+                       crlFactory: CrashRecoveryLogFactory = TestNetwork.TestCRL,
+                       wallClockMillis: () => Long = () => System.currentTimeMillis()): Host =
     newHost(hostRoot, storeRebuildFactory = rebuilds, transferService = transfers, crlFactory = crlFactory,
       adjustSeams = _.copy(tryLoadStore = None, loadStore = None, loadStoreById = None, backends = Some(opener),
-        copyRename = rename), threadingOf = threadingOf)
+        copyRename = rename, wallClockMillis = wallClockMillis), threadingOf = threadingOf)
 
   /** Drains `host` and yields until `condition`, `rounds` drains (when not negative) or 10 s. The caller asserts */
   protected def pump(host: Host, condition: => Boolean, rounds: Int = -1): Future[Unit] =

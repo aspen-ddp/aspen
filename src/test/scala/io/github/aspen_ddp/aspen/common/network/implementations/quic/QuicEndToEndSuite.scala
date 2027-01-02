@@ -1,17 +1,14 @@
 package io.github.aspen_ddp.aspen.common.network.implementations.quic
 
 import io.netty.util.ResourceLeakDetector
-import io.github.aspen_ddp.aspen.client.{AspenClient, ClientEndpoint, ClientListenConfig, ClientMessageListener,
+import io.github.aspen_ddp.aspen.client.{AspenClient, BootstrapFetcher, ClientEndpoint, ClientListenConfig, ClientMessageListener,
   GossipListener, Transaction}
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Main}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, Radicle, SizeLimits}
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.network.NetworkPlugin
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key}
-import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import io.github.aspen_ddp.aspen.server.Host
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -19,9 +16,10 @@ import org.scalatest.matchers.should.Matchers
 import java.net.{DatagramSocket, ServerSocket}
 import java.util.UUID
 import java.util.concurrent.ExecutorService
+import scala.annotation.tailrec
 import scala.concurrent.duration.{Duration, SECONDS}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
-import scala.util.Random
+import scala.util.{Failure, Random, Success, Try}
 
 /** A bootstrapped single-host system, started the way the `host` command starts one, with a client built the way
   * every client command builds one. Both use QUIC because it is the CLI's default.
@@ -99,13 +97,12 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
         host.network shouldBe a [QuicNet]
         host.network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe QuicConfig().eventLoopThreads
 
-        val session = ClientSession.open(tmp / "aspen-client-config.yaml", None)
+        val session = openSession(tmp / "aspen-client-config.yaml")
         val (client, network, _) = ClientSession.createAspenClient(session, clientListen = listen)
         try
           network shouldBe a [QuicNet]
           network.asInstanceOf[QuicNet].eventLoopsForTests.size shouldBe 1 // a client command's single loop
           network.startIoThread(client)
-          awaitLoadFloors(host.host)
           fn(client, host, session)
         finally
           stopClient(client, network)
@@ -114,20 +111,20 @@ class QuicEndToEndSuite extends AnyFunSuite with Matchers with BeforeAndAfterAll
     finally
       os.remove.all(tmp)
 
-  /** Waits until the bootstrap pool's stores are loaded and join transactions started from now on. A store refuses
-    * every transaction it does not hold that started before its load plus MaxStartLead (Frontend.forgetFloorMillis),
-    * and on this single host every store of the pool would refuse it: the client would give up only past the horizon
+  /** Opens a session as a command run straight after the host's start does. The host gives out its bootstrap config only
+    * once its stores join new transactions (Host.joinsNewTransactions): on this single host they would otherwise all
+    * refuse the client's first transaction, and it would give up only past the horizon. Repeated only for a machine so
+    * loaded that the host's start outlasts one request's wait
     */
-  private def awaitLoadFloors(host: Host): Unit =
-    val bootstrapStores = (0 until 3).map(i => StoreId(PoolId.BootstrapPoolId, i.toByte))
+  private def openSession(clientConfig: os.Path): ClientSession =
     val deadline = System.nanoTime() + Timeout.toNanos
-    def passed: Boolean =
-      val loaded = bootstrapStores.flatMap(host.control.router.loaded.get)
-      loaded.size == bootstrapStores.size && loaded.forall(_.frontend.loadFloorPassed)
-    while !passed do
-      if System.nanoTime() > deadline then
-        fail("the bootstrap pool's stores never passed their load floors")
-      Thread.sleep(10)
+    @tailrec
+    def loop(): ClientSession =
+      Try(ClientSession.open(clientConfig, None)) match
+        case Success(session) => session
+        case Failure(_: BootstrapFetcher.NoReachableHosts) if System.nanoTime() < deadline => loop()
+        case Failure(e) => throw e
+    loop()
 
   private def stopClient(client: AspenClient, network: NetworkPlugin): Unit =
     network.shutdown(Duration.Zero)

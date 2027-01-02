@@ -3,6 +3,7 @@ package io.github.aspen_ddp.aspen.server.host
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildDisk
 import io.github.aspen_ddp.aspen.IntegrationTestSuite
 import io.github.aspen_ddp.aspen.common.store.StoreId
+import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
 import io.github.aspen_ddp.aspen.server.{Host, StoreConfig}
 import io.github.aspen_ddp.aspen.server.crl.CrashRecoveryLog
 import io.github.aspen_ddp.aspen.server.rebuild.RebuildingStore
@@ -221,3 +222,44 @@ class LoadIoSuite extends IntegrationTestSuite with CopyHostFixture:
       store.frontend.acceptorSince should be(defined)
       store.frontend.inheritedVotesAfter should be(defined)
       close(host).map(_ => succeed)
+
+  // ---- Host.joinsNewTransactions ----
+
+  /** The host's answer, its queued work run */
+  private def joins(host: Host): Boolean =
+    val f = host.joinsNewTransactions()
+    host.testingOnlyHandleEvents()
+    f.value.get.get
+
+  for kind <- List(JobKind.ReadConfig, JobKind.LoadInputs) do
+    atest(s"a host joins new transactions once its stores are loaded and past their load floors (held at $kind)"):
+      given ExecutionContext = executionContext
+      val (hostRoot, devA, _) = twoDevices()
+      @volatile var clock = System.currentTimeMillis()
+      val host = realHost(hostRoot, new TestOpener, threadingOf = holdingAt(devA, kind), wallClockMillis = () => clock)
+      pump(host, served(host, s2)).flatMap: _ =>
+        // The served store's floor has passed; the other store is still opening
+        clock += TransactionHorizon.MaxStartLead.toMillis
+        joins(host) should be(false)
+        releaseDevice(host, devA)
+        pump(host, served(host, s)).flatMap: _ =>
+          // Loaded, but it refuses what starts before its floor
+          joins(host) should be(false)
+          clock += TransactionHorizon.MaxStartLead.toMillis - 1
+          joins(host) should be(false)
+          clock += 1
+          joins(host) should be(true)
+          Future.sequence(host.control.router.loaded.values.map(_.backend.close())).map(_ => succeed)
+
+  atest("a device whose startup probe has not been decided holds back the host's joining new transactions"):
+    val (hostRoot, devA) = device()
+    val host = realHost(hostRoot, new TestOpener, threadingOf = holdingAt(devA, JobKind.DeviceProbe))
+    joins(host) should be(false)
+    releaseDevice(host, devA)
+    pump(host, joins(host)).map: _ =>
+      joins(host) should be(true)
+
+  atest("a store left offline awaiting a retry does not hold back the host's joining new transactions"):
+    loadWith(dir => os.write.over(dir / StoreConfig.configFilename, "not: [a store config"), awaitingRetry).map: (host, _) =>
+      awaitingRetry(host) should be(true)
+      joins(host) should be(true)

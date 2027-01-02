@@ -1013,7 +1013,8 @@ object Main extends CommandLineProgram[AspenArgs]("aspen") {
     // and ends the command, which is preferable to running a host that cannot be bootstrapped from.
     val httpServer = new BootstrapHttpServer(hostCfg.httpPort,
                                              () => client.getBootstrapConfig(),
-                                             () => os.read(bsCfgFile))
+                                             () => os.read(bsCfgFile),
+                                             joinsTransactions = () => host.joinsNewTransactions())
     httpServer.start()
 
     host.start()

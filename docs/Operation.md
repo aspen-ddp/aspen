@@ -250,7 +250,10 @@ its root host directory and updates it as the DataStores backing the `aspen-boot
 migrated throughout the system. Every host serves the current copy over plain HTTP on its
 `http-port` (default 4751, `--http-port`): `GET /bootstrap` returns the Radicle copy, falling back
 to the host's on-disk copy if the Radicle cannot be read within two seconds, and responds 503 if
-both fail. (The Radicle is the object at the root of all system metadata.) This endpoint is
+both fail. (The Radicle is the object at the root of all system metadata.) A host that has just started
+holds the request until its stores are loaded and take part in new transactions, usually two to three
+seconds, and responds 503 if that takes longer than three seconds; a command then tries the next host,
+or fails and can be run again. After 60 seconds it answers regardless. This endpoint is
 unauthenticated, which is an accepted risk for now.
 
 ### Selecting a system

@@ -365,6 +365,10 @@ final class HostCopies(ctx: DeviceControl) extends Logging:
   def isOpening(storeId: StoreId): Boolean =
     allCopies.exists(_.copies.get(storeId).exists(_.activity.isInstanceOf[Activity.Opening]))
 
+  /** Whether an open of any store is under way (isOpening) */
+  def anyOpening: Boolean =
+    allCopies.exists(_.copies.values.exists(_.activity.isInstanceOf[Activity.Opening]))
+
   /** An open of `storeId` on `sds` ended without its store being served (StoreLoader.handleBackendOpened, handleLoad):
    *  an Opening record is Idle, unless the loader holds a retry for it (awaitingRetry took it already) */
   def openEnded(site: String, sds: LocalStorageDeviceState, storeId: StoreId): Unit =

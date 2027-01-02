@@ -62,7 +62,8 @@ object BootstrapFetcher:
         .build()
       val resp = http.send(req, HttpResponse.BodyHandlers.ofString())
       if resp.statusCode() != 200 then
-        Left(s"HTTP ${resp.statusCode()}")
+        val why = resp.body().linesIterator.nextOption.map(_.take(200)).filter(_.nonEmpty)
+        Left(s"HTTP ${resp.statusCode()}${why.fold("")(w => s" ($w)")}")
       else
         try
           Right((resp.body(), BootstrapConfig.parseBootstrapConfig(resp.body())))

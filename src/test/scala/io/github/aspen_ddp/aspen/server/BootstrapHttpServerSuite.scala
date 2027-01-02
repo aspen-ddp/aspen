@@ -5,6 +5,7 @@ import org.scalatest.matchers.should.Matchers
 
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.concurrent.{Future, Promise}
 
@@ -54,6 +55,41 @@ class BootstrapHttpServerSuite extends AnyFunSuite with Matchers:
   test("returns 503 when both sources fail"):
     withServer(() => Future.failed(Exception("x")), () => throw Exception("y")) { s =>
       send(s, "/bootstrap").statusCode() should be (503)
+    }
+
+  private def withStartingServer[T](joins: () => Future[Boolean], startWait: FiniteDuration, startLimit: FiniteDuration)
+                                   (f: BootstrapHttpServer => T): T =
+    val server = new BootstrapHttpServer(0, () => Future.successful("primary"), () => "disk",
+      joinsTransactions = joins, startWait = startWait, startLimit = startLimit)
+    server.start()
+    try f(server)
+    finally server.stop()
+
+  test("a request waits until the host's stores join new transactions, which is asked no more after that"):
+    val asked = new AtomicInteger
+    withStartingServer(() => Future.successful(asked.incrementAndGet() >= 3), 60.seconds, 1.hour) { s =>
+      val r = send(s, "/bootstrap")
+      r.statusCode() should be (200)
+      r.body() should be ("primary")
+      asked.get should be (3)
+      send(s, "/bootstrap").statusCode() should be (200)
+      asked.get should be (3)
+    }
+
+  for (what, joins) <- List[(String, () => Future[Boolean])](
+      ("do not join", () => Future.successful(false)),
+      ("cannot be asked", () => Future.failed(Exception("x"))),
+      ("are never heard from", () => Promise[Boolean]().future)) do
+    test(s"returns 503 while the host's stores $what"):
+      withStartingServer(joins, 1.milli, 1.hour) { s =>
+        val r = send(s, "/bootstrap")
+        r.statusCode() should be (503)
+        r.body() should include ("starting")
+      }
+
+  test("serves the config past the start limit though the stores never join"):
+    withStartingServer(() => Promise[Boolean]().future, 1.milli, Duration.Zero) { s =>
+      send(s, "/bootstrap").body() should be ("primary")
     }
 
   test("returns 404 for other paths"):

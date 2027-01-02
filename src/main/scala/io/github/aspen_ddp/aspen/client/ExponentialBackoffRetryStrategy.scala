@@ -65,12 +65,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
 
       def onFail(cause: Throwable): Unit =
         cause match
-          case StopRetrying(reason) => p.failure(reason)
-          case e: UnpinnedTransaction => p.failure(e)
-          case e: BlindKeyValueWrite => p.failure(e)
-          case e: UnprovenCarriedRevision => p.failure(e)
-          case e: RefcountSerialNotAdvanced => p.failure(e)
-          case e: MultipleDurableServices => p.failure(e)
+          case ExponentialBackoffRetryStrategy.NeverRetried(reason) => p.failure(reason)
           case _ => scheduleNextAttempt(retryCount, cause)
 
       try
@@ -106,12 +101,7 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
 
       def onFail(cause: Throwable): Unit =
         cause match
-          case StopRetrying(reason) => p.failure(reason)
-          case e: UnpinnedTransaction => p.failure(e)
-          case e: BlindKeyValueWrite => p.failure(e)
-          case e: UnprovenCarriedRevision => p.failure(e)
-          case e: RefcountSerialNotAdvanced => p.failure(e)
-          case e: MultipleDurableServices => p.failure(e)
+          case ExponentialBackoffRetryStrategy.NeverRetried(reason) => p.failure(reason)
           case _ =>
             try
               onAttemptFailure(cause) onComplete {
@@ -140,3 +130,11 @@ class ExponentialBackoffRetryStrategy(client: AspenClient, backoffLimit: Int = 6
 object ExponentialBackoffRetryStrategy:
   /** The cap of the retry window after a stale abort: a few round trips, enough for the winner's commit to apply */
   val DefaultStaleBackoffLimit: Int = 256
+
+  /** Matches the errors that are never retried, giving the one to fail with: `StopRetrying`'s reason, or the error */
+  private[client] object NeverRetried:
+    def unapply(cause: Throwable): Option[Throwable] = cause match
+      case StopRetrying(reason) => Some(reason)
+      case _: UnpinnedTransaction | _: BlindKeyValueWrite | _: UnprovenCarriedRevision | _: RefcountSerialNotAdvanced |
+           _: MultipleDurableServices => Some(cause)
+      case _ => None

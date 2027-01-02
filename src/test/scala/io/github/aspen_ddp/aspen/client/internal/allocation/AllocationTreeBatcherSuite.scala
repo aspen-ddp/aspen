@@ -1,0 +1,541 @@
+package io.github.aspen_ddp.aspen.client.internal.allocation
+
+import io.github.aspen_ddp.aspen.client.{StopRetrying, UnpinnedTransaction}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId}
+import io.github.aspen_ddp.aspen.common.transaction.TransactionId
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+import java.util.UUID
+import java.util.concurrent.{CancellationException, ConcurrentHashMap, ConcurrentLinkedQueue, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+import scala.collection.mutable
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.util.{Failure, Random, Success, Try}
+
+class AllocationTreeBatcherSuite extends AnyFunSuite with Matchers:
+  import AllocationTreeBatcherSuite.*
+
+  test("a lone entry starts at once and completes only when its commit does"):
+    val f = new Fixture()
+    val a = f.add(1)
+    f.running should be(List(List(1)))
+    a.complete.isCompleted should be(false)
+    f.succeed(1)
+    a.complete.value should be(Some(Success(())))
+    f.groupings should be(List(List(1)))
+
+  test("the entries arriving during a node's batch form its next ones, 64 at most, oldest first"):
+    val f = new Fixture()
+    f.add(0)
+    val later = (1 to 100).map(f.add(_))
+    f.running should be(List(List(0)))
+    f.succeed(0)
+    f.running should be(List((1 to 64).toList))
+    later.exists(_.complete.isCompleted) should be(false)
+    f.succeed(1)
+    f.running should be(List((65 to 100).toList))
+    later.map(_.complete.isCompleted) should be((1 to 100).map(_ <= 64))
+    f.succeed(65)
+    later.forall(_.complete.value.contains(Success(()))) should be(true)
+    f.running should be(Nil)
+
+  test("an arrival does not group again the entries waiting for a node that has a batch running"):
+    val f = new Fixture()
+    (1 to 3).foreach(f.add(_))
+    f.groupings should be(List(List(1), List(2), List(3)))
+    f.succeed(1)
+    f.groupings.last should be(List(2, 3))
+
+  test("batches of different nodes run side by side, those of one node never do"):
+    val f = new Fixture(nodeOf = k => node(k % 2))
+    (0 to 5).foreach(f.add(_))
+    f.running should be(List(List(0), List(1)))
+    f.succeed(1)
+    f.running should be(List(List(0), List(3, 5)))
+    f.succeed(0)
+    f.running should be(List(List(3, 5), List(2, 4)))
+
+  test("an empty tree has one batch at a time"):
+    val f = new Fixture(nodeOf = _ => None)
+    (1 to 3).foreach(f.add(_))
+    f.running should be(List(List(1)))
+    f.succeed(1)
+    f.running should be(List(List(2, 3)))
+
+  test("at most 16 batches run, and the node with the oldest entry is next"):
+    val f = new Fixture(nodeOf = k => node(k % 100))
+    (0 until 16).foreach(f.add(_))
+    f.running.size should be(16)
+    val groupings = f.groupings.size
+    List(20, 19, 18, 120).foreach(f.add(_))
+    f.running.size should be(16)
+    f.groupings.size should be(groupings)
+    f.succeed(7)
+    f.running.size should be(16)
+    f.running.last should be(List(20, 120))
+    f.succeed(3)
+    f.running.last should be(List(19))
+
+  test("entries that arrive while a grouping runs are grouped after it"):
+    val f = new Fixture(manualGrouping = true)
+    f.add(1)
+    f.add(2)
+    f.groupings should be(List(List(1)))
+    f.finishGrouping()
+    f.running should be(List(List(1)))
+    f.groupings should be(List(List(1), List(2)))
+    f.finishGrouping()
+    f.succeed(1)
+    f.finishGrouping()
+    f.running should be(List(List(2)))
+
+  test("a batch that ends while a grouping runs is not missed"):
+    val f = new Fixture(nodeOf = k => node(k % 2), manualGrouping = true)
+    f.add(0)
+    f.finishGrouping()
+    f.add(2)
+    f.finishGrouping() // 2 waits for 0's batch
+    f.add(1)
+    f.succeed(0) // the grouping that now runs does not hold 2
+    f.finishGrouping()
+    f.finishGrouping()
+    f.running should be(List(List(1), List(2)))
+
+  test("a failed batch is retried in batches half its size after a backoff that does not delay new entries"):
+    val f = new Fixture()
+    f.add(0)
+    val entries = (1 to 8).map(f.add(_))
+    f.succeed(0)
+    f.fail(1)
+    f.running should be(Nil)
+    f.backoffs should be(List((1, Boom)))
+    f.add(100)
+    f.running should be(List(List(100)))
+    f.runTimers()
+    f.succeed(100)
+    f.running should be(List(List(1, 2, 3, 4)))
+    f.succeed(1)
+    f.running should be(List(List(5, 6, 7, 8)))
+    entries.map(_.complete.isCompleted) should be((1 to 8).map(_ <= 4))
+    f.succeed(5)
+    entries.forall(_.complete.isCompleted) should be(true)
+
+  test("an entry joins no batch larger than it may be tried in, and holds no newer entry to that size"):
+    val f = new Fixture()
+    f.add(0)
+    (1 to 4).foreach(f.add(_))
+    f.succeed(0)
+    f.fail(1)
+    f.add(10)
+    (11 to 15).foreach(f.add(_))
+    f.runTimers()
+    f.succeed(10)
+    f.running should be(List(List(1, 2)))
+    f.succeed(1)
+    f.running should be(List(List(3, 4)))
+    f.succeed(3)
+    f.running should be(List((11 to 15).toList))
+
+  test("an entry that always fails ends alone, after six failures, and the others are recorded without it"):
+    val f = new Fixture()
+    f.add(0)
+    val entries = (1 to 64).map(k => k -> f.add(k)).toMap
+    f.succeed(0)
+    var failures = 0
+    while !f.running.contains(List(40)) do
+      f.running match
+        case Nil => f.runTimers()
+        case List(batch) if batch.contains(40) =>
+          failures += 1
+          f.fail(batch.head)
+        case batches => f.succeed(batches.head.head)
+    failures should be(6)
+    f.fail(40)
+    f.runTimers()
+    f.running should be(List(List(40)))
+    entries.filterNot(_._2.complete.isCompleted).keySet should be(Set(40))
+
+  test("a commit that throws fails its batch"):
+    val f = new Fixture()
+    f.commitThrows = true
+    val a = f.add(1)
+    f.backoffs should be(List((1, Boom)))
+    f.commitThrows = false
+    f.runTimers()
+    f.succeed(1)
+    a.complete.value should be(Some(Success(())))
+
+  test("the entries a commit did not record go back alone, and their next batch is no smaller for it"):
+    val f = new Fixture()
+    f.add(0)
+    val entries = (1 to 4).map(f.add(_))
+    f.succeed(0)
+    f.succeed(1, unrecorded = Map(2 -> Boom, 3 -> Boom))
+    entries.map(_.complete.isCompleted) should be(List(true, false, false, true))
+    f.add(10)
+    (11 to 14).foreach(f.add(_))
+    f.runTimers()
+    f.succeed(10)
+    f.running should be(List(List(2, 3, 11, 12, 13, 14)))
+
+  test("an error that is never retried splits a batch, and fails the entry that gets it alone"):
+    val reason = new Exception("reason")
+    for (error, expected) <- List(StopRetrying(reason) -> reason, unpinned -> unpinned) do
+      val f = new Fixture()
+      f.add(0)
+      val List(a, b) = List(1, 2).map(f.add(_)): @unchecked
+      f.succeed(0)
+      f.fail(1, error)
+      a.complete.isCompleted should be(false)
+      f.runTimers()
+      f.fail(1, error)
+      a.complete.value should be(Some(Failure(expected)))
+      f.succeed(2)
+      b.complete.value should be(Some(Success(())))
+
+  test("an error that is never retried, reported for one entry of a batch, fails that entry only"):
+    val f = new Fixture()
+    f.add(0)
+    val List(a, b) = List(1, 2).map(f.add(_)): @unchecked
+    f.succeed(0)
+    f.succeed(1, unrecorded = Map(2 -> StopRetrying(Boom)))
+    a.complete.value should be(Some(Success(())))
+    b.complete.value should be(Some(Failure(Boom)))
+    f.timers should be(Nil)
+
+  test("entries with one key share its place in a batch and complete with it"):
+    val f = new Fixture(maxBatch = 2)
+    f.add(0)
+    val entries = List(1, 1, 2, 1, 3).map(f.add(_))
+    f.succeed(0)
+    f.running should be(List(List(1, 2)))
+    f.succeed(1)
+    entries.map(_.complete.isCompleted) should be(List(true, true, true, true, false))
+
+  test("cancelling one of two entries with one key leaves the other"):
+    val f = new Fixture()
+    f.add(0)
+    val List(a, b) = List(1, 1).map(f.add(_)): @unchecked
+    a.cancel()
+    wasCancelled(a) should be(true)
+    f.succeed(0)
+    f.succeed(1)
+    b.complete.value should be(Some(Success(())))
+
+  test("an entry cancelled while it waits, is grouped or is in backoff leaves the queue and fails"):
+    val f = new Fixture(manualGrouping = true)
+    def cancelled(e: AllocationTreeBatcher.Pending): Unit =
+      e.cancel()
+      wasCancelled(e) should be(true)
+      e.cancel()
+
+    cancelled(f.add(1)) // during its grouping
+    f.finishGrouping()
+    f.running should be(Nil)
+
+    val inBackoff = f.add(2)
+    f.finishGrouping()
+    f.fail(2)
+    cancelled(inBackoff)
+    f.runTimers()
+    f.groupings should be(List(List(1), List(2)))
+
+    f.add(3)
+    f.finishGrouping()
+    val waiting = f.add(4)
+    f.finishGrouping()
+    cancelled(waiting)
+    f.succeed(3)
+    f.running should be(Nil)
+    f.groupings.size should be(4)
+
+  test("an entry cancelled in a batch runs to its end: it completes if recorded, and is not retried if not"):
+    val f = new Fixture()
+    val a = f.add(1)
+    a.cancel()
+    a.complete.isCompleted should be(false)
+    f.succeed(1)
+    a.complete.value should be(Some(Success(())))
+
+    val b = f.add(2)
+    b.cancel()
+    f.fail(2)
+    wasCancelled(b) should be(true)
+    f.timers should be(Nil)
+
+  test("a grouping that fails or throws is retried after a backoff, loses no entry and delays no new one"):
+    for throws <- List(false, true) do
+      val f = new Fixture(nodeOf = node(_))
+      f.groupingError = Some(Boom)
+      f.groupingThrows = throws
+      val a = f.add(1)
+      f.running should be(Nil)
+      f.backoffs should be(List((1, Boom)))
+      f.groupingError = None
+      f.add(2)
+      f.running should be(List(List(2)))
+      f.runTimers()
+      f.succeed(1)
+      a.complete.value should be(Some(Success(())))
+
+  test("a key that a grouping omits is retried after a backoff, and the others go on"):
+    val f = new Fixture(manualGrouping = true)
+    f.add(0)
+    val List(a, b) = List(1, 2).map(f.add(_)): @unchecked
+    f.finishGrouping()
+    f.finishGrouping(omit = Set(1))
+    f.succeed(0)
+    f.finishGrouping()
+    f.succeed(2)
+    b.complete.isCompleted should be(true)
+    f.runTimers()
+    f.finishGrouping()
+    f.succeed(1)
+    a.complete.value should be(Some(Success(())))
+
+  test("randomized: every entry completes only with its commit, none is lost, and the limits hold"):
+    for seed <- 1 to 300 do
+      withClue(s"seed $seed: "):
+        randomRun(new Random(seed))
+
+  /** Random additions, cancels, failures and orders of completion, checked after each step, then a run to the end */
+  private def randomRun(rand: Random): Unit =
+    val maxBatch = 1 + rand.nextInt(8)
+    val maxNodes = 1 + rand.nextInt(4)
+    val nodes = 1 + rand.nextInt(8)
+
+    final class Batch(val entries: List[(Key, Int)], val node: Option[ObjectId]):
+      val promise: Promise[Map[Key, Throwable]] = Promise()
+      val keys: Set[Key] = entries.map(_._1).toSet
+    final class Grouping(val keys: List[Key]):
+      val promise: Promise[Map[Option[ObjectId], List[Key]]] = Promise()
+
+    val grouping = mutable.ListBuffer[Grouping]()
+    val batches = mutable.ListBuffer[Batch]()
+    val timers = mutable.ListBuffer[() => Unit]()
+    val lastNode = mutable.Map[Key, Option[ObjectId]]()
+    val limit = mutable.Map[Int, Int]()
+
+    val batcher = new AllocationTreeBatcher[Int](
+      keys =>
+        grouping should be(empty)
+        keys.distinct should be(keys)
+        val g = new Grouping(keys)
+        grouping += g
+        g.promise.future,
+      entries =>
+        val batch = new Batch(entries, lastNode(entries.head._1))
+        batch.keys.size should be(entries.size)
+        entries.size should be <= maxBatch
+        entries.foreach((_, id) => entries.size should be <= limit.getOrElse(id, maxBatch))
+        batch.keys.foreach(k => lastNode(k) should be(batch.node))
+        batches.map(_.node) should not contain batch.node
+        batches += batch
+        batches.size should be <= maxNodes
+        batch.promise.future,
+      (_, _) => Duration.Zero,
+      (_, fn) => timers += fn,
+      maxBatch, maxNodes)(using ExecutionContext.parasitic)
+
+    final class Added(val key: Key, val pending: AllocationTreeBatcher.Pending):
+      var cancelled = false
+      var seen = false
+    val added = mutable.ArrayBuffer[Added]()
+
+    /** Every entry completed since the last check must be accounted for by the step just made */
+    def check(recorded: Set[Key] = Set(), gaveUp: Set[Key] = Set()): Unit =
+      added.filter(a => !a.seen && a.pending.complete.isCompleted).foreach: a =>
+        a.seen = true
+        a.pending.complete.value.get match
+          case Success(_) => recorded should contain(a.key)
+          case Failure(_: CancellationException) => a.cancelled should be(true)
+          case Failure(Boom) => gaveUp should contain(a.key)
+          case Failure(other) => fail(other)
+
+    def take[T](from: mutable.ListBuffer[T]): T = from.remove(rand.nextInt(from.size))
+
+    def group(faults: Boolean): Unit =
+      val g = take(grouping)
+      if faults && rand.nextInt(5) == 0 then g.promise.failure(Boom)
+      else
+        val named = g.keys.filterNot(_ => faults && rand.nextInt(10) == 0)
+        named.foreach(k => lastNode(k) = node(rand.nextInt(nodes)).filter(_ => rand.nextInt(nodes) > 0))
+        g.promise.success(named.groupBy(lastNode))
+      check()
+
+    def finish(faults: Boolean): Unit =
+      val b = take(batches)
+      if !faults || rand.nextInt(3) == 0 then
+        b.promise.success(Map())
+        check(recorded = b.keys)
+      else if rand.nextBoolean() then
+        val (not, recorded) = b.keys.partition(_ => rand.nextInt(3) == 0)
+        val errors = not.map(k => k -> (if rand.nextInt(4) == 0 then StopRetrying(Boom) else new Exception())).toMap
+        b.promise.success(errors)
+        check(recorded, errors.collect { case (k, _: StopRetrying) => k }.toSet)
+      else
+        val stop = rand.nextInt(4) == 0
+        b.entries.foreach((_, id) => limit(id) = math.max(1, b.entries.size / 2))
+        b.promise.failure(if stop then StopRetrying(Boom) else new Exception())
+        check(gaveUp = if stop && b.entries.size == 1 then b.keys else Set())
+
+    for _ <- 1 to 150 do
+      rand.nextInt(8) match
+        case 0 | 1 | 2 =>
+          val key = Key(rand.nextInt(60))
+          added += new Added(key, batcher.add(key, added.size))
+          check()
+        case 3 if added.nonEmpty =>
+          val a = added(rand.nextInt(added.size))
+          a.cancelled = true
+          a.pending.cancel()
+          check()
+        case 4 | 5 if grouping.nonEmpty => group(faults = true)
+        case 6 if batches.nonEmpty => finish(faults = true)
+        case 7 if timers.nonEmpty =>
+          take(timers)()
+          check()
+        case _ =>
+
+    while grouping.nonEmpty || batches.nonEmpty || timers.nonEmpty do
+      if grouping.nonEmpty then group(faults = false)
+      else if batches.nonEmpty then finish(faults = false)
+      else
+        take(timers)()
+        check()
+    added.count(!_.pending.complete.isCompleted) should be(0)
+
+  test("many threads add, cancel, group and commit at once"):
+    val threads = Executors.newFixedThreadPool(8)
+    given ExecutionContext = ExecutionContext.fromExecutor(threads)
+    try
+      val maxNodes = 3
+      val problems = new ConcurrentLinkedQueue[String]()
+      val recorded = ConcurrentHashMap.newKeySet[Key]()
+      val runningNodes = ConcurrentHashMap.newKeySet[Long]()
+      val batches = new AtomicInteger()
+      val attempts = new AtomicInteger()
+      def nodeOf(key: Key): Long = key.longValue % 5
+
+      val batcher = new AllocationTreeBatcher[Unit](
+        keys => Future:
+          if attempts.incrementAndGet() % 7 == 0 then throw Boom
+          keys.groupBy(k => Option(ObjectId(new UUID(0, nodeOf(k))))),
+        entries =>
+          val keys = entries.map(_._1)
+          val n = nodeOf(keys.head)
+          if batches.incrementAndGet() > maxNodes then problems.add("too many batches")
+          if !runningNodes.add(n) then problems.add(s"two batches of node $n")
+          if keys.size > 16 then problems.add(s"a batch of ${keys.size}")
+          Future:
+            val fails = attempts.incrementAndGet() % 5 == 0
+            if !fails then keys.foreach(recorded.add)
+            runningNodes.remove(n)
+            batches.decrementAndGet()
+            if fails then throw Boom
+            Map(),
+        (_, _) => Duration.Zero,
+        (_, fn) => threads.execute(() => fn()),
+        maxBatch = 16, maxNodes = maxNodes)
+
+      val adders = (0 until 8).map: t =>
+        Future:
+          (0 until 1000).map: i =>
+            val key = Key(t * 1000L + i)
+            val pending = batcher.add(key, ())
+            if i % 10 == 0 then pending.cancel()
+            pending.complete.transform: result =>
+              // Seen as soon as the entry completes: its commit must come first
+              Success((i, result, recorded.contains(key)))
+      val outcomes = Await.result(Future.sequence(adders).flatMap(a => Future.sequence(a.flatten)), 30.seconds)
+
+      problems.toArray should be(empty)
+      outcomes.size should be(8000)
+      outcomes.foreach:
+        case (_, Success(_), wasRecorded) => wasRecorded should be(true)
+        case (i, Failure(_: CancellationException), wasRecorded) =>
+          i % 10 should be(0)
+          wasRecorded should be(false)
+        case (_, Failure(other), _) => fail(other)
+    finally
+      threads.shutdownNow()
+      threads.awaitTermination(10, TimeUnit.SECONDS)
+
+object AllocationTreeBatcherSuite:
+  private object Boom extends Exception("boom")
+
+  private val unpinned = UnpinnedTransaction(TransactionId(new UUID(0, 1)))
+
+  private def node(n: Int): Option[ObjectId] = Some(ObjectId(new UUID(0, n)))
+
+  private def wasCancelled(entry: AllocationTreeBatcher.Pending): Boolean =
+    entry.complete.value.exists(_.failed.toOption.exists(_.isInstanceOf[CancellationException]))
+
+  /** A batcher over stand-ins for the tree, its commits and the timers, all run by the test on its own thread. Batches
+    * are named by their first key
+    */
+  private class Fixture(nodeOf: Int => Option[ObjectId] = _ => node(0),
+                        manualGrouping: Boolean = false,
+                        maxBatch: Int = AllocationTreeBatcher.MaxBatch):
+    private final class Batch(val keys: List[Int]):
+      val promise: Promise[Map[Key, Throwable]] = Promise()
+
+    private var batches = List[Batch]()
+    private var openGrouping: Option[(List[Key], Promise[Map[Option[ObjectId], List[Key]]])] = None
+
+    var groupings: List[List[Int]] = Nil
+    var groupingError: Option[Throwable] = None
+    var groupingThrows = false
+    var commitThrows = false
+    var backoffs: List[(Int, Throwable)] = Nil
+    var timers: List[() => Unit] = Nil
+
+    private val batcher = new AllocationTreeBatcher[Int](
+      keys =>
+        groupings = groupings :+ keys.map(_.intValue)
+        val p = Promise[Map[Option[ObjectId], List[Key]]]()
+        openGrouping = Some((keys, p))
+        groupingError match
+          case Some(err) if groupingThrows => throw err
+          case Some(err) => p.failure(err)
+          case None => if !manualGrouping then finishGrouping()
+        p.future,
+      entries =>
+        if commitThrows then throw Boom
+        entries.foreach((k, v) => assert(k.intValue == v))
+        val batch = new Batch(entries.map(_._2))
+        batches = batches :+ batch
+        batch.promise.future,
+      (failures, cause) =>
+        backoffs = backoffs :+ (failures, cause)
+        Duration.Zero,
+      (_, fn) => timers = timers :+ fn,
+      maxBatch = maxBatch)(using ExecutionContext.parasitic)
+
+    def add(key: Int): AllocationTreeBatcher.Pending = batcher.add(Key(key), key)
+
+    /** The keys of the batches whose commits have not ended, in the order they started */
+    def running: List[List[Int]] = batches.map(_.keys)
+
+    def finishGrouping(omit: Set[Int] = Set()): Unit =
+      val (keys, p) = openGrouping.get
+      openGrouping = None
+      p.success(keys.filterNot(k => omit(k.intValue)).groupBy(k => nodeOf(k.intValue)))
+
+    def succeed(first: Int, unrecorded: Map[Int, Throwable] = Map()): Unit =
+      end(first, Success(unrecorded.map((k, err) => Key(k) -> err)))
+
+    def fail(first: Int, cause: Throwable = Boom): Unit = end(first, Failure(cause))
+
+    private def end(first: Int, result: Try[Map[Key, Throwable]]): Unit =
+      val batch = batches.find(_.keys.head == first).getOrElse(
+        throw new AssertionError(s"no batch starts with $first: $running"))
+      batches = batches.filterNot(_ eq batch)
+      batch.promise.complete(result)
+
+    def runTimers(): Unit =
+      val due = timers
+      timers = Nil
+      due.foreach(_())
